@@ -31,8 +31,8 @@
    - 同时保留原始单位映射表 `unit_map: dict[str, str]` 供审计溯源。
 2. **缺失即失败原则**：
    - 任何关键指标缺失 `unit` 元数据或出现无法识别的单位字符串时，适配器必须立即抛出 `SCHEMA_UNIT_MISSING`（由 `rsi/verifier.py` 转译为 `G15_FORMAL_CONTRACT_VIOLATION`），严禁通过“数值大于某阈值就当成毫秒”的启发式规则猜测单位。
-3. **完整物理设备分母折算**：
-   - 归一化后的系统总吞吐 `total_tok_s` 必须严格除以合同冻结的完整物理设备分母 `physical_device_count`（必须 `> 0`）得到 `tok_s_per_unit`，严禁仅按部分活跃卡数缩减分母。
+3. **实际部署使用的物理 GPU 分母折算（`used_gpus`）**：
+   - 全阶段（`S1 Y0`、`S2`、`S3`、`S4`）归一化后的系统总吞吐 `total_tok_s` 统一除以**本次部署实际占用的物理加速卡总数 `used_gpus`**（必须 `> 0`，未参与本次部署的池内空闲节点不计入分母；部署未占满所列节点全部物理卡时，在 `handoff_manifest.json` 顶层填写整数 `used_gpus`，包含 P、D 两侧及已部署实例组内的空闲秩，严禁瞒报减半）。
 
 ---
 

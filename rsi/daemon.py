@@ -1566,8 +1566,32 @@ async def _default_formal_script_runner(
     eff_fenv.setdefault("RSI_EFFECTIVE_CONFIG_FILE", str(eff_f))
     penv = {**os.environ, **eff_fenv}
     timeout_s = _formal_script_timeout_s(spec)
+    raw_un = (
+        manifest.get("used_nodes")
+        if isinstance(manifest.get("used_nodes"), list)
+        else manifest.get("nodes")
+    )
+    decl_un = (
+        list(dict.fromkeys(str(x).strip() for x in raw_un if isinstance(x, str) and str(x).strip()))
+        if isinstance(raw_un, list)
+        else []
+    )
+    raw_ug = manifest.get("used_gpus", lop_d.get("used_gpus"))
+    decl_ug = (
+        int(raw_ug)
+        if isinstance(raw_ug, int) and not isinstance(raw_ug, bool) and raw_ug > 0
+        else None
+    )
     meta: dict[str, Any] = {"run_id": run_id, "case_id": case_dir.name, "commit_c": commit_c}
-    meta |= {"commit_sha": commit_c, "nodes": nodes, "physical_device_count": physical_device_count}
+    meta |= {
+        "commit_sha": commit_c,
+        "leased_nodes": nodes,
+        "physical_device_count": physical_device_count,
+    }
+    if decl_un:
+        meta["used_nodes"] = decl_un
+    if decl_ug is not None:
+        meta["used_gpus"] = decl_ug
     meta |= {"bundle_dir": brel, "locked_operating_point": lop, "started_at": _now()}
     _wjson(run_dir / "meta_and_git.json", meta)
     check_stop_state(case_dir)
@@ -1578,6 +1602,33 @@ async def _default_formal_script_runner(
     if pcv := V.verify_effective_pool_config(run_dir, lop_d):
         msg = f"Effective runtime config mismatch after engine launch: {'; '.join(pcv)}"
         raise C.GateError(_G15, msg, data={"violations": pcv})
+    eff_doc = _rjson(eff_f) if eff_f.is_file() else None
+    ep_doc = _rjson(ep_f) if ep_f.is_file() else None
+    rt_v: list[str] = []
+    rt_pdc = V.resolve_used_device_count(
+        spec,
+        manifest,
+        {"used_nodes": decl_un} if decl_un else {},
+        allowed_nodes=nodes,
+        runtime_sources=(eff_doc, ep_doc),
+        violations=rt_v,
+    )
+    if rt_v:
+        raise C.GateError(
+            _G15,
+            f"Runtime deployed GPU check failed before client launch: {'; '.join(rt_v)}",
+            data={"violations": rt_v},
+        )
+    physical_device_count = rt_pdc
+    meta["physical_device_count"] = rt_pdc
+    meta["used_gpus"] = rt_pdc
+    if isinstance(eff_doc, dict) and isinstance(
+        eff_ns := (eff_doc.get("used_nodes") or eff_doc.get("nodes")), list
+    ):
+        clean_ens = [str(x).strip() for x in eff_ns if isinstance(x, str) and str(x).strip()]
+        if clean_ens:
+            meta["used_nodes"] = list(dict.fromkeys(clean_ens))
+    _wjson(run_dir / "meta_and_git.json", meta)
     if not cz.exists() and (eps := _load_endpoints(ep_f, manifest, spec)):
         fpaths, mpath, mkeys = _cache_probe_config(spec)
         _wjson(
@@ -1597,7 +1648,9 @@ async def _default_formal_script_runner(
         raise C.GateError(_G15, msg, data={"cache_zero_path": str(cz), "violations": zcv})
     check_stop_state(case_dir)
     inv: dict[str, Any] = {"run_id": run_id, "case_id": case_dir.name, "commit_c": commit_c}
-    inv |= {"physical_device_count": physical_device_count}
+    inv |= {"physical_device_count": physical_device_count, "used_gpus": physical_device_count}
+    if "used_nodes" in meta:
+        inv["used_nodes"] = meta["used_nodes"]
     inv |= {"script": str(bench_script.relative_to(case_dir))}
     inv |= {"locked_operating_point": lop, "disable_client_warmup": True}
     inv |= {"env": {k: eff_fenv[k] for k in sorted(eff_fenv)}, "invoked_at": _now()}
@@ -1682,14 +1735,49 @@ async def _execute_six_step_formal_run(
     )
     recon = _rjson(case_dir / "cluster_model_recon.json", {}) or {}
     contract_nodes = _nodes(spec, recon)
-    anodes, pdc = [n for n in contract_nodes if n not in q_set], _pdc(spec)
-    if contract_nodes and not anodes:
+    healthy_nodes = [n for n in contract_nodes if n not in q_set]
+    if contract_nodes and not healthy_nodes:
         missing = [n for n in contract_nodes if n in q_set]
         msg = (
             f"All {len(contract_nodes)} contract nodes are quarantined; "
             f"clean nodes and run 'rsi resume' (quarantined={missing})"
         )
         raise C.GateError(_G12, msg, data={"quarantined_nodes": missing})
+    raw_mn = man.get("used_nodes") if isinstance(man.get("used_nodes"), list) else man.get("nodes")
+    man_nodes = (
+        list(dict.fromkeys(str(x).strip() for x in raw_mn if isinstance(x, str) and str(x).strip()))
+        if isinstance(raw_mn, list)
+        else []
+    )
+    if man_nodes:
+        if contract_nodes:
+            bad_mn = [n for n in man_nodes if n not in contract_nodes]
+            if bad_mn:
+                raise C.GateError(
+                    _G15, f"handoff_manifest nodes outside contract allowed_nodes: {bad_mn}"
+                )
+        q_hit = [n for n in man_nodes if n in q_set]
+        if q_hit:
+            raise C.GateError(
+                _G12,
+                f"handoff_manifest requested quarantined nodes: {q_hit}",
+                data={"quarantined_nodes": q_hit},
+            )
+        anodes = man_nodes
+    else:
+        anodes = healthy_nodes
+    pdc_v: list[str] = []
+    pdc = V.resolve_used_device_count(
+        spec,
+        man,
+        {"used_nodes": man_nodes} if man_nodes else {},
+        allowed_nodes=anodes,
+        violations=pdc_v,
+    )
+    if pdc_v:
+        raise C.GateError(
+            _G15, f"Invalid used GPU denominator in handoff_manifest: {'; '.join(pdc_v)}"
+        )
     rrel, brel = str(run_dir.relative_to(case_dir)), str(bundle_dir.relative_to(case_dir))
     kind = "y0" if round_id == 0 else "s4"
     fl = _in_flight(kind, run_id, run_tag, round_id, attempt_id, rrel, brel, sha)
@@ -2443,8 +2531,17 @@ async def run_s2_wave(
     cdir, rroot = Path(case_dir).resolve(), (repo_root or _repo_root_default()).resolve()
     sroot = seal_root or paths.DEFAULT_SEAL_ROOT
     spec, ls = SS.load_case_spec(cdir), _load_ls(cdir)
+    dpn_s = (
+        _pos_int((spec.get("target") or {}).get("devices_per_node"))
+        or _pos_int((spec.get("cluster") or {}).get("devices_per_node"))
+        or 1
+    )
     r_raw = _rjson(cdir / "cluster_model_recon.json")
-    recon = r_raw if isinstance(r_raw, dict) else {"nodes": _nodes(spec), "devices_per_node": 1}
+    recon = (
+        ({**r_raw, "devices_per_node": r_raw.get("devices_per_node") or dpn_s})
+        if isinstance(r_raw, dict)
+        else {"nodes": _nodes(spec), "devices_per_node": dpn_s}
+    )
     pfx = f"r{round_id}_a{attempt_id}"
     rdir = cdir / "rounds" / f"r{round_id}" / f"attempt_{attempt_id}"
     rdir.mkdir(parents=True, exist_ok=True)

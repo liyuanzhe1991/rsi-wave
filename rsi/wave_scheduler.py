@@ -829,7 +829,9 @@ async def execute_wave(
         sok = sess is None or (sess.status == "COMPLETED" and sess.exit_code == 0)
         wst = str(wd.get("status", "")).strip().upper() if wd is not None else ""
         if role == C.ROLE_WORKER:
-            vb = verifier.verify_bundle(tdir, espec, els, mode="module_bench", case_dir=cdir)
+            vb = verifier.verify_bundle(
+                tdir, espec, els, mode="module_bench", case_dir=cdir, leased_nodes=pool.nodes
+            )
             ok = sok and wd is not None and wst in _WORKER_PASS and vb.passed
         elif role == C.ROLE_PROFILER:
             ok = sok and _verify_profiler_deliverable(
