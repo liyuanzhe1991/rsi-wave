@@ -1352,6 +1352,7 @@ def test_r2_01_real_devin_cli_flag_parser_accepts_initial_and_resume_argv(
         "p.add_argument('--prompt-file')\n"
         "p.add_argument('--config')\n"
         "p.add_argument('--permission-mode')\n"
+        "p.add_argument('--respect-workspace-trust')\n"
         "p.add_argument('--model')\n"
         "p.add_argument('-p', '--print', nargs='?', const='')\n"
         "p.add_argument('-r', '--resume', nargs='?', const='')\n"

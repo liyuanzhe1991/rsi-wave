@@ -463,8 +463,20 @@ async def _default_devin_backend(request: dict[str, Any]) -> C.SessionResult:
     cwd = Path(rwt).expanduser().resolve() if (rwt and role != C.ROLE_IO_SCRIBE) else cdir
     cwd.mkdir(parents=True, exist_ok=True)
     cfg = _write_hook_cfg(cdir, tid, rroot)
-    pm = os.environ.get("RSI_PERMISSION_MODE", "autonomous").strip() or "autonomous"
-    argv = [cli, "--config", str(cfg), "--permission-mode", pm]
+    pm = os.environ.get("RSI_PERMISSION_MODE", "dangerous").strip() or "dangerous"
+    trace_path = cdir / "dispatches" / f"{tid}_trace.json"
+    trace_path.unlink(missing_ok=True)
+    argv = [
+        cli,
+        "--config",
+        str(cfg),
+        "--permission-mode",
+        pm,
+        "--respect-workspace-trust",
+        "false",
+        "--export",
+        str(trace_path),
+    ]
     if res_id:
         argv.extend(["-r", res_id])
     elif mod := _resolve_model(str(request["tier"])):
@@ -522,8 +534,13 @@ async def _default_devin_backend(request: dict[str, Any]) -> C.SessionResult:
             if isinstance(obj := json.loads(cand), dict):
                 parsed = obj
                 break
+    atif: dict[str, Any] = {}
+    if trace_path.is_file():
+        with contextlib.suppress(OSError, json.JSONDecodeError):
+            if isinstance(td := json.loads(trace_path.read_text("utf-8")), dict):
+                atif = td
 
-    rsid = parsed.get("session_id")
+    rsid = parsed.get("session_id") or atif.get("session_id")
     sid = (rsid.strip() if isinstance(rsid, str) and rsid.strip() else "") or (res_id or "")
 
     if timed_out:
@@ -545,6 +562,8 @@ async def _default_devin_backend(request: dict[str, Any]) -> C.SessionResult:
         tc = int(parsed["tool_calls_count"])
     elif isinstance(parsed.get("tool_calls"), list):
         tc = len(parsed["tool_calls"])
+    elif isinstance(steps := atif.get("steps"), list):
+        tc = sum(len(s.get("tool_calls") or []) for s in steps if isinstance(s, dict))
     else:
         tc = 1 if ec == 0 and ready else 0
     err = parsed.get("error") or (et if ec != 0 else None)

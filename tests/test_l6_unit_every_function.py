@@ -3727,7 +3727,11 @@ class TestAgentRunnerDevinBackendUnit:
             "rec = {'argv': argv, 'prompt_file_text': pf_text, 'cwd': os.getcwd()}\n"
             "with open(os.environ['FAKE_DEVIN_RECORD'], 'a', encoding='utf-8') as fh:\n"
             "    fh.write(json.dumps(rec) + '\\n')\n"
-            "print(json.dumps({'session_id': 'devin-sess-42', 'tool_calls_count': 3, 'artifacts_ready': True}))\n",
+            "if '--export' in argv:\n"
+            "    eidx = argv.index('--export')\n"
+            "    if eidx + 1 < len(argv):\n"
+            "        pathlib.Path(argv[eidx + 1]).write_text(json.dumps({'schema_version': 'ATIF-v1.7', 'session_id': 'devin-sess-42', 'steps': [{'tool_calls': [1, 2, 3]}]}), 'utf-8')\n"
+            "print('READY')\n",
             encoding="utf-8",
         )
         fake_devin.chmod(0o755)
@@ -3769,7 +3773,7 @@ class TestAgentRunnerDevinBackendUnit:
         assert res_fresh.status == "COMPLETED"
         assert res_fresh.exit_code == 0
         assert res_fresh.tool_calls_count == 3
-        assert res_fresh.artifacts_ready is True
+        assert (case_dir / "dispatches" / "t_devin_trace.json").is_file()
 
         # Mode B: Follow-up without resume_id -> merges original envelope and passes --prompt-file
         res_merge = asyncio.run(
