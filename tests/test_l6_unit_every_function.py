@@ -5816,6 +5816,12 @@ class TestRound5And6Regressions:
         assert out_re.y0_status == C.Y0_READY
         assert arch_attempts == 2
         assert e2e_attempts == 1  # NOT re-dispatched!
+        assert (h_p.case_dir / "sizing_model_state.json").is_file()
+        s1_sz_calls = [r for r in h_p.invocations if r.task_id == "s1_sizing"]
+        assert len(s1_sz_calls) == 1
+        s1_sz_prompt = (h_p.case_dir / "dispatches" / "s1_sizing_prompt.md").read_text("utf-8")
+        assert "without waiting for Y0" in s1_sz_prompt
+        assert "y0_record.json" not in s1_sz_prompt
         final_sessions = read_json(h_p.case_dir / "agent_sessions.json")
         arch_s = [s for s in final_sessions if s.get("task_id") == "s1_architect"][-1]
         assert arch_s["status"] == "COMPLETED" and arch_s["context_tokens"] == 54321
@@ -5836,6 +5842,10 @@ class TestRound5And6Regressions:
                 hooks=hk_p,
             )
         )
+        s2_sz_prompt = (h_p.case_dir / "dispatches" / "r1_a1_sizing_online_prompt.md").read_text(
+            "utf-8"
+        )
+        assert "e2e_ledger.jsonl" in s2_sz_prompt and "y0_record.json" in s2_sz_prompt
         s3_out = asyncio.run(
             daemon.run_s3_integrate_and_select(
                 h_p.case_dir,

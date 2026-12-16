@@ -19,8 +19,8 @@
 ## 2. 输入原件与四段式派单导航
 
 启动后直接读取 `cases/<case_id>/dispatches/<task_id>_prompt.md` 注入的精确路径：
-- **`S1_PREPARE` 输入**：`cases/<case_id>/case_spec.json`、`cases/<case_id>/cluster_model_recon.json`、`cases/<case_id>/workload_replay.json`、`cases/<case_id>/y0_run/y0_record.json`（或 `NOT_RUNNABLE` 状态标记）。
-- **`S2_OPTIMIZE` / `S3_INTEGRATE` 输入**：`cases/<case_id>/sizing_model_state.json`、`cases/<case_id>/e2e_ledger.jsonl`、本轮各 `module_runs/<task_id>/worker_result.json` 与 `client_raw/` 摘要、合流特征摘要，以及上轮 `s3_bundle/abba_verdict.json`。
+- **`S1_PREPARE` 输入**：`cases/<case_id>/case_spec.json`、`cases/<case_id>/cluster_model_recon.json`、`cases/<case_id>/workload_replay.json`（与 `architect`、`e2e` 三路并行初始化物理模型，不等待 `Y0`）。
+- **`S2_OPTIMIZE` / `S3_INTEGRATE` 输入**：`cases/<case_id>/sizing_model_state.json`、`cases/<case_id>/e2e_ledger.jsonl`与 `cases/<case_id>/y0_run/y0_record.json`（吸收首次 `Y0` 基线或 `NOT_RUNNABLE` 状态）、本轮各 `module_runs/<task_id>/worker_result.json` 与 `client_raw/` 摘要、合流特征摘要，以及上轮 `s3_bundle/abba_verdict.json`。
 
 ---
 

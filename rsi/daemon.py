@@ -1923,7 +1923,7 @@ async def run_s1_prepare(
             ):
                 loop_state["active_agent_sessions"]["sizing_session_id"] = prev_sz_sid
             return
-        sz_in = _dedup_paths([sp, *[p for p in (recon_p, replay_p, y0_rec_p) if p.exists()]])
+        sz_in = _dedup_paths([sp, *[p for p in (recon_p, replay_p) if p.exists()]])
         sres = await ctx.run(
             C.ROLE_SIZING, "s1_sizing", sz_in, [sz_p], sess="sizing", kb=_sizing_kb_nav(rroot, "s1")
         )
@@ -1942,6 +1942,7 @@ async def run_s1_prepare(
         outcome = C.S1Outcome(
             y0_st, y0_rec_p, fb_p if (y0_st == C.Y0_READY and _fb_ready()) else None
         )
+        await _run_s1_sizing()
     else:
         if (
             _s1_profiler_missing(recon_p, replay_p)
@@ -2419,7 +2420,8 @@ async def run_s1_prepare(
                 )
                 outcome = C.S1Outcome(C.Y0_READY, y0_rec_p, fb_p)
 
-    await _run_s1_sizing()
+    if not (sz_p.is_file() and isinstance(_rjson(sz_p), dict) and bool(_rjson(sz_p))):
+        raise RuntimeError(f"S1 sizing_model_state.json missing or empty: {sz_p}")
     loop_state |= {"stage": C.S2_OPTIMIZE, "s2_mode": C.S2_MODE_DEV_OPT}
     loop_state |= {"current_round": 1, "current_attempt": 1}
     ctx.save()
@@ -2627,7 +2629,11 @@ async def run_s2_wave(
     sz_p = cdir / "sizing_model_state.json"
     sz_extra = [
         p
-        for p in (cdir / "e2e_ledger.jsonl", *_prev_sizing_inputs(cdir, round_id, attempt_id))
+        for p in (
+            cdir / "e2e_ledger.jsonl",
+            cdir / "y0_run/y0_record.json",
+            *_prev_sizing_inputs(cdir, round_id, attempt_id),
+        )
         if p.exists()
     ]
     sz_in = _dedup_paths([cdir / "case_spec.json", sz_p, *sz_extra, *sz_mres])

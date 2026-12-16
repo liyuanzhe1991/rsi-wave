@@ -316,17 +316,13 @@ stateDiagram-v2
   - `daemon.py` 通过 `agent_runner.invoke_agent` 派发 `profiler`。
   - `profiler` 读取 `case_spec.json` 与 `docs/tools/{cluster_exec,trace_replay}.md`，调用 `tools/managed_cluster_exec.py` 与 `tools/replay_aiperf_trace.py` 完成硬件拓扑探测与工作负载特征提取。
   - **产出**：`cases/<case_id>/cluster_model_recon.json` 与 `cases/<case_id>/workload_replay.json`。
-- **Step 1.2 首次架构建模（`architect`）**：
-  - `architect` 读取 `case_spec.json`、`cluster_model_recon.json`、`workload_replay.json` 及 `kb/data/`。
-  - **产出**：`cases/<case_id>/s1_architecture.md`、`cases/<case_id>/shelved_hypotheses.json`（初始化为空台账），并在仓外通过 `python3 -m rsi arch-note --case <case_id> --write <md_file>` 记录初始架构笔记。
-- **Step 1.3 原装 `y0_bundle` 探活、锁题库与 `NOT_RUNNABLE` 无环处理（`e2e`）**：
-  - `e2e` 依据 `case_spec.json` 与 `cluster_model_recon.json` 生成原装基线包 `cases/<case_id>/y0_bundle/{handoff_manifest.json, engine_launch.sh, client_bench.sh}`，并**始终锁定 `cases/<case_id>/accuracy_subset_lock.json`**（包含完整客观标准答案 Gold Labels、最小解码长度与 `zlib` 复读率上限）。
+- **Step 1.2–1.3 三路并行建模与基线探活（`architect ‖ sizing ‖ e2e`）**：
+  - `s1_profiler` 交付后，微内核三路并发拉起：① `architect` 读取 `case_spec.json`、`cluster_model_recon.json`、`workload_replay.json` 及 `kb/data/`，产出 `cases/<case_id>/s1_architecture.md`、`cases/<case_id>/shelved_hypotheses.json` 并在仓外记录初始 `architect_notes.md`；② `sizing` 仅基于 `case_spec.json`、`cluster_model_recon.json` 与 `workload_replay.json` 初始化物理模型 `cases/<case_id>/sizing_model_state.json`（**不等待 `Y0`**，首次 `Y0` 基线或 `NOT_RUNNABLE` 状态在 `S2_OPTIMIZE` 的 `sizing_online` 经 `e2e_ledger.jsonl` 与 `y0_record.json` 吸收）；③ `e2e` 在集群上探活原装引擎、锁定 `cases/<case_id>/accuracy_subset_lock.json` 并生成 `y0_bundle/`：
   - **可运行与语义等价 `boot_fix` 路径**：若原装引擎配置仅因环境启动参数问题无法直接拉起，`e2e` 可实施最小化、语义等价的启动修复（`boot_fix`，严禁夹带性能优化参数），并在 `y0_bundle/handoff_manifest.json` 中如实登记变更与依据；探活成功后立即采集并冻结 `cases/<case_id>/accuracy/frozen_base.jsonl`，标记 `y0_status = "RUNNABLE"`。
   - **原装不可运行（`NOT_RUNNABLE`）路径**：若原装版本在当前物理环境下确实无法运行（例如算子缺失、架构尚未适配），`e2e` 不得停机死锁，而是如实上报 `Y0 = 0`、`y0_status = "NOT_RUNNABLE"`；此时 `accuracy/frozen_base.jsonl` 暂不生成，系统仍凭 `accuracy_subset_lock.json` 推进至 `S2_OPTIMIZE`（初始 `round_intent = "architecture_bringup"`），待首个可运行版本在 `S4_FORMAL` 经 `auditor` 验真通过后，再将其实测 `full_accuracy.jsonl` 正式固化为 `accuracy/frozen_base.jsonl`。
 - **Step 1.4 正式 `Y0` 基线运行与建模初始化（`daemon` + `sizing`）**：
   - 当 `y0_status == "RUNNABLE"` 时，`daemon.py` 以纯 Python 零缓存协议（显式注入 `RSI_DISABLE_CLIENT_WARMUP=1`）执行 `y0_bundle`，调用 `rsi/adapters/aiperf.py` 重算原始导出并生成 `y0_run/{run_invocation.json, meta_and_git.json, pre_score_cache_zero.json, client_raw/, engine_logs/, y0_record.json}`，将 `Y0` 作为首条基准记录追加写入 `e2e_ledger.jsonl`，同时将 `loop_state.json` 中的 `best_champion` 与 `working_trunk` 初始化指向 `Y0`。当 `y0_status == "NOT_RUNNABLE"` 时，`daemon.py` 将 `Y0 = 0`（`NOT_RUNNABLE`）记入 `y0_run/y0_record.json` 与 `loop_state.json`（`best_champion = null`，`working_trunk = null`）。
-  - `sizing` 读取 `cluster_model_recon.json`、`workload_replay.json` 与 `y0_run/y0_record.json`，初始化 `cases/<case_id>/sizing_model_state.json`。
-  - 全部校验通过后，`daemon.py` 将状态推进至 `S2_OPTIMIZE`（初始 `s2_mode = "DEV_OPT"`）。
+  - 全部校验通过（且 `sizing_model_state.json` 已就绪）后，`daemon.py` 将状态推进至 `S2_OPTIMIZE`（初始 `s2_mode = "DEV_OPT"`）。
 
 #### 阶段 2：`S2_OPTIMIZE`（首席架构师拆单、并行开发实验与 `sizing` 在线建模）
 本阶段按轮次目录 `cases/<case_id>/rounds/r{N}/attempt_{M}/` 组织运行，`s2_mode` 仅有两个合法值：`"DEV_OPT"`（常规优化/架构演进）或 `"DEBUG_FIX"`（来自 `S3_INTEGRATE`/`S4_FORMAL` 的异常回退修复）；`round_intent` 仅有两个合法值：`"architecture_bringup"` 或 `"perf_optimization"`。

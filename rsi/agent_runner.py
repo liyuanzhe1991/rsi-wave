@@ -174,13 +174,13 @@ def _default_task_objective(
     if role == C.ROLE_SIZING:
         if stage == C.S1_PREPARE:
             return (
-                "Initialize the calibrated analytical sizing model in sizing_model_state.json "
-                "from S1 recon, workload replay, and Y0 baseline artifacts."
+                "Initialize the analytical sizing model in sizing_model_state.json "
+                "from contract, S1 recon, and workload replay without waiting for Y0."
             )
         if stage == C.S2_OPTIMIZE:
             return (
-                "Update sizing_model_state.json online with verified S2 module benchmark points "
-                "and prior calibration residuals."
+                "Update sizing_model_state.json online from ledger baseline/history, "
+                "verified S2 module benchmark points, and prior calibration residuals."
             )
         if stage == C.S3_INTEGRATE:
             return (
