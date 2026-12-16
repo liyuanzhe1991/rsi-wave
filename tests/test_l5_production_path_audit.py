@@ -2300,12 +2300,33 @@ def test_pr3_e2e_default_launcher_to_audit_champion_and_s2_sizing(tmp_path: Path
                 "used_gpus": 8,
                 "locked_operating_point": {
                     "candidate_concurrency": 16,
-                    "pool_config": {"tp": 8, "dp": 1, "replica_count": 2},
+                    "pool_config": {"tp": 8, "dp": 1, "replica_count": "2"},
                 },
             },
             violations=v_rep2,
         )
         assert v_rep2 and "< deployed topology GPUs (16)" in v_rep2[0]
+        # Top-level tp=8 / effective_pool_config.tp=8 with used_gpus=4 & P4+D4=8 vs used_gpus=16
+        for rt_cfg in (
+            {"used_gpus": 4, "tp": 8},
+            {"used_gpus": 4, "effective_pool_config": {"tp": 8}},
+        ):
+            v_top: list[str] = []
+            daemon.V.resolve_used_device_count(
+                spec, {"nodes": ["node-0"]}, runtime_sources=(rt_cfg,), violations=v_top
+            )
+            assert v_top and "< deployed topology GPUs (8)" in v_top[0]
+        v_p4d4: list[str] = []
+        daemon.V.resolve_used_device_count(
+            spec,
+            {
+                "nodes": ["node-0", "node-1"],
+                "used_gpus": 16,
+                "pool_config": {"p_gpus": 4, "d_gpus": 4},
+            },
+            violations=v_p4d4,
+        )
+        assert v_p4d4 and "conflicting exact GPU totals" in v_p4d4[0]
 
         # 2. Claiming used_gpus=4 while effective_config deploys TP8 (8 GPUs) aborts BEFORE client_bench!
         bad_b = case_dir / "y0_bundle"
@@ -2412,7 +2433,8 @@ def test_pr3_e2e_default_launcher_to_audit_champion_and_s2_sizing(tmp_path: Path
                     "performance_summary": {"candidate_tok_s_per_unit": 100.0},
                 }
                 if tid == "w_bad_nodes":
-                    wr_doc["nodes"] = ["node-0", "node-1"]  # ONLY nodes mutated
+                    other_n = next(f"node-{i}" for i in range(4) if f"node-{i}" not in leased_one)
+                    wr_doc["nodes"] = [other_n]  # Same 1-node count, ONLY node name swapped!
                 elif tid == "w_bad_summary":
                     wr_doc["performance_summary"] = {
                         "candidate_tok_s_per_unit": 50.0
@@ -2421,7 +2443,7 @@ def test_pr3_e2e_default_launcher_to_audit_champion_and_s2_sizing(tmp_path: Path
                     wr_doc["performance_summary"] = {"candidate_tok_s_per_unit": 200.0}
                     state_store.atomic_write_json(
                         mr / "effective_config.json",
-                        {"used_gpus": 4, "pool_config": {"tp": 8}},
+                        {"used_gpus": 4, "tp": 8},  # Top-level tp=8 in effective_config!
                     )
                 state_store.atomic_write_json(mr / "worker_result.json", wr_doc)
                 return SessionResult(f"w-{tid}", "COMPLETED", 0, 1, True)
@@ -2467,6 +2489,12 @@ def test_pr3_e2e_default_launcher_to_audit_champion_and_s2_sizing(tmp_path: Path
         assert "w_good/worker_result.json" in sizing_seen_prompts[0]
         for bad_tid in ("w_bad_nodes", "w_bad_summary", "w_bad_eff_cfg"):
             assert f"{bad_tid}/worker_result.json" not in sizing_seen_prompts[0]
+        # Verify same-attempt re-entry (without leased_nodes in memory) STILL blocks w_bad_nodes via dispatch record!
+        mr_bad = case_dir / "rounds" / "r2" / "attempt_1" / "module_runs" / "w_bad_nodes"
+        re_vb = daemon.V.verify_bundle(
+            mr_bad, spec, ls_after2, mode="module_bench", case_dir=case_dir
+        )
+        assert not re_vb.passed and any("outside allowed ceiling" in x for x in re_vb.violations)
     finally:
         srv.shutdown()
         srv.server_close()

@@ -817,22 +817,37 @@ def _flat_maps(items: Sequence[Any]) -> list[Mapping[str, Any]]:
     return out
 
 
+_POOL_EXTRA_KEYS = ("p_gpus", "prefill_gpus", "d_gpus", "decode_gpus", "replica_count", "replicas")
+
+
 def _pool_gpu_bounds(pool: Mapping[str, Any] | None) -> tuple[int | None, int | None]:
     if not isinstance(pool, Mapping) or not pool:
         return None, None
-    pg = _pos_int(pool.get("p_gpus") or pool.get("prefill_gpus"))
-    dg = _pos_int(pool.get("d_gpus") or pool.get("decode_gpus"))
+    norm = _norm_pool_map(pool)
+    pg = _pos_int(norm.get("p_gpus") or norm.get("prefill_gpus"))
+    dg = _pos_int(norm.get("d_gpus") or norm.get("decode_gpus"))
     if pg is not None or dg is not None:
         full_pd = (pg + dg) if (pg is not None and dg is not None) else None
         min_pd = (pg or 0) + (dg or 0)
         return full_pd, (min_pd if min_pd > 0 else None)
-    norm = _norm_pool_map(pool)
     tp, ep = _pos_int(norm.get("tp")), _pos_int(norm.get("ep"))
     if tp is None and ep is None:
         return None, None
     pp = _pos_int(norm.get("pp")) or 1
-    rep = _pos_int(pool.get("replica_count") or pool.get("replicas") or norm.get("replicas")) or 1
+    rep = _pos_int(norm.get("replicas") or norm.get("replica_count")) or 1
     return None, max(tp or 1, ep or 1) * pp * rep
+
+
+def _extract_pools_from_maps(maps: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for m in maps:
+        cands, _ = _extract_all_pool_candidates(m, extra_keys=_POOL_EXTRA_KEYS)
+        out.extend(cmap for _, cmap, _ in cands if cmap)
+        if isinstance(lpc := m.get("locked_pool_config"), Mapping) and lpc:
+            out.append(_norm_pool_map(lpc))
+    if (env_pc := _resolve_locked_pool(*maps)) is not None:
+        out.append(_norm_pool_map(env_pc))
+    return out
 
 
 def _extract_nodes_list(*sources: Any) -> list[str]:
@@ -893,16 +908,10 @@ def resolve_used_device_count(
     )
     cap = min((x for x in (node_cap, ceil_gpus) if x > 0), default=0)
 
-    pools = [
-        pc
-        for m in (*rt_maps, *decl_maps)
-        for pc in (m.get("pool_config"), m.get("locked_pool_config"))
-        if isinstance(pc, Mapping) and pc
-    ]
-    if (env_pc := _resolve_locked_pool(*decl_maps)) is not None:
-        pools.append(env_pc)
-    bounds = [_pool_gpu_bounds(pc) for pc in pools]
-    min_cands = [b for _, b in bounds if b is not None]
+    rt_pools, decl_pools = _extract_pools_from_maps(rt_maps), _extract_pools_from_maps(decl_maps)
+    rt_bounds = [_pool_gpu_bounds(pc) for pc in rt_pools]
+    decl_bounds = [_pool_gpu_bounds(pc) for pc in decl_pools]
+    min_cands = [b for _, b in (*rt_bounds, *decl_bounds) if b is not None]
     for src in runtime_sources:
         eps = (
             src
@@ -917,9 +926,14 @@ def resolve_used_device_count(
                 for it in eps
                 if isinstance(it, Mapping)
                 and (
-                    b := _pool_gpu_bounds(
-                        it.get("pool_config") if isinstance(it.get("pool_config"), Mapping) else it
-                    )[1]
+                    b := max(
+                        (
+                            mb
+                            for pc in _extract_pools_from_maps([it])
+                            if (mb := _pool_gpu_bounds(pc)[1]) is not None
+                        ),
+                        default=None,
+                    )
                 )
                 is not None
             ]
@@ -927,16 +941,8 @@ def resolve_used_device_count(
                 min_cands.append(sum(ep_mins))
     min_req = max(min_cands, default=None)
 
-    rt_pd = next(
-        (
-            f
-            for m in rt_maps
-            if isinstance(pc := m.get("pool_config"), Mapping)
-            and (f := _pool_gpu_bounds(pc)[0]) is not None
-        ),
-        None,
-    )
-    decl_pd = next((f for f, _ in bounds if f is not None), None)
+    rt_pd = next((f for f, _ in rt_bounds if f is not None), None)
+    decl_pd = next((f for f, _ in decl_bounds if f is not None), None)
     rt_u = (
         int(f)
         if (f := _fpos(rt_maps, "used_gpus deployed_gpus physical_device_count")) is not None
@@ -949,16 +955,27 @@ def resolve_used_device_count(
         else None
     )
 
-    if rt_u is not None and decl_u is not None and rt_u != decl_u and violations is not None:
-        violations.append(f"declared used_gpus={decl_u} != runtime deployed GPUs ({rt_u})")
+    exact_totals = [
+        (lbl, val)
+        for lbl, val in (
+            ("runtime_used_gpus", rt_u),
+            ("declared_used_gpus", decl_u),
+            ("runtime_p_plus_d", rt_pd),
+            ("declared_p_plus_d", decl_pd),
+        )
+        if val is not None
+    ]
+    if len({val for _, val in exact_totals}) > 1 and violations is not None:
+        desc = ", ".join(f"{lbl}={val}" for lbl, val in exact_totals)
+        violations.append(f"conflicting exact GPU totals: {desc}")
     eff = next(
         (
             x
             for x in (
-                rt_u,
-                decl_u,
                 rt_pd,
+                rt_u,
                 decl_pd,
+                decl_u,
                 node_cap if (used_nodes or req_nc is not None) else None,
                 ceil_gpus,
             )
@@ -966,7 +983,7 @@ def resolve_used_device_count(
         ),
         ceil_gpus,
     )
-    checked = [x for x in (eff, rt_u, decl_u) if x is not None]
+    checked = [x for x in (eff, rt_u, decl_u, rt_pd, decl_pd) if x is not None]
     if min_req is not None and (low_v := min(checked)) < min_req and violations is not None:
         violations.append(f"used GPUs ({low_v}) < deployed topology GPUs ({min_req})")
     if cap > 0 and (high_v := max(checked)) > cap and violations is not None:
@@ -1817,6 +1834,15 @@ def _verify_module_bench(
         v.append("launch_delta.json invalid/missing")
     wm_t = _load_wave_task(rp, wr)
     leased_ns = [str(x).strip() for x in leased_nodes if str(x).strip()] if leased_nodes else None
+    if leased_ns is None:
+        env_p = cp / "dispatches" / f"{rp.name}_prompt.md"
+        if env_p.is_file():
+            with contextlib.suppress(OSError):
+                m_al = re.search(r"-\s*`RSI_ALLOWED_NODES`:\s*`([^`]*)`", env_p.read_text("utf-8"))
+                if m_al:
+                    parsed_al = [x.strip() for x in m_al.group(1).split(",") if x.strip()]
+                    if parsed_al:
+                        leased_ns = parsed_al
     t_spec, cl_spec = as_dict(spec.get("target")), as_dict(spec.get("cluster"))
     dpn_m = (
         _pos_int(t_spec.get("devices_per_node")) or _pos_int(cl_spec.get("devices_per_node")) or 1
