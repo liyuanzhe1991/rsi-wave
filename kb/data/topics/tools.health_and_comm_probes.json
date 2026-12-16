@@ -1,0 +1,917 @@
+{
+ "id": "tools.health_and_comm_probes",
+ "category": "profiling_bench_and_audit",
+ "owner_role": "e2e",
+ "title": "GPU 健康、机内拓扑与 RDMA/NCCL 测速诊断工具",
+ "summary": "提供 NVIDIA GPU 时钟监控、DCGM 诊断、NVSwitch/PCIe/NUMA 探针及 perftest、nccl-tests、NCCL_DEBUG 命令与避雷。",
+ "principles": [
+  "P03",
+  "P07",
+  "P12"
+ ],
+ "core_idea": "建立 GPU 节点故障检出、机内机间互联有效带宽折损与探针观测扰动的诊断账本：围绕静态快检与满载施压深度、单口串行与全轨并发齐射测速、延迟与带宽包长扫描区间及通信日志等级四个旋钮，权衡跑前探测占卡成本与整组慢卡慢网废跑风险。",
+ "model": {
+  "objective": "在正式计分窗内探针与日志附加耗时趋近于零的前提下，以最少跑前探测卡时检出残余争抢、满载降频、拓扑降级、零拷贝回退与慢网口，并标定集合通信启动延迟与有效总线带宽基线。",
+  "equations": [
+   "同步步时分解与路径有效带宽折损：N 卡同步步时 T_step = max_r(W_comp / f_eff,r + ΔT_r) + α + γ · V / BW_eff + T_obs，f_eff,r 为第 r 卡满载频率，ΔT_r 为争用增量，T_obs = N_call · t_log 为日志采样开销；有效带宽 BW_eff = g_p2p · min_h(B_h · η_gdr,h · η_numa,h · (1 - γ_arb))，受 NVLink 或 PCIe P2P 门控 g_p2p、单口线速 B_h、GPUDirect RDMA 效率 η_gdr,h、NUMA 亲和 η_numa,h 及 PCIe 交换芯片并发写折损 γ_arb 制约。",
+   "包长分界判据与多节点故障放大损益：折算总线带宽 BW_bus = γ · V / T_comm 在 V < α · BW_eff / γ 的小包区受固定延迟 α 主导，在大包渐近区才反映物理带宽 BW_eff；单节点异常概率为 p_1 时，N 节点同步组受拖累概率放大为 1 - (1 - p_1)^N，探测耗时小于漏检期望废跑卡时损耗时跑前加测净省卡时，且单调累加计数器均按窗口首尾差值 ΔC 判读。"
+  ],
+  "tradeoffs": [
+   "秒级静态快检 vs 分钟级满载施压诊断：秒级查询可即刻拦截显存残留、不可纠正错误与静态掉卡，但暴露不出供电降频、边际坏块与积热节流；同步节点数 N 较大时，跑前做分钟级满载施压诊断可避免高概率整组慢卡废跑。",
+   "逐口串行测速 vs 全轨多流齐射测速：逐对网卡串行 RDMA 测速无流间干扰，适合定位单根慢线、跨 NUMA 绕行或 GPUDirect RDMA 回退主存中转，但测不出 PCIe 交换芯片并发写折损 γ_arb 与上行交换机收敛限速；全轨齐射能暴露并发拓扑瓶颈，却易受共享网络背景流量干扰。",
+   "小包延迟扫描 vs 大包带宽扫描：只看大包读数会把 α 握手异常掩盖在带宽渐近值下，只看小包折算带宽又会把固定启动耗时混入分母误判为链路掉速；分别在小包区看往返微秒耗时、大包区看渐近总线带宽，才能正交分离延迟退化与带宽折损。",
+   "建链期细粒度日志 vs 计分窗零扰动快照：建链预检开信息级选路日志可核实网卡绑定与零拷贝路径，但带入正式窗口会让高频通信的 N_call · t_log 逐拍累加进 T_step；正式压测切回告警级日志并在首尾读内核累加计数器差值，可将 T_obs 压近于零。"
+  ],
+  "breaks_when": [
+   "共享交换网络存在跨作业突发背景流量压低齐射读数，若不同步核对拥塞通知与重传计数器差值 ΔC，易把外部拥塞误判为本机网卡故障。",
+   "空载省电态下读取的 PCIe 协商代数低于满载工作态，或开启交换机网内硬件归约后仍沿用环算法系数 γ 折算，导致表观代数偏低或总线带宽虚高。",
+   "容器未挂载宿主机拓扑与网卡计数器目录，或后台硬件监控采样与单核剖析器争抢同一组性能监控寄存器，导致计数器不可读或互斥报错。"
+  ]
+ },
+ "physics": "同步步时分解与路径有效带宽折损：N 卡同步步时 T_step = max_r(W_comp / f_eff,r + ΔT_r) + α + γ · V / BW_eff + T_obs，f_eff,r 为第 r 卡满载频率，ΔT_r 为争用增量，T_obs = N_call · t_log 为日志采样开销；有效带宽 BW_eff = g_p2p · min_h(B_h · η_gdr,h · η_numa,h · (1 - γ_arb))，受 NVLink 或 PCIe P2P 门控 g_p2p、单口线速 B_h、GPUDirect RDMA 效率 η_gdr,h、NUMA 亲和 η_numa,h 及 PCIe 交换芯片并发写折损 γ_arb 制约。；包长分界判据与多节点故障放大损益：折算总线带宽 BW_bus = γ · V / T_comm 在 V < α · BW_eff / γ 的小包区受固定延迟 α 主导，在大包渐近区才反映物理带宽 BW_eff；单节点异常概率为 p_1 时，N 节点同步组受拖累概率放大为 1 - (1 - p_1)^N，探测耗时小于漏检期望废跑卡时损耗时跑前加测净省卡时，且单调累加计数器均按窗口首尾差值 ΔC 判读。",
+ "glossary": [
+  {
+   "term": "NVML / DCGM",
+   "plain": "nvidia-smi 底层库与 nv-hostengine 后台看门狗、活跃度采样及主动压测（dcgmi）。"
+  },
+  {
+   "term": "Xid / SXid",
+   "plain": "写入 dmesg 的 GPU（Xid）与 NVSwitch（SXid）硬件或链路错误号。"
+  },
+  {
+   "term": "Fabric Manager / Clique ID",
+   "plain": "配置 NVSwitch 与 MNNVL 路由的服务；同超节点互通卡共享 Clique ID。"
+  },
+  {
+   "term": "MIG",
+   "plain": "多实例 GPU 分区；开启后无跨卡硬件 P2P，通信报错或退共享内存。"
+  },
+  {
+   "term": "PCIe ACS / Posted Write",
+   "plain": "ACS（SrcValid+）使跨卡绕行 CPU；部分交换芯片多源并发投递写会出现上行阻塞。"
+  },
+  {
+   "term": "GPUDirect RDMA / busbw",
+   "plain": "经 dmabuf 或 peermem 网卡直读显存；busbw 乘 Ring 系数对照单卡峰值。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "NVIDIA 节点（SM90–SM120）验机、锁频及清卡",
+   "requires_traits": [],
+   "num": {
+    "mem_gb": ">=24"
+   },
+   "first_methods": [
+    "tools.health_and_comm_probes.nvidia_smi_and_dcgm_diagnostics"
+   ]
+  },
+  {
+   "when": "NVSwitch/MNNVL（nvlink_domain_gpus>=8）或 PCIe 节点验拓扑与并发 P2P",
+   "requires_traits": [],
+   "num": {
+    "pcie_gen": ">=4"
+   },
+   "first_methods": [
+    "tools.health_and_comm_probes.nvlink_pcie_numa_and_p2p_probes",
+    "tools.health_and_comm_probes.nvidia_smi_and_dcgm_diagnostics"
+   ]
+  },
+  {
+   "when": "跨机 IB/RoCE/EFA（nics_per_node>=1）测零拷贝、集合与日志",
+   "requires_traits": [],
+   "num": {
+    "nics_per_node": ">=1",
+    "nic_gbps": ">=100"
+   },
+   "first_methods": [
+    "tools.health_and_comm_probes.perftest_nccl_tests_and_debug_log",
+    "tools.health_and_comm_probes.nvlink_pcie_numa_and_p2p_probes",
+    "tools.health_and_comm_probes.auto_fabric_certifier_and_telemetry"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "tools.health_and_comm_probes.nvidia_smi_and_dcgm_diagnostics",
+   "kind": "established",
+   "title": "单卡显存清空、功耗频率监控与 DCGM 分级诊断（nvidia-smi / dcgmi）",
+   "summary": "跑前用 nvidia-smi 秒级核验显存归零、空闲温度与 ECC/Xid 报错，跑中以 1Hz 采样实时频率与功耗，并结合 DCGM 后台看门狗及空机分级压测提前隔离资源争抢、功耗过热降频与隐性满载故障。",
+   "principles": [
+    "P03",
+    "P12"
+   ],
+   "idea": {
+    "problem": "多卡同步推理只要有一张卡存在残留进程争抢、触发功耗或过热降频，或在满载时才暴露隐性硬件故障，整组任务就会被最慢卡拖慢甚至中途崩溃；需要在起服前秒级排清静态异常，在运行期低开销监控动态降频，并在新机入池时筛出满载坏卡。",
+    "insight": "多卡同步执行的单步耗时取决于组内最慢的那张卡：残留进程争抢会让矩阵乘延迟增加 21%、步时标准差放大 30 倍，而触及功耗墙（TDP）或温度墙引发的动态降频会破坏同机对比的稳态基线。将毫秒级 NVML 寄存器快检、占单核不足 1% CPU 的 1Hz 持续采样，以及空机期主动跑满显存与算力的 DCGM 分级压测结合起来，就能以极小的跑前检查代价避免大规模多机废跑重测。",
+    "how": [
+     "跑前秒级快检：执行 `nvidia-smi --query-gpu=index,memory.used,temperature.gpu,clocks.applications.sm,clocks.max.sm,pcie.link.width.current,pcie.link.width.max,ecc.errors.uncorrected.volatile.total --format=csv,noheader,nounits` 并配合 `dmesg -T | grep -E 'NVRM: Xid|SXid'`，确认全部 GPU 显存为 `0 MiB`、空闲温度 `<=58°C`、未纠正 ECC 错误为 `0` 且无近期内核硬件报错。",
+     "跑中采样与微测锁频：压测期间后台常驻 `nvidia-smi dmon -s pcu -d 1 -o DT > dmon.log` 持续记录实测功耗、温度与 SM 频率，发现掉频时用 `nvidia-smi -q -d PERFORMANCE` 查看具体限频原因；算子微测需消除冷热频差时，用 `nvidia-smi -pm 1 && nvidia-smi -lgc <mhz>,<mhz>` 锁在功耗墙可长期维持的频点以下，测完立即执行 `nvidia-smi -rgc` 恢复默认动态加速。",
+     "DCGM 看门狗、空机诊断与优雅清场：启用 `dcgmi health -g 0 -s a` 被动看门狗与 `dcgmi dmon -e 150,155,203,1004,1005 -d 1000` 采集 Tensor Core 活跃度，数据中心卡新机入池在空机态运行 `dcgmi diag -r 2`（约 2 分钟显存与 PCIe 施压自检）；跨机压测显式传入所有工作节点的 `http://<worker>:9400/metrics` 地址，实验收尾先发 `SIGTERM` 拉齐日志再复核显存归零 `0 MiB`。"
+    ],
+    "when_to_think": "每次拉起推理容器前做准入体检、同机 ABBA 对比首尾漂移偏大、新数据中心节点入池验收，以及实验结束后核验显存彻底归零时都应执行。"
+   },
+   "variants": [
+    {
+     "name": "nvidia-smi 秒级快检与 dmon 持续采样",
+     "when": "起服前 3 秒准入快检、算子微测锁频、压测期 1Hz 功耗频率监控及收尾 SIGTERM 清场复核",
+     "note": "直接读取驱动 NVML 接口，无需额外部署后台守护进程，通用覆盖 SM90–SM120 全系 GPU。"
+    },
+    {
+     "name": "DCGM 被动看门狗、Tensor 活跃度与主动压测（dcgmi）",
+     "when": "长跑期间零负载健康监控、读取 SM/Tensor Core 活跃度，以及 SM90/SM100/SM103 数据中心卡空机运行 -r 2/-r 3 满载自检",
+     "note": "字段 1004/1005 会占用硬件性能监控计数器，与 Nsight Compute（ncu）互斥；SM120 工作站卡仅支持 `-r 1` 基础检查。"
+    }
+   ],
+   "merged_from": [
+    "tools.gpu_health.nvidia_smi",
+    "tools.gpu_health.dcgm_dcgmi"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "当物理已用显存 M_phys = 0 时无外部进程争抢增量（ΔT_contend = 0）；GPU 实际运行频率 f_eff = min(f_lock, f_P(P ≤ P_TDP), f_T(T < 85°C))，1Hz 后台采样占单核 CPU 不足 1%；对单节点隐性故障率为 p_1 的 N 节点同步组，只要跑前自检耗时 T_check 小于漏检期望废跑损失 (1 - (1 - p_1)^N) · q · T_run，前置压测即可净省集群卡时。",
+   "ceiling": "3 秒内即可拦下显存残留与静态硬件报错，约 2 分钟空机诊断可筛出隐性满载故障卡，且压测期遥测损耗低于 0.5%；常见盲区是微测漏查触及功耗墙后的动态掉频，或多机压测漏配远端工作节点的 `:9400` 遥测端点。",
+   "gain_sources": [
+    {
+     "source": "跑前拦截残留进程争抢与隐性满载故障卡",
+     "why": "提前剔除有显存残留、ECC/Xid 报错或满载掉速的节点，避免单张慢卡拉长全组同步步时或导致多机长跑中途崩溃重测。",
+     "typical": "消除进程争抢带来的矩阵乘 +21% 延迟与 30 倍标准差放大；单机 2 分钟前置诊断可避免 16–64 卡长窗压测作废（单次省下 4–16 个 GPU 卡时）",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_tl_smi_02",
+      "rn_ea_health_gpu_contention_30x"
+     ]
+    },
+    {
+     "source": "实时识别功耗过热降频并用 SIGTERM 优雅退出加速清卡",
+     "why": "持续记录实测频率可防止把机器过热降频误判为代码退化；收尾发送 SIGTERM 让引擎主动释放上下文，可避免直接强杀触发宿主机外部守护进程慢速超时回收。",
+     "typical": "消除冷热频差引起的 5%–18% 测速偏差；显存彻底归零耗时从强杀时的 260 秒缩短至 81 秒",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_tl_smi_01",
+      "rn2_tl_smi_04"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "用全零张量预热或只看被动健康状态，漏检满载功耗降频与隐性坏块",
+     "symptom": "跑前 `dcgmi health` 状态全绿、单算子全零输入微测也维持最高频，但切到真实 FP8/NVFP4 流量后吞吐随时间下滑或报显存错误。",
+     "cause": "全零张量翻转率极低，无法跑满芯片动态功耗，而 `dcgmi health` 只读取历史计数器并不主动施加负载压力。",
+     "mitigation": "性能预热与稳态标定改用非零随机张量连续运行，新节点入池前在空机状态下加跑 `dcgmi diag -r 2` 或 `-r 3` 主动施压测试。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_tl_smi_03",
+      "rn2_ea_dcgm_diag_active"
+     ]
+    },
+    {
+     "issue": "空载省电态误判链路降速、把 GPU-Util=100% 当算力跑满，或多机遥测错采空载控制机",
+     "symptom": "空机检查见 PCIe 显示 Gen1 低速；跑中 `utilization.gpu` 显示 100% 但实测功耗与吞吐很低；或者多机压测报表里的 GPU 利用率全程接近 0。",
+     "cause": "GPU 空闲进入 P8 省电状态会自动下调 PCIe 代数与频率；`utilization.gpu` 只要任意 1 个 SM 有核函数在跑就计为 100%；压测端默认只连接本机 `localhost:9400` 采集指标。",
+     "mitigation": "空载只核对 `max` 能力并在加载张量进入 P0 工作状态后复核 `current`；算力饱和度改看实时功耗与 DCGM `1004`（Tensor Active）字段；多机压测显式传入所有推理工作节点的 `:9400/metrics` 地址。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_tl_smi_02",
+      "rn_ea_monitor_dcgm_client_only"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 0,
+    "high_pct": 18,
+    "assumption": "节点无争抢且全程稳频时直接增量为 0%；存在他人进程争抢、热电动态降频或隐性坏卡时，前置排查可挽回 5%–18% 的单步耗时劣化。",
+    "basis": "verified",
+    "evidence": [
+     "rn2_tl_smi_01",
+     "rn_ea_health_gpu_contention_30x"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "宿主机已安装匹配的 NVIDIA 驱动；执行 `-lgc` 锁频需要 root 权限；`dcgmi diag -r 2` 及以上级别仅适用于空机状态的数据中心卡（SM90/SM100/SM103）"
+   ],
+   "implementations": [
+    {
+     "name": "6-Point Gate + nvidia-smi dmon",
+     "where": "tools/domain_scripts/e2e/cluster_health_check_template.sh:12-25",
+     "verified_platforms_dtypes": "arch:{sm90,sm100,sm103,sm120}；精度无关",
+     "verified_models": "模型无关",
+     "perf_and_pitfalls": "3 秒内完成 `0 MiB` 显存、`<=58°C` 空闲温度、ECC 与 Xid 六项准入核验，压测期以 1Hz 低开销记录实时功耗与频率。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn2_tl_smi_02",
+      "rn_ea_health_six_point_gate"
+     ]
+    },
+    {
+     "name": "NVIDIA DCGM CLI",
+     "where": "https://docs.nvidia.com/datacenter/dcgm/latest/",
+     "verified_platforms_dtypes": "arch:{sm90,sm100,sm103} 支持 -r 1..4；sm120 限 -r 1",
+     "verified_models": "模型无关",
+     "perf_and_pitfalls": "解析输出时不可把不支持的 `N/A` 字段强转成数值 `0`；采集 `1004/1005` 性能剖析字段期间不可同时运行 `ncu`。",
+     "status": "DOC_CLAIM",
+     "observed_in": [],
+     "refnotes": [
+      "rn2_tl_dcgm_01",
+      "rn2_tl_dcgm_02"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_tools_health_smi_dcgm_gate",
+     "title": "将 0 MiB 快检与空机 diag 纳入准入，跑中挂 dmon/:9400 采样并统一用 SIGTERM 清场",
+     "track": "practice",
+     "trigger": "新节点首次入池验收，以及每次正式或单模块压测起停前后",
+     "expected_gain": "跑前拦下争抢与亚健康坏卡，并将收尾显存归零等待从 260 秒缩短至 81 秒",
+     "gain_estimate": {
+      "low_pct": 0,
+      "high_pct": 18,
+      "metric": "单步时间",
+      "basis": "verified"
+     },
+     "effort": "中",
+     "owner_role": "e2e",
+     "handoffs": [
+      "e2e"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn2_tl_smi_02",
+      "rn2_tl_smi_04"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "e2e",
+     "target": "e2e.deploy_and_benchmark.cluster_health_fabric_and_homogeneity",
+     "ask": "把全部 GPU 显存 `0 MiB`、零未纠正 ECC/Xid 错误以及数据中心新机 `dcgmi diag -r 2` 通过纳入集群准入硬门槛",
+     "contract": "进入正式压测的节点零外部争抢、零硬件报错，且实验结束后拉齐日志并恢复 `0 MiB`"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "硬件功耗墙（TDP）与过热保护会强制覆盖 `-lgc` 锁频指令",
+     "type": "PHYSICAL_WALL",
+     "detail": "即使通过 `nvidia-smi -lgc` 锁定了高频率，一旦瞬时功耗触及 TDP 上限或核心温度接近约 85°C 阈值，硬件仍会强制压低实际运行频率；若不同步查看 `dmon` 实测频率，极易把硬件压频误判成新改代码的算子退化。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_tl_smi_01",
+      "rn2_tl_smi_05"
+     ]
+    },
+    {
+     "title": "DCGM 剖析字段抢占 ncu 计数器、`N/A` 误转 `0`、SM120 诊断级别受限及强杀锁卡",
+     "type": "VERSION_TRAP",
+     "detail": "开启 DCGM `1004/1005` 采集会占用性能监控单元导致 `ncu` 报错退出，不支持的字段返回 `N/A` 若被脚本转成 `0` 会制造零错误假象；SM120 非数据中心卡运行 `dcgmi diag` 仅支持 `-r 1`；收尾直接发 `SIGKILL` 会触发宿主机看门狗慢回收，导致显存长达 260 秒无法归零。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_tl_dcgm_01",
+      "rn2_tl_dcgm_02",
+      "rn2_tl_smi_04"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_tl_smi_01",
+    "rn2_tl_smi_02",
+    "rn2_tl_smi_04",
+    "rn_ea_health_gpu_contention_30x",
+    "rn2_tl_dcgm_01",
+    "rn2_tl_dcgm_02"
+   ],
+   "group": "G_tools",
+   "topic": "tools.health_and_comm_probes",
+   "domain": "tools"
+  },
+  {
+   "id": "tools.health_and_comm_probes.nvlink_pcie_numa_and_p2p_probes",
+   "kind": "established",
+   "title": "NVSwitch/MNNVL 路由、PCIe/NUMA 亲和与多流 P2P 诊断（Fabric Manager / lspci / nvbandwidth）",
+   "summary": "起服前核验 NVSwitch/MNNVL 路由握手、零 MIG 残留、PCIe 链路宽度与 ACS 状态、NUMA 亲和及 `/dev/shm` 容量，并用多流并发 P2P 测速与网卡计数器定位并发写折损和网络拥塞。",
+   "principles": [
+    "P03",
+    "P07",
+    "P12"
+   ],
+   "idea": {
+    "problem": "许多互联故障并不会直接抛错退出，例如 NVSwitch 路由未完成握手、残留 MIG 分区阻断硬件 P2P、多卡同时跨桥写引发带宽骤降、GPU 错绑跨插槽网卡，或容器共享内存过小引发多进程崩溃；需要在拉起模型前快速查清拓扑与并发实测带宽。",
+    "insight": "机内与出机有效带宽同时取决于硬件 P2P 是否打通、GPU 与网卡是否挂在同一 PCIe 根桥或同一 NUMA 节点下，以及多卡并发发送时交换芯片的上行仲裁效率，且整体步时受最慢通道限制。单对卡串行测速发现不了多卡并发投递写（Posted Write）高达 85%–93% 的仲裁阻塞，单纯查看 GPU 列表也会漏掉残留 MIG 分区迫使通信退回主机共享内存，或容器默认 64MB `/dev/shm` 被撑爆；把路由状态检查、拓扑亲和核对与多流并发 P2P 实测串联起来，几秒内就能锁定真正的硬件或配置瓶颈。",
+    "how": [
+     "核验 NVSwitch/MNNVL 路由与 MIG 状态：检查 `systemctl is-active nvidia-fabricmanager`，执行 `nvidia-smi -q | grep 'Fabric' -A 6` 确认 `State: Completed` 且跨机超节点内各卡 `Clique ID` 一致；运行 `nvidia-smi nvlink --status` 与 `dcgmi nvlink --link-status --show-entity-ids` 确认无异常断连口 `D`；执行 `nvidia-smi -L` 排查残留 MIG 分区（如需关闭，先停掉 `dcgm` 等占用句柄的监控服务，再执行 `nvidia-smi -i <id> -mig 0 && nvidia-smi -r`）。",
+     "核验 PCIe/ACS、NUMA 亲和与系统环境：以 root 权限执行 `lspci -vvv | grep -E 'LnkCap:|LnkSta:|ACSCtl:|FatalErr'` 确认协商速率与通道数跑满上限且未开启 `SrcValid+`（ACS 重定向）；结合 `nvidia-smi topo -m` 与 `numactl --hardware` 核实配对的 GPU 与网卡同处 `PIX/PXB`；确认 CPU 调频策略为 `performance`、`numa_balancing=0`、容器 `/dev/shm` 至少 16GB，且内核版本 `>=6.1`（原生支持 `dmabuf`）或已加载 `nvidia_peermem` 模块。",
+     "实测多流并发 P2P 与快照网络计数器：在 PCIe 机型上运行 `nvbandwidth` 对比单对卡互传与多卡跨根端口并发写的带宽保持率；EFA 网络执行 `fi_info -p efa` 与 `fi_pingpong -p efa` 验证连通性，IB/RoCE 网络在压测前后读取 `/sys/class/infiniband/mlx5_*/ports/1/hw_counters/{out_of_sequence,packet_seq_err,np_cnp_sent,rp_cnp_handled}` 的首尾差值排查乱序重传与拥塞降速。"
+    ],
+    "when_to_think": "首次在 NVSwitch 或多节点 NVL72 超节点上部署、PCIe 机型多卡集合通信实测带宽远低于单对卡峰值、启动时报 P2P 不支持或共享内存分配失败，以及长稳压测尾延迟异常冲高时，都应立即排查。"
+   },
+   "variants": [
+    {
+     "name": "NVSwitch / MNNVL 交换路由与 MIG 检查",
+     "when": "机内 NVSwitch 或多节点 MNNVL 超节点（intra:{nvswitch,mnnvl}）起服前，或报跨卡 P2P 建链失败时",
+     "note": "重点核实 `nvidia-fabricmanager` 服务就绪、超节点 `Clique ID` 一致、端口状态码无断连 `D`/`X`（未引出空口 `_` 属正常硬件形态）且全部 GPU 未残留 MIG 分区。"
+    },
+    {
+     "name": "PCIe / NUMA / shm 检查与并发 P2P 压测",
+     "when": "PCIe 互联节点（intra:pcie_*）、Grace 直连多网卡、AWS EFA 网络或 RoCE 长稳压测疑似拥塞时",
+     "note": "需用 root 权限读取完整 `lspci` ACS 字段，容器显式挂载 `>=16GB` `/dev/shm`，加跑 `nvbandwidth` 多流并发写并按窗口首尾差值判读网卡硬件计数器。"
+    }
+   ],
+   "merged_from": [
+    "tools.gpu_health.fabric_manager_nvlink",
+    "tools.gpu_health.host_pcie_numa_check",
+    "tools.comm_net_tests.topo_p2p_and_fabric_counters"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "机内有效带宽 B_intra = g_p2p · min_k(N_lane,k · B_lane) · η_topo · (1 - γ_arb)；若 Fabric 未完成握手、残留 MIG 或开启 PCIe ACS 使硬件直访门控 g_p2p 失效退回主机内存中转，有效带宽会跌落约一个数量级；跨 CPU 插槽绕行使 η_topo ≈ 0.5，特定 PCIe 交换芯片多源并发投递写仲裁折损率 γ_arb 高达 0.85–0.93。",
+   "ceiling": "数秒内即可摸清拓扑与系统配置缺陷，10 秒内可测出并发互传真实上限（NVLink 可达标称带宽的 85%–95%，PCIe Gen5 x16 正常单向约 50–55 GB/s，EFA 整机出机带宽约 400 GB/s，约为机内 NVLink 的 1/18）；常见疏漏是只跑单对卡串行测速而漏检多卡并发写阻塞。",
+   "gain_sources": [
+    {
+     "source": "起服前拦截交换路由未就绪与残留 MIG 分区引发的共享内存回退",
+     "why": "确保跨卡硬件 P2P 通道正常打通，防止多卡建链挂死，或因残留 MIG 分区使集合通信静默退回主机共享内存拷贝。",
+     "typical": "清除残留 MIG 并恢复 Fabric 握手后，机内跨卡带宽可从主机内存级别恢复至数百 GB/s 的原生 NVLink 水平",
+     "observed_in": [],
+     "evidence": [
+      "rn2_ea_hw_mnnvl_fabric_probe",
+      "rn2_ea_hw_mig_no_p2p_nccl"
+     ]
+    },
+    {
+     "source": "提前暴露 PCIe 多卡并发写阻塞、跨 NUMA 错绑与容器 `/dev/shm` 溢出",
+     "why": "查明交换芯片并发写折损与拓扑距离后，可针对性切换同桥分级聚合或非投递读原语、修正 GPU 与同根桥网卡绑定，并避免 64MB 默认共享内存撑爆进程。",
+     "typical": "规避特定 PCIe 交换芯片跨根端口并发写 85%–93% 的带宽暴跌，以及跨 CPU 插槽绕行带来的带宽减半",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_cm_pcie_pex890xx_posted_collapse",
+      "rn_ea_health_six_point_gate"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "误以为装好驱动和 DCGM 就已配通 NVSwitch，或把未引出端口 `_` 误判为断连坏口",
+     "symptom": "8 张 GPU 均可见但启动多卡任务报 P2P 不支持；或者查看 `dcgmi nvlink --link-status` 见到 `_` 符号就误报硬件断链。",
+     "cause": "DCGM 只负责监控并不下发交换机路由表，需运行独立的 `nvidia-fabricmanager` 完成配网；端口状态码中 `D` 才代表物理断连，`_` 仅表示该主板形态未引出对应通道。",
+     "mitigation": "起服前强制核对 `Fabric State: Completed`，解析端口状态时仅对断连 `D` 与异常状态 `X` 触发告警。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_ea_hw_dcgm_nvswitch_fm",
+      "rn2_ea_hw_dcgm_link_status"
+     ]
+    },
+    {
+     "issue": "在 Linux 6.1+ 内核上因未见 `nvidia_peermem` 误报缺零拷贝，或在 EFA 机型上找 Verbs 工具",
+     "symptom": "体检脚本检查 `lsmod | grep nvidia_peermem` 为空就拒绝放行；或在 AWS EFA 节点上运行 `ib_write_bw` 报找不到设备。",
+     "cause": "Linux 内核 `>=6.1` 配现代驱动已原生通过内核 `dmabuf` 实现显存零拷贝直读，不再依赖外部 `nvidia_peermem` 模块；EFA 采用自研 SRD 协议栈，走 Libfabric（OFI）而非传统 IB Verbs 接口。",
+     "mitigation": "零拷贝检查同时兼容内核 `dmabuf` 能力与 `nvidia_peermem` 模块；EFA 环境改用 `fi_pingpong -p efa` 测速并在通信日志中核验命中 `NET/OFI`。",
+     "observed_in": [],
+     "evidence": [
+      "rn_cm_gin_paper_dual_backend",
+      "rn2_cm_aws_efa_ofi_nccl_versions"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 0,
+    "high_pct": 40,
+    "assumption": "拓扑亲和正确且硬件全通时直接增量为 0%；存在残留 MIG 回退、跨插槽错绑或 PCIe 多卡并发写阻塞时，针对性修正可缩短通信步时 15%–40%。",
+    "basis": "verified",
+    "evidence": [
+     "rn_cm_pcie_pex890xx_posted_collapse",
+     "rn2_ea_hw_mig_no_p2p_nccl"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "容器或宿主机可读 `/sys` 拓扑与计数器目录；NVSwitch/MNNVL 机型已安装同版本 `nvidia-fabricmanager`；读取完整 PCIe ACS 控制位需要 root 权限"
+   ],
+   "implementations": [
+    {
+     "name": "fabricmanager + dcgmi nvlink",
+     "where": "https://docs.nvidia.com/datacenter/dcgm/latest/",
+     "verified_platforms_dtypes": "intra:{nvswitch,mnnvl} arch:{sm90,sm100,sm103}",
+     "verified_models": "模型无关",
+     "perf_and_pitfalls": "秒级核验 Fabric `Completed` 状态、超节点 `Clique ID` 一致性、端口 `U/D/X/_` 状态码及零 MIG 残留。",
+     "status": "DOC_CLAIM",
+     "observed_in": [],
+     "refnotes": [
+      "rn2_ea_hw_mnnvl_fabric_probe",
+      "rn2_ea_hw_dcgm_link_status"
+     ]
+    },
+    {
+     "name": "6-Point Gate + nvbandwidth + fi_pingpong",
+     "where": "tools/domain_scripts/e2e/cluster_health_check_template.sh:35-63",
+     "verified_platforms_dtypes": "arch:{sm90,sm100,sm103,sm120}（含 Grace CX8 与 EFA）",
+     "verified_models": "模型无关",
+     "perf_and_pitfalls": "一站式检查 CPU `performance` 调频、`/dev/shm>=16G`、`dmabuf` 零拷贝、多流并发 P2P 带宽，以及 EFA 出机带宽基线（约为机内 NVLink 的 1/18）。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn_ea_health_six_point_gate",
+      "rn_cm_pcie_pex890xx_posted_collapse",
+      "rn2_cm_aws_efa_bw_asymmetry_ep"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_tools_health_topo_fabric_p2p_gate",
+     "title": "起服前校验 Fabric 握手、零 MIG 与 16G shm，PCIe 节点必测多流并发 P2P",
+     "track": "practice",
+     "trigger": "多卡节点首次上架部署、更换容器启动参数或跨机扩缩容前",
+     "expected_gain": "彻底拦截 MIG 回退与 `/dev/shm` 崩溃，并在上线前识别出 85%–93% 的 PCIe 并发写折损",
+     "gain_estimate": {
+      "low_pct": 0,
+      "high_pct": 40,
+      "metric": "单步时间",
+      "basis": "verified"
+     },
+     "effort": "中",
+     "owner_role": "e2e",
+     "handoffs": [
+      "comm",
+      "e2e"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn2_ea_hw_mnnvl_fabric_probe",
+      "rn_cm_pcie_pex890xx_posted_collapse"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "comm",
+     "target": "comm.interconnect_runtime.pcie_numa_and_gdr_topology",
+     "ask": "依据实测 `PIX/PXB` 拓扑树与多流并发写保持率选择集合通信算法，并将每个进程严格绑定到同根桥网卡",
+     "contract": "彻底避开跨 CPU 插槽绕行与交换芯片并发投递写阻塞"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "特定 PCIe 交换芯片在多卡跨根端口并发 Posted Write 时发生严重阻塞",
+     "type": "PHYSICAL_WALL",
+     "detail": "PEX890xx（`>=2` 卡并发）与 PM50100（`>=4` 卡并发）等交换芯片在多源同时向远端发起单边投递写时，有效带宽会暴跌 85%–93%，而逐对卡串行测速完全正常，必须靠多流并发压测才能提前暴露。",
+     "observed_in": [],
+     "evidence": [
+      "rn_cm_pcie_pex890xx_posted_collapse"
+     ]
+    },
+    {
+     "title": "节点残留 MIG 分区导致失去硬件 P2P，以及容器默认 64MB `/dev/shm` 撑爆崩溃",
+     "type": "CONFIG_TRAP",
+     "detail": "开启 MIG 分区后跨卡硬件 P2P 被底层禁止，通信要么直接报错要么退回极慢的主机共享内存；容器或 Kubernetes Pod 若漏配 `--shm-size=16g`（或内存型 `emptyDir`），默认 64MB `/dev/shm` 会在多卡建链或传激活时立即耗尽崩溃。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_ea_hw_mig_no_p2p_nccl",
+      "rn2_ea_k8s_lws_shm_restart"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_ea_hw_mnnvl_fabric_probe",
+    "rn2_ea_hw_dcgm_link_status",
+    "rn2_ea_hw_mig_no_p2p_nccl",
+    "rn_ea_health_six_point_gate",
+    "rn_cm_pcie_pex890xx_posted_collapse",
+    "rn2_cm_aws_efa_ofi_nccl_versions"
+   ],
+   "group": "G_tools",
+   "topic": "tools.health_and_comm_probes",
+   "domain": "tools"
+  },
+  {
+   "id": "tools.health_and_comm_probes.perftest_nccl_tests_and_debug_log",
+   "kind": "established",
+   "title": "RDMA 单口零拷贝测速、NCCL 包长扫描与选路日志审计（perftest / nccl-tests / NCCL_DEBUG）",
+   "summary": "串联 RDMA 单口零拷贝测速、集合通信全包长扫描与启动期选路日志核验，排除混插慢速网卡与主机内存回退，并在正式压测前恢复 WARN 级别消除写日志开销。",
+   "principles": [
+    "P03",
+    "P07",
+    "P12"
+   ],
+   "idea": {
+    "problem": "多网卡跨机节点若混入慢速端口、配错 RoCE v2 GID 或未打通 GPUDirect RDMA，通信会静默退回主机内存中转甚至 TCP；而压测期常开详细调试日志又会阻塞主线程。",
+    "insight": "跨机集合通信的速度受限于组内最慢端口。无需加载大模型，先逐口跑单流零拷贝测速筛出达标网卡白名单，再用 1 分钟包长扫描分别标定小包启动延迟（alpha_sync）与大包有效总线带宽（busbw），最后仅在建链阶段开 INFO 核对零拷贝选路、压测前切回 WARN 将日志开销归零。",
+    "how": [
+     "逐口测单流：用 `show_gids` 查准 `RoCE v2` 索引，绑定同根桥 GPU 执行 `ib_write_bw -d mlx5_X -x <gid> --use_cuda=<id> -F -q 4 -s 8388608`（或 `--use_cuda_dmabuf`）核验 400G 端口达到约 45–48 GB/s；测延迟改用 `ib_read_lat`（显存缓冲不可跑 `ib_write_lat`），仅将达标端口写入 `NCCL_IB_HCA` 与 `NCCL_IB_GID_INDEX`。",
+     "扫集合曲线：单机运行 `all_reduce_perf -b 8 -e 256M -f 2 -g 8 -w 5 -n 20 -c 1`（MoE 场景加跑 `alltoall_perf`），跨机用 `mpirun -np 16 -N 8 ... -g 1` 每进程单卡模拟真实部署；`<=64KB` 小包看 `time(us)` 固定延迟，`>=8MB` 大包看 `busbw` 并确认 `#wrong==0`。",
+     "验选路后关日志：启动验证时设 `NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET,GRAPH,TUNING NCCL_DEBUG_FILE=/tmp/nccl.%h.%p.log` 确认日志命中 `GDRDMA`；正式计分压测前切回 `NCCL_DEBUG=WARN`。"
+    ],
+    "when_to_think": "首次接入 IB/RoCEv2 多机节点、怀疑混插管理网口或退回主机拷贝、评估小包通信优化空间，以及正式压测前检查环境变量时。"
+   },
+   "variants": [
+    {
+     "name": "perftest 逐口零拷贝校验",
+     "when": "跨机 IB/RoCE 节点筛选网卡白名单并验证 GID 与 GDRDMA",
+     "note": "绑定 GPU 显存时不可运行 ib_write_lat，测点对点延迟应改用 ib_read_lat。"
+    },
+    {
+     "name": "nccl-tests 包长扫描与选路日志",
+     "when": "标定 8B–256MB 延迟与总线带宽基线、核对协议选路",
+     "note": "跨机需用 mpirun 每进程 1 卡；NCCL >=2.19 起 Ring 各协议共用 RING_LL 入口核名，需结合 TUNING 日志或线程块大小区分。"
+    }
+   ],
+   "merged_from": [
+    "tools.comm_net_tests.perftest",
+    "tools.comm_net_tests.nccl_rccl_tests",
+    "tools.comm_net_tests.nccl_debug"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "T_comm=alpha_sync(n)+kappa(n)*S/min_k(B_port,k*eta_gdr,k*eta_topo,k)+N_calls*t_log（AR kappa=2(n-1)/n，AG/RS/A2A=(n-1)/n）；S<=64KB 延迟主导，S>=8MB 带宽主导；WARN 下 t_log=0。",
+   "ceiling": "1m 验启用口 >=90% 线速零拷贝且计分窗 0% 日志损耗；疏漏在漏排慢口、小包看 busbw 或忘关 TRACE。",
+   "gain_sources": [
+    {
+     "source": "目前已知：剔慢口、GID 错与零拷贝回退",
+     "why": "防慢口或主存中转拉低跨机通信。",
+     "typical": "8×400G 混 1×200G 或漏 GDR 时挽回 30%–50% 吞吐",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_tl_perftest_03",
+      "rn_ea_health_rdma_hca_guard"
+     ]
+    },
+    {
+     "source": "目前已知：60s 解耦延迟带宽并清日志损耗",
+     "why": "量化小包空间，回 WARN 清写盘阻塞。",
+     "typical": "排障缩至 60s；清 TRACE 挽回 5%–20%+ 吞吐",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_tl_nccl_04",
+      "rn2_tl_nccldbg_03"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "目前已知：对 GPU 显存运行 ib_write_lat 报错，或仅用单进程 -g 8 测跨机",
+     "symptom": "执行 `ib_write_lat --use_cuda` 失败退出；单进程 `-g 8` 测试通过但真实多进程引擎启动挂起。",
+     "cause": "RDMA Write 缺少接收端完成事件无法直接轮询显存延迟；单进程 `-g 8` 走线程内共享，绕过了真实的跨进程 IPC 与网卡多队列路径。",
+     "mitigation": "显存延迟改测 `ib_read_lat`；nccl-tests 一律用 `mpirun -g 1` 每进程单卡复现真实引擎拓扑。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_tl_perftest_02",
+      "rn2_tl_nccl_02"
+     ]
+    },
+    {
+     "issue": "目前已知：看到核函数名含 RING_LL 就误判大包未走高带宽 Simple 协议",
+     "symptom": "84 MB 大包归约在时间线上的核函数名仍显示 `RING_LL`，误以为卡在低带宽 LL 协议。",
+     "cause": "NCCL 2.19 及更新版本将 Ring 拓扑下不同协议合并到了统一的入口核函数名。",
+     "mitigation": "打开启动期 `GRAPH,TUNING` 日志或查看网格线程块大小来确认实际选用的协议。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_cm_t23_nccl_ring_ll_misleading_name",
+      "rn2_tl_nccldbg_02"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 0,
+    "high_pct": 50,
+    "assumption": "同速零拷贝且 WARN 时 0%；混慢口、缺 GDR 或留 TRACE 时挽回 5%–50% 吞吐",
+    "basis": "verified",
+    "evidence": [
+     "rn2_tl_perftest_03",
+     "rn2_tl_nccldbg_03"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "带 CUDA 的 perftest 与 nccl-tests（MPI=1）；有 dmabuf/peermem 与锁页配额"
+   ],
+   "implementations": [
+    {
+     "name": "perftest + nccl-tests",
+     "where": "https://github.com/linux-rdma/perftest",
+     "verified_platforms_dtypes": "arch:{sm90,sm100,sm103,sm120} inter:{ib,roce}；载荷正交",
+     "verified_models": "模型无关",
+     "perf_and_pitfalls": "逐口筛慢口；加 -w 5 -n 20 -c 1 与 mpirun -g 1。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn2_tl_perftest_01",
+      "rn2_tl_perftest_03",
+      "rn2_tl_nccl_01"
+     ]
+    },
+    {
+     "name": "NCCL 日志子系统",
+     "where": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html",
+     "verified_platforms_dtypes": "NCCL 2.x（SM90–SM120；ATTN 需 >=2.32）",
+     "verified_models": "模型无关",
+     "perf_and_pitfalls": "起栈 INFO+%h.%p 验 GDRDMA/OFI/NVLS，压测回 WARN。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn2_tl_nccldbg_01",
+      "rn2_tl_nccldbg_03"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_tools_comm_perftest_nccl_warn_gate",
+     "title": "逐口 perftest 锁 HCA/GID、mpirun 建基线，INFO 验路后回 WARN",
+     "track": "practice",
+     "trigger": "跨机部署、切池及压测前",
+     "expected_gain": "启用口 >=90% 零拷贝线速，计分窗 0% 日志损耗",
+     "gain_estimate": {
+      "low_pct": 0,
+      "high_pct": 50,
+      "metric": "吞吐",
+      "basis": "verified"
+     },
+     "effort": "中",
+     "owner_role": "e2e",
+     "handoffs": [
+      "comm",
+      "audit"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn2_tl_perftest_03",
+      "rn2_tl_nccldbg_03"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "comm",
+     "target": "comm.interconnect_runtime.nccl_cost_tuning_direct_nic_and_efa",
+     "ask": "未命中零拷贝或线速低时修挂载、锁页与 HCA 白名单",
+     "contract": "全秩命中高速网卡与零拷贝"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "拿小包 busbw 判断带宽故障，或把 SHARP 折算值当物理线速",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "`<=64KB` 小包受启动延迟主导，`busbw` 低属正常物理现象；开启交换机网内归约（SHARP）时 `busbw` 按 Ring 公式反推会高于单口物理线速，只能同口径横向对比。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_tl_nccl_03",
+      "rn2_tl_nccl_04"
+     ]
+    },
+    {
+     "title": "旧版 NCCL 直接设 NCCL_DEBUG=ATTN 导致静默无日志，以及漏剔慢速网口",
+     "type": "VERSION_TRAP",
+     "detail": "NCCL 2.31 及更早版本不识别直接赋值为 `ATTN`；8 张 400G 网卡中只要漏剔 1 张 200G 或管理口，整组集合通信就会被拖慢。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_tl_nccldbg_01",
+      "rn2_tl_perftest_03"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_tl_perftest_01",
+    "rn2_tl_perftest_03",
+    "rn2_tl_nccl_03",
+    "rn2_tl_nccl_04",
+    "rn2_tl_nccldbg_01",
+    "rn2_tl_nccldbg_03",
+    "rn_cm_t23_nccl_ring_ll_misleading_name"
+   ],
+   "group": "G_tools",
+   "topic": "tools.health_and_comm_probes",
+   "domain": "tools"
+  },
+  {
+   "id": "tools.health_and_comm_probes.auto_fabric_certifier_and_telemetry",
+   "kind": "proposal",
+   "title": "拓扑感知全轨并发带宽认证与零开销拥塞快照器",
+   "summary": "容器启动前自动解析 GPU-NIC 拓扑亲和树，串联单口快筛与全端口并发齐射生成网卡白名单；压测期间旁路低频读取内核硬件计数器以零开销定位瞬态拥塞。",
+   "principles": [
+    "P03",
+    "P07",
+    "P12"
+   ],
+   "idea": {
+    "problem": "逐口串行测速测不出多张网卡同时满载时的 PCIe 根桥或交换机上行收敛限速；而压测期关闭详细日志后，一旦出现偶发尾延迟跳升又缺乏网络重传证据。",
+    "insight": "跨机通信同时受最慢单口与多口并发收敛比制约。启动前花约 15 秒自动完成单口快筛加 8 口并发齐射，就能算出并发保持率并导出干净白名单；压测期在宿主机或旁路每 5 秒只读一次内核 `hw_counters` 差值，无需打开任何通信日志即可将重传/拥塞帧与引擎尾延迟切片对齐。",
+    "how": [
+     "解析 `/sys/bus/pci/devices`、NUMA 节点与 `gid_attrs/types`，自动配对同 PCIe 根桥的 GPU-NIC 组合及 `RoCE v2` GID。",
+     "先跑 2 秒单口 `ib_write_bw --use_cuda` 剔除低于中位数 85% 的慢口，再跑 5 秒全达标口并发齐射计算保持率 `R_conc = sum(B_conc)/sum(B_single)`，自动生成 `NCCL_IB_HCA`、`NCCL_IB_GID_INDEX` 与按卡映射配置。",
+     "正式压测期间保持 `NCCL_DEBUG=WARN`，旁路每 5 秒读取 `/sys/class/infiniband/*/ports/*/hw_counters` 增量并与 60 秒窗口的 TTFT/TPOT p99 对齐。"
+    ],
+    "when_to_think": "在多池异构 RDMA 节点切换机器、怀疑受交换机上行收敛比限制，或长稳压测出现偶发尾延迟尖峰需要零扰动归因时（设想方案，需先验证）。"
+   },
+   "variants": [
+    {
+     "name": "启动前 15 秒单口+并发齐射认证",
+     "when": "多网卡节点拉起推理容器前",
+     "note": "在 0 MiB 空机状态运行，结束后校验无残留进程与显存占用。"
+    },
+    {
+     "name": "压测期 5 秒旁路硬件计数对账",
+     "when": "长稳计分压测关闭详细通信日志期间",
+     "note": "只读内核 sysfs 文件（每次不足 1 ms），对 GPU 算子零干扰。"
+    }
+   ],
+   "merged_from": [
+    "tools.comm_net_tests.auto_fabric_certifier_and_telemetry"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "T_cert<=15s<<T_load；B_node=R_conc*sum_{k in pass} B_port,k（R_conc=sum B_conc/sum B_single）；采样<1ms/5s，T_obs/T_step<0.05%。",
+   "ceiling": "15s 拦慢口、GID 错与收敛折损，<0.05% 损耗定位拥塞；受 sysfs 可见性与外部流量限制。",
+   "gain_sources": [
+    {
+     "source": "目前已知：自动拦混插慢口与收敛限速",
+     "why": "测清单口与齐射保持率，消漏排与串行盲区。",
+     "typical": "理论推导：免 15%–40% 损失，核验缩至 15s",
+     "observed_in": [],
+     "evidence": [
+      "rn2_tl_perftest_01",
+      "rn2_tl_perftest_03"
+     ]
+    },
+    {
+     "source": "目前已知：零损耗捕获瞬态重传证据",
+     "why": "旁路读内核计数补齐关 TRACE 空白。",
+     "typical": "理论推导：损耗<0.1%，判定尾延迟是否伴随 CNP/重传",
+     "observed_in": [],
+     "evidence": [
+      "rn2_tl_nccldbg_03",
+      "rn2_cm_mooncake_te_roce_ib_tuning"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "目前已知：共享交换机背景流量导致并发齐射偶发偏低",
+     "symptom": "并发保持率 `R_conc` 单次测出偏低，重跑后又恢复正常。",
+     "cause": "同机架其他作业瞬时占满上行链路触发流控降速。",
+     "mitigation": "检测到偏低时自动重试 1 次，并联动检查 `rp_cnp_handled` 拥塞通知计数增量。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_cm_mooncake_te_roce_ib_tuning"
+     ]
+    },
+    {
+     "issue": "目前已知：容器命名空间未挂载 infiniband sysfs 计数器目录",
+     "symptom": "单口与并发测速正常，但读取不到 `hw_counters` 目录。",
+     "cause": "容器启动时未透传宿主机 `/sys/class/infiniband` 计数路径。",
+     "mitigation": "容器内不可读时仅执行启动前带宽准入，将计数器轮询放到宿主机侧采集。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_tl_perftest_05"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 0,
+    "high_pct": 40,
+    "assumption": "理论推导：混慢口或拥塞集群免 15%–40% 退化并省 50% 排障时间；同构无损网 0%",
+    "basis": "theory",
+    "evidence": [
+     "rn2_tl_perftest_03",
+     "rn2_cm_sglang_pd_nic_json_mapping"
+    ]
+   },
+   "evidence_tier": "theory",
+   "preconditions": [
+    "装 CUDA perftest 且 0 MiB 空机；可读 sysfs"
+   ],
+   "implementations": [],
+   "validation_plan": {
+    "minimal_experiment": "180 行 Python 串联 sysfs、多进程 `ib_write_bw --use_cuda`（单口+8口齐射）与 5s `hw_counters` 轮询；双机 8×400G+1×200G 测准确率、耗时与吞吐影响。",
+    "success_criteria": "<=20s 100% 剔 200G 口并导正确 GID/JSON；采样吞吐波动 ±0.2% 内。",
+    "kill_criteria": "探针频繁残留显存、超 60s 或误报>20% 时退回单口白名单。",
+    "effort": "中"
+   },
+   "risks": [
+    "中断可能残留显存，须内置超时回收与 0 MiB 复核",
+    "跨代网卡计数器名有差异，需探测兼容"
+   ],
+   "opt_points": [
+    {
+     "id": "op_tools_comm_auto_certifier_proto",
+     "title": "原型实现 15s 并发认证器与拥塞对账脚本",
+     "track": "long_term",
+     "trigger": "异构 RDMA 切机或偶发尾延迟",
+     "expected_gain": "15s 导白名单并 <0.1% 损耗归因拥塞",
+     "gain_estimate": {
+      "low_pct": 0,
+      "high_pct": 40,
+      "metric": "吞吐",
+      "basis": "theory"
+     },
+     "effort": "中",
+     "owner_role": "e2e",
+     "handoffs": [
+      "comm",
+      "e2e"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn2_tl_perftest_03",
+      "rn2_cm_mooncake_te_roce_ib_tuning"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "e2e",
+     "target": "e2e.profiling_and_anatomy.timeslice_anatomy_and_miss_reconcile",
+     "ask": "对齐 5s 计数差值与 60s 切片延迟表",
+     "contract": "区分网络重传与引擎抖动"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "并发探针超时未清子进程致显存非零",
+     "type": "CONFIG_TRAP",
+     "detail": "多进程 `--use_cuda` 超时未杀进程组会残留显存。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_tl_perftest_01",
+      "rn2_tl_smi_02"
+     ]
+    },
+    {
+     "title": "未取切片差值误读历史累计重传",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "`hw_counters` 单调累加，须按切片 `Δcounter` 判读。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_cm_mooncake_te_roce_ib_tuning"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_tl_perftest_01",
+    "rn2_tl_perftest_03",
+    "rn2_tl_perftest_05",
+    "rn2_tl_nccldbg_03",
+    "rn2_cm_sglang_pd_nic_json_mapping",
+    "rn2_cm_mooncake_te_roce_ib_tuning"
+   ],
+   "group": "G_tools",
+   "topic": "tools.health_and_comm_probes",
+   "domain": "tools"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "tools.gpu_health.rocm_amd_smi",
+   "why": "非NV工具，按v3删除。"
+  },
+  {
+   "v2_method": "tools.gpu_health.steady_clock_power_profiler",
+   "why": "设想收敛：预热锁频已并入nvidia_smi_and_dcgm_diagnostics。"
+  },
+  {
+   "v2_method": "tools.gpu_health.unified_preflight_flight_recorder",
+   "why": "重复收敛：采样与计数对账已并入保留方法。"
+  }
+ ],
+ "domain": "tools"
+}

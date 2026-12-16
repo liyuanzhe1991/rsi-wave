@@ -1,0 +1,6423 @@
+[
+ {
+  "ref_id": "ref2_aws_efa_nccl",
+  "kind": "official_doc",
+  "title": "AWS EFA Setup Guide, aws-ofi-nccl Env Vars & EFA Cheatsheet",
+  "url": "https://awslabs.github.io/accelerated-compute-tutorials/ai-infra/efa-setup",
+  "version_or_commit": "aws-ofi-nccl>=1.7.3 / libfabric>=1.18",
+  "date": "2025-06-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref2_hf_ulysses_ring",
+  "kind": "blog",
+  "title": "Ultra-Long Sequence Parallelism: Ulysses + Ring-Attention Technical Principles and Implementation",
+  "url": "https://huggingface.co/blog/exploding-gradients/ulysses-ring-attention",
+  "version_or_commit": "HF blog",
+  "date": "2025-01-01",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_kv_transfer_tuning",
+  "kind": "official_doc",
+  "title": "Mooncake TE Config & Tuning, NIXL Backend Selection & SGLang PD Disaggregation Docs",
+  "url": "https://deepwiki.com/kvcache-ai/Mooncake/4.14-configuration-and-tuning",
+  "version_or_commit": "Mooncake / NIXL / SGLang",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref2_lmsys_epd_blog",
+  "kind": "blog",
+  "title": "EPD Disaggregation: Elastic Encoder Scaling for Vision-Language Models in SGLang",
+  "url": "https://www.lmsys.org/blog/2026-01-12-epd",
+  "version_or_commit": "2026-01-12",
+  "date": "2026-01-12",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_lmsys_gb200_part2",
+  "kind": "blog",
+  "title": "Deploying DeepSeek on GB200 NVL72 with PD and Large Scale EP (Part II): 3.8x Prefill, 4.8x Decode Throughput",
+  "url": "https://www.lmsys.org/blog/2025-09-25-gb200-part-2",
+  "version_or_commit": "2025-09-25",
+  "date": "2025-09-25",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_local_dsv41_t03_lamport",
+  "kind": "local_experiment",
+  "title": "dsv41f-6kd-agentx t03/t25 DEP8 PCIe IPC AllGather + FP32 Lamport-Push RS/RSv 报告",
+  "url": "rsi/dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/decode/t03_decode_2be109/REPORT.md",
+  "version_or_commit": "SGLang feat/dep8_pcie_rs",
+  "date": "2026-11-20",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref2_local_dsv41_t23_roce_ar",
+  "kind": "local_experiment",
+  "title": "dsv41f-6kd-agentx t23_prefill_95aa76 — TP8 预填充大包 AR 去掉 SHM 跨桥瓶颈",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/prefill/t23_prefill_95aa76/REPORT.md",
+  "version_or_commit": "SGLang 25c1c439",
+  "date": "2026-12-05",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref2_local_dsv41_t34_pd_probe",
+  "kind": "local_experiment",
+  "title": "dsv41f-6kd-agentx t34_serving_8aa768 — 1P1D 原装探针（P=DEP8+HiCache L2, D=TP8）",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/serving/t34_serving_8aa768/REPORT.md",
+  "version_or_commit": "SGLang 25c1c439",
+  "date": "2026-12-07",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref2_local_dsv41_t42_r1_merge",
+  "kind": "local_experiment",
+  "title": "dsv41f-6kd-agentx t42_decode_7f8514 — R1 合并分支 CAR-v2 + EP + 通信验证",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/decode/t42_decode_7f8514/REPORT.md",
+  "version_or_commit": "SGLang 25c1c439 merge/r1",
+  "date": "2026-12-08",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref2_local_dsv41_v3_guardrails",
+  "kind": "local_experiment",
+  "title": "dsv41f-6kd-agentx (factory rsi-v3) guardrails_ledger.md — DSpark + PCIe 词表分片 P2P 验证",
+  "url": "factory-workspace/rsi-v3/dsv4.1f/cases/dsv41f-6kd-agentx/guardrails_ledger.md",
+  "version_or_commit": "SGLang 25c1c439",
+  "date": "2026-12-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref2_local_dsv41f_guardrails",
+  "kind": "local_report",
+  "title": "DSv4.1-Flash RTX 6000D 区间特化护栏台账",
+  "url": "factory-workspace/rsi-v3/dsv4.1f/cases/dsv41f-6kd-agentx/guardrails_ledger.md",
+  "version_or_commit": "r2",
+  "date": "2026-12-09",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_local_dsv41f_t10_lead",
+  "kind": "local_report",
+  "title": "DSv4.1-Flash Prefill Lead Plan 与 Roofline 账本 (t10_prefill_badc23)",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/prefill/t10_prefill_badc23/lead_plan.md",
+  "version_or_commit": "t10_prefill_badc23",
+  "date": "2026-12-08",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_local_dsv41f_t12_lpm",
+  "kind": "local_report",
+  "title": "DSv4.1-Flash LPM 子块边界抢占 (SGLANG_LPM_CHUNK_PREEMPT=1) 实测 (t12_serving_16debc)",
+  "url": "factory-workspace/rsi-v3/dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/serving/t12_serving_16debc/client_raw/summary.json",
+  "version_or_commit": "t12_serving_16debc",
+  "date": "2026-12-09",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_local_dsv41f_t13_summary",
+  "kind": "local_report",
+  "title": "DSv4.1-Flash SM120 DEP8 + RoCEv2 GDR 预填实验汇总 (t13_prefill_b1f09e)",
+  "url": "factory-workspace/rsi-v3/dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/prefill/t13_prefill_b1f09e/client_raw/summary.json",
+  "version_or_commit": "t13_prefill_b1f09e",
+  "date": "2026-12-09",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_local_dsv41f_t15_specdec",
+  "kind": "local_report",
+  "title": "DSv4.1-Flash DSpark 与 SHARED_EXPERT_TP1 实验汇总 (t15_specdec_9a7692)",
+  "url": "factory-workspace/rsi-v3/dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/specdec/t15_specdec_9a7692/client_raw/summary.json",
+  "version_or_commit": "t15_specdec_9a7692",
+  "date": "2026-12-09",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_local_dsv41f_t23_nccl",
+  "kind": "local_report",
+  "title": "DSv4.1-Flash TP8 预填充大包 AllReduce 绕过 SHM 跨桥瓶颈实测 (t23_prefill_95aa76)",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/prefill/t23_prefill_95aa76/REPORT.md",
+  "version_or_commit": "t23_prefill_95aa76",
+  "date": "2026-12-08",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_local_dsv41f_t32_cp8",
+  "kind": "local_report",
+  "title": "DSv4.1-Flash 单机 TP8 + 原装 Prefill CP8 (interleave) 实测 (t32_prefill_9a8977)",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/prefill/t32_prefill_9a8977/REPORT.md",
+  "version_or_commit": "t32_prefill_9a8977",
+  "date": "2026-12-08",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_local_dsv41f_t39_spf",
+  "kind": "local_report",
+  "title": "DSv4.1-Flash shortest-prefill-first (aging 0.05) vs FCFS 实测报告 (t39_prefill_049e13)",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/prefill/t39_prefill_049e13/REPORT.md",
+  "version_or_commit": "t39_prefill_049e13",
+  "date": "2026-12-08",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_local_glm53_lab_record",
+  "kind": "local_experiment",
+  "title": "GLM-5.3-Flash wide-EP decode & PP4 prefill lab_record.md",
+  "url": "codex_workspace/toklin/glm53_80k_decode_repro/lab_record.md",
+  "version_or_commit": "SGLang GLM-5.3-Flash branch",
+  "date": "2026-11-17",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref2_local_glm53_pp8_abba",
+  "kind": "local_report",
+  "title": "GLM-5.3 8卡 PP8 10x7+8 对齐 Full-Indexer ABBA 实测 (t02_prefill_50c93d)",
+  "url": "rsi-inference-opt-v2/opt-glm53/cases/6000d-glm53/module_runs/prefill/t02_prefill_50c93d/client_raw/abba_summary.json",
+  "version_or_commit": "t02_prefill_50c93d",
+  "date": "2026-12-08",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_local_glm53f_perf_report",
+  "kind": "local_report",
+  "title": "GLM-5.3-Flash (NVFP4) 在 RTX 6000D 集群上的 AgentX 全栈推理性能优化报告",
+  "url": "codex_workspace/toklin-glm53f-6kd/docs/reports/glm53f_6000d_perf_report.md",
+  "version_or_commit": "12-07-repro-clean",
+  "date": "2026-12-07",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_local_glm53f_prefill_status",
+  "kind": "local_report",
+  "title": "GLM-5.3-Flash Prefill 模块状态与消融记录",
+  "url": "codex_workspace/toklin-glm53f-6kd/prefill/STATUS.md",
+  "version_or_commit": "12-07",
+  "date": "2026-12-07",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_nccl_227_blog",
+  "kind": "official_blog",
+  "title": "Enabling Fast Inference and Resilient Training with NCCL 2.27",
+  "url": "https://developer.nvidia.com/blog/enabling-fast-inference-and-resilient-training-with-nccl-2-27",
+  "version_or_commit": "NCCL 2.27",
+  "date": "2025-07-14",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref2_nccl_env_docs",
+  "kind": "official_doc",
+  "title": "NCCL 2.32.3 Documentation — Environment Variables & Performance Tuning",
+  "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html",
+  "version_or_commit": "NCCL 2.32.3",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref2_nv_gb200_tuning",
+  "kind": "doc",
+  "title": "NVIDIA GB200 NVL Multi-Node Tuning Guide",
+  "url": "https://docs.nvidia.com/multi-node-nvlink-systems/multi-node-tuning-guide/overview.html",
+  "version_or_commit": "official-2026",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G01_meta"
+  ]
+ },
+ {
+  "ref_id": "ref2_nvidia_sharp_docs",
+  "kind": "official_doc",
+  "title": "NVIDIA SHARP Rev 3.15.0 & Spectrum-X NCCL Plugin Documentation",
+  "url": "https://docs.nvidia.com/nvidia-scalable-hierarchical-aggregation-and-reduction-protocol-sharp-rev-3-15-0.pdf",
+  "version_or_commit": "SHARP 3.15.0 / HPC-X 2.50",
+  "date": "2025-06-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref2_paper_loongserve",
+  "kind": "paper",
+  "title": "LoongServe: Efficiently Serving Long-Context Large Language Models with Elastic Sequence Parallelism",
+  "url": "https://arxiv.org/abs/2404.09526",
+  "version_or_commit": "arXiv:2404.09526v2 / SOSP 2024",
+  "date": "2024-10-29",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_paper_medha_mnemosyne",
+  "kind": "paper",
+  "title": "Medha / Mnemosyne: Efficiently Serving Multi-Million Context Length LLM Inference Requests Without Approximations",
+  "url": "https://arxiv.org/abs/2409.17264",
+  "version_or_commit": "arXiv:2409.17264v3",
+  "date": "2024-09-25",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_paper_ring_attention",
+  "kind": "paper",
+  "title": "Ring Attention with Blockwise Transformers for Near-Infinite Context",
+  "url": "https://arxiv.org/abs/2310.01889",
+  "version_or_commit": "arXiv:2310.01889v4",
+  "date": "2023-11-27",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_paper_star_attention",
+  "kind": "paper",
+  "title": "Star Attention: Efficient LLM Inference over Long Sequences",
+  "url": "https://arxiv.org/abs/2411.17116",
+  "version_or_commit": "arXiv:2411.17116v3 / ICML 2025",
+  "date": "2025-02-01",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_sglang_deepseek_v3_cookbook",
+  "kind": "doc",
+  "title": "DeepSeek-V3 - SGLang Documentation (DeepGEMM precompilation & Hopper/Blackwell FP8)",
+  "url": "https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V3",
+  "version_or_commit": "main",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_sglang_ep_docs",
+  "kind": "doc",
+  "title": "SGLang Expert Parallelism Documentation (TBO & SBO)",
+  "url": "https://docs.sglang.io/docs/advanced_features/expert_parallelism",
+  "version_or_commit": "main",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_sglang_epd_docs",
+  "kind": "doc",
+  "title": "EPD Disaggregation - SGLang Documentation",
+  "url": "https://docs.sglang.io/docs/advanced_features/epd_disaggregation",
+  "version_or_commit": "main",
+  "date": "2026-01-12",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_sglang_hicache_docs",
+  "kind": "doc",
+  "title": "HiCache System Design and Optimization - SGLang Documentation",
+  "url": "https://docs.sglang.io/docs/advanced_features/hicache_design",
+  "version_or_commit": "main",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_sglang_issue_22095_gb200",
+  "kind": "issue",
+  "title": "[Performance Regression] Wide-EP disaggregated PD mode (DeepSeek-R1 FP4, GB200 NVL72)",
+  "url": "https://github.com/sgl-project/sglang/issues/22095",
+  "version_or_commit": "v0.5.8 / dev-0401",
+  "date": "2026-04-01",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_sglang_pp_async",
+  "kind": "repo_pr_doc",
+  "title": "SGLang Pipeline Parallelism Docs, scheduler_pp_mixin.py & PR #19582 (Async PP)",
+  "url": "https://docs.sglang.io/docs/advanced_features/pipeline_parallelism",
+  "version_or_commit": "SGLang main / PR #19582",
+  "date": "2026-03-28",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref2_sglang_pr_22587_epd_mc",
+  "kind": "pr",
+  "title": "[EPD] Optimize the Mooncake backend (GPU-to-GPU zero-copy RDMA)",
+  "url": "https://github.com/sgl-project/sglang/pull/22587",
+  "version_or_commit": "36d0a6e08eb692ec50f70db74fe8e944609bda4c",
+  "date": "2026-05-29",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_sglang_pr_36700_pp_prefetch",
+  "kind": "pr",
+  "title": "[PP + HiCache] Add PP Prefetch Tickets for eager cross-stage storage prefetch",
+  "url": "https://github.com/sgl-project/sglang/pull/36700",
+  "version_or_commit": "PR #36700",
+  "date": "2026-09-20",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_sglang_pr_9660_sbo",
+  "kind": "pr",
+  "title": "Single Batch Overlap for MoE Models",
+  "url": "https://github.com/sgl-project/sglang/pull/9660",
+  "version_or_commit": "20aad5b5abcad8179563161aedefcdb152c4b70a",
+  "date": "2025-12-03",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_sglang_pr_9741_lmcache",
+  "kind": "pr",
+  "title": "[Feature] LMCache Connector Integration (layerwise KV load/store overlap)",
+  "url": "https://github.com/sgl-project/sglang/pull/9741",
+  "version_or_commit": "PR #9741",
+  "date": "2025-09-07",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_sglang_qwen3_next_docs",
+  "kind": "doc",
+  "title": "Qwen3-Next - SGLang Documentation (Gated DeltaNet + Full Attention & Mamba Radix Cache)",
+  "url": "https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3-Next",
+  "version_or_commit": "main",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_trtllm_blog14_ep_part3",
+  "kind": "blog",
+  "title": "Scaling Expert Parallelism in TensorRT LLM (Part 3: Pushing the Performance Boundary)",
+  "url": "https://nvidia.github.io/TensorRT-LLM/blogs/tech_blog/blog14_Scaling_Expert_Parallelism_in_TensorRT-LLM_part3.html",
+  "version_or_commit": "TRT-LLM blog14",
+  "date": "2025-11-01",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_trtllm_glm53f_guide",
+  "kind": "doc",
+  "title": "Deployment Guide for GLM-5.3-Flash on TensorRT-LLM",
+  "url": "https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/deployment-guide/deployment-guide-for-glm-5.3-flash-on-trtllm.md",
+  "version_or_commit": "main",
+  "date": "2026-10-01",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_trtllm_long_seq_docs",
+  "kind": "doc",
+  "title": "TensorRT-LLM Chunked Context & Disaggregated Serving Documentation",
+  "url": "https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/features/long-sequence.md",
+  "version_or_commit": "main",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_trtllm_moe_comm_blogs",
+  "kind": "official_blog",
+  "title": "TensorRT-LLM MoE Perf Guide, Blog18 (NVLinkOneSided A2A), Blog14 (Low-Precision A2A), Blog04 (MNNVL EP)",
+  "url": "https://nvidia.github.io/TensorRT-LLM/latest/blogs/tech_blog/blog18_Optimizing_MoE_Communication_with_One_Sided_AlltoAll_Over_NVLink.html",
+  "version_or_commit": "TensorRT-LLM main",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref2_vllm_blog_fp8_kv",
+  "kind": "blog",
+  "title": "The State of FP8 KV-Cache and Attention Quantization in vLLM",
+  "url": "https://vllm.ai/blog/2026-04-22-fp8-kvcache",
+  "version_or_commit": "2026-04-22",
+  "date": "2026-04-22",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_vllm_issue_69876_nvfp4_fp8",
+  "kind": "issue",
+  "title": "[RFC] Near memory-neutral NVFP4 x FP8 MoE prefill on Hopper: on-the-fly decode from Marlin tensors",
+  "url": "https://github.com/vllm-project/vllm/issues/69876",
+  "version_or_commit": "issue #69876",
+  "date": "2026-10-01",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_vllm_pr_31636_fa3_out_fp8",
+  "kind": "pr",
+  "title": "[Frontend] Add FP8 output quantization support to FlashAttention backend",
+  "url": "https://github.com/vllm-project/vllm/pull/31636",
+  "version_or_commit": "PR #31636",
+  "date": "2026-09-18",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref2_vllm_quant_comm",
+  "kind": "repo_pr_doc",
+  "title": "vLLM PR #39783 (Int8/FP8-quantized AllReduce) & ServingStudio moe_ep_quantized_all_gather",
+  "url": "https://github.com/vllm-project/vllm/pull/39783",
+  "version_or_commit": "vLLM PR #39783",
+  "date": "2026-04-14",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref2_vllm_qwen3_next_blog",
+  "kind": "blog",
+  "title": "vLLM Now Supports Qwen3-Next: Hybrid Architecture with Extreme Efficiency",
+  "url": "https://vllm.ai/blog/2025-09-11-qwen3-next",
+  "version_or_commit": "2025-09-11",
+  "date": "2025-09-11",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref_aibrix_arch",
+  "kind": "doc",
+  "title": "AIBrix Control & Data Plane Architecture",
+  "url": "https://aibrix.readthedocs.io/latest/designs/architecture.html",
+  "version_or_commit": "latest",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_aibrix_overview",
+  "kind": "doc",
+  "title": "AIBrix Overview & Concepts",
+  "url": "https://aibrix.readthedocs.io/latest/getting_started/overview.html",
+  "version_or_commit": "latest",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_aiconfigurator_paper",
+  "kind": "paper",
+  "title": "AIConfigurator: Lightning-Fast Configuration Optimization for Multi-Framework LLM Serving",
+  "url": "https://arxiv.org/abs/2601.06288",
+  "version_or_commit": "arXiv:2601.06288v1",
+  "date": "2026-01-09",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G03_sizing"
+  ]
+ },
+ {
+  "ref_id": "ref_aiconfigurator_repo",
+  "kind": "repo",
+  "title": "ai-dynamo/aiconfigurator",
+  "url": "https://github.com/ai-dynamo/aiconfigurator",
+  "version_or_commit": "v0.12.0",
+  "date": "2026-09-18",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G03_sizing"
+  ]
+ },
+ {
+  "ref_id": "ref_aiperf_docs",
+  "kind": "doc",
+  "title": "NVIDIA AIPerf Documentation: Load Generator Options & Migration",
+  "url": "https://docs.nvidia.com/aiperf/benchmark-modes/load-generator-options-reference",
+  "version_or_commit": "0.13+",
+  "date": "2026-01-01",
+  "verified_on": "2026-04-17",
+  "groups": [
+   "G12_tools"
+  ]
+ },
+ {
+  "ref_id": "ref_aiperf_goodput_doc",
+  "kind": "doc",
+  "title": "Benchmark Goodput with AIPerf | NVIDIA AIPerf Documentation",
+  "url": "https://docs.nvidia.com/aiperf/tutorials/metrics-analysis/benchmark-goodput-with-ai-perf",
+  "version_or_commit": "v0.14.0",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G03_sizing"
+  ]
+ },
+ {
+  "ref_id": "ref_aiperf_metrics_doc",
+  "kind": "doc",
+  "title": "AIPerf Metrics Reference & NIM Benchmarking",
+  "url": "https://docs.nvidia.com/aiperf/reference/ai-perf-metrics-reference.md",
+  "version_or_commit": "v0.14.0",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G03_sizing"
+  ]
+ },
+ {
+  "ref_id": "ref_alphaevolve_paper",
+  "kind": "paper",
+  "title": "AlphaEvolve: A coding agent for scientific and algorithmic discovery",
+  "url": "https://arxiv.org/abs/2506.13131",
+  "version_or_commit": "arXiv:2506.13131",
+  "date": "2025-05-14",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_arctic_inference_suffix",
+  "kind": "doc",
+  "title": "ArcticInference: Suffix Decoding Documentation",
+  "url": "https://arcticinference.readthedocs.io/en/latest/suffix-decoding.html",
+  "version_or_commit": "latest",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_arxiv_2211_17192",
+  "kind": "paper",
+  "title": "Fast Inference from Transformers via Speculative Decoding (Leviathan et al.)",
+  "url": "https://arxiv.org/abs/2211.17192",
+  "version_or_commit": "v2",
+  "date": "2023-05-18",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_arxiv_2401_10774",
+  "kind": "paper",
+  "title": "Medusa: Simple LLM Inference Acceleration Framework with Multiple Decoding Heads",
+  "url": "https://arxiv.org/abs/2401.10774",
+  "version_or_commit": "v3",
+  "date": "2024-06-14",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_arxiv_2402_05109",
+  "kind": "paper",
+  "title": "Hydra: Sequentially-Dependent Draft Heads for Medusa Decoding",
+  "url": "https://arxiv.org/abs/2402.05109",
+  "version_or_commit": "v2",
+  "date": "2024-10-07",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_arxiv_2408_11049",
+  "kind": "paper",
+  "title": "MagicDec: Breaking the Latency-Throughput Tradeoff for Long Context Generation with Speculative Decoding",
+  "url": "https://arxiv.org/abs/2408.11049",
+  "version_or_commit": "v5",
+  "date": "2025-04-02",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_arxiv_2411_01438",
+  "kind": "paper",
+  "title": "SkyServe: Serving AI Models across Regions and Clouds with Spot Instances",
+  "url": "https://arxiv.org/html/2411.01438v2",
+  "version_or_commit": "arXiv:2411.01438v2",
+  "date": "2025-03-03",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_arxiv_2411_04975",
+  "kind": "paper",
+  "title": "SuffixDecoding: Extreme Speculative Decoding for Emerging AI Applications",
+  "url": "https://arxiv.org/abs/2411.04975",
+  "version_or_commit": "v3",
+  "date": "2025-10-07",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_arxiv_2503_01840",
+  "kind": "paper",
+  "title": "EAGLE-3: Scaling up Inference Acceleration of Large Language Models via Training-Time Test",
+  "url": "https://arxiv.org/abs/2503.01840",
+  "version_or_commit": "v3",
+  "date": "2025-04-23",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_arxiv_2504_18583",
+  "kind": "paper",
+  "title": "PARD: Accelerating LLM Inference with Low-Cost PARallel Draft Model Adaptation",
+  "url": "https://arxiv.org/abs/2504.18583",
+  "version_or_commit": "v4",
+  "date": "2025-11-30",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_arxiv_2505_24095",
+  "kind": "paper",
+  "title": "SkyWalker: A Locality-Aware Cross-Region Load Balancer for LLM Inference",
+  "url": "https://arxiv.org/html/2505.24095v2",
+  "version_or_commit": "arXiv:2505.24095v2",
+  "date": "2025-11-06",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_arxiv_2511_15076_gin",
+  "kind": "paper",
+  "title": "GPU-Initiated Networking for NCCL (arXiv:2511.15076)",
+  "url": "https://arxiv.org/abs/2511.15076",
+  "version_or_commit": "arXiv:2511.15076v2",
+  "date": "2025-11-24",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_arxiv_2602_06036",
+  "kind": "paper",
+  "title": "DFlash: Block Diffusion for Flash Speculative Decoding",
+  "url": "https://arxiv.org/abs/2602.06036",
+  "version_or_commit": "v1",
+  "date": "2026-02-05",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_arxiv_2609_04010",
+  "kind": "paper",
+  "title": "UNO: Unlocking Lossless Speedups in LLMs via Discrete Diffusion",
+  "url": "https://arxiv.org/abs/2609.04010",
+  "version_or_commit": "v1",
+  "date": "2026-09-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_arxiv_2612_03576",
+  "kind": "paper",
+  "title": "Far, Not Just Long: What Limits Long-Context Speculative Decoding (Proximity Law & FreeLong)",
+  "url": "https://arxiv.org/abs/2612.03576",
+  "version_or_commit": "v1",
+  "date": "2026-12-03",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_arxiv_backend_repro",
+  "kind": "paper",
+  "title": "The Silent Hyperparameter: Quantifying the Impact of Inference Backends on LLM Reproducibility",
+  "url": "https://arxiv.org/html/2605.19537v1",
+  "version_or_commit": "arXiv:2605.19537v1",
+  "date": "2026-05-01",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_autotriton_paper",
+  "kind": "paper",
+  "title": "AutoTriton: Automatic Triton Programming with Reinforcement Learning in LLMs",
+  "url": "https://arxiv.org/abs/2507.05687",
+  "version_or_commit": "arXiv:2507.05687",
+  "date": "2025-07-08",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_bench_harness_incomp",
+  "kind": "blog",
+  "title": "The Inference Engineering Course - Incomparability of vLLM bench serve vs SGLang bench_serving",
+  "url": "https://mlinterviewnotes.com/courses/inference/10-benchmarking/10-02-benchmark-harnesses.html",
+  "version_or_commit": "2026",
+  "date": "unknown",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_blog_batch_inv_summary",
+  "kind": "blog",
+  "title": "Batch-Invariance Overhead Benchmarks (vLLM & SGLang)",
+  "url": "https://praveentn.live/learn/blog/batch-invariance-deterministic-llm-inference",
+  "version_or_commit": "Thinking Machines + LMSYS",
+  "date": "2025-09-25",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_blog_indierouter_gptoss",
+  "kind": "blog",
+  "title": "Part 3: gpt-oss-120b, two kernels and many users (H200 Triton vs Marlin)",
+  "url": "https://indierouter.ai/blog/h200-part-03-gpt-oss-120b-kernels",
+  "version_or_commit": "vLLM 0.31.0",
+  "date": "2026-10-12",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_blog_inferencex_nvl72_b200",
+  "kind": "blog",
+  "title": "GB200 NVL72 vs B200 on DeepSeek R1 670B (InferenceX)",
+  "url": "https://inferencex.semianalysis.com/blog/gb200-nvl72-vs-b200-disagg-deepseek-r1-fp4-dynamo-trt",
+  "version_or_commit": "Dynamo TRT-LLM + MTP (2026-05-22)",
+  "date": "2026-05-23",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_blog_sglang_compressed_fsm",
+  "kind": "blog",
+  "title": "Fast JSON Decoding for Local LLMs with Compressed Finite State Machine",
+  "url": "https://www.lmsys.org/blog/2024-02-05-compressed-fsm",
+  "version_or_commit": "SGLang FSM",
+  "date": "2024-02-05",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_blog_sglang_gpt_oss",
+  "kind": "blog",
+  "title": "SGLang for gpt-oss: From Day 0 Support to Enhanced Performance",
+  "url": "https://www.lmsys.org/blog/2025-08-27-gpt-oss",
+  "version_or_commit": "SGLang gpt-oss",
+  "date": "2025-08-27",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_blog_thinking_machines",
+  "kind": "blog",
+  "title": "Defeating Nondeterminism in LLM Inference (Thinking Machines Lab)",
+  "url": "https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference",
+  "version_or_commit": "batch_invariant_ops",
+  "date": "2025-09-10",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_blog_tilert_inferencex",
+  "kind": "blog",
+  "title": "TileRT Ultra-Low-Latency Decode on 8xB200 (InferenceX)",
+  "url": "https://github.com/tile-ai/TileRT",
+  "version_or_commit": "tilert.pd_vllm",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_blog_trtllm_blog20",
+  "kind": "blog",
+  "title": "TRT-LLM blog20 CUDA Graph 档位调优",
+  "url": "https://nvidia.github.io/TensorRT-LLM/blogs/tech_blog/blog20_CUDA_Graph_in_TensorRT-LLM.html",
+  "version_or_commit": "TRT-LLM",
+  "date": "2025-10-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_blog_vllm_fp8_kvcache",
+  "kind": "blog",
+  "title": "The State of FP8 KV-Cache and Attention Quantization in vLLM",
+  "url": "https://vllm.ai/blog/2026-04-22-fp8-kvcache",
+  "version_or_commit": "vLLM + FA3 / FlashInfer",
+  "date": "2026-04-22",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_blog_vllm_xgrammar",
+  "kind": "blog",
+  "title": "vLLM Structured Decoding with XGrammar (PR #10785)",
+  "url": "https://blog.vllm.ai/2025/01/14/struct-decode-intro.html",
+  "version_or_commit": "PR #10785",
+  "date": "2025-01-14",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_client_gil_bias",
+  "kind": "blog",
+  "title": "Measurement Bias and Reproducibility: Single-Process GIL Saturation vs Multi-Process Load",
+  "url": "https://blog.lo0.es/en/posts/measurement-bias-reproducibility-llm-benchmarks",
+  "version_or_commit": "arXiv:2605.24217",
+  "date": "2026-05-01",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_coconet_asplos22",
+  "kind": "paper",
+  "title": "CoCoNet: Breaking the Computation and Communication Abstraction Barrier in Distributed ML",
+  "url": "https://arxiv.org/abs/2105.05720",
+  "version_or_commit": "ASPLOS 2022",
+  "date": "2022-02-28",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_code_flashinfer_comm",
+  "kind": "local_code",
+  "title": "FlashInfer 0.7.4 comm 模块源码（Cake GEMM+AR / MNNVL / DCP A2A / PcieIpc）",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/kernels/t24_kernels_29b4c8/ref_src/flashinfer/comm",
+  "version_or_commit": "0.7.4",
+  "date": "2026-11-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_code_sglang_comm",
+  "kind": "local_code",
+  "title": "SGLang 25c1c439 分布式通信器与 CAR-v2 / Mooncake EPBuffer 源码",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/engine_src/python/sglang/srt/distributed/parallel_state.py",
+  "version_or_commit": "25c1c439",
+  "date": "2026-11-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_code_sglang_disagg",
+  "kind": "local_code",
+  "title": "SGLang 25c1c439 P/D 分离传输连接器（Mooncake / NIXL / MORI）源码",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/engine_src/python/sglang/srt/disaggregation",
+  "version_or_commit": "25c1c439",
+  "date": "2026-11-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_cognition_kevin",
+  "kind": "paper",
+  "title": "Kevin: Multi-Turn RL for Generating CUDA Kernels",
+  "url": "https://arxiv.org/abs/2507.11948",
+  "version_or_commit": "arXiv:2507.11948",
+  "date": "2025-07-16",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_colfax_fa4_pingpong",
+  "kind": "blog",
+  "title": "Optimization diaries: S/P ping-pong for FlashAttention-4 decode",
+  "url": "https://research.colfax-intl.com/optimization-diaries-s-p-ping-pong-for-flashattention-4-decode",
+  "version_or_commit": "FlashAttention PR #2817",
+  "date": "2026-05-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_colfax_sm12x_nvfp4",
+  "kind": "blog",
+  "title": "Colfax Research: NVFP4 Blockscaled GEMM on SM12x",
+  "url": "https://research.colfax-intl.com/cutlass-tutorial-nvfp4-blockscaled-gemm-on-nvidia-rtx-pro-blackwell-gpus-sm12x",
+  "version_or_commit": "Part1-2",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_comet_2025",
+  "kind": "paper",
+  "title": "Comet: Fine-grained Computation-communication Overlapping for Mixture-of-Experts",
+  "url": "https://arxiv.org/abs/2502.19811",
+  "version_or_commit": "v3",
+  "date": "2025-03-04",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_compute_sanitizer_docs",
+  "kind": "doc",
+  "title": "NVIDIA Compute Sanitizer User Manual",
+  "url": "https://docs.nvidia.com/compute-sanitizer/ComputeSanitizer/index.html",
+  "version_or_commit": "latest",
+  "date": "2026-01-01",
+  "verified_on": "2026-04-17",
+  "groups": [
+   "G12_tools"
+  ]
+ },
+ {
+  "ref_id": "ref_cublaslt_epilogue",
+  "kind": "doc",
+  "title": "NVIDIA nvmath-python / cuBLASLt Matmul Epilogs & Auxiliary Quantization",
+  "url": "https://docs.nvidia.com/cuda/nvmath-python/latest/tutorials/notebooks/matmul/02_epilogs.html",
+  "version_or_commit": "nvmath-python latest",
+  "date": "2025-03-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_cuda_graph_launch_overhead",
+  "kind": "blog",
+  "title": "Serving Engines CPU Launch Overhead, CUDA Graphs & Overlap Criteria",
+  "url": "https://www.gtadkapally.com/learn-cs/lessons/serving-engines",
+  "version_or_commit": "2026",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_cudaforge_paper",
+  "kind": "paper",
+  "title": "CudaForge: An Agent Framework with Hardware Feedback for CUDA Kernel Optimization",
+  "url": "https://arxiv.org/abs/2511.01884",
+  "version_or_commit": "arXiv:2511.01884 / OptimAI-Lab/CudaForge",
+  "date": "2025-10-23",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_cudal1_paper",
+  "kind": "paper",
+  "title": "CUDA-L1: Improving CUDA Optimization via Contrastive Reinforcement Learning",
+  "url": "https://arxiv.org/abs/2507.14111",
+  "version_or_commit": "arXiv:2507.14111 / ornith-ai/CUDA-L1",
+  "date": "2025-07-18",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_cudnn_linear_attn_paper",
+  "kind": "paper",
+  "title": "cuDNN Linear Attention: Optimized Mamba-2, GDN, GDP, KDA, and GDN-2 Kernels for NVIDIA GPUs",
+  "url": "https://arxiv.org/html/2611.36424",
+  "version_or_commit": "arXiv:2611.36424v2",
+  "date": "2026-11-30",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_cula_repo",
+  "kind": "repo",
+  "title": "inclusionAI/cuLA: CUDA Linear Attention kernels in CuTe DSL and CUTLASS C++",
+  "url": "https://github.com/inclusionAI/cuLA",
+  "version_or_commit": "main",
+  "date": "2026-04-02",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_cutlass_blackwell",
+  "kind": "doc",
+  "title": "NVIDIA CUTLASS Blackwell SM100/SM120 Docs & PR #3082",
+  "url": "https://docs.nvidia.com/cutlass/latest/media/docs/cpp/blackwell_functionality.html",
+  "version_or_commit": "CUTLASS 4.x",
+  "date": "2026-06-07",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_cutlass_evt_colfax",
+  "kind": "blog",
+  "title": "Epilogue Fusion in CUTLASS with Epilogue Visitor Trees (Colfax Research)",
+  "url": "https://research.colfax-intl.com/epilogue_visitor_tree",
+  "version_or_commit": "CUTLASS 3.x",
+  "date": "2024-06-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_dcgm_docs",
+  "kind": "doc",
+  "title": "NVIDIA DCGM Documentation: dcgmi diag & dcgmi dmon",
+  "url": "https://docs.nvidia.com/datacenter/dcgm/latest/reference/command-line-reference/dcgmi/dcgmi-diag.html",
+  "version_or_commit": "latest",
+  "date": "2026-01-01",
+  "verified_on": "2026-04-17",
+  "groups": [
+   "G12_tools"
+  ]
+ },
+ {
+  "ref_id": "ref_deepep_hook",
+  "kind": "repo",
+  "title": "DeepEP Asynchronous Hooks (return_recv_hook, Issue #61, PR #347)",
+  "url": "https://github.com/deepseek-ai/DeepEP/issues/61",
+  "version_or_commit": "PR #347",
+  "date": "2025-11-10",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_deepep_readme",
+  "kind": "repo",
+  "title": "DeepEP (DeepEveryParallel) Official README (V2 / V2.5 / V2.6 NCCL GIN)",
+  "url": "https://raw.githubusercontent.com/deepseek-ai/DeepEP/main/README.md",
+  "version_or_commit": "V2.6",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_deepgemm_readme",
+  "kind": "repo",
+  "title": "DeepGEMM README",
+  "url": "https://github.com/deepseek-ai/DeepGEMM/blob/main/README.md",
+  "version_or_commit": "main",
+  "date": "2026-11-26",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G07_kernels_compute",
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_deepgemm_repo",
+  "kind": "repo",
+  "title": "deepseek-ai/DeepGEMM: Unified FP8/FP4/BF16 Tensor Core GEMM & EpilogueClass",
+  "url": "https://github.com/deepseek-ai/DeepGEMM/blob/main/csrc/jit_kernels/impls/epilogue_class.hpp",
+  "version_or_commit": "main",
+  "date": "2026-06-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_deepseek_day6",
+  "kind": "doc",
+  "title": "DeepSeek-V3/R1 Inference System Overview (Open-Infra-Index Day 6)",
+  "url": "https://github.com/deepseek-ai/open-infra-index/blob/main/202502OpenSourceWeek/day_6_one_more_thing_deepseekV3R1_inference_system_overview.md",
+  "version_or_commit": "main",
+  "date": "2025-03-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_deepseek_v3_fp8",
+  "kind": "paper",
+  "title": "DeepSeek-V3 Technical Report (arXiv:2412.19437)",
+  "url": "https://arxiv.org/abs/2412.19437",
+  "version_or_commit": "v2",
+  "date": "2024-12-26",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_deepseek_v3_scaling_paper",
+  "kind": "paper",
+  "title": "Insights into DeepSeek-V3 & deepseek-ai/profile-data",
+  "url": "https://github.com/deepseek-ai/profile-data",
+  "version_or_commit": "ISCA 2025 / profile-data",
+  "date": "2025-05-01",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_doc_aisim_workers",
+  "kind": "doc",
+  "title": "ai-dynamo/aisim Worker Concurrency & KV Capacity Cap",
+  "url": "https://github.com/ai-dynamo/aisim/blob/main/docs/replay/engine/workers.md",
+  "version_or_commit": "aisim main",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_doc_dynamo_planner",
+  "kind": "doc",
+  "title": "NVIDIA Dynamo SLA-Based Planner Documentation",
+  "url": "https://github.com/ai-dynamo/dynamo/tree/main/components/src/dynamo/planner",
+  "version_or_commit": "dynamo main",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_doc_llguidance_ff",
+  "kind": "doc",
+  "title": "llguidance Fast-Forward Tokens & Non-Canonical Tokenization Pitfall",
+  "url": "https://github.com/guidance-ai/llguidance/blob/main/docs/fast_forward.md",
+  "version_or_commit": "main",
+  "date": "2025-06-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_doc_nvidia_llama70b_fp8",
+  "kind": "doc",
+  "title": "NVIDIA Llama-3.1-70B-Instruct-FP8 Model Card (TRT-LLM v0.13)",
+  "url": "https://huggingface.co/nvidia/Llama-3.1-70B-Instruct-FP8",
+  "version_or_commit": "trtllm v0.13 / modelopt v0.15.1",
+  "date": "2024-09-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_doc_stepmesh_afd",
+  "kind": "doc",
+  "title": "StepMesh: A Communication Library for Attention-FFN Disaggregation",
+  "url": "https://chat.stepfun.com/research/en/stepmesh",
+  "version_or_commit": "StepMesh",
+  "date": "2025-08-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_doc_trtllm_perf_overview",
+  "kind": "doc",
+  "title": "TensorRT-LLM Performance Overview (H100/H200/B200/GB200)",
+  "url": "https://nvidia.github.io/TensorRT-LLM/0.21.0rc1/performance/perf-overview.html",
+  "version_or_commit": "0.21.0rc1",
+  "date": "2025-06-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_domino_2024",
+  "kind": "paper",
+  "title": "Domino: Eliminating Communication in LLM Training via Generic Tensor Slicing and Overlapping",
+  "url": "https://arxiv.org/abs/2409.15241",
+  "version_or_commit": "v1",
+  "date": "2024-09-23",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_dynamo_cond_disagg",
+  "kind": "doc",
+  "title": "NVIDIA Dynamo Conditional Disaggregation",
+  "url": "https://docs.nvidia.com/dynamo/advanced-customizations/conditional-disaggregation",
+  "version_or_commit": "v1.7.1",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_dynamo_gaie",
+  "kind": "doc",
+  "title": "NVIDIA Dynamo Gateway API Inference Extension (GAIE)",
+  "url": "https://docs.nvidia.com/dynamo/v1.2.1/integrations/kubernetes-integrations/gateway-api-inference-extension-gaie",
+  "version_or_commit": "v1.2.1",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_dynamo_gaie_ref",
+  "kind": "doc",
+  "title": "NVIDIA Dynamo Gateway API Routing Reference",
+  "url": "https://docs.nvidia.com/dynamo/v1.4.1/reference/components/gateway-api-routing",
+  "version_or_commit": "v1.4.1",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_dynamo_kv_router",
+  "kind": "doc",
+  "title": "NVIDIA Dynamo Routing Concepts",
+  "url": "https://docs.nvidia.com/dynamo/knowledge-base/modular-components/router/routing-concepts",
+  "version_or_commit": "v1.7.1",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_dynamo_kvcr_repo",
+  "kind": "repo",
+  "title": "NVIDIA ai-dynamo/kvcr (KV Cache Runner & KVCR-Guard)",
+  "url": "https://github.com/ai-dynamo/kvcr",
+  "version_or_commit": "v0.2.0",
+  "date": "unknown",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_dynamo_nsight_op",
+  "kind": "doc",
+  "title": "NVIDIA Dynamo Profile with Nsight Operator & NVTX Profiling",
+  "url": "https://docs.nvidia.com/dynamo/kubernetes/operations/nsight-operator-profiling",
+  "version_or_commit": "1.7+",
+  "date": "2026-01-01",
+  "verified_on": "2026-04-17",
+  "groups": [
+   "G12_tools"
+  ]
+ },
+ {
+  "ref_id": "ref_dynamo_planner",
+  "kind": "doc",
+  "title": "NVIDIA Dynamo Tune the Planner",
+  "url": "https://docs.nvidia.com/dynamo/v1.5.0/kubernetes/auto-deployment/dynamo-planner",
+  "version_or_commit": "v1.5.0",
+  "date": "2026-09-18",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_dynamo_planner_doc",
+  "kind": "doc",
+  "title": "Planner Guide | NVIDIA Dynamo Documentation",
+  "url": "https://docs.nvidia.com/dynamo/knowledge-base/modular-components/planner/planner-guide",
+  "version_or_commit": "v1.7.1",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G03_sizing"
+  ]
+ },
+ {
+  "ref_id": "ref_dynamo_v150",
+  "kind": "doc",
+  "title": "NVIDIA Dynamo v1.5.0 Release Notes",
+  "url": "https://docs.nvidia.com/dynamo/reference/releases/v1-5-0",
+  "version_or_commit": "v1.5.0",
+  "date": "2026-09-18",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_dynamo_v150_rel",
+  "kind": "doc",
+  "title": "NVIDIA Dynamo v1.5.0 Release Notes",
+  "url": "https://docs.nvidia.com/dynamo/reference/releases/v1-5-0",
+  "version_or_commit": "v1.5.0",
+  "date": "2026-09-18",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_exp_devin1_t05",
+  "kind": "local_experiment",
+  "title": "Devin v1 DSv4.1 t05_specdec_82f26d SM120 DSpark Bringup Report",
+  "url": "rsi/dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/specdec/t05_specdec_82f26d/REPORT.md",
+  "version_or_commit": "e72e8bc7",
+  "date": "2026-11-20",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_exp_devin_v1_glm53_t13",
+  "kind": "local_experiment",
+  "title": "Devin v1 glm53 t13 DSA DCP resolve_once",
+  "url": "rsi/glm5.3/cases/glm53-6kd-agentx/module_runs/serving/t13_serving_7c8b68",
+  "version_or_commit": "t13_serving_7c8b68",
+  "date": "2026-12-08",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_exp_devin_v1_t15",
+  "kind": "local_experiment",
+  "title": "Devin v1 dsv4.1f t15 Keep-Alive 900",
+  "url": "rsi/dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/serving/t15_serving_a2111d",
+  "version_or_commit": "t15_serving_a2111d",
+  "date": "2026-12-08",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_exp_dsv41_factory_t12",
+  "kind": "local_experiment",
+  "title": "DSv4.1 Factory t12 LPM + Sub-chunk Preemption HoL Burst",
+  "url": "factory-workspace/rsi-v3/dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/serving/t12_serving_16debc/client_raw/summary.json",
+  "version_or_commit": "29ff16509b6e4e093722a27339f51a07cbcca391",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref_exp_dsv41_t10_lead",
+  "kind": "local_experiment",
+  "title": "DSv4.1 dsv4.1f-opt2 t10 Prefill Lead Plan & Parallel Accounting",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/prefill/t10_prefill_badc23/lead_plan.md",
+  "version_or_commit": "t10_prefill_badc23",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref_exp_dsv41f_t18",
+  "kind": "local_experiment",
+  "title": "DSv4.1-Flash t18 1P1D Mooncake PD Report",
+  "url": "rsi/dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/serving/t18_serving_5c7d76/REPORT.md",
+  "version_or_commit": "t18_serving_5c7d76",
+  "date": "2026-12-08",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_exp_dsv41f_t20",
+  "kind": "local_experiment",
+  "title": "dsv4.1f-opt2 t20_decode_b1cd71 密集 CUDA Graph 档位报告",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/decode/t20_decode_b1cd71/REPORT.md",
+  "version_or_commit": "25c1c439",
+  "date": "2026-12-08",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G05_decode",
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_exp_dsv41f_t28",
+  "kind": "local_experiment",
+  "title": "DSv4.1-Flash t28 sgl-router 0.1.0 Multi-DP Guardrails Report",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/serving/t28_serving_ca8dd3/REPORT.md",
+  "version_or_commit": "t28_serving_ca8dd3",
+  "date": "2026-12-10",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_exp_dsv41f_t34",
+  "kind": "local_experiment",
+  "title": "DSv4.1-Flash t34 PD 1P1D (DEP8+HiCache P vs TP8 P) Report",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/serving/t34_serving_8aa768/REPORT.md",
+  "version_or_commit": "t34_serving_8aa768",
+  "date": "2026-12-10",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_exp_dsv41f_t36",
+  "kind": "local_experiment",
+  "title": "DSv4.1-Flash t36 1P1D DSpark PD Probe Report",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/serving/t36_serving_fd3202/REPORT.md",
+  "version_or_commit": "t36_serving_fd3202",
+  "date": "2026-12-10",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_exp_dsv41f_t43",
+  "kind": "local_experiment",
+  "title": "dsv4.1f-opt2 t43_decode_a7be4d EP2 vs EP8 叠加 CAR-v2 报告",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/decode/t43_decode_a7be4d/REPORT.md",
+  "version_or_commit": "c0a0406",
+  "date": "2026-12-09",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G05_decode",
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_exp_factory_t03",
+  "kind": "local_experiment",
+  "title": "Factory v3 DSv4.1 t03_specdec_d89af3 1M-ctx DSpark D1 Comparison",
+  "url": "factory-workspace/rsi-v3/dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/specdec/t03_specdec_d89af3/client_raw/d1_a_vs_b_comparison.json",
+  "version_or_commit": "25927cb7",
+  "date": "2026-12-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_exp_factory_t14",
+  "kind": "local_experiment",
+  "title": "Factory v3 t14_decode_ff779a DEP16 Mooncake-EP 实测",
+  "url": "factory-workspace/rsi-v3/dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/decode/t14_decode_ff779a/client_raw/summary.json",
+  "version_or_commit": "r2_p3_decode_dep16_mooncake",
+  "date": "2026-12-10",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G05_decode",
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_exp_factory_t15",
+  "kind": "local_experiment",
+  "title": "Factory v3 t15_specdec_9a7692 DP-local FP8 lm_head 实测",
+  "url": "factory-workspace/rsi-v3/dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/specdec/t15_specdec_9a7692/client_raw/summary.json",
+  "version_or_commit": "c6f7be0e",
+  "date": "2026-12-10",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G05_decode",
+   "G05_decode",
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_exp_factory_v3_t12",
+  "kind": "local_experiment",
+  "title": "Factory v3 dsv4.1f t12 LPM preempt & dual router",
+  "url": "factory-workspace/rsi-v3/dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/serving/t12_serving_16debc",
+  "version_or_commit": "t12_serving_16debc",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_exp_glm53_opt2_t09",
+  "kind": "local_experiment",
+  "title": "glm53-opt2 t09 Mooncake 1TB + cache_aware",
+  "url": "glm5.3/cases/glm53-6kd-agentx/module_runs/serving/t09_serving_8309db",
+  "version_or_commit": "t09_serving_8309db",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_exp_glm53_pp2tp8_t11",
+  "kind": "local_experiment",
+  "title": "GLM-5.3 16-GPU PP2xTP8 (38,40) Prefill Shootout",
+  "url": "glm5.3/cases/glm53-6kd-agentx/module_runs/prefill/t11_prefill_e0f739/client_raw/prefill_shootout_summary.json",
+  "version_or_commit": "t11_prefill_e0f739",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref_exp_glm53_t10",
+  "kind": "local_experiment",
+  "title": "glm53-opt2 t10_decode_9048e0 Hybrid Attn-TP4xDP4+EP16 三臂对比",
+  "url": "glm5.3/cases/glm53-6kd-agentx/module_runs/decode/t10_decode_9048e0/client_raw/three_arms_comparison_summary.json",
+  "version_or_commit": "25c1c439",
+  "date": "2026-12-08",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G05_decode",
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_exp_glm53f_repro_guide",
+  "kind": "local_experiment",
+  "title": "GLM-5.3-Flash-NVFP4 40卡 6xPP4+1xDEP16 复现手册",
+  "url": "codex_workspace/toklin-glm53f-6kd/cases/6000d-glm53/GLM53F_6000D_REPRO_GUIDE.md",
+  "version_or_commit": "toklin/glm53-dev",
+  "date": "2026-12-07",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_exp_opt_glm53_t17",
+  "kind": "local_experiment",
+  "title": "opt-glm53 t17 FIFO prealloc HOL mitigation",
+  "url": "rsi-inference-opt-v2/opt-glm53/cases/6000d-glm53/module_runs/serving/t17_serving_868e26",
+  "version_or_commit": "t17_serving_868e26",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_exp_t05_carv2_micro",
+  "kind": "local_experiment",
+  "title": "Factory t05_decode_e199de CAR-v2 + Tree AR 微测与 Round 1 Perf_Report",
+  "url": "factory-workspace/rsi-v3/dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/decode/t05_decode_e199de/client_raw/microbench_ar.json",
+  "version_or_commit": "f79347afdbbfe20bea6e14e3ec10504726259496",
+  "date": "2026-12-10",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_exp_t12_dcp_oom",
+  "kind": "local_experiment",
+  "title": "Devin v1 GLM-5.3 t12_decode_224f16 DCP 通信与显存边界",
+  "url": "rsi/glm5.3/cases/glm53-6kd-agentx/module_runs/decode/t12_decode_224f16/Perf_Report.md",
+  "version_or_commit": "efe1fc4850caacae6ae0aa0490a678e56216a2d0",
+  "date": "2026-11-20",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_exp_t23_roce_loopback",
+  "kind": "local_experiment",
+  "title": "t23_prefill_95aa76 TP8 预填充大包 AllReduce 私有 libnccl RoCE GDR 环回实验",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/prefill/t23_prefill_95aa76/REPORT.md",
+  "version_or_commit": "2c6f0c0fba54c482e2fb8d92503c19432bfb9d61",
+  "date": "2026-12-05",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_exp_toklin_fx2b_fx2d",
+  "kind": "local_experiment",
+  "title": "GLM-5.3-Flash fx2b Precheck Stall & fx2d Recovery Reports",
+  "url": "codex_workspace/toklin-glm53f-6kd/e2e/results/20261201-fx2b/README.md",
+  "version_or_commit": "20261201-fx2b/fx2d",
+  "date": "2026-12-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_exp_toklin_glm53f",
+  "kind": "local_experiment",
+  "title": "GLM-5.3-Flash 40-GPU 6xPP4 + DEP16 DFlash2 Perf Report",
+  "url": "codex_workspace/toklin-glm53f-6kd/docs/reports/glm53f_6000d_perf_report.md",
+  "version_or_commit": "d03d762aa1",
+  "date": "2026-12-08",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_exp_toklin_glm53f_perf_report",
+  "kind": "local_experiment",
+  "title": "GLM-5.3-Flash (NVFP4) RTX 6000D AgentX Perf Report",
+  "url": "codex_workspace/toklin-glm53f-6kd/docs/reports/glm53f_6000d_perf_report.md",
+  "version_or_commit": "d03d762aa1",
+  "date": "2026-12-08",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_exp_v1_t16_report",
+  "kind": "local_experiment",
+  "title": "Devin v1 t16_decode_182cc2 DEP8/DEP16 长上下文解码报告",
+  "url": "rsi/dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/decode/t16_decode_182cc2/REPORT.md",
+  "version_or_commit": "25c1c439+d9c3f968",
+  "date": "2026-12-08",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_exp_v2_t22_readme",
+  "kind": "local_experiment",
+  "title": "dsv4.1f-opt2 t22_decode_9cc8d8 Roofline 与 DEP8/TP8 拆解",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/decode/t22_decode_9cc8d8/README.md",
+  "version_or_commit": "25c1c439",
+  "date": "2026-12-08",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_fa3_blog",
+  "kind": "blog",
+  "title": "FlashAttention-3: Fast and Accurate Attention with Asynchrony and Low-precision (Tri Dao)",
+  "url": "https://tridao.me/blog/2024/flash3",
+  "version_or_commit": "2024-07",
+  "date": "2024-07-11",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_fa3_paper",
+  "kind": "paper",
+  "title": "FlashAttention-3: Fast and Accurate Attention with Asynchrony and Low-precision",
+  "url": "https://arxiv.org/html/2407.08608",
+  "version_or_commit": "NeurIPS 2024",
+  "date": "2024-07-11",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute",
+   "G08_kernels_attention",
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_fa4_paper",
+  "kind": "paper",
+  "title": "FlashAttention-4: Algorithm and Kernel Pipelining Co-Design for Asymmetric Hardware Scaling",
+  "url": "https://arxiv.org/abs/2603.05451",
+  "version_or_commit": "arXiv:2603.05451v1",
+  "date": "2026-03-05",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_fa_github",
+  "kind": "repo",
+  "title": "Dao-AILab/flash-attention README 与 API 文档",
+  "url": "https://github.com/Dao-AILab/flash-attention",
+  "version_or_commit": "main",
+  "date": "unknown",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_fi_allreduce_fusion_doc",
+  "kind": "doc",
+  "title": "FlashInfer 0.7.6 API: flashinfer.comm.allreduce_fusion",
+  "url": "https://docs.flashinfer.ai/generated/flashinfer.comm.allreduce_fusion.html",
+  "version_or_commit": "0.7.6.post1",
+  "date": "2026-10-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_fi_cake_qk_rope_append",
+  "kind": "doc",
+  "title": "FlashInfer 0.7.6 API: cake_fused_qk_rope_append",
+  "url": "https://docs.flashinfer.ai/api/cake_fused_qk_rope_append.html",
+  "version_or_commit": "0.7.6.post1",
+  "date": "2026-10-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_fi_fp8_qkv_qknorm_rope",
+  "kind": "doc",
+  "title": "FlashInfer 0.7.6 API: fp8_qkv_qknorm_rope & fused_qk_rmsnorm_rope",
+  "url": "https://docs.flashinfer.ai/generated/flashinfer.gemm.fp8_qkv_qknorm_rope.html",
+  "version_or_commit": "0.7.6",
+  "date": "2026-10-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_fi_pr1035_gumbel",
+  "kind": "pr",
+  "title": "FlashInfer PR #1035 & Issue #4: Softmax-free Gumbel-Max sampling trade-off",
+  "url": "https://github.com/flashinfer-ai/flashinfer/pull/1035",
+  "version_or_commit": "3f76969a",
+  "date": "2025-04-28",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_fi_pr4445_cake_kda",
+  "kind": "pr",
+  "title": "FlashInfer PR #4445: feat(cake_kda) strided prefill state checkpoints and packed decode",
+  "url": "https://github.com/flashinfer-ai/flashinfer/pull/4445",
+  "version_or_commit": "e77a4a0d",
+  "date": "2026-08-16",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_fi_pr5320_cake_gdn",
+  "kind": "pr",
+  "title": "FlashInfer PR #5320 & docs/api/gdn_prefill.rst: Cake GDN prefill & CP backend",
+  "url": "https://github.com/flashinfer-ai/flashinfer/pull/5320",
+  "version_or_commit": "d7bfcab6",
+  "date": "2026-09-18",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_fi_pr5551_cake_kda_tp12",
+  "kind": "pr",
+  "title": "FlashInfer PR #5551: feat(cake_kda) Kimi K3 TP12 H=8 fused KDA decode on SM100/SM103",
+  "url": "https://github.com/flashinfer-ai/flashinfer/pull/5551",
+  "version_or_commit": "37a53f37",
+  "date": "2026-09-26",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_fi_pr6493_cake_gemm_ar",
+  "kind": "pr",
+  "title": "FlashInfer PR #6493: feat(cake_gemm_allreduce) fused TP GEMM + MNNVL Lamport all-reduce",
+  "url": "https://github.com/flashinfer-ai/flashinfer/pull/6493",
+  "version_or_commit": "PR #6493",
+  "date": "2026-10-20",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_fi_pr804_mla",
+  "kind": "pr",
+  "title": "FlashInfer PR #804: Memory efficient deepseek mla fused page-attention kernel",
+  "url": "https://github.com/flashinfer-ai/flashinfer/pull/804",
+  "version_or_commit": "106e6fc2",
+  "date": "2025-02-12",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_fi_pr9264_cake_megamoe_v3",
+  "kind": "pr",
+  "title": "FlashInfer PR #9264: perf(cake_mega_moe_v3) K-256 FC1 stages and 148-CTA grid",
+  "url": "https://github.com/flashinfer-ai/flashinfer/pull/9264",
+  "version_or_commit": "96eb8d31",
+  "date": "2026-11-09",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_fi_rope_cu",
+  "kind": "repo",
+  "title": "FlashInfer csrc/rope.cu: rope_quantize_append_paged_kv_cache",
+  "url": "https://github.com/flashinfer-ai/flashinfer/blob/e250b471/csrc/rope.cu",
+  "version_or_commit": "e250b471",
+  "date": "2026-06-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_fi_sampling_blog",
+  "kind": "blog",
+  "title": "FlashInfer Blog: Sorting-Free GPU Kernels for LLM Sampling",
+  "url": "https://flashinfer.ai/2025/03/10/sampling.html",
+  "version_or_commit": "2025-03-10",
+  "date": "2025-03-10",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_fla_repo",
+  "kind": "repo",
+  "title": "fla-org/flash-linear-attention (KDA layer & ops)",
+  "url": "https://github.com/fla-org/flash-linear-attention",
+  "version_or_commit": "main (PR #621, v0.4.0+)",
+  "date": "2025-10-27",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute",
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_flashinfer_attn_doc",
+  "kind": "doc",
+  "title": "FlashInfer Attention Kernels (PrimTS, QToken-KvBlock-Sparse, SWA MLA)",
+  "url": "https://docs.flashinfer.ai/api/attention.html",
+  "version_or_commit": "FlashInfer 0.7.6.post1",
+  "date": "2026-11-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G08_kernels_attention",
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_flashinfer_cake_pr6493",
+  "kind": "pr",
+  "title": "FlashInfer PR #6493 — feat(cake_gemm_allreduce): fused TP GEMM + MNNVL Lamport all-reduce",
+  "url": "https://github.com/flashinfer-ai/flashinfer/pull/6493",
+  "version_or_commit": "PR #6493",
+  "date": "2026-08-01",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_flashinfer_cascade_doc",
+  "kind": "doc",
+  "title": "FlashInfer API Reference: flashinfer.cascade",
+  "url": "https://docs.flashinfer.ai/api/cascade.html",
+  "version_or_commit": "FlashInfer 0.7.6",
+  "date": "2026-11-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G08_kernels_attention",
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_flashinfer_comm_doc",
+  "kind": "doc",
+  "title": "FlashInfer flashinfer.comm API — fp8_rowwise_gemm_allreduce & allreduce_fusion",
+  "url": "https://docs.flashinfer.ai/api/comm.html",
+  "version_or_commit": "0.7.6.post1",
+  "date": "2026-09-01",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_flashinfer_comm_docs",
+  "kind": "doc",
+  "title": "FlashInfer Comm API Documentation (allreduce_fusion / trtllm_moe_allreduce_fusion)",
+  "url": "https://docs.flashinfer.ai/api/comm.html",
+  "version_or_commit": "0.7.6.post1",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_flashinfer_gemm_api",
+  "kind": "doc",
+  "title": "FlashInfer GEMM API Docs",
+  "url": "https://docs.flashinfer.ai/api/gemm.html",
+  "version_or_commit": "0.7.6.post1/0.7.7",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_flashinfer_kda_doc",
+  "kind": "doc",
+  "title": "FlashInfer 0.7.6 API: Kimi Delta Attention (KDA)",
+  "url": "https://docs.flashinfer.ai/api/kda.html",
+  "version_or_commit": "0.7.6",
+  "date": "2026-10-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute",
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_flashinfer_megamoe",
+  "kind": "blog",
+  "title": "MegaMoE in FlashInfer & SGLang PR #39832 / #56175",
+  "url": "https://flashinfer.ai/2026/09/22/mega-moe.html",
+  "version_or_commit": "0.7.6+",
+  "date": "2026-09-22",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_flashinfer_moe_ep_arch",
+  "kind": "doc",
+  "title": "FlashInfer moe_ep Architecture",
+  "url": "https://github.com/flashinfer-ai/flashinfer/blob/main/docs/design_docs/moe_ep_architecture.md",
+  "version_or_commit": "main",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_flashinfer_pod_doc",
+  "kind": "doc",
+  "title": "FlashInfer API Reference: flashinfer.pod (POD-Attention)",
+  "url": "https://docs.flashinfer.ai/api/pod.html",
+  "version_or_commit": "FlashInfer 0.7.6.post1",
+  "date": "2026-11-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_flashinfer_xqa_doc",
+  "kind": "doc",
+  "title": "FlashInfer 0.7.6.post1 flashinfer.xqa.xqa API Reference",
+  "url": "https://docs.flashinfer.ai/generated/flashinfer.xqa.xqa.html",
+  "version_or_commit": "0.7.6.post1",
+  "date": "unknown",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_flashkda_deepdive",
+  "kind": "doc",
+  "title": "FlashKDA v1: A Deep Dive",
+  "url": "https://github.com/MoonshotAI/FlashKDA/blob/master/docs/20260420-flashkda-v1-deep-dive.md",
+  "version_or_commit": "master",
+  "date": "2026-04-20",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute",
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_flashmla_fp8_sparse_202509",
+  "kind": "blog",
+  "title": "A Deep Dive Into The Flash MLA FP8 Decoding Kernel on Hopper",
+  "url": "https://github.com/deepseek-ai/FlashMLA/blob/main/docs/20250929-hopper-fp8-sparse-deep-dive.md",
+  "version_or_commit": "2025-09-29",
+  "date": "2025-09-29",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_flashmla_h20_issue30",
+  "kind": "repo",
+  "title": "FlashMLA Issue #30: Hopper H20 TFLOPS and GB/s measurements",
+  "url": "https://github.com/deepseek-ai/FlashMLA/issues/30",
+  "version_or_commit": "Issue#30",
+  "date": "2025-02-24",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_flashmla_hopper_fp8_blog",
+  "kind": "blog",
+  "title": "A Deep Dive Into The Flash MLA FP8 Decoding Kernel on Hopper",
+  "url": "https://github.com/deepseek-ai/FlashMLA/blob/main/docs/20250929-hopper-fp8-sparse-deep-dive.md",
+  "version_or_commit": "2025-09-29",
+  "date": "2025-09-29",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_flashmla_readme",
+  "kind": "repo",
+  "title": "DeepSeek FlashMLA README",
+  "url": "https://raw.githubusercontent.com/deepseek-ai/FlashMLA/main/README.md",
+  "version_or_commit": "2026.11.26",
+  "date": "2026-11-26",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_flashmla_repo",
+  "kind": "repo",
+  "title": "deepseek-ai/FlashMLA: Attention & Fused Norm-RoPE-Attn-RoPE-Cast Kernels",
+  "url": "https://github.com/deepseek-ai/FlashMLA",
+  "version_or_commit": "main (2026.09.30)",
+  "date": "2026-09-30",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_flashsampling_paper",
+  "kind": "paper",
+  "title": "FlashSampling: Fast and Memory-Efficient Exact Sampling (arXiv:2603.15854)",
+  "url": "https://flashsampling.github.io/FlashSampling",
+  "version_or_commit": "arXiv:2603.15854",
+  "date": "2026-05-06",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_flux_2024",
+  "kind": "paper",
+  "title": "FLUX: Fast Software-based Communication Overlap On GPUs Through Kernel Fusion",
+  "url": "https://arxiv.org/abs/2406.06858",
+  "version_or_commit": "v5",
+  "date": "2024-10-23",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_fma_numerical_error",
+  "kind": "repo",
+  "title": "hardware_rounding_error_predictor & PyTorch Dev-Discuss: FMA Fusion Rounding Divergence",
+  "url": "https://github.com/NaciCankaya/hardware_rounding_error_predictor",
+  "version_or_commit": "main",
+  "date": "2025-11-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_fp4_sensitivity_paper",
+  "kind": "paper",
+  "title": "Diagnosing FP4 inference: layer-wise and block-wise sensitivity of NVFP4 and MXFP4",
+  "url": "https://arxiv.org/abs/2603.08747",
+  "version_or_commit": "v1",
+  "date": "2026-03-05",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_gaie_repo",
+  "kind": "doc",
+  "title": "Kubernetes Gateway API Inference Extension",
+  "url": "https://github.com/kubernetes-sigs/gateway-api-inference-extension",
+  "version_or_commit": "main",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_genai_perf_docs",
+  "kind": "doc",
+  "title": "NVIDIA GenAI-Perf Documentation (Triton User Guide)",
+  "url": "https://docs.nvidia.com/deeplearning/triton-inference-server/user-guide/docs/perf_analyzer/genai-perf/README.html",
+  "version_or_commit": "2025.x",
+  "date": "2025-01-01",
+  "verified_on": "2026-04-17",
+  "groups": [
+   "G12_tools"
+  ]
+ },
+ {
+  "ref_id": "ref_helion_repo",
+  "kind": "repo",
+  "title": "PyTorch Helion DSL README",
+  "url": "https://github.com/pytorch/helion/blob/main/README.md",
+  "version_or_commit": "main",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_hexgen2_paper",
+  "kind": "paper",
+  "title": "HexGen-2: Disaggregated Generative Inference of LLMs in Heterogeneous Environment",
+  "url": "https://arxiv.org/abs/2502.07903",
+  "version_or_commit": "arXiv:2502.07903",
+  "date": "2025-02-11",
+  "verified_on": "2026-12-15",
+  "groups": [
+   "G03_sizing"
+  ]
+ },
+ {
+  "ref_id": "ref_hf_r1_distill_qwen14b_eagle3",
+  "kind": "repo",
+  "title": "thoughtworks/DeepSeek-R1-Distill-Qwen-14B-Eagle3 Model Card",
+  "url": "https://huggingface.co/thoughtworks/DeepSeek-R1-Distill-Qwen-14B-Eagle3",
+  "version_or_commit": "SpecJAX",
+  "date": "2025-06-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_iclr26_tts_specdec",
+  "kind": "paper",
+  "title": "Scaling Up, Speeding Up: A Benchmark of Speculative Decoding for Efficient LLM Test-Time Scaling",
+  "url": "https://iclr.cc/media/iclr-2026/Slides/10010752.pdf",
+  "version_or_commit": "ICLR 2026",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_ietf_llm_bench_draft",
+  "kind": "doc",
+  "title": "IETF Draft: LLM Benchmarking Methodology (Open-Loop vs Closed-Loop)",
+  "url": "https://www.ietf.org/archive/id/draft-gaikwad-llm-benchmarking-methodology-00.txt",
+  "version_or_commit": "draft-gaikwad-00",
+  "date": "2025-01-01",
+  "verified_on": "2026-12-15",
+  "groups": [
+   "G03_sizing"
+  ]
+ },
+ {
+  "ref_id": "ref_inductor_fusion_blog",
+  "kind": "blog",
+  "title": "Inductor: deciding what to fuse & Deep Dive into speedup_by_fusion",
+  "url": "https://www.srikanthmalla.com/blog/ml-software/06-inductor",
+  "version_or_commit": "PyTorch 2.x Inductor",
+  "date": "2025-09-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_inferencemax_blog",
+  "kind": "blog",
+  "title": "InferenceMAX: Open Source Inference Benchmarking",
+  "url": "https://inferencex.semianalysis.com/blog/inferencemax-open-source-inference-benchmarking",
+  "version_or_commit": "InferenceMAX v1",
+  "date": "2025-10-09",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G03_sizing",
+   "G03_sizing"
+  ]
+ },
+ {
+  "ref_id": "ref_inferencex_iso_glossary",
+  "kind": "doc",
+  "title": "InferenceX Glossary: Iso-interactivity",
+  "url": "https://inferencex.semianalysis.com/glossary/iso-interactivity",
+  "version_or_commit": "InferenceX",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G03_sizing"
+  ]
+ },
+ {
+  "ref_id": "ref_inferencex_pareto_glossary",
+  "kind": "doc",
+  "title": "InferenceX Glossary: Pareto Frontier & Iso-interactivity",
+  "url": "https://inferencex.semianalysis.com/glossary/pareto-frontier",
+  "version_or_commit": "InferenceX",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G03_sizing"
+  ]
+ },
+ {
+  "ref_id": "ref_inferencex_tilert_blog",
+  "kind": "blog",
+  "title": "Ultra-High Interactivity on NVIDIA GPUs? TileRT on InferenceX",
+  "url": "https://inferencex.semianalysis.com/blog/ultra-high-interactivity-on-nvidia",
+  "version_or_commit": "InferenceX",
+  "date": "2026-08-18",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_inferencex_v2_blog",
+  "kind": "blog",
+  "title": "InferenceX v2: NVIDIA Blackwell vs AMD vs Hopper",
+  "url": "https://inferencex.semianalysis.com/blog/inferencex-v2-nvidia-blackwell-vs-amd-vs-hopper",
+  "version_or_commit": "InferenceX v2",
+  "date": "2026-02-01",
+  "verified_on": "2026-12-15",
+  "groups": [
+   "G03_sizing"
+  ]
+ },
+ {
+  "ref_id": "ref_issue_sglang_2087_fp8kv",
+  "kind": "repo",
+  "title": "SGLang Issue #2087 FP8 KV cache decode latency overhead",
+  "url": "https://github.com/sgl-project/sglang/issues/2087",
+  "version_or_commit": "issue #2087",
+  "date": "2024-11-19",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_kernelbench_paper",
+  "kind": "paper",
+  "title": "KernelBench: Can LLMs Write Efficient GPU Kernels?",
+  "url": "https://arxiv.org/abs/2502.10517",
+  "version_or_commit": "arXiv:2502.10517 / v0.1",
+  "date": "2025-02-14",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_kernelforge_paper",
+  "kind": "paper",
+  "title": "Kernel Forge: An Agent Harness for LLM-based Generation and Optimization of CUDA Kernels",
+  "url": "https://arxiv.org/abs/2607.24762",
+  "version_or_commit": "arXiv:2607.24762 / TheJoshBrod/KernelForge",
+  "date": "2026-06-02",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_khub_comm_contracts",
+  "kind": "repo",
+  "title": "NVIDIA kernel-hub 通信契约（nv-nccl / commprobe / moe/deepep）",
+  "url": "git@internal-gitlab:Devtech-Compute/kernel-hub.git",
+  "version_or_commit": "main",
+  "date": "2026-12-11",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_khub_contracts",
+  "kind": "repo",
+  "title": "NVIDIA kernel-hub integration/packages/{attention,dsa,linear-attention} contracts",
+  "url": "git@internal-gitlab:Devtech-Compute/kernel-hub.git",
+  "version_or_commit": "main",
+  "date": "2026-12-11",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_khub_repo",
+  "kind": "repo",
+  "title": "NVIDIA kernel-hub catalog & integration packages",
+  "url": "git@internal-gitlab:Devtech-Compute/kernel-hub.git",
+  "version_or_commit": "HEAD",
+  "date": "2026-12-11",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_kserve_llmisvc",
+  "kind": "doc",
+  "title": "KServe LLMInferenceService Configuration Guide",
+  "url": "https://kserve.github.io/website/docs/model-serving/generative-inference/llmisvc/llmisvc-configuration",
+  "version_or_commit": "v1alpha1",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_kv4bit_hopper_paper",
+  "kind": "paper",
+  "title": "Fast 4-bit KV-Cache Decoding on Hopper GPUs Without FP4 Hardware",
+  "url": "https://arxiv.org/html/2611.30027",
+  "version_or_commit": "arXiv:2611.30027",
+  "date": "2026-11",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_liquidgemm_paper",
+  "kind": "paper",
+  "title": "LiquidGEMM: Hardware-Efficient W4A8 GEMM Kernel for High-Performance LLM Serving",
+  "url": "https://arxiv.org/abs/2509.01229",
+  "version_or_commit": "arXiv:2509.01229",
+  "date": "2025-09-01",
+  "verified_on": "2026-12-15",
+  "groups": [
+   "G03_sizing"
+  ]
+ },
+ {
+  "ref_id": "ref_llm_compressor_schemes",
+  "kind": "doc",
+  "title": "LLM Compressor Compression Schemes & Choosing Scheme",
+  "url": "https://docs.vllm.ai/projects/llm-compressor/en/latest/guides/compression_schemes",
+  "version_or_commit": "latest",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_llmd_latency_pred",
+  "kind": "doc",
+  "title": "llm-d Latency Predictor & Scheduling Strategy",
+  "url": "https://llm-d.ai/docs/architecture/router/latency-predictor",
+  "version_or_commit": "latest",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_llmd_multicluster",
+  "kind": "doc",
+  "title": "llm-d Multi-Cluster Routing Guide",
+  "url": "https://github.com/llm-d/llm-d/blob/main/guides/multi-cluster-routing/README.md",
+  "version_or_commit": "main",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_llmd_precise_prefix",
+  "kind": "doc",
+  "title": "llm-d Precise Prefix-Cache Aware Routing",
+  "url": "https://llm-d.ai/docs/well-lit-paths/foundations/precise-prefix-cache-routing",
+  "version_or_commit": "latest",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_llmd_pred_latency_guide",
+  "kind": "doc",
+  "title": "llm-d Route Requests by Predicted Latency",
+  "url": "https://llm-d.ai/docs/well-lit-paths/foundations/predicted-latency",
+  "version_or_commit": "latest",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_llmd_scheduling",
+  "kind": "doc",
+  "title": "llm-d Request Scheduler Architecture",
+  "url": "https://llm-d.ai/docs/architecture/router/scheduling",
+  "version_or_commit": "latest",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_llmd_sglang_disagg",
+  "kind": "doc",
+  "title": "llm-d SGLang Disaggregation Operations",
+  "url": "https://github.com/llm-d/llm-d/blob/main/docs/operations/disaggregation/sglang.md",
+  "version_or_commit": "main",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_llmservingsim2_paper",
+  "kind": "paper",
+  "title": "LLMServingSim 2.0: A Unified Simulator for Heterogeneous and Disaggregated LLM Serving Infrastructure",
+  "url": "https://arxiv.org/abs/2602.23036",
+  "version_or_commit": "arXiv:2602.23036",
+  "date": "2026-02-26",
+  "verified_on": "2026-12-15",
+  "groups": [
+   "G03_sizing"
+  ]
+ },
+ {
+  "ref_id": "ref_llmservingsim_paper",
+  "kind": "paper",
+  "title": "LLMServingSim: A HW/SW Co-Simulation Infrastructure for LLM Inference Serving at Scale",
+  "url": "https://arxiv.org/abs/2408.05499",
+  "version_or_commit": "arXiv:2408.05499 (IISWC'24)",
+  "date": "2024-08-10",
+  "verified_on": "2026-12-15",
+  "groups": [
+   "G03_sizing"
+  ]
+ },
+ {
+  "ref_id": "ref_lmcache_2025",
+  "kind": "paper",
+  "title": "LMCache: An Efficient KV Cache Layer for Enterprise-Scale LLM Inference",
+  "url": "https://arxiv.org/html/2510.09665",
+  "version_or_commit": "v1",
+  "date": "2025-10-10",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_lmcache_cachegen",
+  "kind": "doc",
+  "title": "LMCache CacheGen Documentation",
+  "url": "https://docs.lmcache.ai/dev/kv_cache_optimizations/compression/cachegen.html",
+  "version_or_commit": "latest",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_lmcache_mp_config",
+  "kind": "doc",
+  "title": "LMCache MP Configuration Reference",
+  "url": "https://docs.lmcache.ai/mp/configuration.html",
+  "version_or_commit": "latest",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_lmcache_mp_config_v2",
+  "kind": "doc",
+  "title": "LMCache MP Configuration Reference (GDS L1 cuFile/hipFile/uGDS/phxfs)",
+  "url": "https://docs.lmcache.ai/mp/configuration.html",
+  "version_or_commit": "mp",
+  "date": "unknown",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_lmcache_mp_l2_storage",
+  "kind": "doc",
+  "title": "LMCache MP L2 Storage (NIXL GDS / HF3FS / OBJ)",
+  "url": "https://docs.lmcache.ai/mp/l2_storage.html",
+  "version_or_commit": "mp",
+  "date": "unknown",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_lmcache_v050",
+  "kind": "doc",
+  "title": "LMCache v0.5.0 Release Notes (P2P & MP)",
+  "url": "https://github.com/LMCache/LMCache/releases/tag/v0.5.0",
+  "version_or_commit": "v0.5.0",
+  "date": "2026-06-23",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_lmeval_api_guide",
+  "kind": "doc",
+  "title": "EleutherAI lm-evaluation-harness API Guide & Chat Templates",
+  "url": "https://github.com/EleutherAI/lm-evaluation-harness/blob/main/docs/API_guide.md",
+  "version_or_commit": "main",
+  "date": "unknown",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_lmsys_dspark_blog",
+  "kind": "blog",
+  "title": "DSpark in SGLang: Speculative Decoding with Confidence-Driven, Variable-Length Verification",
+  "url": "https://www.lmsys.org/blog/2026-07-06-dspark-sglang",
+  "version_or_commit": "PR #30261 / v0.5.16",
+  "date": "2026-07-06",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_lmsys_qwen38_moe_ar",
+  "kind": "blog",
+  "title": "LMSYS Blog: SGLang and Miles Add Day-0 Support for Qwen3.8 (Fused MoE Finalize + AllReduce + RMSNorm)",
+  "url": "https://www.lmsys.org/blog/2026-08-12-qwen3-8-day0-support",
+  "version_or_commit": "FlashInfer PR #4358",
+  "date": "2026-08-12",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_local_120214_postmortem_audit",
+  "kind": "local_experiment",
+  "title": "12-02-14 postmortem blind audit (kvcmiss no-state & cache reconciliation)",
+  "url": "codex_workspace/toklin-glm53f-6kd/audit/results/20261202-12-02-14-postmortem-audit/README.md",
+  "version_or_commit": "2026-12-02",
+  "date": "2026-12-02",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_local_120414_e2e_report",
+  "kind": "local_experiment",
+  "title": "20261204-12-04-14: 40-GPU CAP=26+9=35 wave-cliff elimination (712.16 tok/s/GPU)",
+  "url": "codex_workspace/toklin-glm53f-6kd/e2e/results/20261204-12-04-14/README.md",
+  "version_or_commit": "39e1b7d8",
+  "date": "2026-12-04",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_local_accuracy_harness",
+  "kind": "local_code",
+  "title": "Universal Concurrent OpenAI-Compatible Accuracy Harness",
+  "url": "tools/domain_scripts/audit/openai_accuracy_harness.py",
+  "version_or_commit": "overall",
+  "date": "2026-12-11",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G11_e2e_audit",
+   "G12_tools"
+  ]
+ },
+ {
+  "ref_id": "ref_local_audit_redteam",
+  "kind": "local_code",
+  "title": "Zero-Trust Agentic Red-Team Protocol",
+  "url": "audit/REDTEAM_PROTOCOL.md",
+  "version_or_commit": "overall",
+  "date": "2026-12-11",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_local_deepgemm",
+  "kind": "local_code",
+  "title": "Local DeepGEMM 0.2.8 source",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/kernels/t24_kernels_29b4c8/ref_src/deep_gemm",
+  "version_or_commit": "0.2.8",
+  "date": "2026-11-17",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_local_dsv41_t01_profiler",
+  "kind": "local_experiment",
+  "title": "dsv41f-6kd-agentx t01_profiler_6bd1fe REPORT.md (hw-probe, anatomy, Y0 sweep)",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/profiler/t01_profiler_6bd1fe/REPORT.md",
+  "version_or_commit": "stock 25c1c439",
+  "date": "2026-12-11",
+  "verified_on": "2026-12-15",
+  "groups": [
+   "G03_sizing"
+  ]
+ },
+ {
+  "ref_id": "ref_local_dsv41_t02_replay",
+  "kind": "local_experiment",
+  "title": "dsv41f-6kd-agentx t02_sizing_d8b7c2 summary_findings.json & sizing_summary_t02.json",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/sizing/t02_sizing_d8b7c2/summary_findings.json",
+  "version_or_commit": "stock 25c1c439 / aiperf 0.13.0",
+  "date": "2026-12-11",
+  "verified_on": "2026-12-15",
+  "groups": [
+   "G03_sizing"
+  ]
+ },
+ {
+  "ref_id": "ref_local_dsv41f_factory_t03",
+  "kind": "local_experiment",
+  "title": "Factory v3 t03_specdec_d89af3: 200k 长上下文 1M 池 DSpark P2P b=1..24 扫描",
+  "url": "factory-workspace/rsi-v3/dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/specdec/t03_specdec_d89af3/client_raw/d1_a_vs_b_comparison.json",
+  "version_or_commit": "factory-v3",
+  "date": "2026-12-09",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_local_dsv41f_factory_t15",
+  "kind": "local_experiment",
+  "title": "Factory v3 t15_specdec_9a7692: DEP8/DEP16 DP-LM-Head FP8 + DSpark bs=3",
+  "url": "factory-workspace/rsi-v3/dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/specdec/t15_specdec_9a7692/client_raw/summary.json",
+  "version_or_commit": "factory-v3",
+  "date": "2026-12-09",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_local_dsv41f_t05_report",
+  "kind": "local_experiment",
+  "title": "t05_specdec_82f26d: SM120 DSpark MXFP4 带入、块长与准入结果",
+  "url": "rsi/dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/specdec/t05_specdec_82f26d/REPORT.md",
+  "version_or_commit": "25c1c439",
+  "date": "2026-12-08",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_local_dsv41f_t14_proposal",
+  "kind": "local_experiment",
+  "title": "t14_specdec_1bc543: 真实 AgentX 轨迹 zlib 复读率与自然客观题接受率差异",
+  "url": "rsi/dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/specdec/t14_specdec_1bc543/KNOWLEDGE_PROPOSAL.md",
+  "version_or_commit": "25c1c439",
+  "date": "2026-12-08",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_local_dsv41f_t27_flush",
+  "kind": "local_experiment",
+  "title": "DeepSeek-V4.1 多级缓存 Flush 与观测水位验证报告（t27）",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/kvcache/t27_kvcache_3d3e89/REPORT.md",
+  "version_or_commit": "t27",
+  "date": "2026-12-09",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_local_dsv41f_t35_report",
+  "kind": "local_experiment",
+  "title": "t35_specdec_0a0be4: <node> 同机正式 AgentX 3600s A/B 原装 vs DSpark block 3",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/specdec/t35_specdec_0a0be4/REPORT.md",
+  "version_or_commit": "332dd79f",
+  "date": "2026-12-10",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_local_dsv41f_t37_report",
+  "kind": "local_experiment",
+  "title": "t37_specdec_17655a: DSpark block 2/3/4/5 扫描 + NGRAM 守卫实测",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/specdec/t37_specdec_17655a/REPORT.md",
+  "version_or_commit": "332dd79f",
+  "date": "2026-12-10",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_local_dsv41f_t38_report",
+  "kind": "local_experiment",
+  "title": "t38_specdec_7c6d74: DSpark ragged verify (compact/cap-accept) vs 静态 block 3/5 证伪报告",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/specdec/t38_specdec_7c6d74/REPORT.md",
+  "version_or_commit": "332dd79f",
+  "date": "2026-12-10",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_local_dsv41f_v1_t20",
+  "kind": "local_experiment",
+  "title": "Devin v1 dsv41f-6kd-agentx t20 Same-Session Accuracy Control",
+  "url": "rsi/dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/e2e/t20_e2e_749e0e/REPORT.md",
+  "version_or_commit": "8266f7b7",
+  "date": "2026-12-08",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_local_dsv41f_v2_e2e_t41_t59",
+  "kind": "local_experiment",
+  "title": "Devin v2 dsv41f-6kd-agentx E2E Dry-Run Reports (t41 & t59) & Anatomy",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/e2e/t41_e2e_584fe7/REPORT.md",
+  "version_or_commit": "25c1c439",
+  "date": "2026-12-09",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_local_dsv41f_v32live_r1",
+  "kind": "local_experiment",
+  "title": "DeepSeek-V4.1-Flash RSI v3.2.0 Round 1 Perf_Report & Audited Kernels Run",
+  "url": "cases/dsv41f-6kd-v32live/Perf_Report.md",
+  "version_or_commit": "7c81d51511f2097a962d1672cbc0e2db30b32cdf",
+  "date": "2026-12-13",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_local_dsv41f_v32live_r2",
+  "kind": "local_experiment",
+  "title": "DeepSeek-V4.1-Flash RSI v3.2.0 Round 2 Perf_Report & Audited PcieIpcAllReduce Run",
+  "url": "cases/dsv41f-6kd-v32live/Perf_Report.md",
+  "version_or_commit": "55ef7a9534cd964a367c0d21ef61dcdf08e6b8ef",
+  "date": "2026-12-13",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_local_dsv41f_v32live_r3",
+  "kind": "local_experiment",
+  "title": "DeepSeek-V4.1-Flash RSI v3.2.0 Round 3 Perf_Report & Zero-Timer Queue Pacing Run",
+  "url": "cases/dsv41f-6kd-v32live/Perf_Report.md",
+  "version_or_commit": "dee25c8db8fb569e6bdeebb0da51df9064233e98",
+  "date": "2026-12-13",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_local_dual_calib_script",
+  "kind": "local_code",
+  "title": "双口径自然接受率标定脚本",
+  "url": "tools/domain_scripts/specdec/calibrate_dual_acceptance.py",
+  "version_or_commit": "overall",
+  "date": "2026-12-11",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_local_e2e_evidence",
+  "kind": "local_experiment",
+  "title": "G11_e2e_audit 历史实验证据汇编（aiperf/keep-alive/PDL/vLLM/TRT-LLM/稳态时钟）",
+  "url": "cases/_kb_design/research/G11_e2e_audit/evidence.md",
+  "version_or_commit": "HEAD",
+  "date": "2026-04-17",
+  "verified_on": "2026-04-17",
+  "groups": [
+   "G12_tools"
+  ]
+ },
+ {
+  "ref_id": "ref_local_e2e_health_script",
+  "kind": "local_code",
+  "title": "Pre-E2E 6-Point Cluster Health Gate Script",
+  "url": "tools/domain_scripts/e2e/cluster_health_check_template.sh",
+  "version_or_commit": "overall",
+  "date": "2026-12-11",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G11_e2e_audit",
+   "G12_tools"
+  ]
+ },
+ {
+  "ref_id": "ref_local_exp_dsv41_devin",
+  "kind": "local_experiment",
+  "title": "Devin v2 dsv41f-6kd-agentx Kernel Experiments (t18, t40)",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/kernels",
+  "version_or_commit": "2a7025c / 4b36559",
+  "date": "2026-12-05",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_local_exp_dsv41_factory_perf",
+  "kind": "local_experiment",
+  "title": "dsv41f-6kd-agentx 端到端性能优化主报告与模块实验目录",
+  "url": "factory-workspace/rsi-v3/dsv4.1f/cases/dsv41f-6kd-agentx/Perf_Report.md",
+  "version_or_commit": "f79347af",
+  "date": "2026-12-10",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_local_exp_dsv41_shelved",
+  "kind": "local_experiment",
+  "title": "DSv4.1-Flash shelved_hypotheses.json",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/shelved_hypotheses.json",
+  "version_or_commit": "HEAD",
+  "date": "2026-12-10",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_local_exp_dsv41_t12",
+  "kind": "local_experiment",
+  "title": "t12_kernels_3a8b48 REPORT.md",
+  "url": "rsi/dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/kernels/t12_kernels_3a8b48/REPORT.md",
+  "version_or_commit": "t12_kernels_3a8b48",
+  "date": "2026-12-09",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_local_exp_dsv41_t26",
+  "kind": "local_experiment",
+  "title": "DSv4.1-Flash t26_kernels_e4b4e4 mHC REPORT",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/kernels/t26_kernels_e4b4e4/REPORT.md",
+  "version_or_commit": "b2d403b",
+  "date": "2026-12-09",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G07_kernels_compute",
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_local_exp_dsv41_v3",
+  "kind": "local_experiment",
+  "title": "DSv4.1-Flash Factory v3 Perf_Report",
+  "url": "factory-workspace/rsi-v3/dsv4.1f/cases/dsv41f-6kd-agentx/Perf_Report.md",
+  "version_or_commit": "f79347af",
+  "date": "2026-12-10",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G07_kernels_compute",
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_local_exp_dsv41f_kvcache",
+  "kind": "local_experiment",
+  "title": "DSv4.1-Flash RTX 6000D AgentX KV Cache Module Runs (t15/t21/t27/t44/t47)",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/kvcache",
+  "version_or_commit": "25c1c439",
+  "date": "2026-12-09",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_local_exp_glm53_devin_roster",
+  "kind": "local_experiment",
+  "title": "Devin glm53-6kd-agentx agent_roster.json（TP16 vs PP2xTP8 头数门限记录）",
+  "url": "rsi/glm5.3/cases/glm53-6kd-agentx/agent_roster.json",
+  "version_or_commit": "glm53-6kd-agentx",
+  "date": "2026-12-07",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_local_exp_glm53_kernels_results",
+  "kind": "local_experiment",
+  "title": "GLM-5.3-Flash kernels/results 原始单卡与引擎实测目录",
+  "url": "codex_workspace/toklin-glm53f-6kd/kernels/results",
+  "version_or_commit": "toklin/glm53-dev",
+  "date": "2026-12-03",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_local_exp_glm53_perf_report",
+  "kind": "local_experiment",
+  "title": "GLM-5.3-Flash RTX PRO 6000D 端到端性能与算子实验总报告",
+  "url": "codex_workspace/toklin-glm53f-6kd/docs/reports/glm53f_6000d_perf_report.md",
+  "version_or_commit": "d03d762aa1",
+  "date": "2026-12-07",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_local_exp_glm53_prefill_status",
+  "kind": "local_experiment",
+  "title": "GLM-5.3-Flash prefill/STATUS.md 原始压测与算子验证记录",
+  "url": "codex_workspace/toklin-glm53f-6kd/prefill/STATUS.md",
+  "version_or_commit": "66b82a9da3",
+  "date": "2026-12-03",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_local_exp_glm53_t07",
+  "kind": "local_experiment",
+  "title": "t07_kernels_03d9fe REPORT.md",
+  "url": "rsi/glm5.3/cases/glm53-6kd-agentx/module_runs/kernels/t07_kernels_03d9fe/REPORT.md",
+  "version_or_commit": "6165b3eb",
+  "date": "2026-12-08",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_local_exp_glm53_t09",
+  "kind": "local_experiment",
+  "title": "GLM-5.3-NVFP4 RTX 6000D MooncakeStore 1TB Dedup & HiCache Buffer-Only (t07/t09)",
+  "url": "glm5.3/cases/glm53-6kd-agentx/module_runs/serving/t09_serving_8309db",
+  "version_or_commit": "25c1c439",
+  "date": "2026-12-08",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_local_exp_glm53f_wave4",
+  "kind": "local_experiment",
+  "title": "GLM-5.3-Flash 40-GPU Wave-4 L3 Root/Fork & E2E 12-04-04 Audit",
+  "url": "codex_workspace/toklin-glm53f-6kd/audit/results",
+  "version_or_commit": "071d3b3e",
+  "date": "2026-12-04",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_local_factory_dsv41f_report",
+  "kind": "local_experiment",
+  "title": "Factory v3 dsv41f-6kd-agentx Perf_Report & prediction_reconciliation",
+  "url": "factory-workspace/rsi-v3/dsv4.1f/cases/dsv41f-6kd-agentx/Perf_Report.md",
+  "version_or_commit": "f79347af",
+  "date": "2026-12-10",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_local_factory_v3_dsv41",
+  "kind": "local_experiment",
+  "title": "Factory v3 DSv4.1-Flash Sizing & Reconciliation Artifacts",
+  "url": "factory-workspace/rsi-v3/dsv4.1f/cases/dsv41f-6kd-agentx/prediction_reconciliation.json",
+  "version_or_commit": "f79347af / e039f0ea",
+  "date": "2026-12-10",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G03_sizing"
+  ]
+ },
+ {
+  "ref_id": "ref_local_flashinfer_074",
+  "kind": "local_code",
+  "title": "Local FlashInfer 0.7.4 Reference Source (mla, cute_dsl, kda_kernels, b12x)",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/kernels/t24_kernels_29b4c8/ref_src/flashinfer",
+  "version_or_commit": "0.7.4",
+  "date": "2026-12-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_local_flashinfer_moe_ep",
+  "kind": "local_code",
+  "title": "Local FlashInfer 0.7.4 moe_ep source",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/kernels/t24_kernels_29b4c8/ref_src/flashinfer/moe_ep",
+  "version_or_commit": "0.7.4",
+  "date": "2026-11-17",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_local_flow_spec",
+  "kind": "local_code",
+  "title": "RSI v3 唯一流程规格来源（角色、预算、门禁与步骤定义）",
+  "url": "cases/_fix/repo/rsi/flow_spec.py",
+  "version_or_commit": "workspace-head",
+  "date": "2026-12-11",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G01_meta"
+  ]
+ },
+ {
+  "ref_id": "ref_local_fx2c_exec_bit",
+  "kind": "local_experiment",
+  "title": "fx2c postmortem: missing +x permission bit after base64/mv overwrite",
+  "url": "codex_workspace/toklin-glm53f-6kd/e2e/results/20261201-fx2c/README.md",
+  "version_or_commit": "2026-12-01",
+  "date": "2026-12-01",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_local_g07_evidence",
+  "kind": "local_experiment",
+  "title": "G07_kernels_compute 证据汇编（L2 冲洗、PDL、ncu 缺口）",
+  "url": "cases/_kb_design/research/G07_kernels_compute/evidence.md",
+  "version_or_commit": "HEAD",
+  "date": "2026-04-17",
+  "verified_on": "2026-04-17",
+  "groups": [
+   "G12_tools"
+  ]
+ },
+ {
+  "ref_id": "ref_local_gates_stats",
+  "kind": "local_code",
+  "title": "Statistical Admission Gates (rsi/gates_stats.py)",
+  "url": "rsi/gates_stats.py",
+  "version_or_commit": "overall",
+  "date": "2026-12-11",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_local_glm53_perf_report",
+  "kind": "local_experiment",
+  "title": "GLM-5.3-Flash RTX PRO 6000D Performance Report",
+  "url": "codex_workspace/toklin-glm53f-6kd/docs/reports/glm53f_6000d_perf_report.md",
+  "version_or_commit": "toklin-glm53f-6kd",
+  "date": "2026-12-05",
+  "verified_on": "2026-12-15",
+  "groups": [
+   "G03_sizing"
+  ]
+ },
+ {
+  "ref_id": "ref_local_glm53_t08_acc",
+  "kind": "local_experiment",
+  "title": "t08_specdec_efc3dd: NVFP4/FP8 MTP 64 题精度冒烟汇总",
+  "url": "glm5.3/cases/glm53-6kd-agentx/module_runs/specdec/t08_specdec_efc3dd/accuracy_smoke_summary.json",
+  "version_or_commit": "0ccdb8e8",
+  "date": "2026-12-09",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_local_glm53_t16_abba",
+  "kind": "local_experiment",
+  "title": "t16_specdec_8af148: DP4 分片词表校验 ABBA 实测汇总",
+  "url": "rsi-inference-opt-v2/opt-glm53/cases/6000d-glm53/module_runs/specdec/t16_specdec_8af148/client_raw/abba_summary.json",
+  "version_or_commit": "unknown",
+  "date": "2026-12-08",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_local_glm53f_120214_cache_audit",
+  "kind": "local_experiment",
+  "title": "12-02-14 缓存、KV事件与5节点Mooncake对账报告",
+  "url": "codex_workspace/toklin-glm53f-6kd/kvcache/results/20261202-12-02-14-cache-audit/README.md",
+  "version_or_commit": "2026-12-02",
+  "date": "2026-12-02",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_local_glm53f_fx1_savable",
+  "kind": "local_experiment",
+  "title": "GLM-5.3-Flash Mamba Host-Only Checkpoint 与状态回收报告",
+  "url": "codex_workspace/toklin-glm53f-6kd/kvcache/results/20261130-fx1-savable/README.md",
+  "version_or_commit": "2026-11-30",
+  "date": "2026-11-30",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_local_glm53f_idle_rank_review",
+  "kind": "local_experiment",
+  "title": "GLM-5.3-Flash Attention DP 空闲 Rank 退回 Eager 源码审查",
+  "url": "codex_workspace/toklin-glm53f-6kd/docs/review/idle-rank-graph-loss.json",
+  "version_or_commit": "unknown",
+  "date": "2026-12-08",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_local_glm53f_kvev_d0v5_audit",
+  "kind": "local_experiment",
+  "title": "080+086 6臂对称 ABBA P单压（KVEV_COMPACT=1 + d0_v5）盲审报告",
+  "url": "codex_workspace/toklin-glm53f-6kd/audit/results/20261203-pstress-kvev-d0v5-audit/README.md",
+  "version_or_commit": "2026-12-03",
+  "date": "2026-12-03",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_local_glm53f_perf_report",
+  "kind": "local_experiment",
+  "title": "GLM-5.3-Flash RTX PRO 6000D 端到端性能主报告",
+  "url": "codex_workspace/toklin-glm53f-6kd/docs/reports/glm53f_6000d_perf_report.md",
+  "version_or_commit": "2026-12-08",
+  "date": "2026-12-08",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G09_kvcache",
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_local_glm53f_uncached_gap",
+  "kind": "local_experiment",
+  "title": "GLM-5.3-Flash 未命中缺口机理与 TAIL_CHECKPOINT 分析",
+  "url": "codex_workspace/toklin-glm53f-6kd/kvcache/results/20261202-uncached-gap-mechanism/README.md",
+  "version_or_commit": "2026-12-02",
+  "date": "2026-12-02",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_local_glm53f_wave4_audit",
+  "kind": "local_experiment",
+  "title": "Wave-4 根豁免、L3 直通与多热槽红队盲审报告",
+  "url": "codex_workspace/toklin-glm53f-6kd/audit/results/20261203-wave4-kvcache-audit/README.md",
+  "version_or_commit": "2026-12-03",
+  "date": "2026-12-03",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_local_monitor_issues",
+  "kind": "local_experiment",
+  "title": "Monitor ISSUES_AND_SUGGESTIONS (rsi-v2 & rsi-v3)",
+  "url": "factory-workspace/rsi-v3/overall/cases/_monitor/ISSUES_AND_SUGGESTIONS.md",
+  "version_or_commit": "4221edf",
+  "date": "2026-12-10",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_local_opt_glm53",
+  "kind": "local_experiment",
+  "title": "opt-glm53 40-GPU Pool A Sizing Reports (t24 & t32)",
+  "url": "rsi-inference-opt-v2/opt-glm53/cases/6000d-glm53/module_runs/sizing/t32_sizing_d3a022/s3_sizing_report.md",
+  "version_or_commit": "350b26f / 24d8254",
+  "date": "2026-12-11",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G03_sizing"
+  ]
+ },
+ {
+  "ref_id": "ref_local_orchestrator",
+  "kind": "local_code",
+  "title": "RSI 多子 Agent 派单与即时知识注入模块",
+  "url": "rsi/orchestrator.py",
+  "version_or_commit": "workspace-head",
+  "date": "2026-12-11",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G01_meta"
+  ]
+ },
+ {
+  "ref_id": "ref_local_p15d1_postmortem",
+  "kind": "local_experiment",
+  "title": "GLM-5.3-Flash 40-GPU p15d1 Postmortem",
+  "url": "codex_workspace/toklin-glm53f-6kd/docs/postmortem_p15d1.md",
+  "version_or_commit": "2026-11-30",
+  "date": "2026-11-30",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_local_sefp8_gate_report",
+  "kind": "local_experiment",
+  "title": "20261202-sefp8-gate: MMLU 14042 & GSM8K 1319 paired accuracy gate",
+  "url": "codex_workspace/toklin-glm53f-6kd/specdec/results/20261202-sefp8-gate/README.md",
+  "version_or_commit": "2026-12-02",
+  "date": "2026-12-02",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_local_sglang_25c1c439",
+  "kind": "local_code",
+  "title": "Local SGLang Engine Source (commit 25c1c439)",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/engine_src/python/sglang",
+  "version_or_commit": "25c1c439",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G04_prefill",
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_local_sglang_dsv4_hook",
+  "kind": "local_code",
+  "title": "SGLang 25c1c439 deepseek_v4_hook.py",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/engine_src/python/sglang/srt/arg_groups/deepseek_v4_hook.py",
+  "version_or_commit": "25c1c439",
+  "date": "2026-12-08",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_local_sglang_mem_cache",
+  "kind": "local_code",
+  "title": "SGLang srt/mem_cache Source Tree",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/engine_src/python/sglang/srt/mem_cache",
+  "version_or_commit": "25c1c439",
+  "date": "2026-11-17",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_local_sglang_mem_cache_v2",
+  "kind": "local_code",
+  "title": "SGLang mem_cache 本地源码（Int8CheckpointStore 与 MXFP8 UE8M0）",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/engine_src/python/sglang/srt/mem_cache",
+  "version_or_commit": "25c1c439",
+  "date": "unknown",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_local_sizing_solver",
+  "kind": "local_code",
+  "title": "rsi/sizing_solver.py",
+  "url": "rsi/sizing_solver.py",
+  "version_or_commit": "overall-main",
+  "date": "2026-12-11",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G03_sizing"
+  ]
+ },
+ {
+  "ref_id": "ref_local_t12_kernels_report",
+  "kind": "local_experiment",
+  "title": "t12_kernels_3a8b48: r1_suite_v2 & DSpark bs5 200k ABBA (verify step breakdown)",
+  "url": "rsi/dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/kernels/t12_kernels_3a8b48/REPORT.md",
+  "version_or_commit": "SGLang 25c1c439",
+  "date": "2026-12-08",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_local_t18_serving_report",
+  "kind": "local_experiment",
+  "title": "t18_serving_5c7d76: 1P1D Mooncake PD correctness & decode extra_slots",
+  "url": "rsi/dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/serving/t18_serving_5c7d76/REPORT.md",
+  "version_or_commit": "SGLang 25c1c439 / Mooncake 0.3.14",
+  "date": "2026-12-08",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_local_t40_kernels_report",
+  "kind": "local_experiment",
+  "title": "t40_kernels_00a69f: SM120 candidate indexer stage 2 (0.363 ms/step Kineto)",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/kernels/t40_kernels_00a69f/REPORT.md",
+  "version_or_commit": "SGLang 25c1c439 / wt 0957b53",
+  "date": "2026-12-10",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_local_t41_e2e_report",
+  "kind": "local_experiment",
+  "title": "t41_e2e_584fe7: 2-node S4 hook dry run (overlay, RustUnifiedTreeCore, G0-G10, flush verify)",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/module_runs/e2e/t41_e2e_584fe7/REPORT.md",
+  "version_or_commit": "SGLang 25c1c439 / wt d86b5837",
+  "date": "2026-12-10",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_local_timeline_clean_pdl",
+  "kind": "local_code",
+  "title": "Torch Profiler GPU Kernel Timeline 去 PDL 重叠计时预处理工具",
+  "url": "tools/timeline_clean_pdl.py",
+  "version_or_commit": "HEAD",
+  "date": "2026-04-17",
+  "verified_on": "2026-04-17",
+  "groups": [
+   "G12_tools"
+  ]
+ },
+ {
+  "ref_id": "ref_local_timeline_pdl",
+  "kind": "local_code",
+  "title": "Torch Profiler GPU Kernel Timeline PDL Deduplication Tool",
+  "url": "tools/timeline_clean_pdl.py",
+  "version_or_commit": "overall",
+  "date": "2026-12-11",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_machete_blog_pr",
+  "kind": "blog",
+  "title": "Introducing Machete: Mixed-Input GEMM Kernel for Hopper (Red Hat / vLLM #7701)",
+  "url": "https://developers.redhat.com/articles/2024/10/14/introducing-machete-mixed-input-gemm-kernel",
+  "version_or_commit": "vLLM 0.6.2+",
+  "date": "2024-10-14",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_mamba2_ssd_paper",
+  "kind": "paper",
+  "title": "Transformers are SSMs: Generalized Models and Efficient Algorithms Through Structured State Space Duality",
+  "url": "https://arxiv.org/abs/2405.21060",
+  "version_or_commit": "ICML 2024 (arXiv:2405.21060)",
+  "date": "2024-05-31",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_meta_kernelagent",
+  "kind": "blog",
+  "title": "KernelAgent: Hardware-Guided GPU Kernel Optimization via Multi-Agent Orchestration",
+  "url": "https://pytorch.org/blog/kernelagent-hardware-guided-gpu-kernel-optimization-via-multi-agent-orchestration",
+  "version_or_commit": "meta-pytorch/kernelagent",
+  "date": "2026-03-06",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_mlperf_audit_guide",
+  "kind": "doc",
+  "title": "MLCommons MLPerf Inference Audit Guidelines & Submission Guide",
+  "url": "https://github.com/mlcommons/inference_policies/blob/master/MLPerf_Audit_Guidelines.adoc",
+  "version_or_commit": "master",
+  "date": "unknown",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_mlperf_checklist",
+  "kind": "doc",
+  "title": "MLCommons MLPerf Inference New Benchmark Checklist & Compliance Tests (TEST01/TEST04)",
+  "url": "https://github.com/mlcommons/inference_policies/blob/master/new_benchmark_checklist.md",
+  "version_or_commit": "master",
+  "date": "unknown",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_mlperf_docs_v5",
+  "kind": "doc",
+  "title": "MLPerf Inference Benchmarks Documentation - Language Tasks & High Accuracy Variants",
+  "url": "https://docs.mlcommons.org/inference",
+  "version_or_commit": "v5.0",
+  "date": "unknown",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_mlperf_inference_doc",
+  "kind": "doc",
+  "title": "MLPerf Inference Benchmarks & v5.0/v5.1 Rules",
+  "url": "https://docs.mlcommons.org/inference",
+  "version_or_commit": "v5.0/v5.1",
+  "date": "2025-04-02",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G03_sizing"
+  ]
+ },
+ {
+  "ref_id": "ref_mlperf_inference_docs",
+  "kind": "doc",
+  "title": "MLPerf Inference Benchmarks Documentation",
+  "url": "https://docs.mlcommons.org/inference",
+  "version_or_commit": "v5.0",
+  "date": "2025-02-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_mlperf_inference_rules",
+  "kind": "doc",
+  "title": "MLPerf Inference Rules (inference_rules.adoc)",
+  "url": "https://github.com/mlcommons/inference_policies/blob/master/inference_rules.adoc",
+  "version_or_commit": "master",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_mlperf_loadgen_lo0",
+  "kind": "blog",
+  "title": "MLPerf Inference: how to read it, what LoadGen enforces and what comparability it offers",
+  "url": "https://blog.lo0.es/en/posts/mlperf-inference-reading-loadgen-comparability",
+  "version_or_commit": "v5.0-v6.x",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_mlperf_server_offline_ratio",
+  "kind": "blog",
+  "title": "The Server/Offline ratio is workload-specific (MLPerf Inference v6.1 DGX B300)",
+  "url": "https://aryanputta.com/blog/research/mlperf-matched-scenarios",
+  "version_or_commit": "MLPerf v6.1",
+  "date": "unknown",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_modelopt_docs",
+  "kind": "doc",
+  "title": "NVIDIA TensorRT Model Optimizer Docs",
+  "url": "https://nvidia.github.io/Model-Optimizer",
+  "version_or_commit": "main",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_mooncake_doc",
+  "kind": "doc",
+  "title": "Mooncake Architecture & Conductor",
+  "url": "https://kvcache-ai.github.io/Mooncake",
+  "version_or_commit": "FAST'25",
+  "date": "2025-02-25",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_mooncake_te_docs",
+  "kind": "doc",
+  "title": "Mooncake Transfer Engine Supported Protocols & Device Transport (IBGDA RFC #2123)",
+  "url": "https://kvcache-ai.github.io/Mooncake/getting_started/supported-protocols.html",
+  "version_or_commit": "main / #2123",
+  "date": "2026-08-20",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_mpk_paper",
+  "kind": "paper",
+  "title": "MPK: A Compiler and Runtime for Mega-Kernelizing Tensor Programs",
+  "url": "https://arxiv.org/abs/2512.22219",
+  "version_or_commit": "arXiv:2512.22219v2",
+  "date": "2026-06-10",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G05_decode",
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_nanoflow_osdi25",
+  "kind": "paper",
+  "title": "NanoFlow: Towards Optimal Large Language Model Serving Throughput",
+  "url": "https://arxiv.org/abs/2408.12757",
+  "version_or_commit": "OSDI 2025",
+  "date": "2024-08-23",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_nccl_227_nvls_blog",
+  "kind": "blog",
+  "title": "Enabling Fast Inference and Resilient Training with NCCL 2.27 (Symmetric Memory & NVLS)",
+  "url": "https://developer.nvidia.com/blog/enabling-fast-inference-and-resilient-training-with-nccl-2-27",
+  "version_or_commit": "NCCL 2.27.3",
+  "date": "2025-07-14",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_nccl_device_api_doc",
+  "kind": "doc",
+  "title": "NCCL Device-Initiated Communication Documentation (LSA / Multimem / GIN)",
+  "url": "https://docs.nvidia.com/deeplearning/nccl/archives/nccl_2307/user-guide/docs/usage/deviceapi.html",
+  "version_or_commit": "NCCL 2.28–2.32.3",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_nccl_env_logging",
+  "kind": "doc",
+  "title": "NVIDIA NCCL Documentation: Environment Variables & Logging",
+  "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/logging.html",
+  "version_or_commit": "2.32.3",
+  "date": "2026-01-01",
+  "verified_on": "2026-04-17",
+  "groups": [
+   "G12_tools"
+  ]
+ },
+ {
+  "ref_id": "ref_nccl_tests_repo",
+  "kind": "repo",
+  "title": "NVIDIA nccl-tests README & PERFORMANCE.md",
+  "url": "https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md",
+  "version_or_commit": "master",
+  "date": "2025-01-01",
+  "verified_on": "2026-04-17",
+  "groups": [
+   "G12_tools"
+  ]
+ },
+ {
+  "ref_id": "ref_ncu_triage_guide",
+  "kind": "doc",
+  "title": "NVIDIA Nsight Compute Triage Guide",
+  "url": "https://docs.nvidia.com/nsight-compute/ComputeTriage/index.html",
+  "version_or_commit": "2025.x",
+  "date": "2026-01-01",
+  "verified_on": "2026-04-17",
+  "groups": [
+   "G12_tools"
+  ]
+ },
+ {
+  "ref_id": "ref_ncu_user_guide",
+  "kind": "doc",
+  "title": "NVIDIA Nsight Compute & CLI Documentation",
+  "url": "https://docs.nvidia.com/nsight-compute/NsightComputeCli/index.html",
+  "version_or_commit": "2025.x",
+  "date": "2026-01-01",
+  "verified_on": "2026-04-17",
+  "groups": [
+   "G12_tools"
+  ]
+ },
+ {
+  "ref_id": "ref_nixl_arch_doc",
+  "kind": "doc",
+  "title": "NVIDIA Inference Xfer Library (NIXL) Architecture Documentation",
+  "url": "https://github.com/ai-dynamo/nixl/blob/main/fern/docs/pages/getting-started/architecture.md",
+  "version_or_commit": "main",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_nsa_paper",
+  "kind": "paper",
+  "title": "Native Sparse Attention: Hardware-Aligned and Natively Trainable Sparse Attention",
+  "url": "https://arxiv.org/abs/2502.11089",
+  "version_or_commit": "arXiv:2502.11089v2",
+  "date": "2025-02-27",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_nsys_user_guide",
+  "kind": "doc",
+  "title": "NVIDIA Nsight Systems User Guide",
+  "url": "https://docs.nvidia.com/nsight-systems/UserGuide",
+  "version_or_commit": "2026.5",
+  "date": "2026-01-01",
+  "verified_on": "2026-04-17",
+  "groups": [
+   "G12_tools"
+  ]
+ },
+ {
+  "ref_id": "ref_nvfp4_pretrain_paper",
+  "kind": "paper",
+  "title": "Pretraining Large Language Models with NVFP4",
+  "url": "https://arxiv.org/abs/2509.25149",
+  "version_or_commit": "v2",
+  "date": "2026-03-04",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_nvidia_aiperf_loadgen",
+  "kind": "doc",
+  "title": "NVIDIA AIPerf Load Generator Options Reference",
+  "url": "https://docs.nvidia.com/aiperf/benchmark-modes/load-generator-options-reference",
+  "version_or_commit": "v0.14.0",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_nvidia_aiperf_metrics",
+  "kind": "doc",
+  "title": "NVIDIA AIPerf Metrics Reference",
+  "url": "https://docs.nvidia.com/aiperf/reference/ai-perf-metrics-reference",
+  "version_or_commit": "v0.14.0",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G11_e2e_audit",
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_nvidia_aiperf_timeslice",
+  "kind": "doc",
+  "title": "NVIDIA AIPerf: Comprehensive LLM Benchmarking & Visualization",
+  "url": "https://docs.nvidia.com/aiperf/getting-started/ai-perf-comprehensive-llm-benchmarking",
+  "version_or_commit": "v0.14.0",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_nvidia_blackwell_infmax",
+  "kind": "blog",
+  "title": "NVIDIA Blackwell Leads on SemiAnalysis InferenceMAX v1 Benchmarks",
+  "url": "https://developer.nvidia.com/blog/nvidia-blackwell-leads-on-new-semianalysis-inferencemax-benchmarks",
+  "version_or_commit": "NVIDIA Technical Blog",
+  "date": "2025-10-09",
+  "verified_on": "2026-12-15",
+  "groups": [
+   "G03_sizing"
+  ]
+ },
+ {
+  "ref_id": "ref_nvidia_blog_c2c_offload",
+  "kind": "blog",
+  "title": "Accelerate Large-Scale LLM Inference and KV Cache Offload with CPU-GPU Memory Sharing",
+  "url": "https://developer.nvidia.com/blog/accelerate-large-scale-llm-inference-and-kv-cache-offload-with-cpu-gpu-memory-sharing",
+  "version_or_commit": "blog",
+  "date": "2025-09-05",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_nvidia_blog_dynamo_kvcr",
+  "kind": "blog",
+  "title": "Five Ways NVIDIA Co-Design Maximizes the Value of Every Byte in the AI Factory",
+  "url": "https://developer.nvidia.com/blog/five-ways-nvidia-co-design-maximizes-the-value-of-every-byte-in-the-ai-factory",
+  "version_or_commit": "blog",
+  "date": "unknown",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_nvidia_blog_gh200_multiturn",
+  "kind": "blog",
+  "title": "NVIDIA GH200 Superchip Accelerates Inference by 2x in Multiturn Interactions with Llama Models",
+  "url": "https://developer.nvidia.com/blog/nvidia-gh200-superchip-accelerates-inference-by-2x-in-multiturn-interactions-with-llama-models",
+  "version_or_commit": "blog",
+  "date": "2024-10-28",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_nvidia_dcgm_health",
+  "kind": "doc",
+  "title": "NVIDIA DCGM Documentation - Health Monitoring & NVLink Error Watches",
+  "url": "https://docs.nvidia.com/datacenter/dcgm/latest/learn/modules/health-monitoring.html",
+  "version_or_commit": "latest",
+  "date": "unknown",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_nvidia_dcgm_nvswitch",
+  "kind": "doc",
+  "title": "NVIDIA DCGM Documentation - NVSwitch, Topology/Links, and Health Monitoring",
+  "url": "https://docs.nvidia.com/datacenter/dcgm/latest/learn/modules/nvswitch.html",
+  "version_or_commit": "latest",
+  "date": "unknown",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_nvidia_gpu_specs",
+  "kind": "doc",
+  "title": "NVIDIA GPU Families & B200/GB200/L40S/RTX5090 Specifications",
+  "url": "https://svac-llc.com/nvidia-gpu-families.html",
+  "version_or_commit": "2026-10-01",
+  "date": "2026-10-01",
+  "verified_on": "2026-12-15",
+  "groups": [
+   "G03_sizing"
+  ]
+ },
+ {
+  "ref_id": "ref_nvidia_kernel_hub",
+  "kind": "repo",
+  "title": "NVIDIA Devtech-Compute/kernel-hub (signature, Lean IR & integration contracts)",
+  "url": "git@internal-gitlab:Devtech-Compute/kernel-hub.git",
+  "version_or_commit": "HEAD (2026-10)",
+  "date": "2026-10-10",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_nvidia_llama33_70b_blog",
+  "kind": "blog",
+  "title": "Boost Llama 3.3 70B Inference Throughput 3x with NVIDIA TensorRT-LLM Speculative Decoding",
+  "url": "https://developer.nvidia.com/blog/boost-llama-3-3-70b-inference-throughput-3x-with-nvidia-tensorrt-llm-speculative-decoding",
+  "version_or_commit": "TRT-LLM 0.15.0",
+  "date": "2024-12-11",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_nvidia_mig_guide",
+  "kind": "doc",
+  "title": "NVIDIA Multi-Instance GPU (MIG) User Guide - Deployment & Application Considerations",
+  "url": "https://docs.nvidia.com/datacenter/tesla/mig-user-guide/610/deployment-considerations.html",
+  "version_or_commit": "R570 / 6.10",
+  "date": "unknown",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_nvidia_mnnvl_verify",
+  "kind": "doc",
+  "title": "NVIDIA Multi-Node NVLink Systems User Guide - Verifying Fabric & NVLink",
+  "url": "https://docs.nvidia.com/multi-node-nvlink-systems/mnnvl-user-guide/verifying.html",
+  "version_or_commit": "latest",
+  "date": "unknown",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_nvshmem_ibgda",
+  "kind": "paper",
+  "title": "GPU-Initiated Communication: Dissecting Down to the Bone (NVSHMEM IBGDA / GIN / DeepEP)",
+  "url": "https://arxiv.org/html/2610.01380",
+  "version_or_commit": "v1",
+  "date": "2026-10-01",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_ollie_splitkv",
+  "kind": "blog",
+  "title": "Split-KV Decoding: Flash-Decoding and Its Successors",
+  "url": "https://ollie.academy/curated/flash-attention/split-kv-decoding",
+  "version_or_commit": "curated",
+  "date": "unknown",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_ollie_swa",
+  "kind": "blog",
+  "title": "Sliding Windows, Attention Sinks and Gated Attention",
+  "url": "https://ollie.academy/curated/flash-attention/sliding-window-attention-sinks",
+  "version_or_commit": "curated",
+  "date": "unknown",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_open_closed_loop_gpusmith",
+  "kind": "doc",
+  "title": "LLM Load Testing: Open vs Closed Loop and Goodput",
+  "url": "https://gpusmith.com/articles/en/llm-load-testing-methodology-open-vs-closed-loop",
+  "version_or_commit": "GPUSmith Methodology",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-15",
+  "groups": [
+   "G03_sizing"
+  ]
+ },
+ {
+  "ref_id": "ref_pagedattn_paper",
+  "kind": "paper",
+  "title": "Efficient Memory Management for Large Language Model Serving with PagedAttention (SOSP '23)",
+  "url": "https://arxiv.org/html/2309.06180",
+  "version_or_commit": "arXiv:2309.06180",
+  "date": "2023-09-12",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_paper_cacheblend_eurosys25",
+  "kind": "paper",
+  "title": "CacheBlend: Fast Large Language Model Serving for RAG with Cached Knowledge Fusion (EuroSys'25)",
+  "url": "https://arxiv.org/abs/2405.16444",
+  "version_or_commit": "v3",
+  "date": "2025-04-03",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_paper_cachegen_sigcomm24",
+  "kind": "paper",
+  "title": "CacheGen: KV Cache Compression and Streaming for Fast Large Language Model Serving (SIGCOMM'24)",
+  "url": "https://arxiv.org/abs/2310.07240",
+  "version_or_commit": "SIGCOMM2024",
+  "date": "2024-08-04",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_paper_cake_iclr25",
+  "kind": "paper",
+  "title": "CAKE: Cascading and Adaptive KV Cache Eviction with Layer Preferences (ICLR'25)",
+  "url": "https://proceedings.iclr.cc/paper_files/paper/2025/hash/dfae940651f3e690a12e19c874edad7c-Abstract-Conference.html",
+  "version_or_commit": "ICLR2025",
+  "date": "2025-01-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_paper_cake_icml25",
+  "kind": "paper",
+  "title": "Compute Or Load KV Cache? Why Not Both? (Cake, ICML'25)",
+  "url": "https://arxiv.org/abs/2410.03065",
+  "version_or_commit": "v2",
+  "date": "2025-02-20",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_paper_crossserve",
+  "kind": "paper",
+  "title": "CrossServe: Cross-Layer Scheduling for SLO Optimization in Multi-Tenant LLM Serving",
+  "url": "https://dl.acm.org/doi/full/10.1145/3832810.3832859",
+  "version_or_commit": "ICPP'26",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_paper_hexgen2",
+  "kind": "paper",
+  "title": "HexGen-2: Disaggregated Generative Inference of LLMs in Heterogeneous Environment",
+  "url": "https://proceedings.iclr.cc/paper_files/paper/2025/hash/0b941a1e5fbce23fe46b049999d04ed0-Abstract-Conference.html",
+  "version_or_commit": "ICLR'25",
+  "date": "2025-01-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_paper_kivi_2402",
+  "kind": "paper",
+  "title": "KIVI: A Tuning-Free Asymmetric 2bit Quantization for KV Cache",
+  "url": "https://arxiv.org/abs/2402.02750",
+  "version_or_commit": "v2",
+  "date": "2024-07-25",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_paper_megascale_infer",
+  "kind": "paper",
+  "title": "MegaScale-Infer: Serving MoE at Scale with Disaggregated Expert Parallelism",
+  "url": "https://arxiv.org/html/2504.02263",
+  "version_or_commit": "arXiv:2504.02263",
+  "date": "2025-04-03",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving",
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_paper_melange",
+  "kind": "paper",
+  "title": "Melange: Cost Efficient LLM Serving by Exploiting GPU Heterogeneity",
+  "url": "https://arxiv.org/abs/2404.14527",
+  "version_or_commit": "arXiv:2404.14527v4",
+  "date": "2024-07-22",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_paper_mooncake",
+  "kind": "paper",
+  "title": "Mooncake: Trading More Storage for Less Computation — A KVCache-centric Architecture for Serving LLM Chatbot",
+  "url": "https://www.usenix.org/system/files/fast25-qin.pdf",
+  "version_or_commit": "USENIX FAST '25",
+  "date": "2025-02-25",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref_paper_mooncake_fast25",
+  "kind": "paper",
+  "title": "Mooncake: Trading More Storage for Less Computation (FAST'25)",
+  "url": "https://arxiv.org/abs/2407.00079",
+  "version_or_commit": "v5",
+  "date": "2025-02-25",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_paper_mpk",
+  "kind": "paper",
+  "title": "MPK: Mirage Persistent Kernel (arXiv:2512.22219)",
+  "url": "https://arxiv.org/abs/2512.22219",
+  "version_or_commit": "arXiv:2512.22219",
+  "date": "2025-12-20",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_paper_nanoflow",
+  "kind": "paper",
+  "title": "NanoFlow: Towards Optimal Large Language Model Serving Throughput",
+  "url": "https://arxiv.org/html/2408.12757",
+  "version_or_commit": "OSDI '25 / arXiv:2408.12757",
+  "date": "2025-07-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref_paper_podattention",
+  "kind": "paper",
+  "title": "POD-Attention: Unlocking Full Prefill-Decode Overlap for Faster LLM Inference",
+  "url": "https://arxiv.org/abs/2410.18038",
+  "version_or_commit": "arXiv:2410.18038v2 (ASPLOS '25)",
+  "date": "2025-02-16",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref_paper_punica",
+  "kind": "paper",
+  "title": "Punica: Multi-Tenant LoRA Serving",
+  "url": "https://arxiv.org/abs/2310.18547",
+  "version_or_commit": "MLSys'24",
+  "date": "2023-10-27",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_paper_quest_icml24",
+  "kind": "paper",
+  "title": "QUEST: Query-Aware Sparsity for Efficient Long-Context LLM Inference (ICML'24)",
+  "url": "https://arxiv.org/abs/2406.10774",
+  "version_or_commit": "ICML2024",
+  "date": "2024-06-16",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_paper_sarathi_serve",
+  "kind": "paper",
+  "title": "Taming Throughput-Latency Tradeoff in LLM Inference with Sarathi-Serve",
+  "url": "https://arxiv.org/abs/2403.02310",
+  "version_or_commit": "arXiv:2403.02310v3",
+  "date": "2024-06-17",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref_paper_shadowkv",
+  "kind": "paper",
+  "title": "ShadowKV: KV Cache in Shadows for High-Throughput Long-Context LLM Inference",
+  "url": "https://arxiv.org/abs/2410.21465",
+  "version_or_commit": "v3",
+  "date": "2025-04-25",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_paper_sink_protection",
+  "kind": "paper",
+  "title": "Protection Is (Nearly) All You Need: Structural Protection Dominates Scoring in Globally Capped KV Eviction",
+  "url": "https://arxiv.org/abs/2605.18053",
+  "version_or_commit": "v1",
+  "date": "2026-05-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_paper_slora",
+  "kind": "paper",
+  "title": "S-LoRA: Serving Thousands of Concurrent LoRA Adapters",
+  "url": "https://arxiv.org/abs/2311.03285",
+  "version_or_commit": "MLSys'24",
+  "date": "2023-11-06",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_paper_snapkv",
+  "kind": "paper",
+  "title": "SnapKV: LLM Knows What You are Looking for Before Generation",
+  "url": "https://arxiv.org/abs/2404.14469",
+  "version_or_commit": "v2",
+  "date": "2024-06-17",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_paper_splitwise",
+  "kind": "paper",
+  "title": "Splitwise: Efficient generative LLM inference using phase splitting",
+  "url": "https://arxiv.org/abs/2311.18677",
+  "version_or_commit": "v2 (ISCA'24)",
+  "date": "2024-05-20",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_paper_step3_afd",
+  "kind": "paper",
+  "title": "Step-3 is Large yet Affordable: Model-system Co-design for Cost-effective Decoding",
+  "url": "https://arxiv.org/html/2507.19427",
+  "version_or_commit": "arXiv:2507.19427",
+  "date": "2025-07-25",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving",
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_paper_vtc",
+  "kind": "paper",
+  "title": "Fairness in Serving Large Language Models (VTC)",
+  "url": "https://arxiv.org/html/2401.00588v2",
+  "version_or_commit": "arXiv:2401.00588v2",
+  "date": "2024-01-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_perftest_repo",
+  "kind": "repo",
+  "title": "linux-rdma perftest README & perftest_parameters.c",
+  "url": "https://github.com/linux-rdma/perftest/blob/master/README",
+  "version_or_commit": "master",
+  "date": "2025-01-01",
+  "verified_on": "2026-04-17",
+  "groups": [
+   "G12_tools"
+  ]
+ },
+ {
+  "ref_id": "ref_pr_sglang_llguidance_ff",
+  "kind": "pr",
+  "title": "SGLang PR #17062 Support LLGuidance Fast-Forward Tokens via Speculative Decoding",
+  "url": "https://github.com/sgl-project/sglang/pull/17062",
+  "version_or_commit": "PR #17062 / llguidance 1.4.0",
+  "date": "2026-08-19",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_pr_sglang_qwen3_next_pcg",
+  "kind": "pr",
+  "title": "SGLang PR #17613 & #13081 Qwen3-Next Piecewise CUDA Graph",
+  "url": "https://github.com/sgl-project/sglang/pull/17613",
+  "version_or_commit": "PR #17613 / #13081",
+  "date": "2026-02-14",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_pr_vllm_dbo_50738",
+  "kind": "pr",
+  "title": "vLLM DBO Dual-Batch Overlap Design & RFC #50738",
+  "url": "https://docs.vllm.ai/en/latest/design/dbo",
+  "version_or_commit": "RFC #50738",
+  "date": "2025-08-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_pyspy_repo",
+  "kind": "repo",
+  "title": "benfred/py-spy GitHub Issues & PRs (#333, #559, #630)",
+  "url": "https://github.com/benfred/py-spy/pull/630",
+  "version_or_commit": "0.3.x+",
+  "date": "2023-11-10",
+  "verified_on": "2026-04-17",
+  "groups": [
+   "G12_tools"
+  ]
+ },
+ {
+  "ref_id": "ref_pytorch_pr189677_reg_guard",
+  "kind": "pr",
+  "title": "PyTorch PR #189677: [inductor] Guard combo kernels against register-bound sub-kernels",
+  "url": "https://github.com/pytorch/pytorch/pull/189677",
+  "version_or_commit": "PR #189677",
+  "date": "2026-09-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_pytorch_profiler_doc",
+  "kind": "doc",
+  "title": "PyTorch Profiler Documentation & Tutorial",
+  "url": "https://docs.pytorch.org/docs/stable/profiler.md",
+  "version_or_commit": "2.x",
+  "date": "2026-01-01",
+  "verified_on": "2026-04-17",
+  "groups": [
+   "G12_tools"
+  ]
+ },
+ {
+  "ref_id": "ref_pytorch_symm_mem",
+  "kind": "repo",
+  "title": "PyTorch SymmetricMemory & Async-TP (fused_all_gather_matmul / reduce_scatter)",
+  "url": "https://github.com/pytorch/pytorch/blob/main/torch/distributed/_symmetric_memory/__init__.py",
+  "version_or_commit": "PR #179918",
+  "date": "2026-04-01",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_pyxis_enroot_slurm",
+  "kind": "doc",
+  "title": "NVIDIA Pyxis & Enroot SLURM Container Runtime Integration",
+  "url": "https://github.com/nvidia/pyxis",
+  "version_or_commit": "enroot >= 3.1.0",
+  "date": "unknown",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_qqq_paper",
+  "kind": "paper",
+  "title": "QQQ: Quality Quattuor-Bit Quantization for LLMs (arXiv:2406.09904 / vLLM #5218)",
+  "url": "https://arxiv.org/abs/2406.09904",
+  "version_or_commit": "v3",
+  "date": "2024-07-31",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_qserve_paper",
+  "kind": "paper",
+  "title": "QServe: W4A8KV4 Quantization and System Co-design (arXiv:2405.04532)",
+  "url": "https://arxiv.org/abs/2405.04532",
+  "version_or_commit": "MLSys 2025",
+  "date": "2024-05-07",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_quack_repo",
+  "kind": "repo",
+  "title": "QuACK: A Quirky Assortment of CuTe Kernels",
+  "url": "https://github.com/Dao-AILab/quack",
+  "version_or_commit": "main",
+  "date": "2025-07-10",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_qwen25vl_modeling",
+  "kind": "repo",
+  "title": "HuggingFace Transformers Qwen2.5-VL VisionAttention (cu_seqlens varlen)",
+  "url": "https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen2_5_vl/modeling_qwen2_5_vl.py",
+  "version_or_commit": "main",
+  "date": "unknown",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_repo_sgl_nvidia_mega",
+  "kind": "repo",
+  "title": "sgl-project/sgl-nvidia-mega README",
+  "url": "https://github.com/sgl-project/sgl-nvidia-mega",
+  "version_or_commit": "main",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_roofline_mlinterview",
+  "kind": "doc",
+  "title": "Arithmetic Intensity, Roofline & Quantization Batch Crossover",
+  "url": "https://mlinterviewnotes.com/courses/inference/04-quantization/04-03-formats-and-kernels.html",
+  "version_or_commit": "The Inference Engineering Course",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-15",
+  "groups": [
+   "G03_sizing"
+  ]
+ },
+ {
+  "ref_id": "ref_roofline_pidoku",
+  "kind": "doc",
+  "title": "Memory-Bound vs Compute-Bound — Performance Engineering",
+  "url": "https://infra.pidoku.co.in/inference-engineering/performance-engineering/03-memory-vs-compute-bound",
+  "version_or_commit": "2026",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-15",
+  "groups": [
+   "G03_sizing"
+  ]
+ },
+ {
+  "ref_id": "ref_rtx6kpro_pex890xx",
+  "kind": "blog",
+  "title": "RTX PRO 6000 PCIe Posted-Write Arbitration Collapse Report (PEX890xx / PM50100)",
+  "url": "https://github.com/local-inference-lab/rtx6kpro/blob/master/hardware/collapse-report.md",
+  "version_or_commit": "master",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_sageattn_paper",
+  "kind": "paper",
+  "title": "SageAttention: Accurate 8-Bit Attention for Plug-and-play Inference Acceleration",
+  "url": "https://arxiv.org/abs/2410.02367",
+  "version_or_commit": "ICLR 2025 (arXiv:2410.02367v9)",
+  "date": "2025-10-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_sakana_ai_cuda_engineer",
+  "kind": "blog",
+  "title": "The AI CUDA Engineer & robust-kbench (Sakana AI)",
+  "url": "https://pub.sakana.ai/ai-cuda-engineer",
+  "version_or_commit": "arXiv:2509.14279 / SakanaAI/robust-kbench",
+  "date": "2025-02-20",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_semianalysis_inferencex_about",
+  "kind": "doc",
+  "title": "SemiAnalysis InferenceX About & AgentX Operating Model",
+  "url": "https://inferencex.semianalysis.com/about",
+  "version_or_commit": "agentx-harness==1.0.14",
+  "date": "2026-06-21",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_semianalysis_iso_interactivity",
+  "kind": "doc",
+  "title": "InferenceX Glossary: Iso-interactivity",
+  "url": "https://inferencex.semianalysis.com/glossary/iso-interactivity",
+  "version_or_commit": "latest",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_sgl_nvidia_mega",
+  "kind": "repo",
+  "title": "sgl-project/sgl-nvidia-mega README & DeepSeek-V4.1 Spec",
+  "url": "https://github.com/sgl-project/sgl-nvidia-mega",
+  "version_or_commit": "main",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G05_decode",
+   "G06_comm",
+   "G07_kernels_compute",
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_sgl_router_arch",
+  "kind": "doc",
+  "title": "SGLang Router Architecture",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/engine_src/sgl-router/ARCHITECTURE.md",
+  "version_or_commit": "25c1c439",
+  "date": "2026-11-17",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_sgl_router_ref",
+  "kind": "doc",
+  "title": "SGLang Router Reference",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/engine_src/sgl-router/REFERENCE.md",
+  "version_or_commit": "25c1c439",
+  "date": "2026-11-17",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_adaptive_doc",
+  "kind": "doc",
+  "title": "SGLang Adaptive Speculative Decoding Documentation",
+  "url": "https://docs.sglang.io/docs/advanced_features/adaptive_speculative_decoding",
+  "version_or_commit": "latest",
+  "date": "2026-12-11",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_bench_docs",
+  "kind": "doc",
+  "title": "SGLang Bench Serving Guide & Benchmark Documentation",
+  "url": "https://docs.sglang.io/docs/developer_guide/bench_serving",
+  "version_or_commit": "latest",
+  "date": "2026-01-01",
+  "verified_on": "2026-04-17",
+  "groups": [
+   "G12_tools"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_bench_serving",
+  "kind": "doc",
+  "title": "SGLang Documentation - Bench Serving & Benchmark Tools",
+  "url": "https://docs.sglang.io/docs/developer_guide/bench_serving",
+  "version_or_commit": "latest",
+  "date": "unknown",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_chunked_kv_disagg",
+  "kind": "repo",
+  "title": "SGLang Chunked Prefill KV Transfer & PR #19931 Layerwise Mooncake KV",
+  "url": "https://github.com/sgl-project/sglang/pull/19931",
+  "version_or_commit": "PR #19931",
+  "date": "2026-03-01",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_dcp_doc",
+  "kind": "doc",
+  "title": "SGLang Decode Context Parallelism (DCP) Documentation",
+  "url": "https://docs.sglang.io/docs/advanced_features/dcp",
+  "version_or_commit": "latest",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_dwdp_pr29778",
+  "kind": "pr",
+  "title": "SGLang PR #29778 / v0.5.17 & PR #24211 — DWDP Weight Prefetch for MoE Prefill",
+  "url": "https://github.com/sgl-project/sglang/pull/29778",
+  "version_or_commit": "v0.5.17",
+  "date": "2026-07-21",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_ep_doc",
+  "kind": "doc",
+  "title": "SGLang Expert Parallelism (TBO / SBO) Documentation",
+  "url": "https://github.com/sgl-project/sglang/blob/main/docs/docs/advanced_features/expert_parallelism.mdx",
+  "version_or_commit": "main",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G05_decode",
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_epd_blog",
+  "kind": "blog",
+  "title": "EPD Disaggregation: Elastic Encoder Scaling for Vision-Language Models in SGLang",
+  "url": "https://www.lmsys.org/blog/2026-01-12-epd",
+  "version_or_commit": "LMSYS Blog 2026-01-12",
+  "date": "2026-01-12",
+  "verified_on": "2026-12-15",
+  "groups": [
+   "G03_sizing"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_epd_doc",
+  "kind": "doc",
+  "title": "SGLang EPD Disaggregation Documentation",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/engine_src/docs/docs/advanced_features/epd_disaggregation.mdx",
+  "version_or_commit": "25c1c439",
+  "date": "2026-11-17",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_hicache",
+  "kind": "blog",
+  "title": "HiCache in SGLang: Tiered KV Caching, Layerwise H2D Overlap and L3 Prefetch",
+  "url": "https://www.sglang.io/blog/hicache",
+  "version_or_commit": "main",
+  "date": "2025-09-01",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_hicache_best_practices",
+  "kind": "doc",
+  "title": "SGLang HiCache Best Practices",
+  "url": "https://docs.sglang.io/docs/advanced_features/hicache_best_practices",
+  "version_or_commit": "latest",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_hicache_design",
+  "kind": "doc",
+  "title": "SGLang HiCache System Design and Optimization",
+  "url": "https://docs.sglang.io/docs/advanced_features/hicache_design",
+  "version_or_commit": "latest",
+  "date": "2025-09-10",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_issue_48519_uniboost",
+  "kind": "pr",
+  "title": "[RFC] scheduler: UniBoost, a starvation-bounded schedule policy (#48076-#48079)",
+  "url": "https://github.com/sgl-project/sglang/issues/48519",
+  "version_or_commit": "issue #48519",
+  "date": "2026-11-05",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_kv_cache_dtype_py",
+  "kind": "repo",
+  "title": "SGLang python/sglang/srt/mem_cache/kv_cache_dtype.py",
+  "url": "https://github.com/sgl-project/sglang/blob/b498f462/python/sglang/srt/mem_cache/kv_cache_dtype.py",
+  "version_or_commit": "b498f462",
+  "date": "unknown",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_local_speculative",
+  "kind": "local_code",
+  "title": "Local SGLang 25c1c439 srt/speculative/ & arg_groups/speculative_hook.py",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/engine_src/python/sglang/srt/speculative",
+  "version_or_commit": "25c1c439424d",
+  "date": "2026-11-17",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_lora_doc",
+  "kind": "doc",
+  "title": "SGLang LoRA Serving Documentation",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/engine_src/docs/docs/advanced_features/lora.mdx",
+  "version_or_commit": "25c1c439",
+  "date": "2026-11-17",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_nondet_1316",
+  "kind": "doc",
+  "title": "SGLang Issue #1316 & lm-eval Issue #3055 - Dynamic Batching Non-Determinism at temp=0",
+  "url": "https://github.com/sgl-project/sglang/issues/1316",
+  "version_or_commit": "issue #1316",
+  "date": "2024-11-01",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_overlap_sched",
+  "kind": "repo",
+  "title": "SGLang Zero-Overhead Overlap Scheduler (scheduler.py & LLM Infra Atlas)",
+  "url": "https://llm-infra-atlas.github.io/serving/06_scheduling_parallelism_and_overlap",
+  "version_or_commit": "main",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_pd_doc",
+  "kind": "doc",
+  "title": "SGLang PD Disaggregation Documentation",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/engine_src/docs/docs/advanced_features/pd_disaggregation.mdx",
+  "version_or_commit": "25c1c439",
+  "date": "2026-11-17",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_pr11399_abort",
+  "kind": "pr",
+  "title": "SGLang PR #11399 RAII AbortOnDropStream Cancellation",
+  "url": "https://github.com/sgl-project/sglang/pull/11399",
+  "version_or_commit": "PR #11399",
+  "date": "2025-10-11",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_pr23765_pdl",
+  "kind": "pr",
+  "title": "SGLang PR #23765: Enable flashinfer::trtllm_allreduce_fusion with PDL",
+  "url": "https://github.com/sgl-project/sglang/pull/23765",
+  "version_or_commit": "5fa3bb2e",
+  "date": "2026-05-08",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_pr51229_lpm_prio",
+  "kind": "pr",
+  "title": "SGLang PR #51229 Allow LPM with Priority Scheduling",
+  "url": "https://github.com/sgl-project/sglang/pull/51229",
+  "version_or_commit": "PR #51229",
+  "date": "2026-12-07",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_pr56827_prio_fix",
+  "kind": "pr",
+  "title": "SGLang PR #56827 Drop Unimplemented priority Choice",
+  "url": "https://github.com/sgl-project/sglang/pull/56827",
+  "version_or_commit": "PR #56827",
+  "date": "2026-12-09",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_pr8144_two_chunk",
+  "kind": "pr",
+  "title": "SGLang PR #8144 — Improve TBO: Two Chunk Overlap",
+  "url": "https://github.com/sgl-project/sglang/pull/8144",
+  "version_or_commit": "ca47e24f",
+  "date": "2025-08-06",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_pr9660_sbo",
+  "kind": "pr",
+  "title": "SGLang PR #9660 & #10422 — Single Batch Overlap for MoE Models",
+  "url": "https://github.com/sgl-project/sglang/pull/9660",
+  "version_or_commit": "20aad5b5",
+  "date": "2025-12-03",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_pr_14985_pp_dynchunk",
+  "kind": "pr",
+  "title": "[1/N] Update doc of Pipeline Parallelism (Dynamic Chunking & Async Comm)",
+  "url": "https://github.com/sgl-project/sglang/pull/14985",
+  "version_or_commit": "c8cf1cafdbebea64a0b083249fe0f0f524810aaf",
+  "date": "2025-12-12",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_pr_22520_27462",
+  "kind": "pr",
+  "title": "SGLang SpecActor / Decoupled Parallel Speculative Decoding (PR #22520, Issue #27462, PR #27634)",
+  "url": "https://github.com/sgl-project/sglang/issues/27462",
+  "version_or_commit": "PR #22520 / #27462",
+  "date": "2026-09-19",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_pr_29778_dwdp",
+  "kind": "pr",
+  "title": "[Feature] Add DWDP (Distributed Weight Data Parallelism) for MoE prefill",
+  "url": "https://github.com/sgl-project/sglang/pull/29778",
+  "version_or_commit": "37a830b667098b41f355dfde58518154971efb32",
+  "date": "2026-07-21",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_pr_30915_ln_sp",
+  "kind": "pr",
+  "title": "[Feature] Megatron LayerNorm sequence parallelism (--enable-layernorm-sp)",
+  "url": "https://github.com/sgl-project/sglang/pull/30915",
+  "version_or_commit": "562b661e0e7bd1d255a114a3fa09022538c1e352",
+  "date": "2026-09-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_pr_32911_hrrn",
+  "kind": "pr",
+  "title": "[Scheduler] Add HRRN schedule policy to significantly reduce TTFT",
+  "url": "https://github.com/sgl-project/sglang/pull/32911",
+  "version_or_commit": "4df5df911ba9f1d1ffdeb1516e106f2df691fbdf",
+  "date": "2026-09-08",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_pr_35637_uniboost",
+  "kind": "pr",
+  "title": "[Feat] scheduler: Add UniBoost tail-aware schedule policy with a rank-invariant TP/PP mode",
+  "url": "https://github.com/sgl-project/sglang/pull/35637",
+  "version_or_commit": "99e4233f633a9835987308e6f0a7fb262fc34d62",
+  "date": "2026-11-19",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_pr_7702_relaxed",
+  "kind": "pr",
+  "title": "SGLang PR #7702: Support relaxed acceptance for thinking tokens in speculative decoding",
+  "url": "https://github.com/sgl-project/sglang/pull/7702",
+  "version_or_commit": "#7702",
+  "date": "2026-01-22",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_prefill_cp_doc",
+  "kind": "doc",
+  "title": "SGLang Prefill Context Parallelism Documentation",
+  "url": "https://raw.githubusercontent.com/sgl-project/sglang/main/docs/docs/advanced_features/prefill_cp.mdx",
+  "version_or_commit": "main",
+  "date": "2026-10-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_quantized_kvcache",
+  "kind": "doc",
+  "title": "SGLang Quantized KV Cache Documentation",
+  "url": "https://docs.sglang.io/docs/advanced_features/quantized_kv_cache",
+  "version_or_commit": "latest",
+  "date": "unknown",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_qwen38_cookbook",
+  "kind": "doc",
+  "title": "SGLang Cookbook: Qwen3.8-Flash-Next",
+  "url": "https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-Flash-Next",
+  "version_or_commit": "latest",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_router_mon",
+  "kind": "doc",
+  "title": "SGLang sgl-router Monitoring & Outcome Classification",
+  "url": "https://github.com/sgl-project/sglang/blob/main/sgl-router/monitoring/README.md",
+  "version_or_commit": "main",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_router_ref_up",
+  "kind": "doc",
+  "title": "SGLang sgl-router Upstream Reference",
+  "url": "https://github.com/sgl-project/sglang/blob/main/sgl-router/REFERENCE.md",
+  "version_or_commit": "main",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_server_args",
+  "kind": "doc",
+  "title": "SGLang Server Arguments (Mamba & Hierarchical Cache)",
+  "url": "https://docs.sglang.io/docs/advanced_features/server_arguments",
+  "version_or_commit": "latest",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_specbundle_models",
+  "kind": "doc",
+  "title": "SGLang SpecBundle Supported EAGLE3 Models (Llama/Qwen/Qwen3-Next/Qwen-Coder)",
+  "url": "https://docs.sglang.io/cookbook/specbundle/supported_models",
+  "version_or_commit": "latest",
+  "date": "2026-12-12",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_specdec_doc",
+  "kind": "doc",
+  "title": "SGLang Speculative Decoding Documentation",
+  "url": "https://docs.sglang.io/docs/advanced_features/speculative_decoding",
+  "version_or_commit": "latest",
+  "date": "2026-12-11",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G10_specdec",
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_src",
+  "kind": "local_code",
+  "title": "SGLang Engine & sgl-router Source Tree",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/engine_src",
+  "version_or_commit": "25c1c439",
+  "date": "2026-11-17",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving",
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_src_cg",
+  "kind": "local_code",
+  "title": "SGLang base_cuda_graph_runner.py 与 decode_cuda_graph_runner.py 源码",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/engine_src/python/sglang/srt/model_executor/runner/base_cuda_graph_runner.py",
+  "version_or_commit": "25c1c439",
+  "date": "2026-11-17",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_src_dcp",
+  "kind": "local_code",
+  "title": "SGLang dcp/planner.py 源码",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/engine_src/python/sglang/srt/layers/dcp/planner.py",
+  "version_or_commit": "25c1c439",
+  "date": "2026-11-17",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_src_sampler",
+  "kind": "local_code",
+  "title": "SGLang sampler.py 与 grammar_manager.py 源码",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/engine_src/python/sglang/srt/layers/sampler.py",
+  "version_or_commit": "25c1c439",
+  "date": "2026-11-17",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_src_tbo",
+  "kind": "local_code",
+  "title": "SGLang two_batch_overlap.py 源码",
+  "url": "dsv4.1f/cases/dsv41f-6kd-agentx/engine_src/python/sglang/srt/batch_overlap/two_batch_overlap.py",
+  "version_or_commit": "25c1c439",
+  "date": "2026-11-17",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_sglang_unified_memory",
+  "kind": "doc",
+  "title": "SGLang Unified Memory for Hybrid Models",
+  "url": "https://docs.sglang.io/docs/advanced_features/unified_memory",
+  "version_or_commit": "latest",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_sonicmoe_paper",
+  "kind": "paper",
+  "title": "SonicMoE: Accelerating MoE with IO and Tile-aware Optimizations",
+  "url": "https://arxiv.org/abs/2512.14080",
+  "version_or_commit": "v2",
+  "date": "2026-03-26",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G07_kernels_compute",
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_spargeattn_paper",
+  "kind": "paper",
+  "title": "SpargeAttention: Accurate and Training-free Sparse Attention Accelerating Any Model Inference",
+  "url": "https://arxiv.org/abs/2502.18137",
+  "version_or_commit": "ICML 2025 (arXiv:2502.18137v8)",
+  "date": "2025-11-19",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_specforge_issue_310",
+  "kind": "pr",
+  "title": "SpecForge Issue #310: EAGLE3 on Qwen2.5-VL / Qwen3-VL shows accept_len ≈ 1",
+  "url": "https://github.com/sgl-project/SpecForge/issues/310",
+  "version_or_commit": "#310",
+  "date": "2026-02-22",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_specforge_repo",
+  "kind": "repo",
+  "title": "sgl-project/SpecForge & SpecBundle: SGLang-native Speculative Draft Training and Evaluation",
+  "url": "https://sgl-project.github.io/SpecForge/specbundle.html",
+  "version_or_commit": "Nov 2026",
+  "date": "2026-11-16",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_standardkernel_bench",
+  "kind": "blog",
+  "title": "This Kernel Was Faster Yesterday — In Pursuit of High-Fidelity GPU Kernel Benchmarking",
+  "url": "https://standardkernel.com/blog/in-pursuit-of-high-fidelity-gpu-kernel-benchmarking",
+  "version_or_commit": "2026-02-24",
+  "date": "2026-02-24",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_tilelink_2025",
+  "kind": "paper",
+  "title": "TileLink: Generating Efficient Compute-Communication Overlapping Kernels using Tile-Centric Primitives",
+  "url": "https://arxiv.org/abs/2503.20313",
+  "version_or_commit": "v3",
+  "date": "2025-04-03",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_tilert_repo",
+  "kind": "repo",
+  "title": "tile-ai/TileRT Repository & SemiAnalysis InferenceX Blog",
+  "url": "https://github.com/tile-ai/TileRT",
+  "version_or_commit": "main",
+  "date": "2026-08-18",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G05_decode",
+   "G06_comm",
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_triton_autotune_cost",
+  "kind": "doc",
+  "title": "Triton Autotuning Docs & Chapter 26: Config Key & Compile Cost",
+  "url": "https://jangedoo.github.io/triton-book/book/07-debug-perf/26-autotuning.html",
+  "version_or_commit": "Triton 3.x",
+  "date": "2025-10-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_triton_trtllm_backend",
+  "kind": "doc",
+  "title": "NVIDIA Triton TensorRT-LLM Backend",
+  "url": "https://docs.nvidia.com/deeplearning/triton-inference-server/user-guide/docs/tensorrtllm_backend/README.html",
+  "version_or_commit": "latest",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_tritonbench_paper",
+  "kind": "paper",
+  "title": "TritonBench: Benchmarking Large Language Model Capabilities for Generating Triton Operators",
+  "url": "https://arxiv.org/abs/2502.14752",
+  "version_or_commit": "arXiv:2502.14752 / thunlp/TritonBench",
+  "date": "2025-02-20",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_tritonforge_paper",
+  "kind": "paper",
+  "title": "TritonForge: Profiling-Guided Framework for Automated Triton Kernel Optimization",
+  "url": "https://arxiv.org/abs/2512.09196",
+  "version_or_commit": "arXiv:2512.09196 / RLsys-Foundation/TritonForge",
+  "date": "2025-12-09",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_trt_hw_sw_env",
+  "kind": "doc",
+  "title": "NVIDIA TensorRT Hardware/Software Environment for Performance Measurements",
+  "url": "https://docs.nvidia.com/deeplearning/tensorrt/10.x.x/performance/hw-sw-environment.html",
+  "version_or_commit": "10.x",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_trtllm_allreduce_ops",
+  "kind": "repo",
+  "title": "TensorRT-LLM AllReduce Strategies & Fusion Ops (ops.py / functional.py)",
+  "url": "https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/_torch/distributed/ops.py",
+  "version_or_commit": "main",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_trtllm_autodeploy_fusion",
+  "kind": "doc",
+  "title": "TensorRT-LLM AutoDeploy Post-Load Fusion Stage",
+  "url": "https://nvidia.github.io/TensorRT-LLM/features/auto_deploy/transforms/post_load_fusion.html",
+  "version_or_commit": "latest",
+  "date": "2026-04-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_trtllm_bench",
+  "kind": "doc",
+  "title": "TensorRT-LLM trtllm-bench & benchmark_serving",
+  "url": "https://nvidia.github.io/TensorRT-LLM/latest/commands/trtllm-bench.html",
+  "version_or_commit": "latest",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_trtllm_blog14_lowprec_a2a",
+  "kind": "blog",
+  "title": "Scaling Expert Parallelism in TensorRT-LLM Part 3 & MoE Perf Guide",
+  "url": "https://nvidia.github.io/TensorRT-LLM/latest/blogs/tech_blog/blog14_Scaling_Expert_Parallelism_in_TensorRT-LLM_part3.html",
+  "version_or_commit": "latest",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_trtllm_blog20_cg",
+  "kind": "blog",
+  "title": "Tuning CUDA Graph Batch Sizes for Higher Output Throughput (TRT-LLM Blog 20)",
+  "url": "https://nvidia.github.io/TensorRT-LLM/blogs/tech_blog/blog20_Tuning_CUDA_Graph_Batch_Sizes_for_Higher_Output_Throughput.html",
+  "version_or_commit": "v1.3.0rc8",
+  "date": "2026-04-03",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_trtllm_disagg",
+  "kind": "doc",
+  "title": "TensorRT-LLM Disaggregated Serving",
+  "url": "https://nvidia.github.io/TensorRT-LLM/latest/features/disagg-serving.html",
+  "version_or_commit": "latest",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_trtllm_fmha_dispatcher",
+  "kind": "repo",
+  "title": "TensorRT-LLM fmhaDispatcher.cpp & Release 1.4 Phased FMHA Libraries",
+  "url": "https://github.com/NVIDIA/TensorRT-LLM/blob/f188d625/cpp/tensorrt_llm/kernels/fmhaDispatcher.cpp",
+  "version_or_commit": "f188d625 / v1.4",
+  "date": "2026-12-02",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_trtllm_helix_blog22",
+  "kind": "blog",
+  "title": "Helix Parallelism in TensorRT-LLM: Scaling Multi-Million-Token Decoding with KV Cache Sharding",
+  "url": "https://nvidia.github.io/TensorRT-LLM/blogs/tech_blog/blog22_Helix_Parallelism_Scaling_Multi_Million_Token_Decoding_with_KV_Cache_Sharding.html",
+  "version_or_commit": "1921d69",
+  "date": "2026-05-05",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_trtllm_issue_5146",
+  "kind": "pr",
+  "title": "TensorRT-LLM #5146: PyTorch path spec-dec attention op (H200/B200 Eagle3 benchmarks)",
+  "url": "https://github.com/NVIDIA/TensorRT-LLM/issues/5146",
+  "version_or_commit": "#5146",
+  "date": "2025-07-25",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_trtllm_kv_compression",
+  "kind": "doc",
+  "title": "TensorRT-LLM KV Cache Compression (Cold-Page NVFP4 & TurboQuant)",
+  "url": "https://nvidia.github.io/TensorRT-LLM/features/kv-cache-compression.html",
+  "version_or_commit": "latest",
+  "date": "unknown",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_trtllm_kvcache",
+  "kind": "doc",
+  "title": "TensorRT-LLM KV Cache System (Mixed-Precision V2 Manager)",
+  "url": "https://nvidia.github.io/TensorRT-LLM/latest/features/kvcache.html",
+  "version_or_commit": "latest",
+  "date": "unknown",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_trtllm_nvfp4_mla_blog",
+  "kind": "blog",
+  "title": "NVFP4 MLA: Unified 4-bit KV Cache Storage and Attention Compute in TensorRT LLM",
+  "url": "https://nvidia.github.io/TensorRT-LLM/blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html",
+  "version_or_commit": "arXiv:2611.18972",
+  "date": "2026-11-17",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_trtllm_piecewise_cg_doc",
+  "kind": "doc",
+  "title": "TensorRT-LLM Torch Compile & Prefill CUDA Graph",
+  "url": "https://nvidia.github.io/TensorRT-LLM/latest/features/torch_compile_and_piecewise_cuda_graph.html",
+  "version_or_commit": "latest",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref_trtllm_quantization",
+  "kind": "doc",
+  "title": "TensorRT-LLM Quantization (FP8 / NVFP4 KV Cache)",
+  "url": "https://nvidia.github.io/TensorRT-LLM/latest/features/quantization.html",
+  "version_or_commit": "latest",
+  "date": "unknown",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_trtllm_r1_mtp_blog",
+  "kind": "blog",
+  "title": "DeepSeek R1 MTP Implementation and Optimization — TensorRT-LLM Tech Blog",
+  "url": "https://nvidia.github.io/TensorRT-LLM/blogs/tech_blog/blog2_DeepSeek_R1_MTP_Implementation_and_Optimization.html",
+  "version_or_commit": "2025",
+  "date": "2025-05-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_trtllm_specdec_doc",
+  "kind": "doc",
+  "title": "TensorRT-LLM Speculative Decoding Documentation & One-Model Architecture",
+  "url": "https://nvidia.github.io/TensorRT-LLM/latest/features/speculative-decoding.html",
+  "version_or_commit": "latest",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G10_specdec",
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_trtllm_wide_ep",
+  "kind": "doc",
+  "title": "Wide Expert Parallelism (Wide-EP) in TensorRT-LLM",
+  "url": "https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/wide_ep/README.md",
+  "version_or_commit": "main",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_trtllm_xqa_blog",
+  "kind": "blog",
+  "title": "New XQA-kernel provides 2.4x more Llama-70B throughput within the same latency budget",
+  "url": "https://nvidia.github.io/TensorRT-LLM/blogs/XQA-kernel.html",
+  "version_or_commit": "TensorRT-LLM v0.8a / v0.21 / v1.4",
+  "date": "2024-01-30",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_tvm_fusion",
+  "kind": "doc",
+  "title": "Apache TVM: Operator Fusion (AnnotateTIROpPattern, FuseOps, FuseTIR, FuseOpsByPattern)",
+  "url": "https://tvm.apache.org/docs/arch/fusion.html",
+  "version_or_commit": "TVM Relax",
+  "date": "2025-06-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_vidur_paper",
+  "kind": "paper",
+  "title": "Vidur: A Large-Scale Simulation Framework for LLM Inference",
+  "url": "https://arxiv.org/abs/2405.05465",
+  "version_or_commit": "arXiv:2405.05465v2 (MLSys'24)",
+  "date": "2024-05-21",
+  "verified_on": "2026-12-15",
+  "groups": [
+   "G03_sizing"
+  ]
+ },
+ {
+  "ref_id": "ref_vidyal_cuda_graph",
+  "kind": "blog",
+  "title": "VidyalAI: Kernel Fusion, torch.compile and CUDA Graphs, Measured",
+  "url": "https://vidyal.ai/blog/kernel-fusion-cuda-graphs",
+  "version_or_commit": "2026",
+  "date": "2026-06-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_all2all_docs",
+  "kind": "doc",
+  "title": "vLLM Expert Parallel Deployment & All2All Backends Documentation",
+  "url": "https://docs.vllm.ai/en/latest/api/vllm/distributed/device_communicators/all2all",
+  "version_or_commit": "latest",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_bench_cli",
+  "kind": "doc",
+  "title": "vLLM Documentation - Benchmark CLI & serve options (ITL, TPOT, goodput, burstiness)",
+  "url": "https://docs.vllm.ai/en/stable/benchmarking/cli",
+  "version_or_commit": "stable",
+  "date": "unknown",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_bench_serve",
+  "kind": "doc",
+  "title": "vLLM CLI: bench serve",
+  "url": "https://docs.vllm.ai/en/stable/cli/bench/serve",
+  "version_or_commit": "stable",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_blog_dsv32_dsa",
+  "kind": "blog",
+  "title": "DeepSeek-V3.2-Exp in vLLM: Fine-Grained Sparse Attention in Action",
+  "url": "https://vllm.ai/blog/2025-09-29-deepseek-v3-2",
+  "version_or_commit": "2025-09-29",
+  "date": "2025-09-29",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_cudagraph_doc",
+  "kind": "doc",
+  "title": "vLLM CUDA Graphs Design Documentation",
+  "url": "https://docs.vllm.ai/en/latest/design/cuda_graphs",
+  "version_or_commit": "v1",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_dbo_doc",
+  "kind": "doc",
+  "title": "vLLM Dual Batch Overlap (DBO) Design Doc & RFC #50738",
+  "url": "https://docs.vllm.ai/en/latest/design/dbo",
+  "version_or_commit": "v1",
+  "date": "2026-11-09",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G05_decode",
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_dbo_rfc50738",
+  "kind": "pr",
+  "title": "vLLM RFC #50738: Dual Batch Overlap (DBO) for Model Runner V2",
+  "url": "https://github.com/vllm-project/vllm/issues/50738",
+  "version_or_commit": "#50738",
+  "date": "2026-11-09",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_disagg_encoder",
+  "kind": "doc",
+  "title": "vLLM Disaggregated Encoder",
+  "url": "https://docs.vllm.ai/en/latest/features/disagg_encoder",
+  "version_or_commit": "latest",
+  "date": "2026-12-04",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_disagg_prefill",
+  "kind": "doc",
+  "title": "vLLM Disaggregated Prefilling",
+  "url": "https://docs.vllm.ai/en/stable/features/disagg_prefill",
+  "version_or_commit": "v0.35.0",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_dp_deploy",
+  "kind": "doc",
+  "title": "vLLM Data Parallel Deployment",
+  "url": "https://docs.vllm.ai/en/stable/serving/data_parallel_deployment",
+  "version_or_commit": "v0.35.0",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_draft_model_doc",
+  "kind": "doc",
+  "title": "vLLM Draft Models Speculative Decoding Documentation",
+  "url": "https://docs.vllm.ai/en/stable/features/speculative_decoding/draft_model",
+  "version_or_commit": "stable",
+  "date": "2026-12-12",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_dsv32_attention_py",
+  "kind": "repo",
+  "title": "vLLM vllm/models/deepseek_v32/nvidia/attention.py",
+  "url": "https://github.com/vllm-project/vllm/blob/7fe7fa9c/vllm/models/deepseek_v32/nvidia/attention.py",
+  "version_or_commit": "7fe7fa9c",
+  "date": "unknown",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_encoder_cache_mgr",
+  "kind": "doc",
+  "title": "vLLM V1 EncoderCacheManager API",
+  "url": "https://docs.vllm.ai/en/stable/api/vllm/v1/core/encoder_cache_manager",
+  "version_or_commit": "stable",
+  "date": "unknown",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_flashmla_sparse_py",
+  "kind": "repo",
+  "title": "vLLM flashmla_sparse.py (fp8_ds_mla 656B & nvfp4_ds_mla 352B)",
+  "url": "https://github.com/vllm-project/vllm/blob/main/vllm/v1/attention/backends/mla/flashmla_sparse.py",
+  "version_or_commit": "main",
+  "date": "unknown",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_fp8_docs",
+  "kind": "doc",
+  "title": "vLLM FP8 W8A8 & LLM Compressor Documentation",
+  "url": "https://docs.vllm.ai/en/latest/features/quantization/llm_compressor/fp8",
+  "version_or_commit": "latest",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_fusions_doc",
+  "kind": "doc",
+  "title": "vLLM Design Docs: Torch Compile Fusion Passes (docs/design/fusions.md)",
+  "url": "https://github.com/vllm-project/vllm/blob/main/docs/design/fusions.md",
+  "version_or_commit": "main",
+  "date": "2026-06-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_gptoss_mxfp4",
+  "kind": "blog",
+  "title": "vLLM Supports gpt-oss (MXFP4 MoE on Hopper/Blackwell/AMD) & PR #22428",
+  "url": "https://vllm.ai/blog/2025-08-05-gpt-oss",
+  "version_or_commit": "PR #22428",
+  "date": "2025-08-14",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_hybrid_kv_mgr",
+  "kind": "doc",
+  "title": "vLLM Hybrid KV Cache Manager Design",
+  "url": "https://docs.vllm.ai/en/stable/design/hybrid_kv_cache_manager",
+  "version_or_commit": "458e74",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_kv_cache_utils_py",
+  "kind": "repo",
+  "title": "vLLM vllm/v1/core/kv_cache_utils.py (LoRA & MM Extra Hash Keys)",
+  "url": "https://github.com/vllm-project/vllm/blob/main/vllm/v1/core/kv_cache_utils.py",
+  "version_or_commit": "main",
+  "date": "unknown",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_kv_math_gqa",
+  "kind": "doc",
+  "title": "KV Cache Memory Math for Dense GQA (Llama-3.1-70B BF16 vs FP8)",
+  "url": "https://backendroadmap.com/genai/14-inference-and-serving-vllm/04-kv-cache-memory-math",
+  "version_or_commit": "latest",
+  "date": "unknown",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_kv_offloading",
+  "kind": "doc",
+  "title": "vLLM KV Offloading Usage Guide",
+  "url": "https://docs.vllm.ai/en/latest/features/kv_offloading_usage",
+  "version_or_commit": "latest",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_lws_doc",
+  "kind": "doc",
+  "title": "vLLM Documentation - Multi-Node Deployment with LeaderWorkerSet (LWS)",
+  "url": "https://docs.vllm.cc/en/latest/deployment/frameworks/lws",
+  "version_or_commit": "latest",
+  "date": "unknown",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G11_e2e_audit"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_mm_cache_api",
+  "kind": "doc",
+  "title": "vLLM MultiModal Cache API (P0/P1 Mirror & mm_hash)",
+  "url": "https://docs.vllm.ai/en/latest/api/vllm/multimodal/cache",
+  "version_or_commit": "latest",
+  "date": "unknown",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_moe_backends",
+  "kind": "pr",
+  "title": "vLLM KernelConfig moe_backend, DeepGEMM MoE (#13932), TritonOrCutlassExperts",
+  "url": "https://github.com/vllm-project/vllm/pull/13932",
+  "version_or_commit": "e59ca942",
+  "date": "2025-04-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_moe_features",
+  "kind": "doc",
+  "title": "vLLM Design Docs: Fused MoE Modular Kernel & Quantization Schemes",
+  "url": "https://github.com/vllm-project/vllm/blob/main/docs/design/moe_kernel_features.md",
+  "version_or_commit": "main",
+  "date": "2026-06-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_mrv2_async",
+  "kind": "doc",
+  "title": "vLLM Model Runner V2 Design Doc & Async Scheduling",
+  "url": "https://docs.vllm.ai/en/v0.17.1/design/model_runner_v2",
+  "version_or_commit": "v0.17.1",
+  "date": "2026-05-01",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_offloading_connector",
+  "kind": "doc",
+  "title": "vLLM KV OffloadingConnector Usage Guide & PR #54578 Async Init",
+  "url": "https://docs.vllm.ai/en/latest/features/kv_offloading_usage",
+  "version_or_commit": "v0.9.0+",
+  "date": "2026-08-31",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_opt_doc",
+  "kind": "doc",
+  "title": "vLLM Optimization and Tuning (Chunked Prefill & max_num_batched_tokens)",
+  "url": "https://docs.vllm.ai/en/stable/configuration/optimization",
+  "version_or_commit": "vLLM V1 stable",
+  "date": "2026-01-01",
+  "verified_on": "2026-12-15",
+  "groups": [
+   "G03_sizing"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_pr20691_ar_rms",
+  "kind": "pr",
+  "title": "vLLM PR #20691: Integration SM100 FlashInfer fused allreduce RMSNorm",
+  "url": "https://github.com/vllm-project/vllm/pull/20691",
+  "version_or_commit": "fc0f41d1",
+  "date": "2025-07-12",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_pr21069_ar_quant",
+  "kind": "pr",
+  "title": "vLLM PR #21069: Add FlashInfer allreduce RMSNorm Quant fusion",
+  "url": "https://github.com/vllm-project/vllm/pull/21069",
+  "version_or_commit": "6e672daf",
+  "date": "2025-07-31",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_pr27211_lora_hash",
+  "kind": "pr",
+  "title": "vLLM PR #27211: Use LoRA name for consistent KV-cache block hashing",
+  "url": "https://github.com/vllm-project/vllm/pull/27211",
+  "version_or_commit": "1651003c",
+  "date": "2025-10-22",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_pr65613_mooncake_layerwise",
+  "kind": "pr",
+  "title": "vLLM PR #65613 — MooncakeConnector Opt-in Layerwise KV Transfer",
+  "url": "https://github.com/vllm-project/vllm/pull/65613",
+  "version_or_commit": "PR #65613",
+  "date": "2026-10-01",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G06_comm"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_pr71472_moe_act",
+  "kind": "pr",
+  "title": "vLLM PR #71472: [MoE] Fuse tanh-GELU/SiLU activation with per-token FP8 quantize",
+  "url": "https://github.com/vllm-project/vllm/pull/71472",
+  "version_or_commit": "PR #71472",
+  "date": "2026-11-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_pr72426_silu_fp8",
+  "kind": "pr",
+  "title": "vLLM PR #72426: Fuse SiLU-and-mul with dynamic per-token FP8 quantization",
+  "url": "https://github.com/vllm-project/vllm/pull/72426",
+  "version_or_commit": "PR #72426",
+  "date": "2026-12-07",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_pr9138_rms_quant",
+  "kind": "pr",
+  "title": "vLLM PR #9138: [torch.compile] Fuse RMSNorm with quant",
+  "url": "https://github.com/vllm-project/vllm/pull/9138",
+  "version_or_commit": "4f93dfe9",
+  "date": "2024-11-08",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_pr_20788_llama4_mm",
+  "kind": "pr",
+  "title": "vLLM PR #20788: Official Eagle mm support on Llama4",
+  "url": "https://github.com/vllm-project/vllm/pull/20788",
+  "version_or_commit": "#20788",
+  "date": "2025-07-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_pr_22872_mm_eagle",
+  "kind": "pr",
+  "title": "vLLM PR #22872: [Multimodal][Speculative Decoding] Eagle/Eagle3 mm support on Qwen2.5-VL",
+  "url": "https://github.com/vllm-project/vllm/pull/22872",
+  "version_or_commit": "f1d53d15",
+  "date": "2025-09-27",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_pr_25784",
+  "kind": "pr",
+  "title": "vLLM PR #25784: Integrate Suffix Decoding from Arctic Inference",
+  "url": "https://github.com/vllm-project/vllm/pull/25784",
+  "version_or_commit": "PR #25784",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_pr_25961_llama4_eagle",
+  "kind": "pr",
+  "title": "vLLM PR #25961: Support Llama3 Eagle3 head with Llama4 verifier",
+  "url": "https://github.com/vllm-project/vllm/pull/25961",
+  "version_or_commit": "05f6846e",
+  "date": "2025-10-06",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_pr_35714_mm_draft",
+  "kind": "pr",
+  "title": "vLLM PR #35714: Support multimodal and cross-modal speculative decoding in draft_model mode",
+  "url": "https://github.com/vllm-project/vllm/pull/35714",
+  "version_or_commit": "#35714",
+  "date": "2026-09-21",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_prefix_caching_design",
+  "kind": "doc",
+  "title": "vLLM Automatic Prefix Caching Design (Block Hash & Extra Keys)",
+  "url": "https://docs.vllm.ai/en/stable/design/prefix_caching",
+  "version_or_commit": "stable",
+  "date": "unknown",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_prefix_sorting_pr",
+  "kind": "pr",
+  "title": "vLLM PR #13762: Add prefix sorting as a precursor to BatchLLM optimization",
+  "url": "https://github.com/vllm-project/vllm/pull/13762",
+  "version_or_commit": "PR #13762 / RFC #12080",
+  "date": "2025-02-20",
+  "verified_on": "2026-12-15",
+  "groups": [
+   "G03_sizing"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_prodstack_cancel",
+  "kind": "pr",
+  "title": "vLLM Production Stack Issue #634 Request Cancellation",
+  "url": "https://github.com/vllm-project/production-stack/issues/634",
+  "version_or_commit": "#634 / PR #867",
+  "date": "2026-03-04",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_prodstack_helm",
+  "kind": "doc",
+  "title": "vLLM Production Stack Helm & KEDA Autoscaling",
+  "url": "https://github.com/vllm-project/production-stack/blob/main/helm/README.md",
+  "version_or_commit": "main",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_prodstack_timeouts",
+  "kind": "doc",
+  "title": "vLLM Production Stack Request Lifecycle & Backend Timeouts",
+  "url": "https://github.com/Mazyod/production-stack",
+  "version_or_commit": "PR #1040 / #1082 / #1234",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G02_serving"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_quant_docs",
+  "kind": "doc",
+  "title": "vLLM Quantization & Kernel Backend Docs",
+  "url": "https://docs.vllm.ai/en/stable/features/quantization",
+  "version_or_commit": "stable/latest",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G07_kernels_compute",
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_quantized_kvcache",
+  "kind": "doc",
+  "title": "vLLM Quantized KV Cache Documentation",
+  "url": "https://docs.vllm.ai/en/stable/features/quantization/quantized_kvcache",
+  "version_or_commit": "stable",
+  "date": "unknown",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G09_kvcache"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_rms_quant_pass",
+  "kind": "repo",
+  "title": "vLLM rms_quant_fusion.py: RMSNormQuantFusionPass (FP8 static/dynamic/group & NVFP4)",
+  "url": "https://github.com/vllm-project/vllm/blob/main/vllm/compilation/passes/fusion/rms_quant_fusion.py",
+  "version_or_commit": "main",
+  "date": "2026-05-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_scheduler_config_doc",
+  "kind": "doc",
+  "title": "vLLM SchedulerConfig API Documentation",
+  "url": "https://docs.vllm.ai/en/stable/api/vllm/config/scheduler",
+  "version_or_commit": "stable",
+  "date": "unknown",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G04_prefill"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_specdec_doc",
+  "kind": "doc",
+  "title": "vLLM Speculative Decoding & Adaptive Verification Documentation",
+  "url": "https://docs.vllm.ai/en/stable/features/speculative_decoding",
+  "version_or_commit": "stable",
+  "date": "2026-11-07",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G10_specdec"
+  ]
+ },
+ {
+  "ref_id": "ref_vllm_structured_outputs",
+  "kind": "blog",
+  "title": "Structured Decoding in vLLM & XGrammar PR #10785",
+  "url": "https://vllm.ai/blog/2025-01-14-struct-decode-intro",
+  "version_or_commit": "PR #10785",
+  "date": "2025-01-14",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G05_decode"
+  ]
+ },
+ {
+  "ref_id": "ref_xla_fusion",
+  "kind": "doc",
+  "title": "OpenXLA: From HLO to Thunks (PriorityFusion & Multi-Output Fusion)",
+  "url": "https://openxla.org/xla/hlo_to_thunks",
+  "version_or_commit": "OpenXLA latest",
+  "date": "2025-06-01",
+  "verified_on": "2026-12-12",
+  "groups": [
+   "G07_kernels_compute"
+  ]
+ },
+ {
+  "ref_id": "ref_local_dsv41f_v32live_r4",
+  "kind": "local_experiment",
+  "title": "DeepSeek-V4.1-Flash RSI v3.2.0 Round 4 Perf_Report & Trailing-Page Sparse Indexer Run",
+  "url": "cases/dsv41f-6kd-v32live/Perf_Report.md",
+  "version_or_commit": "f3eb19a82866e218b5648e4faae8978ed3c04111",
+  "date": "2026-12-13",
+  "verified_on": "2026-12-13",
+  "groups": [
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_local_exp_dsv41_factory",
+  "kind": "local_experiment",
+  "title": "AgentX sparse indexer profiling conditions and four-arm comparison",
+  "url": "https://github.com/liyuanzhe1991/rsi-inference-core/blob/9a0bc090893ca6b44f87843ff8d23960c3d60440/domains/kernels/cards/opt_krn_sm120_fp4_sparse_indexer.md",
+  "version_or_commit": "9a0bc090893ca6b44f87843ff8d23960c3d60440",
+  "date": "2026-12-10",
+  "verified_on": "2026-12-11",
+  "groups": [
+   "G08_kernels_attention"
+  ]
+ },
+ {
+  "ref_id": "ref_local_dsv41f_v34live_r1",
+  "kind": "local_experiment",
+  "title": "DeepSeek-V4.1-Flash 8xRTX 6000D (SM120 PCIe Gen5) Round 1 Speculative Sharded Sampling & Full-Stack Perf_Report",
+  "url": "cases/dsv41f-6kd-v34live/Perf_Report.md",
+  "version_or_commit": "648cb376b85300fd8e26e770fa1702636a962ab8",
+  "date": "2026-12-14",
+  "verified_on": "2026-12-14",
+  "groups": [
+   "G10_specdec"
+  ]
+ }
+]

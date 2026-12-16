@@ -1,0 +1,4544 @@
+{
+ "version": 2,
+ "generated_at": "2026-12-14T12:46:43+08:00",
+ "domains": [
+  {
+   "id": "serving",
+   "title": "服务形态",
+   "owner_role": "serving",
+   "topics": [
+    "serving.architecture",
+    "serving.frontend",
+    "serving.routing",
+    "serving.admission_and_slo",
+    "serving.scaling_and_failover"
+   ],
+   "sha256": "d0bd9eb9a78b8e419a0a9af396f903b2983c8f02de82803bcc65562befd354ae"
+  },
+  {
+   "id": "sizing",
+   "title": "容量规划",
+   "owner_role": "sizing",
+   "topics": [
+    "sizing.capacity_and_pd_planning",
+    "sizing.workload_and_calibration"
+   ],
+   "sha256": "6c250a7db6134aa47fd9722bc4328ca31996309690c942e3d30b73b0bf7f8bd3"
+  },
+  {
+   "id": "prefill",
+   "title": "预填",
+   "owner_role": "prefill",
+   "topics": [
+    "prefill.parallelism",
+    "prefill.scheduling_and_execution"
+   ],
+   "sha256": "eff69d1ff0c2ff3725b8903749b53c4ee72da417b6a92529ee1772870f25da14"
+  },
+  {
+   "id": "decode",
+   "title": "解码",
+   "owner_role": "decode",
+   "topics": [
+    "decode.execution_paradigm",
+    "decode.parallelism",
+    "decode.sampling_and_constraints",
+    "decode.batching_and_graph"
+   ],
+   "sha256": "e6e50c64b49f6236347ea27c585bfa078be819e7d12c06a1925ccc951fcaaf50"
+  },
+  {
+   "id": "comm",
+   "title": "通信",
+   "owner_role": "comm",
+   "topics": [
+    "comm.compute_comm_overlap",
+    "comm.interconnect_runtime",
+    "comm.kv_transfer",
+    "comm.moe_a2a",
+    "comm.collectives"
+   ],
+   "sha256": "8db8ce691b7cd388cb22f711b5ea464b606cb2a9362dc74ecef4ff75b4a97e76"
+  },
+  {
+   "id": "kernels",
+   "title": "算子",
+   "owner_role": "kernels",
+   "topics": [
+    "kernels.gemm_quant",
+    "kernels.moe",
+    "kernels.attention_dense",
+    "kernels.linear_hybrid",
+    "kernels.mla_sparse",
+    "kernels.fusion_and_memory",
+    "kernels.toolchain_and_agents"
+   ],
+   "sha256": "bb93115e13cfeb88ba05300370cfcf94029fcc507cd6251572f148a637088fdb"
+  },
+  {
+   "id": "kvcache",
+   "title": "KV 缓存",
+   "owner_role": "kvcache",
+   "topics": [
+    "kvcache.compression_eviction",
+    "kvcache.hybrid_state",
+    "kvcache.tiering_offload",
+    "kvcache.reuse_and_events"
+   ],
+   "sha256": "aaf3b931b7e2c1c82789c1ad1ef52852848add0747c74e62ad64670361b0acd4"
+  },
+  {
+   "id": "specdec",
+   "title": "投机解码",
+   "owner_role": "specdec",
+   "topics": [
+    "specdec.draft_and_memory",
+    "specdec.verify_and_control",
+    "specdec.viability_and_calibration"
+   ],
+   "sha256": "cf30efd6ec9821612071758f57b30cc50da048dab201ed5bf9f63cddf644b69d"
+  },
+  {
+   "id": "e2e",
+   "title": "端到端",
+   "owner_role": "e2e",
+   "topics": [
+    "e2e.deploy_and_benchmark",
+    "e2e.profiling_and_anatomy"
+   ],
+   "sha256": "b1caf61ef29809adffd80ac20e614a4b8c3e3888747543697228cf58872e232a"
+  },
+  {
+   "id": "audit",
+   "title": "审计门禁",
+   "owner_role": "auditor",
+   "topics": [
+    "audit.compliance_and_ceilings",
+    "audit.stats_and_accuracy_gates"
+   ],
+   "sha256": "ab65f22bce78934435aac9d9d85cf5bdca955deec1bdfa4395d925f04c54f0cc"
+  },
+  {
+   "id": "tools",
+   "title": "工具使用经验",
+   "owner_role": "e2e",
+   "topics": [
+    "tools.health_and_comm_probes",
+    "tools.profiling_bench_and_debug"
+   ],
+   "sha256": "6987f978163d42608fab245c4a4ecb3f11dc3f9738b849a1f85c6b81c1aef3e0"
+  }
+ ],
+ "topics": [
+  {
+   "id": "serving.architecture",
+   "domain": "serving",
+   "title": "服务部署形态：混部、阶段分离与异构多模态编排",
+   "summary": "决定预填、解码、专家、视觉编码器与 LoRA 同池还是分池：分池能各选并行度与硬件、消除排队，代价是切口传输与配比空转。",
+   "sha256": "e717f87503cb048d21c0376b62ddc152272ff32d6c7dc4d42f5f0f7e73cb5a08"
+  },
+  {
+   "id": "serving.frontend",
+   "domain": "serving",
+   "title": "网关协议栈、外置分词与流式连接管理",
+   "summary": "解耦多进程或编译型前端与外置分词，合并流式 SSE 帧并切换二进制 gRPC，对齐连接保活以消除单核排队、断连竞态与静默截断。",
+   "sha256": "fc180128b9564b1369fde30b239a46592c74c9b7bd6a40f572a407355dc6e7dc"
+  },
+  {
+   "id": "serving.routing",
+   "domain": "serving",
+   "title": "前缀感知选路与多级负载均衡",
+   "summary": "联合全局前缀缓存命中、数据并行秩级因果水位与在线延迟预测选路，平衡缓存复用省时与跨实例排队及传输延迟。",
+   "sha256": "73f4d8209942102b9e088ae8a9d8b5cfe45e77c88bd0f47f6a6b86280267add8"
+  },
+  {
+   "id": "serving.admission_and_slo",
+   "domain": "serving",
+   "title": "准入限流、跨阶段占槽与多租户分级调度",
+   "summary": "管住请求对解码槽、KV 与 GPU 时间的无效占用：何时申请解码槽、过载早拒与水位回填、断连超时跨阶段回收、多租户公平与优先级。",
+   "sha256": "b1c4922bc551e0904e6e6711ff4e44e15ed6999ce73d553a732402ac1ecf1fd1"
+  },
+  {
+   "id": "serving.scaling_and_failover",
+   "domain": "serving",
+   "title": "弹性扩缩容、冷启动加速与多集群容灾",
+   "summary": "流量随时间变化，GPU 容量只能整块、带延迟地增减：按 KV 与排队算副本数，压缩就绪并平稳排空，多集群按往返与缓存命中选路，用跳群和缓冲副本兜住故障与竞价回收。",
+   "sha256": "6282abe9a20c9bf104b91187e2d967a95a89c6092248ebbda2e8099eec21e8bd"
+  },
+  {
+   "id": "sizing.capacity_and_pd_planning",
+   "domain": "sizing",
+   "title": "容量上限核算、阶段配比与重尾排队规划",
+   "summary": "基于算术强度、字节预算、串联短板与重尾排队原理，算单步下界与五项上限，在等交互速率下求解配比、重尾尾延迟与全窗对账。",
+   "sha256": "1c42ea3ea7dcbb6d25375a9e39e92da8d9e36e9a05904d2b6ef37974bdedf0a6"
+  },
+  {
+   "id": "sizing.workload_and_calibration",
+   "domain": "sizing",
+   "title": "负载轨迹回放与单实例压测标定",
+   "summary": "零卡时回放轨迹提取块对齐未命中缓存的输入 token 数、步数加权解码上下文与开闭环到达分布，并在热稳态单实例上标定预填吞吐、解码阶梯曲线、多秩偏斜与回代误差。",
+   "sha256": "ad84ab84a2b4ea89cf23665ca0a825db674099ca4c38bc94521cd6bd4838c154"
+  },
+  {
+   "id": "prefill.parallelism",
+   "domain": "prefill",
+   "title": "预填跨卡并行切分：副本、流水线、张量、专家与上下文并行",
+   "summary": "按显存、跨卡带宽与首字延迟目标，在独立副本、分块流水线、张量与序列并行、注意力-专家解耦及上下文并行间选型。",
+   "sha256": "e20b7822c30280b919829492bc37b7f95b9d7df2cd5cea787d9b54decd69faff"
+  },
+  {
+   "id": "prefill.scheduling_and_execution",
+   "domain": "prefill",
+   "title": "预填分块调度、冗余计算裁剪与跨层执行重叠",
+   "summary": "分块预算与防饥饿排序、无损裁剪冗余计算、分段图预热与异步重叠，压低首字延迟。",
+   "sha256": "328d6b8ed422203301a16d22950bc458e523e76f2246d878617350a6b5e5f947"
+  },
+  {
+   "id": "decode.execution_paradigm",
+   "domain": "decode",
+   "title": "解码步级执行：主机异步调度、微批重叠与持久化大核",
+   "summary": "消除解码单步的主机调度空隙、跨卡通信等待与小算子排空开销，按有效行数在跨步异步、单批旁路或双微批重叠、持久化大核及块级运行时间选型。",
+   "sha256": "7187fb4bb90b341152d08528822e2b06ae556950d9364d1f14db3b39f7fb8989"
+  },
+  {
+   "id": "decode.parallelism",
+   "domain": "decode",
+   "title": "解码跨卡并行切分：张量、宽专家、上下文分片与微批流水",
+   "summary": "按并发规模、单卡权重与 KV 字节及互联延迟，在机内张量并行、宽专家与混合并行、解码上下文分片及跨机微批流水线间选定满足 TPOT 的最高单卡吞吐方案。",
+   "sha256": "7a87f5da6e15fe120aec4ee522b1a0ae282279f54a683b70f97b419f80d34783"
+  },
+  {
+   "id": "decode.sampling_and_constraints",
+   "domain": "decode",
+   "title": "末层词表投影、图内无同步采样与结构化输出约束",
+   "summary": "管理末层隐藏态到输出词元全链路：单秩本地或分片词表投影并守住目标头 BF16 精度，将无排序采样、增量惩罚与确定性控制收进静态图，用异步语法位图与规范词快进消除同步和冗余前向步。",
+   "sha256": "dcf9f262e5b1aa48cd6642b94929dbd4ed945ef57c40bf62ade08c5459265ffa"
+  },
+  {
+   "id": "decode.batching_and_graph",
+   "domain": "decode",
+   "title": "解码并发上限、状态槽准入与静态图波次编排",
+   "summary": "决定每个解码秩同时跑多少请求（CAP）及怎样用 CUDA Graph 重放：CAP 取延迟、单波次、显存三界最小值并入档；状态槽按传输延迟配；空闲秩也重放图。",
+   "sha256": "43ce6679ad9498b7784f884f21c8199ab8b570d6bb30851da304799ea057f23c"
+  },
+  {
+   "id": "comm.compute_comm_overlap",
+   "domain": "comm",
+   "title": "计算与通信重叠：微批交错、分块融合与 SM 资源隔离",
+   "summary": "核算通信掩盖收益与 SM、显存带宽及队列争用代价，按每卡行数、波次余量与序列长在微批交错、分块融合、核内直发与跨层环状流水间选型。",
+   "sha256": "c75380cb3a3fe4371e88f3ffec65a88da85ffe03425421bf644c62018a848946"
+  },
+  {
+   "id": "comm.interconnect_runtime",
+   "domain": "comm",
+   "title": "物理互联拓扑（NVLink / MNNVL / PCIe / RDMA）与通信运行时",
+   "summary": "校准机内（NVSwitch/MNNVL/PCIe/NVLink-C2C）与机间（IB/RoCE/EFA）亲和拓扑、零拷贝直通、对称虚拟窗口及 NCCL 选路，消除绕行降速、静默回退与同步阻塞。",
+   "sha256": "5b77dc5cedbea97972e187ce02a5234f88309ee21689e0ba0edfa293cb5ee25a"
+  },
+  {
+   "id": "comm.kv_transfer",
+   "domain": "comm",
+   "title": "P/D 分离与跨存储层 KV 状态传输",
+   "summary": "把预填产生的 KV 与递归状态搬到解码实例或外部存储层。耗时≈启动开销+字节数÷最窄有效带宽，未被计算掩盖的部分计入首词延迟；手段是零拷贝直通、拼成大块、按层流式、压缩或去重。",
+   "sha256": "2240fe43128d8696c12ad85d62d000ce8972265ded3efdf4bb90cc6eb6e1acd8"
+  },
+  {
+   "id": "comm.moe_a2a",
+   "domain": "comm",
+   "title": "MoE 专家并行稀疏派发与合并传输（DeepEP / GIN / MNNVL / IBGDA）",
+   "summary": "解决稀疏专家并行跨卡跨机 token 派发（Dispatch）与合并（Combine）的延迟和带宽瓶颈，借助固定槽位或统一地址 FIFO 免除主机同步捕获 CUDA Graph，并按拓扑选配单边直写与低比特压缩。",
+   "sha256": "993d4f830eddd8d92f18d010a25ee86a4d15254391b96df073e9ac965cdf5174"
+  },
+  {
+   "id": "comm.collectives",
+   "domain": "comm",
+   "title": "稠密集合通信：对称内存单边归约、硬件多播与尾核融合",
+   "summary": "按互联拓扑与单次包长，在交换机网内多播归约、对称内存单边推送、大包分流或在线量化、可结合统计量预归约及归约尾核融合之间选型，压低稠密集合通信与收尾耗时。",
+   "sha256": "f9e87cb89877e879913e0cde16d7e34ee23fa832b5515bbe604a5cfdfbe5c4db"
+  },
+  {
+   "id": "kernels.gemm_quant",
+   "domain": "kernels",
+   "title": "线性层矩阵乘与块缩放量化（FP8 / MXFP8 / NVFP4 / MXFP4 / W4A16 / W4A8）",
+   "summary": "线性层耗时取读权重与乘加中较慢者：M 小只压权重，M 大让权重与激活同走 FP8/FP4 张量核或 W4A8，并用块缩放与敏感层保护守精度。",
+   "sha256": "be6351abd561685d6e39b2947b3a753cb5ca4481ba49b26ca1c5d055e5646d43"
+  },
+  {
+   "id": "kernels.moe",
+   "domain": "kernels",
+   "title": "混合专家（MoE）计算核：门控路由、分组矩阵乘与持久化融合",
+   "summary": "围绕门控 Top-K 映射、重排与量化融合、按单专家词元数选配分组及混精核、以及跨卡持久化 MegaMoE 核，压减启动空隙、尾块空转与显存往返。",
+   "sha256": "df073166455360bf8c0527d3f08a26f1e42861e1d417fc0aa281f051f971c4b1"
+  },
+  {
+   "id": "kernels.attention_dense",
+   "domain": "kernels",
+   "title": "稠密、滑窗、多模态与低精度 KV 注意力核",
+   "summary": "面向多头、GQA、滑窗与视觉注意力的预填和分页解码核：利用在线 Softmax、异步流水与软件指数、同组头折叠、自适应 Split-KV、低精度 KV 与公共前缀级联，压减显存读写与算力等待。",
+   "sha256": "642ca945aad86ad252e45cf9ec66adff16d9e0ea6c1208500af18dfc18b4b8d4"
+  },
+  {
+   "id": "kernels.linear_hybrid",
+   "domain": "kernels",
+   "title": "线性注意力、门控增量与状态空间计算核",
+   "summary": "用分块矩阵对偶把固定维状态递推转为 Tensor Core 矩阵乘，覆盖变长打包预填、卷积递推归一化单核解码、投机验证外提，以及长序列分段状态传递与混合精度预填。",
+   "sha256": "13985ad6f801f84a348278fd2646e25e0d1444a78278499acdea2c50925978a2"
+  },
+  {
+   "id": "kernels.mla_sparse",
+   "domain": "kernels",
+   "title": "MLA 潜变量吸收、原生低比特 MLA 与稀疏索引注意力核",
+   "summary": "矩阵吸收使多头共享单潜变量，结合 Hopper/Blackwell 保位置精度的 FP8 与二维块 NVFP4 核、分层稀疏索引器及宽头整除切分，压每词字节、提算力并消无效扫描。",
+   "sha256": "39bcad6e39f0ee5d5c88061dd772bada9bc590070cc471a059a51a7e1027b796"
+  },
+  {
+   "id": "kernels.fusion_and_memory",
+   "domain": "kernels",
+   "title": "算子融合损益边界、访存链融合与 L2 分块驻留",
+   "summary": "胶水算子耗时由读写字节和启动次数决定：何时合进矩阵乘收尾或单个访存核，何时因寄存器超限拆开并按 L2 分块，以及编译器融合。",
+   "sha256": "0aceaf4c12fd1a6e97dfac6798ff93a6ebe2482da15663d8b8a3463d3e75869f"
+  },
+  {
+   "id": "kernels.toolchain_and_agents",
+   "domain": "kernels",
+   "title": "算子开发编译栈、自动生成寻优与防作弊接入契约",
+   "summary": "按芯片指令与片上容量选编程栈并守住零溢出、零运行期编译；按关键路径余量决定是否自动生成算子，生成核经防作弊验收、零宿主同步与区间守卫才接入。",
+   "sha256": "f9a332bccb5cbe703271073572f7877459316089c4364be3bf5d107652d28d77"
+  },
+  {
+   "id": "kvcache.compression_eviction",
+   "domain": "kvcache",
+   "title": "KV 低比特在线压缩、查询感知选页与词元驱逐",
+   "summary": "通过在线 FP8/MXFP8/NVFP4/INT4 量化、冷页与慢网编码、动态选页及保首尾词驱逐，降低每词显存占用与解码访存字节。",
+   "sha256": "8d92088f84ff8047c74bc7fb737960fe5c72b7d5e727bc73e1254cafe734eaf9"
+  },
+  {
+   "id": "kvcache.hybrid_state",
+   "domain": "kvcache",
+   "title": "混合线性注意力、滑窗与稀疏索引多池状态管理",
+   "summary": "协同管理全注意力、滑窗、稀疏索引与线性递归状态多池：单池借还、跨层源池零拷贝、潜向量高低精度拆分、滑窗有界回放与状态分级存档，消除单池先满与整段重算。",
+   "sha256": "d63933bc0de6e0c871ad2d620536e2be311f46bb4f7354d7e0ebc3853bffe491"
+  },
+  {
+   "id": "kvcache.tiering_offload",
+   "domain": "kvcache",
+   "title": "多级存储卸载（主机内存 / Grace C2C / NVMe / 共享缓存池）",
+   "summary": "将超显存前缀扩展至锁页主存、Grace NVLink-C2C 一致性内存、GPUDirect Storage 直通 NVMe 与跨机共享池，配合预取门限、逐层流式与双向并发隐藏换入延迟。",
+   "sha256": "5e7a4983da42142af44304510924c1f1edb4cf48894b2fbee86fd51fa4e4390c"
+  },
+  {
+   "id": "kvcache.reuse_and_events",
+   "domain": "kvcache",
+   "title": "前缀与知识块缓存复用、多租户隔离与事件同步",
+   "summary": "利用页对齐基数树、单写去重与离线聚类复用公共前缀，结合同批级联读取与非前缀稀疏重算削减访存和预填耗时，并通过确定性命名空间哈希、增量事件及全层清存核验保障隔离与评测真实。",
+   "sha256": "956f6daa9cbd2e644ba8e909f87fd7b51925f2f192d1715f9953843aa6c30e57"
+  },
+  {
+   "id": "specdec.draft_and_memory",
+   "domain": "specdec",
+   "title": "投机起草机制、草稿量化裁剪与草稿 KV 压缩",
+   "summary": "按单轮接受词数与起草、显存代价之比，选同图特征头、块并行、外挂或免权重检索草稿，再用低比特、热词表与定长环压缩草稿权重和草稿 KV。",
+   "sha256": "f358cb2a8c9a7b619a8d09f9902920478812f92942dd8315d5b0befcc77ea1f9"
+  },
+  {
+   "id": "specdec.verify_and_control",
+   "domain": "specdec",
+   "title": "批量验证机制、全链路捕图与动态步长控制",
+   "summary": "一次前向验证多个候选：按并发选树或链、配多查询注意力核，去掉词表、发射、慢秩与状态读写开销，并按并发调步长。",
+   "sha256": "8174d6d58b00c18135fd0e49e6361ba41e743216dfc20a99432bf0aeb9a1d317"
+  },
+  {
+   "id": "specdec.viability_and_calibration",
+   "domain": "specdec",
+   "title": "投机解码损益判据、波次预算与接受率标定",
+   "summary": "按算力拐点、单波容量与分布对齐，核算不同并发、序列长度和拓扑下的投机净收益与验证宽度，规范自然终止双口径、防重复与改精度重标定。",
+   "sha256": "cd275f228a5a74b11735023b3a312c2649ce54cdd77295cbe90dbfbaa2f22f42"
+  },
+  {
+   "id": "e2e.deploy_and_benchmark",
+   "domain": "e2e",
+   "title": "节点健康体检、可复现部署、预热清存与压测口径",
+   "summary": "上机前核验 GPU 0 MiB 独占、NVSwitch 握手与网卡同构，规范容器扩展保全与保日志清场，完成编译捕图预热与多级缓存清零，并用多进程客户端对齐真实负载口径。",
+   "sha256": "660ab4e964462ed79cd9cb2767b772da7164523275338f9317e52cbd48ee64a0"
+  },
+  {
+   "id": "e2e.profiling_and_anatomy",
+   "domain": "e2e",
+   "title": "持续态屋脊线建模、多流关键路径去重与运行期切片对账",
+   "summary": "标定供电热稳态与片上缓存对齐的分层屋脊线，剥离同流重叠与多卡同步等待提取真实关键路径，并对长稳压测做时间切片归因与四项残差对账。",
+   "sha256": "de9b8c701e84755224952f49bd8934e823ffb4f88ac3bddcc366f7ae7c5f5c0d"
+  },
+  {
+   "id": "audit.compliance_and_ceilings",
+   "domain": "audit",
+   "title": "全分母防作弊合规审计与性能上限声明复核",
+   "summary": "依稳态测量、屋脊线、关键路径占比与 SM 波次规律，核验全卡分母、清缓存、零丢单与源码签章，阻断越界外推与虚高收益",
+   "sha256": "74a8185e0eacc02335531928b263b37c97bcfc1c676f4fe7ab282144897a823a"
+  },
+  {
+   "id": "audit.stats_and_accuracy_gates",
+   "domain": "audit",
+   "title": "性能统计显著性准入与成对客观真题精度门禁",
+   "summary": "同机单臂初筛与 ABBA 或双机交叉把关吞吐，配最小样本量与等延迟内插核验尾延迟，以冻结基线成对比对、防复读与混批探针守精度。",
+   "sha256": "747b1bf979921066ea9b93a44695ad3e232c6168880c507097ad9582e5eeb805"
+  },
+  {
+   "id": "tools.health_and_comm_probes",
+   "domain": "tools",
+   "title": "GPU 健康、机内拓扑与 RDMA/NCCL 测速诊断工具",
+   "summary": "提供 NVIDIA GPU 时钟监控、DCGM 诊断、NVSwitch/PCIe/NUMA 探针及 perftest、nccl-tests、NCCL_DEBUG 命令与避雷。",
+   "sha256": "2160d2395da797a5f8d4df7a7c02d023edc51de5224e0acc01c0d678f07e0fb3"
+  },
+  {
+   "id": "tools.profiling_bench_and_debug",
+   "domain": "tools",
+   "title": "时间线与单核剖析、在线压测工具及越界挂死排障工具",
+   "summary": "剖析、压测与排障工具的适用问题、最小命令与读数陷阱（nsys/Kineto、ncu、AIPerf、sanitizer、py-spy）。",
+   "sha256": "68cc9cf90d7a0e6725d3ba0563cb10c3ebd3d058bf43ba08a2bc2ea590e62a40"
+  }
+ ],
+ "methods": [
+  {
+   "id": "serving.architecture.colocated_and_conditional_disagg",
+   "topic": "serving.architecture",
+   "domain": "serving",
+   "title": "单池混部与条件式分离",
+   "summary": "让预填与解码同驻同一实例以省去跨池 KV 传输与配比空转；在分离式集群中让短增量请求跳过跨池传输，并在读写负载漂移时排空切换实例角色。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 10,
+    "high_pct": 35,
+    "metric": "吞吐",
+    "basis": "supported"
+   },
+   "sha256": "1439883b49e80ebdef25cdb9428d1a9478b63f0c65d155f8962e2bd38fa0b598"
+  },
+  {
+   "id": "serving.architecture.pd_disagg_and_asymmetric_pools",
+   "topic": "serving.architecture",
+   "domain": "serving",
+   "title": "预填-解码分离与按阶段专用实例池",
+   "summary": "将预填与解码拆入独立实例池并通过高速网络单向传输 KV 状态；两池各自独立选择并行策略、实例配比与 GPU 卡型，使解码步免受预填打断。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 25,
+    "high_pct": 110,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "08dfe2165f5a7fabfe9eea9ecacb63d9dc2b6e8c9a54478df09e6ada13e17c79"
+  },
+  {
+   "id": "serving.architecture.sublayer_afd_and_host_sparse_disagg",
+   "topic": "serving.architecture",
+   "domain": "serving",
+   "title": "层内子模块分池：AFD 与稀疏模块驻留主存",
+   "summary": "将注意力层与稀疏 MoE 专家层拆分到两组独立配卡的 GPU 池中，用多微批乒乓流水掩盖逐层跨池往返；或将低激活率的大容量稀疏表驻留在主机或 Grace 内存。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 20,
+    "high_pct": 70,
+    "metric": "吞吐",
+    "basis": "supported"
+   },
+   "sha256": "2788f5a092376e7c9c21a1decf73b27968832f469b73eb7c0ac048fb8c745da7"
+  },
+  {
+   "id": "serving.architecture.multimodal_epd_disagg",
+   "topic": "serving.architecture",
+   "domain": "serving",
+   "title": "视觉编码器分离（EPD）与图像特征缓存",
+   "summary": "将无 KV 状态的视觉编码器拆分为独立扩缩的编码实例池，经 GPUDirect RDMA 直传图像特征并按内容哈希缓存；少图或慢网场景则保持内联混部。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "extra:vit"
+   ],
+   "gain": {
+    "low_pct": 50,
+    "high_pct": 85,
+    "metric": "TTFT",
+    "basis": "verified"
+   },
+   "sha256": "0c06e7990d9bdf3b73ab412ebef435de40aee9bfb2de75d1fc7e23490e08c06b"
+  },
+  {
+   "id": "serving.architecture.multi_lora_serving",
+   "topic": "serving.architecture",
+   "domain": "serving",
+   "title": "单底座多 LoRA 共驻与亲和路由",
+   "summary": "在单份共享底座权重上共驻多个低秩适配器（LoRA），同批请求合并执行一次底座矩阵乘并用分段分组矩阵乘批量计算旁路，配合异步换入与驻留亲和路由消除切换停顿。",
+   "kind": "established",
+   "evidence_tier": "supported",
+   "requires_traits": [
+    "extra:lora"
+   ],
+   "gain": {
+    "low_pct": 100,
+    "high_pct": 300,
+    "metric": "吞吐",
+    "basis": "supported"
+   },
+   "sha256": "1030692754ecae86b6a04f6876f0f4c3942811e6443bdab791949e7725a20760"
+  },
+  {
+   "id": "serving.architecture.kv_aware_elastic_tri_pool",
+   "topic": "serving.architecture",
+   "domain": "serving",
+   "title": "冷预填池、热混部池与纯解码池三池分流",
+   "summary": "设想方案：将未命中缓存的长输入冷请求送往冷预填池再交接至纯解码池，而将长历史短增量的多轮热续接请求留在小分块混部池原地推进，免去每轮重传历史 KV。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "work:agentic_multiturn"
+   ],
+   "gain": {
+    "low_pct": 10,
+    "high_pct": 30,
+    "metric": "吞吐",
+    "basis": "theory"
+   },
+   "sha256": "124b149a52b4a1b73bdd5a59895c489c1d8b77219120aba8a480b3b6b319a9e5"
+  },
+  {
+   "id": "serving.frontend.api_scaleout_and_tokenization",
+   "topic": "serving.frontend",
+   "domain": "serving",
+   "title": "扩展多进程或编译型前端、并发外置分词并跨阶段透传词元",
+   "summary": "通过异步消息队列将前端与 GPU 调度解耦，扩展多进程或编译型无锁接入与并发外置分词，配合跨阶段透传整数词元 ID 与 C 扩展批量校验长数组，在不放大流式逐词间隔的前提下消除宿主机单核排队瓶颈。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 15,
+    "high_pct": 48.7,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "3c0b8f605dc58fa0159349a89c86ab385f1f59111b0c7578a2df5b97cf351a75"
+  },
+  {
+   "id": "serving.frontend.streaming_coalesce_and_grpc",
+   "topic": "serving.frontend",
+   "domain": "serving",
+   "title": "合并中间 SSE 流式帧、切换内部二进制 gRPC 并补发卡死流错误帧",
+   "summary": "保持首末生成词立即刷出并将中间词按步长合并为单帧 SSE（减包逾 80% 且不改变 TTFT 与平均 TPOT），网关到引擎内部改走二进制 Protobuf/gRPC 直传词元 ID，并在流读静默超时断连前写入带内错误事件。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 15,
+    "high_pct": 48.7,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "9c5be9d09be37691f48e6bf820d84fcddccd6cdc0108dac71db0e7dcdb19288b"
+  },
+  {
+   "id": "serving.frontend.connection_keepalive",
+   "topic": "serving.frontend",
+   "domain": "serving",
+   "title": "对齐客户端-网关-引擎连接池超时偏序并开启长流空闲保活",
+   "summary": "对齐客户端、网关与引擎三段空闲超时偏序（使服务端保活大于客户端回收期，或网关用短上游池配关闭重发），并按最坏冷预填放宽流静默超时及周期发 SSE 注释保活帧，清零复用断连与长预填误杀。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": null,
+    "high_pct": null,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "35c32e9b5927d8d3ce48787cbea6a5a4fd0d2535c13cdc7647818751bfad7082"
+  },
+  {
+   "id": "serving.frontend.adaptive_utf8_aware_coalescer",
+   "topic": "serving.frontend",
+   "domain": "serving",
+   "title": "按事件循环排队滞后与完整 UTF-8 边界动态调整流式合批步长",
+   "summary": "设想方案：根据前端异步事件循环的实时调度滞后动态伸缩流式合批步长，且仅在多字节 UTF-8 字符完整闭合后才推进发送游标，兼顾低负载逐词零等待与高峰自动合批降包。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 10,
+    "high_pct": 35,
+    "metric": "TTFT",
+    "basis": "theory"
+   },
+   "sha256": "fd24785f2720567df885a7ca1625f3652f9f87f21df913667f9ecaac7f4b1905"
+  },
+  {
+   "id": "serving.routing.prefix_and_dp_watermark_routing",
+   "topic": "serving.routing",
+   "domain": "serving",
+   "title": "全局前缀缓存感知与数据并行秩级因果水位选路",
+   "summary": "网关订阅各实例与 Attention-DP 秩的块级 KV 事件以维护全局前缀树和在途挂起前缀，凭单调序号核销已入账请求，联合未命中重算量与真实水位选路。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 30,
+    "high_pct": 93,
+    "metric": "TTFT",
+    "basis": "verified"
+   },
+   "sha256": "e0325da6331756dd0e370d8e5172eb533b19c601e1c6848e630f2f0d18fc8fae"
+  },
+  {
+   "id": "serving.routing.predicted_latency_and_slo_routing",
+   "topic": "serving.routing",
+   "domain": "serving",
+   "title": "在线延迟预测、SLO 裕度门控与跨层自适应选路",
+   "summary": "根据排队未命中 token 数、活跃批大小与 KV 占用在线预测 TTFT 和 TPOT，按延迟裕度筛选副本并在热节点拥塞时打破亲和，联动混部引擎动态调整分块。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 15,
+    "high_pct": 55,
+    "metric": "TTFT",
+    "basis": "verified"
+   },
+   "sha256": "a05ed84a00ec673e3b194f5f54391255459e9246c88de674d6b004d463757b6e"
+  },
+  {
+   "id": "serving.routing.gateway_extproc_and_bucket_routing",
+   "topic": "serving.routing",
+   "domain": "serving",
+   "title": "云原生网关外部处理集成与免分词长度分桶选路",
+   "summary": "在 K8s 入口经 Envoy ext_proc 单跳注入目标实例与 Attention-DP 秩请求头，或在无分词器网关按输入长度分桶物理隔离长短流量，并配置带过载逃逸的会话粘连。",
+   "kind": "established",
+   "evidence_tier": "supported",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": null,
+    "high_pct": null,
+    "metric": "TTFT",
+    "basis": "supported"
+   },
+   "sha256": "8ac3bfb8882a25c9842acce574d9facc79062cd609ff55c8aa8d95603aa24239"
+  },
+  {
+   "id": "serving.routing.pd_joint_cost_couple",
+   "topic": "serving.routing",
+   "domain": "serving",
+   "title": "预填缓存收益与跨网 KV 传输拥塞联合配对选路",
+   "summary": "设想方案：多机 P-D 分离网关对候选（预填，解码）实例配对进行联合代价评分，统筹未命中重算耗时、跨网在途传输排队与解码显存水位以最小化首字延迟。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 10,
+    "high_pct": 30,
+    "metric": "TTFT",
+    "basis": "theory"
+   },
+   "sha256": "79d2902a7c11e9081fcf9116e19715528bbe15cbcbadb736d48f69c1761a2216"
+  },
+  {
+   "id": "serving.admission_and_slo.pd_slot_reservation_and_quota",
+   "topic": "serving.admission_and_slo",
+   "domain": "serving",
+   "title": "P-D 分离的解码槽申请时机与槽位配额",
+   "summary": "在 P-D 分离下将解码槽推迟至预填完成后再申请，或允许已就绪请求越过队头慢请求先行交接，并按显存容量与在途传输量显式配置缓冲槽和整机队列上限。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 30,
+    "high_pct": 60,
+    "metric": "TTFT",
+    "basis": "verified"
+   },
+   "sha256": "a876d68729f3fa1602dc6ec7b7b246bd0baedaa4cef1c9b29305d72243beb801"
+  },
+  {
+   "id": "serving.admission_and_slo.overload_and_watermark_admission",
+   "topic": "serving.admission_and_slo",
+   "domain": "serving",
+   "title": "过载早拒、冷突发超时与分级水位准入",
+   "summary": "在负载率 ρ < 1 的有限突发下按最坏冷预填耗时放宽各级超时以防误杀；在 ρ ≥ 1 的持续过载下于首字生成前提前拒绝必违约请求，并仅在低 KV 水位时放行低优回填流量。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 30,
+    "high_pct": 100,
+    "metric": "吞吐",
+    "basis": "supported"
+   },
+   "sha256": "316136ee3f371fa28d32c8d10ac9571f893ab048e0627c6f0f87ce8242e43be5"
+  },
+  {
+   "id": "serving.admission_and_slo.timeout_cancel_and_circuit_isolation",
+   "topic": "serving.admission_and_slo",
+   "domain": "serving",
+   "title": "断连取消跨阶段回收、分级超时与故障熔断",
+   "summary": "客户端断连或超时后在一个引擎步内将取消指令贯通传至预填与解码两端以回收算力和 KV 显存，按请求等级配置有界超时，并仅对真实连接与服务故障触发熔断。",
+   "kind": "established",
+   "evidence_tier": "supported",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": null,
+    "high_pct": null,
+    "metric": "吞吐",
+    "basis": "supported"
+   },
+   "sha256": "491d2f2912434f157a48f80da1a95834f9dd3b0714b4a24234bfa4949d90ba4c"
+  },
+  {
+   "id": "serving.admission_and_slo.tenant_fair_queuing_and_priority",
+   "topic": "serving.admission_and_slo",
+   "domain": "serving",
+   "title": "多租户加权公平排队与优先级插队",
+   "summary": "按扣除缓存命中后的新增输入 token 与输出 token 加权累计租户消耗并优先调度低消耗租户；跨等级在预填分块边界插队，同一优先级内按最长前缀匹配重排。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 50,
+    "high_pct": 90,
+    "metric": "TTFT",
+    "basis": "verified"
+   },
+   "sha256": "16947209a9b8fc558c866364d0d69709af20b449f50c34f6d4e17c245ea2f596"
+  },
+  {
+   "id": "serving.admission_and_slo.token_credit_staged_reservation",
+   "topic": "serving.admission_and_slo",
+   "domain": "serving",
+   "title": "KV 字节额度准入与末分块申请解码槽",
+   "summary": "设想方案：由网关按解码池剩余可用 KV 字节额度准入放行，预填阶段前序分块边算边异步推送 KV 而不占解码槽，直到最后 1–2 个分块才申请解码槽完成交接。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 15,
+    "high_pct": 45,
+    "metric": "TTFT",
+    "basis": "theory"
+   },
+   "sha256": "8b5a2949fa2c9b845c5bbe1856283356b02b99660bb43ecdf6e754f0e8925bdd"
+  },
+  {
+   "id": "serving.scaling_and_failover.kv_queue_model_autoscaling",
+   "topic": "serving.scaling_and_failover",
+   "domain": "serving",
+   "title": "按 KV 占用、排队与前向性能模型增减副本",
+   "summary": "结合分页 KV 占用率、请求排队深度与前向耗时模型计算目标副本数：用流量预测提前覆盖扩容滞后，用实时水位兜底突发，采取快扩慢缩滞回，并在 P-D 分离下对预填池与解码池按各自瓶颈独立扩缩。",
+   "kind": "established",
+   "evidence_tier": "supported",
+   "requires_traits": [
+    "arrival:open_qps"
+   ],
+   "gain": {
+    "low_pct": null,
+    "high_pct": null,
+    "metric": "GPU 卡时",
+    "basis": "theory"
+   },
+   "sha256": "eee351c4dd4b7a092154d68a2ed1478e4b9087c59acc474412c741061700fa36"
+  },
+  {
+   "id": "serving.scaling_and_failover.cold_start_and_graceful_drain",
+   "topic": "serving.scaling_and_failover",
+   "domain": "serving",
+   "title": "新副本快速就绪并逐步放量，下线先摘流再排空",
+   "summary": "通过共享镜像、高速拷贝权重或恢复进程快照大幅缩短冷启动与编译捕图耗时，完成全档位预热后再逐步放量接流；缩容下线时先摘除路由流量再等待在途请求与 KV 传输排空，宽专家并行池还可按秩在线增减免除整组重启。",
+   "kind": "established",
+   "evidence_tier": "supported",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": null,
+    "high_pct": null,
+    "metric": "TTFT",
+    "basis": "supported"
+   },
+   "sha256": "3fe2be775785fc631984ff750676347fa6177adece6b2a3596373bf6ed06e3d5"
+  },
+  {
+   "id": "serving.scaling_and_failover.sleep_standby_fast_wake",
+   "topic": "serving.scaling_and_failover",
+   "domain": "serving",
+   "title": "低谷时让副本休眠（权重移到主机内存），需要时秒级唤醒",
+   "summary": "低谷缩容时保留推理进程不退出，仅清空 KV 缓存并将模型权重迁入主机锁页内存，把腾出的 GPU 显存让给其他模型或离线任务；突发扩容时直接经主机总线把权重拷回显存并复用已有上下文、编译产物与 CUDA Graph 秒级恢复服务。",
+   "kind": "established",
+   "evidence_tier": "supported",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": null,
+    "high_pct": null,
+    "metric": "副本就绪时间",
+    "basis": "theory"
+   },
+   "sha256": "0f5211912f1065bbce9b08e74018204783e7555765c0ee5f6f9d18f331a09511"
+  },
+  {
+   "id": "serving.scaling_and_failover.multicluster_cache_rtt_routing",
+   "topic": "serving.scaling_and_failover",
+   "domain": "serving",
+   "title": "多集群两级路由：按往返延迟、排队与缓存命中选集群",
+   "summary": "入口 Hub 按汇总负载、网络往返与会话亲和选择集群，区内 Leaf 再选择实例。用同一时间单位比较跨区转发增加的往返延迟与节省的排队、预填时间。",
+   "kind": "established",
+   "evidence_tier": "supported",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": null,
+    "high_pct": null,
+    "metric": "TTFT",
+    "basis": "supported"
+   },
+   "sha256": "a3f6774f8f02af478e8d9b1d9445f454331a09425c4163668f2abb7a19c0b44b"
+  },
+  {
+   "id": "serving.scaling_and_failover.spot_failover_and_tidal_pooling",
+   "topic": "serving.scaling_and_failover",
+   "domain": "serving",
+   "title": "故障转移、竞价实例缓冲与跨时区容量借用",
+   "summary": "在响应首字节发出前为失败请求按优先级确定性切换备用集群，将 429/503 仅归为背压而不触发熔断；将竞价 GPU 跨可用区打散并预配缓冲副本抵御集中回收，同时把延迟宽松的流量导向夜间低谷区共享容量。",
+   "kind": "established",
+   "evidence_tier": "supported",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": null,
+    "high_pct": null,
+    "metric": "吞吐",
+    "basis": "supported"
+   },
+   "sha256": "1f2b7d7f0e1f91e5d446758781895f8c824291001165d65cc75cde60c0059e91"
+  },
+  {
+   "id": "serving.scaling_and_failover.tiered_standby_pool",
+   "topic": "serving.scaling_and_failover",
+   "domain": "serving",
+   "title": "按突发统计配比运行、休眠、快照三层热备",
+   "summary": "方法设想：把容灾与抗突发余量拆成常驻运行、主机内存休眠、存储快照三层热备，按历史流量在各层唤醒窗口内需求增量的 p99 从快到慢逐层核定配额，用低成本休眠与快照层替代大部分常驻空闲 GPU。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": null,
+    "high_pct": null,
+    "metric": "GPU 卡时",
+    "basis": "theory"
+   },
+   "sha256": "87f45cf76e19bbbc393c7ad87dcf962d7fa8ab15fec38e75bbf141e0c1c4ec94"
+  },
+  {
+   "id": "sizing.capacity_and_pd_planning.five_ceilings_and_kv_capacity",
+   "topic": "sizing.capacity_and_pd_planning",
+   "domain": "sizing",
+   "title": "持续态屋脊线下界、显存预算与五项上限核算",
+   "summary": "按持续算力与带宽核算单步下界，扣清权重、跨卡复制 KV、定长状态与驻留 LoRA 算出并发槽位，并联立五项串联产能锁定真实瓶颈。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 10,
+    "high_pct": 45,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "b526eeaad854142ff6c2e225daa99b8a15144429a84b5612dc5d5e8ce4600cae"
+  },
+  {
+   "id": "sizing.capacity_and_pd_planning.goodput_pareto_and_tco",
+   "topic": "sizing.capacity_and_pd_planning",
+   "domain": "sizing",
+   "title": "含错单双阶段有效吞吐、等交互速率包络与每百万词成本选点",
+   "summary": "把错单纳入达标率分母守住延迟门槛，在单卡吞吐对交互速率（1/TPOT）包络线上内插选定并行切分与双口径投机并发，并换算等交互速率下的每百万词综合成本比价。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 10,
+    "high_pct": 35,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "061b86e228591680ed68be2373473adfec433f380e8d9354d8ef4fdaf9bd1377"
+  },
+  {
+   "id": "sizing.capacity_and_pd_planning.pd_and_multistage_ratio_allocation",
+   "topic": "sizing.capacity_and_pd_planning",
+   "domain": "sizing",
+   "title": "混部与分离交叉判据及多阶段整数配比（P:D / 异构 / E:P:D / A:F）",
+   "summary": "按阶段算术强度差异、共享缓存驱逐倍率与跨池网络约束，裁定同池混部与多池分离边界，在总卡数上限内枚举整数实例配比并预留解码侧突发缓冲槽位。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 25,
+    "high_pct": 140,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "ee80d6e8736c58b3a34278a5a9b028770bf20e14c4964e028dd407c16f3f3986"
+  },
+  {
+   "id": "sizing.capacity_and_pd_planning.heavytail_des_queueing",
+   "topic": "sizing.capacity_and_pd_planning",
+   "domain": "sizing",
+   "title": "重尾负载优先级解析队列与逐请求离散事件排队仿真",
+   "summary": "针对高前缀复用下冷长请求与热短续接混合或突发引起的高方差重尾过程，结合短未命中优先老化公式与逐请求离散事件仿真（DES），预测多档 TTFT 分位数并反解并发。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 30,
+    "high_pct": 85,
+    "metric": "TTFT",
+    "basis": "verified"
+   },
+   "sha256": "56400cc9291f2e49ac1b89c460ffc2c002142e6aaeb66a8cae4902bdac8b5687"
+  },
+  {
+   "id": "sizing.capacity_and_pd_planning.config_search_and_reconciliation",
+   "topic": "sizing.capacity_and_pd_planning",
+   "domain": "sizing",
+   "title": "分级配置搜索、离线批吞吐规划与零缩放系数全窗对账",
+   "summary": "先利用同构层复用与算子原语在 CPU 上快速筛除次优并行切分，再跑真机单实例压测按预填与解码角色反向设定显存占比（mfs）并裁静态图档位；离线批开启前缀排序与大分块，压测锁定恒 1.0 系数计入尾单排空全窗对账。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 15,
+    "high_pct": 50,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "29492c974c32eafe3d34e2dd07630ede1adeec9a4bbc9a95a2221e723b8654a9"
+  },
+  {
+   "id": "sizing.capacity_and_pd_planning.quantile_surface_goodput_model",
+   "topic": "sizing.capacity_and_pd_planning",
+   "domain": "sizing",
+   "title": "上下文长度与投机接受率二维联合分布蒙特卡洛并发寻优",
+   "summary": "设想方案：针对长上下文与低投机接受率共现的耦合负载，在 CPU 上对驻留步数加权的二维经验分布做蒙特卡洛批次抽样，读取真实 TPOT 分位数求解并发上限。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 5,
+    "high_pct": 12,
+    "metric": "吞吐",
+    "basis": "theory"
+   },
+   "sha256": "8b89f33c427018500585a848c629420163807ce270dd9a22620186249bacfa69"
+  },
+  {
+   "id": "sizing.workload_and_calibration.trace_replay_and_arrival_modeling",
+   "topic": "sizing.workload_and_calibration",
+   "domain": "sizing",
+   "title": "客户端轨迹零卡时回放与开闭环到达建模",
+   "summary": "在 CPU 上零卡时回放请求轨迹，切分预热期与正式计分期以提取块对齐后的净未命中预填词数、视觉词数及按解码步数加权的活跃上下文长度，并分别建立开环突发排队与闭环占空比模型。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 25,
+    "high_pct": 80,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "770c274177f55c7ca161fdb0aa8014f39b9ab80b817f0d33932397f45afda972"
+  },
+  {
+   "id": "sizing.workload_and_calibration.controlled_pd_stress_calibration",
+   "topic": "sizing.workload_and_calibration",
+   "domain": "sizing",
+   "title": "热稳态单实例预填、解码与混部压测标定",
+   "summary": "在 GPU 热稳态频率、与线上同构的多级缓存配置以及解码批次饱满度不低于 0.95 的受控条件下，实测单实例饱和预填吞吐、离散解码步时阶梯与同池混部分块互扰表。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 10,
+    "high_pct": 35,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "248032ba2901d0ff0c94e6de0cc643311dd7e1eb81293a906ddb6f12417d1896"
+  },
+  {
+   "id": "sizing.workload_and_calibration.dp_skew_and_grid_interpolation",
+   "topic": "sizing.workload_and_calibration",
+   "domain": "sizing",
+   "title": "多秩同步偏斜建模与多维稀疏锚点插值",
+   "summary": "针对共享每层专家通信的多 DP 同步实例，按整机总词数与平均批次、最忙秩批次双分量标定锁步耗时，并在静态图档位边界与典型长度冷热锚点构成的凸包内做分段插值。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 10,
+    "high_pct": 30,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "0895e6f452d5666a8350cac34a260ad70b845fb7d6ef86707b9497e123b55d6b"
+  },
+  {
+   "id": "sizing.workload_and_calibration.backsub_error_gate",
+   "topic": "sizing.workload_and_calibration",
+   "domain": "sizing",
+   "title": "零自由参数多锚点单压回代自检门禁",
+   "summary": "在搜索多机配比前，将容量求解器的全部经验缩放系数固定为 1.0，并在开启投机解码时强制传入自然结束生成实测的请求级中位数接受长度，代回多档单压锚点校验相对误差不超过 15%。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": null,
+    "high_pct": null,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "ce258d55c754697a5294df0f743dec83272c34245f97bdd3b09144f36f9e7f25"
+  },
+  {
+   "id": "sizing.workload_and_calibration.capacity_aware_eviction_co_replay",
+   "topic": "sizing.workload_and_calibration",
+   "domain": "sizing",
+   "title": "耦合有限缓存淘汰的零卡时轨迹回放",
+   "summary": "设想方案：在 CPU 零卡时回放中耦合带字节配额与异步写限速的多级影子前缀树及快速步时推演，提前预测受限缓存容量下的动态淘汰与未命中预填词数。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 10,
+    "high_pct": 35,
+    "metric": "吞吐",
+    "basis": "theory"
+   },
+   "sha256": "2eaf6bb8f3cbb7c59874325762138eb40c57cd3a78bd03feb13d26672eae283a"
+  },
+  {
+   "id": "prefill.parallelism.dp_and_chunked_pp",
+   "topic": "prefill.parallelism",
+   "domain": "prefill",
+   "title": "独立副本数据并行与非均匀分块流水线切分（DP / Chunked PP）",
+   "summary": "优先按装得下权重与缓存且满足首字延迟的最小卡数拆成独立副本；跨 PCIe 或跨机扩卡导致逐层通信过高时，改为按层耗时非均匀切分流水线并将输入分块推进。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 15,
+    "high_pct": 283,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "13497af11fd8626b2f3442208208b9ac7a98a7ec9aed8065493c949ed88720fe"
+  },
+  {
+   "id": "prefill.parallelism.tp_and_sequence_norm_sp",
+   "topic": "prefill.parallelism",
+   "domain": "prefill",
+   "title": "层内张量并行与对称内存归一化序列并行（TP + LayerNorm-SP）",
+   "summary": "在高带宽互联下按列与按行切分权重和注意力头，实现无气泡的单层协同预填；配合对称内存将全归约拆为包住归一化层的融合 ReduceScatter 与 AllGather，把残差显存降至 1/TP。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 10,
+    "high_pct": 35,
+    "metric": "TTFT",
+    "basis": "verified"
+   },
+   "sha256": "8fc6cefd0dededc01280bb624442315156f5dd99591afa358cf9b9d48b01b54f"
+  },
+  {
+   "id": "prefill.parallelism.dep_wide_ep_and_dwdp",
+   "topic": "prefill.parallelism",
+   "domain": "prefill",
+   "title": "注意力-专家解耦并行与全互联权重预取（DEP / Wide-EP / DWDP）",
+   "summary": "让稀疏 MoE 的注意力层走数据并行以免除归约并成倍扩充唯一 KV 容量，专家层按互联与批量选用双平面 RDMA、微批重叠宽 EP 或 NVLink 双缓冲权重预取。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "moe:fine"
+   ],
+   "gain": {
+    "low_pct": 25,
+    "high_pct": 125,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "4d23282b020ccb26322acca08139eb00e8d50dd9146cbef8de8553d7362d9241"
+  },
+  {
+   "id": "prefill.parallelism.context_parallel_pcp_usp",
+   "topic": "prefill.parallelism",
+   "domain": "prefill",
+   "title": "超长序列上下文并行与缓存按层分片（Zigzag / Interleave / USP / LayerSplit）",
+   "summary": "当 64K–1M+ 超长冷请求超出首字延迟预算或撑爆单卡 KV 显存时，沿序列做首尾配对或交错切分均衡因果算力，并按头数与互联选用头切分、环传混合通信及缓存按层分片。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 35,
+    "high_pct": 85,
+    "metric": "TTFT",
+    "basis": "verified"
+   },
+   "sha256": "9480d2dbf1a069bf7da9c2faf84fe724a483be4ae420fbcbb3c75c8b18323536"
+  },
+  {
+   "id": "prefill.parallelism.elastic_length_sp",
+   "topic": "prefill.parallelism",
+   "domain": "prefill",
+   "title": "按当步未命中缓存的输入 token 数动态伸缩上下文并行子组",
+   "summary": "启动期预建多级嵌套的上下文并行子通信组，运行期按当步请求扣除前缀命中后的未命中缓存的输入 token 数，在零通信纯数据并行（C=1）与子组上下文并行（C>1）间按步切换。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 15,
+    "high_pct": 40,
+    "metric": "吞吐",
+    "basis": "theory"
+   },
+   "sha256": "c4ca8d0a1f442e851e37479bd35ac6acbeb075869cda2374c4ad6d7262f9f5ad"
+  },
+  {
+   "id": "prefill.scheduling_and_execution.chunked_budget_and_pacing",
+   "topic": "prefill.scheduling_and_execution",
+   "domain": "prefill",
+   "title": "分块预算、动态分块与混部攒批",
+   "summary": "按每秩词数预算将长输入切块并对齐 KV 页大小，随队列水位动态切换大小分块，并在同池混部下对零碎短单做毫秒级攒批，兼顾预填算力利用率与解码低停顿。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 4,
+    "high_pct": 15,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "43a1a5224e1dc25b8858de13e696fd34b609291027c37810567c5840bc878e45"
+  },
+  {
+   "id": "prefill.scheduling_and_execution.lpm_preempt_and_fair_order",
+   "topic": "prefill.scheduling_and_execution",
+   "domain": "prefill",
+   "title": "前缀匹配、子块抢占与防饥饿排序",
+   "summary": "通过有界最长前缀匹配配合子块边界锁页抢占，消除在途长冷请求对高命中短请求的多步队头阻塞，并用响应比、有界凸升权或低斜率老化防止冷请求饥饿。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 50,
+    "high_pct": 90,
+    "metric": "TTFT",
+    "basis": "verified"
+   },
+   "sha256": "666553c91e1e91ee156ca7e5be800b37f61bc9beba201e77279b39067b09dac0"
+  },
+  {
+   "id": "prefill.scheduling_and_execution.ragged_unpad_and_chunk_trim",
+   "topic": "prefill.scheduling_and_execution",
+   "domain": "prefill",
+   "title": "去补零、跳非末块输出头与滑窗回放",
+   "summary": "用变长一维紧缩打包与大块静态图旁路消除补零计算，在非末尾分块跳过无需采样的词表头与滑窗外草稿写入，并在跨层共享 KV 源层之后仅截取滑窗尾段回放。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 3,
+    "high_pct": 90,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "3ba38027f04230aefd5161eab78d5b50a47ad2ce5a932cf51e21e5b500ab49bb"
+  },
+  {
+   "id": "prefill.scheduling_and_execution.piecewise_cudagraph_and_prewarm",
+   "topic": "prefill.scheduling_and_execution",
+   "domain": "prefill",
+   "title": "分段静态图、全桶预热与双缓冲",
+   "summary": "对中小分块的定宽层录制分段静态图并清零大块纯预填节点的冗余子图池，上线前在全并行阶段预热冷热分块档位，并将混合线性层对齐 64 页双缓冲。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 3,
+    "high_pct": 25,
+    "metric": "单步时间",
+    "basis": "verified"
+   },
+   "sha256": "4d96148b5b04ba6c19a566856b89d34b7d4c1c7a03c07bb6f4f0e327894c89e9"
+  },
+  {
+   "id": "prefill.scheduling_and_execution.prefill_io_and_stage_overlap",
+   "topic": "prefill.scheduling_and_execution",
+   "domain": "prefill",
+   "title": "KV 异步传输、通信交错与混部重叠",
+   "summary": "用前向计算并发掩盖外存缓存预取、跨池逐层流式推 KV 与双微批专家通信，在同步流水线中推迟收包消除流多处理器争用，并在混部步内重叠算访互补算子。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 7,
+    "high_pct": 50,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "9545eed7d9c6d432c98203c93ab045523399057f4ba6610662d036be469c24be"
+  },
+  {
+   "id": "prefill.scheduling_and_execution.last_layer_final_token_slice",
+   "topic": "prefill.scheduling_and_execution",
+   "domain": "prefill",
+   "title": "末层写完 KV 后只算采样末尾词",
+   "summary": "设想方案：在最后一层将整块 KV 缓存完整写入缓存池后，立即切片出本步需输出采样的请求末尾词，跳过其余非末尾词的末层后半段计算与跨卡集合通信。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 1.0,
+    "high_pct": 3.5,
+    "metric": "吞吐",
+    "basis": "theory"
+   },
+   "sha256": "1f2c3972a9f601ede0bccfaebed3e479c89056b5a9dc671b47e3bd6e21eb359e"
+  },
+  {
+   "id": "decode.execution_paradigm.host_device_async_overlap",
+   "topic": "decode.execution_paradigm",
+   "domain": "decode",
+   "title": "CPU-GPU 跨步异步重叠调度与静态图重放",
+   "summary": "通过显存内占位 token 直接传递、双缓冲锁页非阻塞拷贝与分档 CUDA Graph 重放，让 CPU 收尾上一步输出及编排下一步批次的工作与当前步 GPU 计算并行重叠，消除步间设备空转。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 10,
+    "high_pct": 40,
+    "metric": "单步时间",
+    "basis": "verified"
+   },
+   "sha256": "b3aacf0cff66d2868ff4ac18b4cf2fb48c20b1e09471d9b8777109f227524e0e"
+  },
+  {
+   "id": "decode.execution_paradigm.persistent_megakernel_and_tile_runtime",
+   "topic": "decode.execution_paradigm",
+   "domain": "decode",
+   "title": "小批解码持久化大核、PDL 核链与整步块级运行时",
+   "summary": "在每卡有效行数 M<=M* 的小批量解码或投机验证区间，用设备信箱加 PDL 核链、对称内存常驻核或整步块级运行时消除逐算子尾波排空与中间激活显存往返，并在核内直接重叠单边跨卡通信。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 10,
+    "high_pct": 65,
+    "metric": "TPOT",
+    "basis": "verified"
+   },
+   "sha256": "d4a823db4a78d121a75b23cd6a2be278905e5cd5a2d5898dc873dece0da87487"
+  },
+  {
+   "id": "decode.execution_paradigm.moe_microbatch_and_afd_overlap",
+   "topic": "decode.execution_paradigm",
+   "domain": "decode",
+   "title": "细粒度 MoE 层内旁路重叠、双微批乒乓与跨池微批流水",
+   "summary": "针对稀疏 MoE 暴露的专家并行通信，中小有效行数采用不拆批的共享专家旁路重叠（SBO）遮盖通信，多机高并发越过矩阵分块拐点后按延迟预算选用同池双微批乒乓（TBO/DBO）或跨池微批流水（AFD）。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "moe:fine"
+   ],
+   "gain": {
+    "low_pct": 5,
+    "high_pct": 74,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "db0f7bb73581f8095b45403926e32fb65c5e612e37982b38a88bda3422f2ee52"
+  },
+  {
+   "id": "decode.execution_paradigm.adaptive_paradigm_dispatch",
+   "topic": "decode.execution_paradigm",
+   "domain": "decode",
+   "title": "按每卡有效行数 M 分档动态切换执行范式",
+   "summary": "（设想方案）在服务启动捕图阶段共享同一个 CUDA Graph 激活内存池，按每卡有效行数 M 由小到大分段绑定融合核链、单批 SBO 与双微批 TBO 静态图，运行期每步按已知 M 零主机同步查表选图重放。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "moe:fine"
+   ],
+   "gain": {
+    "low_pct": 8,
+    "high_pct": 25,
+    "metric": "TPOT",
+    "basis": "theory"
+   },
+   "sha256": "a6323e71b08d87f3529e4068b55ba8053a41ffd386ac40cbefaecd9d8f406d38"
+  },
+  {
+   "id": "decode.parallelism.tp_and_low_latency_intra",
+   "topic": "decode.parallelism",
+   "domain": "decode",
+   "title": "机内张量并行、最小 TP 多副本与极小批低延迟切分",
+   "summary": "在单机高速互联域内用注意力张量并行分摊权重与 KV 读取，稠密模型取装得下权重的最小 TP 多开独立副本，低并发稀疏 MoE 选用纯 TP 或小 EP 避免空分片等待，并配合 FP8 或 4-bit 量化压缩访存字节。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 20,
+    "high_pct": 55,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "3b5879528d8f315f93d41b6957cbf5805c537a7666aad15456c1e486ebf61746"
+  },
+  {
+   "id": "decode.parallelism.wide_ep_and_mnnvl_hybrid",
+   "topic": "decode.parallelism",
+   "domain": "decode",
+   "title": "注意力数据/混合并行配宽专家并行（Wide-EP / MNNVL 分档 / Hybrid）",
+   "summary": "用注意力数据并行消除跨卡 KV 复制、用宽专家并行按 1/N 分摊专家权重读取并配合专家负载均衡；超节点域按并发分三档选 EP，稠密权重较重的多机场景采用机内 TP×DP 混合切分。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "moe:fine",
+    "intra:nvswitch",
+    "intra:mnnvl"
+   ],
+   "gain": {
+    "low_pct": 35,
+    "high_pct": 339,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "b431f65fc7a663b9508460ed5b0cacfff8f448ecfee1385c46afa6efc1bf0dc2"
+  },
+  {
+   "id": "decode.parallelism.decode_context_parallel_dcp_helix",
+   "topic": "decode.parallelism",
+   "domain": "decode",
+   "title": "解码上下文分片与层内异构重塑并行（DCP / Helix）",
+   "summary": "沿序列位置将超长 KV 缓存分片到多张卡上，通过与序列长度无关的局部注意力输出加 FP32 对数配分函数（LSE）归并消除跨卡 KV 复制；Helix 进一步在同层内重塑为前馈 TP×EP 合力读取权重。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 25,
+    "high_pct": 45,
+    "metric": "TPOT",
+    "basis": "verified"
+   },
+   "sha256": "67d73284c65f6a9c9a46719f554b30901571b142ee58b21b31e1b4a26ac439fb"
+  },
+  {
+   "id": "decode.parallelism.inter_node_pp_microbatch",
+   "topic": "decode.parallelism",
+   "domain": "decode",
+   "title": "机内张量并行配跨节点微批流水线并行（Intra-Node TP × Inter-Node PP）",
+   "summary": "当单机显存装不下完整模型权重且跨机缺少低延迟 RDMA 直通网络时，将张量并行留在单机高速域内、跨机按层切分为 P 段流水线，并拆出 m>=P 个微批异步重叠收发，换取多机显存容量与总吞吐。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "inter:ib",
+    "inter:roce"
+   ],
+   "gain": {
+    "low_pct": 5,
+    "high_pct": 40,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "c72b0bb1293d4a3166e9203199e51f9d719cbe6ce42a8ead2f21167abfbbd885"
+  },
+  {
+   "id": "decode.parallelism.selective_long_req_dcp",
+   "topic": "decode.parallelism",
+   "domain": "decode",
+   "title": "按请求长度门控的批内选择性上下文分片（短流本地 ⇄ 超长伙伴分片）",
+   "summary": "（设想方案）在宽专家并行池内让占多数的短请求维持单卡本地注意力零跨卡通信，仅将批次内少数超长上下文请求的 KV 缓存在机内伙伴子组间切分并做 LSE 归并，兼顾短流零同步与慢卡消峰。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "moe:fine"
+   ],
+   "gain": {
+    "low_pct": 15,
+    "high_pct": 35,
+    "metric": "单步时间",
+    "basis": "theory"
+   },
+   "sha256": "ea4799fe618c5c403e3d71435064a880ade721c6a40cc76f82730360310a97ee"
+  },
+  {
+   "id": "decode.sampling_and_constraints.graph_sampling_and_penalties",
+   "topic": "decode.sampling_and_constraints",
+   "domain": "decode",
+   "title": "图内无排序采样、增量词频惩罚与分片词表归约",
+   "summary": "将免排序枢轴采样、按槽维护的增量词频惩罚与同源随机数收进静态图；多卡切分词表时用 8 字节极值对或分片 FP32 LSE+TopK 归约替代全词表收集，并仅在对拍时启用批不变确定性内核。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 3,
+    "high_pct": 12,
+    "metric": "TPOT",
+    "basis": "verified"
+   },
+   "sha256": "5483bacbf9566811192c89b338444117135dd84fc0433119f90177449c83f841"
+  },
+  {
+   "id": "decode.sampling_and_constraints.structured_grammar_and_jump_forward",
+   "topic": "decode.sampling_and_constraints",
+   "domain": "decode",
+   "title": "异步语法位图掩码流水线与规范确定性词段快进",
+   "summary": "用后台 C++ 自动机在上一拍 GPU 计算期预先生成紧凑位图并经锁页内存异步拷入屏蔽非法词，同时在语法单出边路径截取规范确定性词段单步写齐 KV 缓存，消除编译阻塞与逐词前向浪费。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 19,
+    "high_pct": 31,
+    "metric": "TPOT",
+    "basis": "verified"
+   },
+   "sha256": "f3bd346f417131f22d331ba03e0d94607c7c1e6121be18ae81693f7d81db23ea"
+  },
+  {
+   "id": "decode.sampling_and_constraints.dp_local_lmhead",
+   "topic": "decode.sampling_and_constraints",
+   "domain": "decode",
+   "title": "Attention-DP 单秩本地词表投影与目标词表头精度保护",
+   "summary": "在跨卡 Attention-DP 中小并发区间，各秩驻留完整词表头在本地静态图内完成归一化与词表投影以省去跨卡通信；同时守住目标词表头 BF16 精度，把低比特压缩定向交给带拒绝采样纠偏的草稿侧。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 2,
+    "high_pct": 7,
+    "metric": "单步时间",
+    "basis": "verified"
+   },
+   "sha256": "b3c5d3be20e85f0947d9e17734be87ed0951cc5c5308a106695f26d9eea9a582"
+  },
+  {
+   "id": "decode.sampling_and_constraints.epilogue_masked_gumbel_verify",
+   "topic": "decode.sampling_and_constraints",
+   "domain": "decode",
+   "title": "融合语法位图掩码与流式 Gumbel/拒绝采样的零落盘词表投影尾核",
+   "summary": "（设想方案）在大词表投影矩阵乘尾段直接融合 32 位语法位图屏蔽、流式 Gumbel-Max 采样与投机验证在线统计，不再将完整 logits 写回显存，消除每步上百 MB 中间张量的往返读写。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 1,
+    "high_pct": 4,
+    "metric": "单步时间",
+    "basis": "theory"
+   },
+   "sha256": "1a5dcc2704352e5853a791cbc7ea386ffe052fb9f5f940a274e5ffce66071212"
+  },
+  {
+   "id": "decode.batching_and_graph.wave_aligned_concurrency_cap",
+   "topic": "decode.batching_and_graph",
+   "domain": "decode",
+   "title": "按延迟、单波次、显存三界定 CAP 并落在图档位上",
+   "summary": "将每个解码秩的并发上限 CAP 设为延迟达标界、SM 单波次容量界与零撤回显存界三者的最小值，并对齐到已录制的 CUDA Graph 档位；开环负载大幅波动时在档位间动态收放。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 5,
+    "high_pct": 12,
+    "metric": "单步时间",
+    "basis": "verified"
+   },
+   "sha256": "74969ede0ef338909e409738dec7e09cc6252f77dd03344a1925f967b81de906"
+  },
+  {
+   "id": "decode.batching_and_graph.slot_quota_and_preemption_guard",
+   "topic": "decode.batching_and_graph",
+   "domain": "decode",
+   "title": "状态槽配额、混批词预算与满池回退选择",
+   "summary": "按到达率乘以跨池传输耗时精确配置在途预留槽，按运行上限加在途槽分配定址状态槽并在流同步后清零；混部场景按 TPOT 余量限制单步预填词数，满池回退按主机互联带宽择优选重算或换出。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 5,
+    "high_pct": 20,
+    "metric": "显存",
+    "basis": "verified"
+   },
+   "sha256": "aa3626a7ff4985c76bea4080c21b3a873152ce6c8a631c9fa5ae841eae039b79"
+  },
+  {
+   "id": "decode.batching_and_graph.cudagraph_buckets_and_special_models",
+   "topic": "decode.batching_and_graph",
+   "domain": "decode",
+   "title": "CUDA Graph 模式、档位密度与混合线性层、多 LoRA 入图",
+   "summary": "纯解码池录制完整静态图、共池混部启用完整图加分段图；在不挤压所需 KV 容量前提下加密常用并发区间的档位并让 CAP 精确入档；将混合线性层与多 LoRA 改造成固定槽加设备端索引以收进静态图。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 5,
+    "high_pct": 50,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "e2e57fb55dc4a1a79ef0afb97a6c1375ce5205f5f73c3fec575e031302297965"
+  },
+  {
+   "id": "decode.batching_and_graph.idle_dp_dummy",
+   "topic": "decode.batching_and_graph",
+   "domain": "decode",
+   "title": "注意力数据并行下空闲秩重放占位图",
+   "summary": "在 Attention-DP 配合稀疏 MoE 的多卡锁步解码中，当个别 DP 秩暂时无真实请求（batch=0）时，改用隔离预留槽重放最小档位静态图并照常参与跨秩集合通信，防止空秩退回逐算子发射拖慢全组。",
+   "kind": "established",
+   "evidence_tier": "supported",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 5,
+    "high_pct": 35,
+    "metric": "TPOT",
+    "basis": "theory"
+   },
+   "sha256": "8dd04fd1c9732b992749858f3271d61d0e7635adab6245a9e4c23db6025fdc11"
+  },
+  {
+   "id": "decode.batching_and_graph.single_graph_device_dispatch",
+   "topic": "decode.batching_and_graph",
+   "domain": "decode",
+   "title": "按波次少录图，用设备端有效行数让超界线程块提前退出",
+   "summary": "（设想方案）利用同一 SM 波次内各并发档位静态图拓扑相同、仅有效行数不同的特点，每个波次只录制 1 张主图并在图首写入本步真实有效行数，让超界线程块在核函数入口立即返回，省去多档图显存与填充开销。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 5,
+    "high_pct": 17,
+    "metric": "显存",
+    "basis": "theory"
+   },
+   "sha256": "97c70fb5eddcac15e211374e9e0eeca20da3e88145d214b1ba54f4ab67232aea"
+  },
+  {
+   "id": "comm.compute_comm_overlap.microbatch_and_branch_interleaving",
+   "topic": "comm.compute_comm_overlap",
+   "domain": "comm",
+   "title": "双微批交替、单批旁路重叠与在途多槽缓冲",
+   "summary": "基于多槽位隔离缓冲支撑在途并发通信，大 batch 拆双微批交替执行计算与通信（TBO / DBO），小 batch 不拆批而用共享专家与下投影单批旁路掩盖路由通信（SBO），兼顾消除尾块空转与捕获 CUDA Graph。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 5,
+    "high_pct": 91,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "b29c09ff5a61b1058c854d80c43ffe1a99fdaae548b4f215f7b3de69cbf9ca69"
+  },
+  {
+   "id": "comm.compute_comm_overlap.tiled_gemm_collective_overlap",
+   "topic": "comm.compute_comm_overlap",
+   "domain": "comm",
+   "title": "矩阵乘与集合通信分块流水及小批单核融合",
+   "summary": "借助对称虚拟内存或硬件拷贝引擎（Copy Engine）按分块（Tile）粒度边算边传：小 batch 用单核内联融合省去显存往返，大 batch 切换零 SM 拷贝流水或尾核融合以避免重复读取权重。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 10,
+    "high_pct": 42,
+    "metric": "单步时间",
+    "basis": "verified"
+   },
+   "sha256": "0828967f43cf0c4b0ba659c7ce872d47a21fab46529b43252b6489a749b2ac72"
+  },
+  {
+   "id": "comm.compute_comm_overlap.device_initiated_and_sm_budget",
+   "topic": "comm.compute_comm_overlap",
+   "domain": "comm",
+   "title": "核内直发单边通信、发后释 SM 钩子与通信 SM 预算控制",
+   "summary": "由 GPU 核内线程直写对称内存或网卡门铃并用轮次标志替代全局屏障，结合提交即返的零 SM 钩子（return_recv_hook）、网内归约与专用通信器 CTA 限额，消除主机介入与主计算波次膨胀。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 7,
+    "high_pct": 70,
+    "metric": "TPOT",
+    "basis": "verified"
+   },
+   "sha256": "0285e39264812ddded4dd08cdfb7ac9d0ad8e5e460222c2592950123e91246ca"
+  },
+  {
+   "id": "comm.compute_comm_overlap.pipeline_and_ring_cp_overlap",
+   "topic": "comm.compute_comm_overlap",
+   "domain": "comm",
+   "title": "跨层/跨阶段传输重叠与序列环状流水（逐层 KV、DWDP、异步 PP、Ring/DCP）",
+   "summary": "借助分离部署逐层推 KV、高带宽域异步预取下层压缩专家权重（DWDP）、满 SM 流水线延后收包，以及长上下文预填环形注意力与解码分片 KV 定长 LSE 归约，将跨阶段与跨卡大流量藏入前向计算。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 15,
+    "high_pct": 55,
+    "metric": "TTFT",
+    "basis": "verified"
+   },
+   "sha256": "a025ee003a657776c5ebabae345071ef5c716c83a2763bcd4d26975f1cf9c9bb"
+  },
+  {
+   "id": "comm.compute_comm_overlap.wave_aware_cta_throttling",
+   "topic": "comm.compute_comm_overlap",
+   "domain": "comm",
+   "title": "按计算核尾波空闲 SM 动态调节通信 CTA 配额",
+   "summary": "设想方案：按各静态图批次档位主计算核的尾波空闲 SM 余量动态限制并发通信 CTA 上限，满波无余量档位自动切换零 SM 通道或串行，消除并发通信引发的整波次耗时跳升。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 4,
+    "high_pct": 15,
+    "metric": "单步时间",
+    "basis": "theory"
+   },
+   "sha256": "829903f06992a2a7782ece04abfdcd14caedd2f7391fd02ad0763df13850aabe"
+  },
+  {
+   "id": "comm.interconnect_runtime.pcie_numa_and_gdr_topology",
+   "topic": "comm.interconnect_runtime",
+   "domain": "comm",
+   "title": "对准 PCIe/NUMA 亲和拓扑、打通 GPUDirect RDMA 直通与 1:1 网卡机内环回",
+   "summary": "按 PCIe 树与双路 NUMA 亲和关系约束读写路径与 CPU 绑核，规避交换芯片多源并发写降速，并借助 DMA-BUF / peermem、IBGDA 与 1:1 网卡环回打通零拷贝直通。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 15,
+    "high_pct": 50,
+    "metric": "TTFT",
+    "basis": "verified"
+   },
+   "sha256": "7813e9731f9f3af9bf3ab45f193ea62b6022e6f3468a9c1c131968f74d551ca8"
+  },
+  {
+   "id": "comm.interconnect_runtime.symm_mem_and_nccl_device_api",
+   "topic": "comm.interconnect_runtime",
+   "domain": "comm",
+   "title": "对称虚拟内存窗口（VMM / MNNVL）与 NCCL Device API（LSA / Multimem / GIN）核内直发",
+   "summary": "通过 CUDA VMM 与 IMEX 建立对称虚拟地址窗口，结合 NCCL 2.28+ 设备侧 LSA、Multimem 多播与 GIN 核内 RDMA，省去核启动间隙、压低通信 SM 占用并支持动态长度捕获 CUDA Graph。",
+   "kind": "established",
+   "evidence_tier": "supported",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 5,
+    "high_pct": 25,
+    "metric": "TPOT",
+    "basis": "supported"
+   },
+   "sha256": "459805a68da4bebd6433b2611ef5259e0bcde57110b432451ff37d53339027e5"
+  },
+  {
+   "id": "comm.interconnect_runtime.nccl_cost_tuning_direct_nic_and_efa",
+   "topic": "comm.interconnect_runtime",
+   "domain": "comm",
+   "title": "保留 NCCL 代价模型选路、启用 Grace Direct NIC 并调优 RoCE/IB 无损多路径与 EFA 边界",
+   "summary": "清理无实测依据的全局固定算法宏以保留按字节自适应选路，开启 Grace Direct NIC Gen6 直连，对齐 RoCE 无损队列与多 QP 或 EFA NET/OFI 插件，并按快慢域带宽比收敛并行半径。",
+   "kind": "established",
+   "evidence_tier": "supported",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": null,
+    "high_pct": null,
+    "metric": "吞吐",
+    "basis": "supported"
+   },
+   "sha256": "af14f45591aa28459eae52b065da5387590b6bc4d6c6726c2b8e625a859697a4"
+  },
+  {
+   "id": "comm.interconnect_runtime.unified_vmm_mr_pool",
+   "topic": "comm.interconnect_runtime",
+   "domain": "comm",
+   "title": "启动早期建立统一对齐虚拟内存池完成单次 RDMA 与对称窗口预注册",
+   "summary": "设想方案：在分配模型权重与 KV 池之前预建 2 MiB / 64 KiB 对齐的统一物理内存池，一次性完成对称映射与大块网卡 MR 注册，在生命周期互斥的通信阶段间按切片分时复用以节省显存并消除对齐碎片。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 2,
+    "high_pct": 6,
+    "metric": "显存",
+    "basis": "theory"
+   },
+   "sha256": "97c42f16a4badc273308aeb0af99edb83a0c66161aae51cbf35a18d085d59626"
+  },
+  {
+   "id": "comm.kv_transfer.zero_copy_rdma_mnnvl_and_nixl",
+   "topic": "comm.kv_transfer",
+   "domain": "comm",
+   "title": "零拷贝直通搬运 KV：多网卡 GDR、MNNVL 与 NIXL 后端",
+   "summary": "网卡或 NVLink 直接读写显存，不经主机内存、不占 SM；选对 Mooncake TE 或 NIXL 后端，网卡同 NUMA、走多路径、多线程发送，带宽接近多口线速。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 0,
+    "high_pct": 70,
+    "metric": "TTFT",
+    "basis": "theory"
+   },
+   "sha256": "abc6503181781f7ebf1470db757480256e2f793053a64da4bb65e0c042a42975"
+  },
+  {
+   "id": "comm.kv_transfer.hetero_layout_mapping",
+   "topic": "comm.kv_transfer",
+   "domain": "comm",
+   "title": "拼成大块再传：大页、页优先布局与异构并行分片重映射",
+   "summary": "将 page_size 设为 >=64 并采用同页各层连续排布（page_first），异构 TP 时先在显存暂存区拼成连续大块，MLA 共享潜变量仅由单秩写出，使传输从受门铃次数限制回到受链路带宽限制。",
+   "kind": "established",
+   "evidence_tier": "supported",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 100,
+    "high_pct": 400,
+    "metric": "吞吐",
+    "basis": "supported"
+   },
+   "sha256": "ab523d0911ed2d47c3bb2b6c27a56c7d29b1b265623db64997ce78538f56a12c"
+  },
+  {
+   "id": "comm.kv_transfer.layerwise_streaming_and_wire_compression",
+   "topic": "comm.kv_transfer",
+   "domain": "comm",
+   "title": "把传输藏到计算后面或减少在途字节：按层流式推送与 KV 在途压缩",
+   "summary": "传输占首词延迟比例大时：槽有余量就按层异步推送，用后续层计算掩盖；网卡不够就用 FP8/NVFP4 KV 或比特流编码减字节；占比 <5% 时改为算完再占槽。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 10,
+    "high_pct": 70,
+    "metric": "TTFT",
+    "basis": "verified"
+   },
+   "sha256": "930c501316fc386ff9b1b25a5284b4701274b29dd7f16e3bc883d50b833ecc16"
+  },
+  {
+   "id": "comm.kv_transfer.inflight_dedup_fanout",
+   "topic": "comm.kv_transfer",
+   "domain": "comm",
+   "title": "合并发往冷解码节点的在途重复前缀，并在目标机内二次分发",
+   "summary": "设想方案：并发请求向同一冷解码节点发相同前缀块时只跨机传一次；节点内多卡都要的数据由一张卡跨机接收，再经 NVLink 或 PCIe P2P 机内分发。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 10,
+    "high_pct": 50,
+    "metric": "吞吐",
+    "basis": "theory"
+   },
+   "sha256": "0f65d5462a1046a981367ccd54ed67781930b32dbcf8fbb0ac0da73280bbbc25"
+  },
+  {
+   "id": "comm.moe_a2a.deepep_and_nccl_gin_slotted_a2a",
+   "topic": "comm.moe_a2a",
+   "domain": "comm",
+   "title": "NVLink+RDMA 双模与多上下文固定槽异步派发合并（DeepEP / NCCL-EP / NIXL-EP）",
+   "summary": "预填阶段先在机内 NVLink 去重再发跨机 RDMA，解码阶段经 IBGDA、多上下文 GIN 或 NIXL 单边直写固定槽位，免除主机动态长度同步以捕获 CUDA Graph 并与计算重叠。",
+   "kind": "established",
+   "evidence_tier": "supported",
+   "requires_traits": [
+    "moe:fine"
+   ],
+   "gain": {
+    "low_pct": 10,
+    "high_pct": 35,
+    "metric": "单步时间",
+    "basis": "supported"
+   },
+   "sha256": "5da42800161e5ba2d92096997ef3278e47f5b9c898457255cb092e0e16b52ed7"
+  },
+  {
+   "id": "comm.moe_a2a.mooncake_ep",
+   "topic": "comm.moe_a2a",
+   "domain": "comm",
+   "title": "无 NVLink 节点 GPU 直驱网卡门铃固定槽稀疏派发合并（Mooncake-EP IBGDA）",
+   "summary": "通过 MLX5 DevX 与 gpu-dmabuf 由 GPU 直写同根桥亲和网卡门铃，无需机内 NVLink 即可在纯 PCIe+RDMA 多机集群上捕获 CUDA Graph 执行稀疏专家 All-to-All。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "moe:fine"
+   ],
+   "gain": {
+    "low_pct": 20,
+    "high_pct": 45,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "482a9fde13ad870295aba839d993825e6c49d2dbcd10706f06ba8f1867f73fe6"
+  },
+  {
+   "id": "comm.moe_a2a.nvswitch_and_mnnvl_onesided_a2a",
+   "topic": "comm.moe_a2a",
+   "domain": "comm",
+   "title": "对称内存（NVSwitch / MNNVL）单边直写、P2P FIFO 与哨兵免栅栏派发合并",
+   "summary": "在 NVSwitch 或机柜级 MNNVL 统一地址域内，用对称单边读写、LL128 FIFO、按源卡（rank-major）去重与轮询哨兵省去双边握手和系统栅栏，并在小 batch 下衔接持久化融合单核。",
+   "kind": "established",
+   "evidence_tier": "supported",
+   "requires_traits": [
+    "moe:fine"
+   ],
+   "gain": {
+    "low_pct": 10,
+    "high_pct": 30,
+    "metric": "TPOT",
+    "basis": "supported"
+   },
+   "sha256": "51573c94bd1af0c070d373acbad3df09bb2dcabd2680d88b940b72619d05c833"
+  },
+  {
+   "id": "comm.moe_a2a.quantized_payload_and_locality_a2a",
+   "topic": "comm.moe_a2a",
+   "domain": "comm",
+   "title": "片上低比特载荷压缩（FP8 / MXFP8 / NVFP4）、前置量化全收集与冗余就近分流",
+   "summary": "宽 EP 下在通信核片上完成块缩放低比特量化派发与单级 FP32 合并归约；小 EP 或混合专家 TP 下改用前置量化单组 AllGather；热点专家偏斜时开启冗余副本就近本机分流与后台双槽预取。",
+   "kind": "established",
+   "evidence_tier": "supported",
+   "requires_traits": [
+    "moe:fine"
+   ],
+   "gain": {
+    "low_pct": 8,
+    "high_pct": 25,
+    "metric": "单步时间",
+    "basis": "supported"
+   },
+   "sha256": "6580463b2d9f5747c04d2dcf93f5de62344318faaa03d68a53c66f6acacc2130"
+  },
+  {
+   "id": "comm.moe_a2a.hierarchical_dedup_combine",
+   "topic": "comm.moe_a2a",
+   "domain": "comm",
+   "title": "跨机同轨节点级去重派发与远端机内预归约两级单边 A2A",
+   "summary": "设想方案：针对跨机解码固定槽平铺 All-to-All 在同一远端节点命中多个专家时的重复跨网传输，通过同轨 RDMA 对每个命中的远端节点只发一份激活并在远端机内预做 FP32 部分和后再单次写回。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "moe:fine"
+   ],
+   "gain": {
+    "low_pct": 10,
+    "high_pct": 30,
+    "metric": "单步时间",
+    "basis": "theory"
+   },
+   "sha256": "03cd63b8ce6411ed3d85c27c95556b6102809067d099555b0b415c8e06a61b35"
+  },
+  {
+   "id": "comm.collectives.in_network_nvls_and_ib_sharp",
+   "topic": "comm.collectives",
+   "domain": "comm",
+   "title": "交换机多播与在网归约（NVLS / IB SHARP）",
+   "summary": "在单 NVLink 域或同轨 InfiniBand 集群中，将集合通信的求和与广播卸载至交换芯片网内执行，把多跳同步压成单跳并将通信占用的 SM 压至 6 个以内。",
+   "kind": "established",
+   "evidence_tier": "supported",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 5,
+    "high_pct": 20,
+    "metric": "单步时间",
+    "basis": "supported"
+   },
+   "sha256": "2e118545a33cb96ee81a54046b55d6936b2bdc516773c9f9a95955a66402f348"
+  },
+  {
+   "id": "comm.collectives.symm_oneshot_twoshot_and_slotted_rs",
+   "topic": "comm.collectives",
+   "domain": "comm",
+   "title": "对称内存单边推送归约与固定槽位变长 RS",
+   "summary": "基于对称双缓冲工作区，用 16 字节投递写与本地翻转哨兵执行 1-shot / 2-shot AllReduce；对变长 ReduceScatter 采用固定槽位、免全局屏障的单级 FP32 推送以完整捕获 CUDA Graph。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 15,
+    "high_pct": 55,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "bd036b64b0b41a9d3ebd78f2cae9059f53b4293fcb7d026791ba4ea948db5986"
+  },
+  {
+   "id": "comm.collectives.topology_algo_and_quantized_ar",
+   "topic": "comm.collectives",
+   "domain": "comm",
+   "title": "大包拓扑分流（Tree / GDR 环回）与分组量化 AllReduce",
+   "summary": "针对长预填大包受带宽限制的 AllReduce，通过独立通信器切换局部 Tree 算法或 1:1 网卡 GPUDirect RDMA 机内环回抬高有效带宽，或按块在线量化为 FP8 / INT8 减半线上字节。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 3,
+    "high_pct": 22,
+    "metric": "TTFT",
+    "basis": "verified"
+   },
+   "sha256": "795a19ba415f2137a40595553fc6992c234b2458359f1b5289544fbe14af7055"
+  },
+  {
+   "id": "comm.collectives.ar_finalize_norm_quant_fusion",
+   "topic": "comm.collectives",
+   "domain": "comm",
+   "title": "AllReduce 与 MoE 收尾、残差归一化、量化单核融合",
+   "summary": "借助对称内存单边归约与 PDL 提前唤醒机制，将子层尾部的 MoE Finalize、AllReduce、残差相加、RMSNorm 与下层 FP8 / NVFP4 输入量化合为单核，省去显存往返与巨型中间缓冲。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 5,
+    "high_pct": 15,
+    "metric": "TPOT",
+    "basis": "verified"
+   },
+   "sha256": "eb6f68e739d782ecb35fb2979416b61b998702f3847ebd12d7c9be6b19d19a70"
+  },
+  {
+   "id": "comm.collectives.algebraic_pre_reduce_vocab_and_lse",
+   "topic": "comm.collectives",
+   "domain": "comm",
+   "title": "可结合代数预归约：词表极值单播与 (O, LSE) 合并",
+   "summary": "利用全局最大值与在线 Softmax 偶对 (O, LSE) 的分片可结合性，词表分片贪心校验仅单播 8 字节局部极值，KV 序列分片仅交换定长局部输出与 FP32 LSE 并做单级重标定合并。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 8,
+    "high_pct": 35,
+    "metric": "TPOT",
+    "basis": "verified"
+   },
+   "sha256": "4af0671cbc953ae30b7094bfb44e1f5ad549ffcc97e3573d186b5fea3d9721b7"
+  },
+  {
+   "id": "comm.collectives.sharded_lse_topk_push",
+   "topic": "comm.collectives",
+   "domain": "comm",
+   "title": "词表分片 LSE 与前 k 候选单播推送",
+   "summary": "设想方案：针对需要输出 logprobs、Top-k 随机采样或温度 T>0 投机校验的大词表 TP 场景，各卡单趟扫描算出 FP32 分片 LSE 与局部前 k 大候选并经对称内存单播交换，免除全词表收集。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 6,
+    "high_pct": 12,
+    "metric": "TPOT",
+    "basis": "theory"
+   },
+   "sha256": "1dc292cad7c0a1b163e905767725efea64bfa8fa0dabe52362e739d5f6557f9f"
+  },
+  {
+   "id": "kernels.gemm_quant.quant_formats_and_sensitivity",
+   "topic": "kernels.gemm_quant",
+   "domain": "kernels",
+   "title": "选量化格式：缩放粒度、缩放布局与敏感层分级",
+   "summary": "按硬件指令选编码与缩放粒度，加载期按核要求排好缩放，敏感层留高精度，改精度后做配对验收。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 48,
+    "high_pct": 73,
+    "metric": "显存",
+    "basis": "verified"
+   },
+   "sha256": "4e0ac72f62b4532cf152e4cf940d6d967c0f6182674cc4ec405f3e91558ddebb"
+  },
+  {
+   "id": "kernels.gemm_quant.fp8_and_blackwell_block_scaled_gemm",
+   "topic": "kernels.gemm_quant",
+   "domain": "kernels",
+   "title": "大 M 让权重与激活同走低比特张量核（FP8 / MXFP8 / NVFP4）",
+   "summary": "行数过拐点后耗时由乘加决定：Hopper 用 FP8 W8A8，Blackwell 用内置块缩放的 MXFP8/NVFP4，并按 K%128 与行数选核。",
+   "kind": "established",
+   "evidence_tier": "supported",
+   "requires_traits": [
+    "cap:fp8_tc"
+   ],
+   "gain": {
+    "low_pct": null,
+    "high_pct": null,
+    "metric": "吞吐",
+    "basis": "supported"
+   },
+   "sha256": "b5876d40af6933445a32dac2d1a551750e398d7de57d2017347c7caf60b39d95"
+  },
+  {
+   "id": "kernels.gemm_quant.weight_only_dequant_gemm",
+   "topic": "kernels.gemm_quant",
+   "domain": "kernels",
+   "title": "小 M 只压权重：寄存器内反量化的 W4A16 / W8A16（Machete / FlashInfer）",
+   "summary": "行数低于拐点时耗时几乎全在读权重：权重存 4/8-bit、激活留 16-bit，寄存器内还原后送张量核，按权重字节比例提速。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 20,
+    "high_pct": 60,
+    "metric": "TPOT",
+    "basis": "supported"
+   },
+   "sha256": "8593256d293e4dca7d8b36f310c9887820e0cab696e65fef4308953902344bde"
+  },
+  {
+   "id": "kernels.gemm_quant.w4a8_and_layer_unpack_fp8",
+   "topic": "kernels.gemm_quant",
+   "domain": "kernels",
+   "title": "4-bit 权重配 8-bit 乘加：W4A8 混合输入核与按层解包 FP8",
+   "summary": "须保留 4-bit 权重而 M 已过 W4A16 拐点时，把乘加切到 8-bit 张量核：寄存器内转换或按层解包到复用暂存区。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 20,
+    "high_pct": 48,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "661bb1450fcc76101b198226eda0664fe7d5b708327ee5c1e545508b936aa3ab"
+  },
+  {
+   "id": "kernels.gemm_quant.lora_shrink_expand_quant_base",
+   "topic": "kernels.gemm_quant",
+   "domain": "kernels",
+   "title": "多 LoRA 共享低比特底座：整批一次底座矩阵乘 + 分段旁路",
+   "summary": "多适配器混批时整批共用一次低比特底座矩阵乘，适配器部分用两次分段核完成收缩与扩张。",
+   "kind": "established",
+   "evidence_tier": "supported",
+   "requires_traits": [
+    "extra:lora"
+   ],
+   "gain": {
+    "low_pct": 100,
+    "high_pct": 300,
+    "metric": "吞吐",
+    "basis": "supported"
+   },
+   "sha256": "941172ec8330dc83e0acd97b7f5d69c6337fa730eefe615ea881354321e9cd4d"
+  },
+  {
+   "id": "kernels.gemm_quant.adaptive_act_precision_dualpath",
+   "topic": "kernels.gemm_quant",
+   "domain": "kernels",
+   "title": "同一份 4-bit 权重按行数切换 W4A16 与 W4A8/W4A4（设想）",
+   "summary": "设想：只存一份块缩放 4-bit 权重，小 M 档位走 W4A16，大 M 档位走 W4A8/W4A4 原生核，不增权重显存。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 10,
+    "high_pct": 30,
+    "metric": "单步时间",
+    "basis": "theory"
+   },
+   "sha256": "ea964ff19a82bfa4767d3c644107b4fba521405e39e58c66fbb69bc4b0f8f880"
+  },
+  {
+   "id": "kernels.moe.grouped_and_mixed_precision_moe",
+   "topic": "kernels.moe",
+   "domain": "kernels",
+   "title": "本地专家分组矩阵乘与按词元数混精选配核",
+   "summary": "合并多专家变长矩阵乘并跳过空专家，按单专家词元数相对屋脊拐点选配块缩放同精度核或 4 比特权重混精核。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 15,
+    "high_pct": 62,
+    "metric": "单步时间",
+    "basis": "verified"
+   },
+   "sha256": "a5b31744f689ec27e72a843fb168cdb9f11c386048c2bba6761343be61fa3e30"
+  },
+  {
+   "id": "kernels.moe.persistent_megamoe",
+   "topic": "kernels.moe",
+   "domain": "kernels",
+   "title": "跨卡通信与专家计算融合的持久化核（Persistent MegaMoE）",
+   "summary": "用单个对称内存持久化核或依赖核链把跨卡分发、专家矩阵乘和加权归并融合执行，重叠收发与计算并省去中间显存读写。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "moe:fine"
+   ],
+   "gain": {
+    "low_pct": 6,
+    "high_pct": 50,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "fdb1d9e01921d7fd84bf3f825a6bdc8b8549a926b9e8ac13f8f3e1ffe7f2ff20"
+  },
+  {
+   "id": "kernels.moe.permute_act_finalize_fusion",
+   "topic": "kernels.moe",
+   "domain": "kernels",
+   "title": "词元重排、门控激活量化与归并后处理融合核",
+   "summary": "将输入收集重排、SwiGLU 加在线量化、以及加权归并连同 AllReduce 与残差 RMSNorm 融合，省去 top-k 膨胀缓冲显存往返。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 3,
+    "high_pct": 15,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "84fa93959b8362b4f407b9a09cbfdd1059152f77eeb66ce04a79889c1ee7c4b0"
+  },
+  {
+   "id": "kernels.moe.routing_topk_eplb",
+   "topic": "kernels.moe",
+   "domain": "kernels",
+   "title": "融合门控路由、Top-K 选择、负载均衡映射与块对齐舍入核",
+   "summary": "将门控归一化、Top-K 选优、静态图无效行掩码、EPLB 物理专家查表与块对齐舍入融合，减少小核启动间隙与尾块空算。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 2,
+    "high_pct": 14,
+    "metric": "单步时间",
+    "basis": "verified"
+   },
+   "sha256": "6afa15c32896644fbce0a57c523a6d9e60fc3331b0d10f58c1153d9634b8580d"
+  },
+  {
+   "id": "kernels.moe.adaptive_tier_dispatch",
+   "topic": "kernels.moe",
+   "domain": "kernels",
+   "title": "按单专家实时词元数同层分流异构核（热门大块核 + 长尾窄块核）",
+   "summary": "设想在设备端按单专家实时词元数将同层热门专家与长尾稀疏专家分流至大块张量核与窄块免补齐核执行。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "moe:fine"
+   ],
+   "gain": {
+    "low_pct": 8,
+    "high_pct": 22,
+    "metric": "单步时间",
+    "basis": "theory"
+   },
+   "sha256": "2dc12f91c698328306a5605f8962f62c9d7c43d106c9985dd8d3e9733b5f7cd5"
+  },
+  {
+   "id": "kernels.attention_dense.flash_async_fp8_and_ragged_prefill",
+   "topic": "kernels.attention_dense",
+   "domain": "kernels",
+   "title": "异步流水、块缩放 FP8 与直读页表预填核",
+   "summary": "通过在线 Softmax、TMA 异步双组乒乓流水、多项式软件 exp2、块缩放平滑 FP8 核及直读分页表，消除中间矩阵往返、超越函数等待与历史页拼接拷贝。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 50,
+    "high_pct": 100,
+    "metric": "注意力核吞吐",
+    "basis": "verified"
+   },
+   "sha256": "cb9b5fe0a36b620b702f87876c7cb69391f893c9974b9ea62e614101dd6d348c"
+  },
+  {
+   "id": "kernels.attention_dense.paged_gqa_xqa_fp8_and_splitkv_decode",
+   "topic": "kernels.attention_dense",
+   "domain": "kernels",
+   "title": "GQA 头折叠、融合 FP8 KV 与 Split-KV 解码核",
+   "summary": "用分页管理消除预留碎片并按序列长度选配页长，将同组查询头折叠进紧凑分块，配合核内融合反量化 8-bit KV、TMEM 乒乓及自适应 Split-KV 跑满显存带宽。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": null,
+    "high_pct": 139.7,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "1b85f946d1086558d43384ef7014fb9627e592cdb455d0201c2788dfd72d0ee4"
+  },
+  {
+   "id": "kernels.attention_dense.kv4_gqa_dequant_and_nvfp4_decode",
+   "topic": "kernels.attention_dense",
+   "domain": "kernels",
+   "title": "分离 K/V 的 4-bit 去偏解包与块缩放 NVFP4/MXFP4 核",
+   "summary": "分离 K/V 的模型可用低比特打包、分组缩放和首尾高精度保护减少 KV 占用。实际吞吐受解包开销、显存带宽和可用并发限制。",
+   "kind": "established",
+   "evidence_tier": "supported",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": null,
+    "high_pct": null,
+    "metric": "吞吐",
+    "basis": "supported"
+   },
+   "sha256": "e9f7cfce4daf9680c05034bdf06331b9a1f3ec64dbe1f98cf91f2f805374fc63"
+  },
+  {
+   "id": "kernels.attention_dense.swa_sink_and_vit_varlen_kernels",
+   "topic": "kernels.attention_dense",
+   "domain": "kernels",
+   "title": "滑窗跳块、锚点融合与视觉非因果变长核",
+   "summary": "在内层循环直接跳过滑窗外历史块，将注意力锚点并入在线 Softmax 分母，并用一维累计偏移 cu_seqlens 驱动分块局部与视觉双向变长核，消除无效读写与二维掩码。",
+   "kind": "established",
+   "evidence_tier": "supported",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": null,
+    "high_pct": null,
+    "metric": "单步时间",
+    "basis": "supported"
+   },
+   "sha256": "a286d2d443f0d19a0135f7f6f1310f736bf504fd8a5335f430c85b33a6c2aef1"
+  },
+  {
+   "id": "kernels.attention_dense.cascade_and_pod_fusion",
+   "topic": "kernels.attention_dense",
+   "domain": "kernels",
+   "title": "LSE 级联合并公共前缀与单核共置预填解码",
+   "summary": "利用 base-2 对数和指数（LSE）结合律将多请求共享的公共前缀合并为单次高复用矩阵乘，或在混部单核中共置预填与解码线程块，压减重复带宽读取与波次排空等待。",
+   "kind": "established",
+   "evidence_tier": "supported",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 15,
+    "high_pct": 60,
+    "metric": "TPOT",
+    "basis": "supported"
+   },
+   "sha256": "19e32490e9abda4c6b3b25b7d919f96a303a2f8b4f6f6b8a145c766ea6e98242"
+  },
+  {
+   "id": "kernels.attention_dense.l2_pinned_prefix_swa_split_decode",
+   "topic": "kernels.attention_dense",
+   "domain": "kernels",
+   "title": "单核公共前缀驻留 L2 与尾页原位合并解码",
+   "summary": "设想单持久核用驱逐提示分离公共前缀（驻留 L2）与尾块（流式绕过），由最后到达者经 L2 邮箱原位完成 LSE 合并。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 10,
+    "high_pct": 25,
+    "metric": "单步时间",
+    "basis": "theory"
+   },
+   "sha256": "5839ea0e36cac8da729abcc29b2838b09b69008dfb5d467c1b0b3c67e72af73c"
+  },
+  {
+   "id": "kernels.linear_hybrid.chunked_linear_prefill_kda_gdn_ssd",
+   "topic": "kernels.linear_hybrid",
+   "domain": "kernels",
+   "title": "线性与状态空间分块矩阵乘预填、变长打包及图捕获封装",
+   "summary": "利用 WY 表示或半可分矩阵对偶将逐词串行状态递推转为分块 Tensor Core 矩阵乘，按门控形态匹配安全块长与双核拆分，并结合变长打包、值维切分与自定义算子封装消除拼批循环和断图空隙。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 4,
+    "high_pct": 35,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "636e66e5dc1995f4a568d3fa8bfc2372051a44631609403aa718b1f49cb1fcfc"
+  },
+  {
+   "id": "kernels.linear_hybrid.kda_fused_decode_and_spec_verify",
+   "topic": "kernels.linear_hybrid",
+   "domain": "kernels",
+   "title": "线性状态层单步融合解码、窄头集群协作与链式投机验证核",
+   "summary": "解码阶段在单核内融合宽度为 4 的短卷积、激活、门控递推与归一化以省去中间激活显存往返，对窄头数模型开启 2-CTA Cluster 提升占用率，并在投机验证切块时外提跨块共享的键范数与门控指数。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 3,
+    "high_pct": 12,
+    "metric": "单步时间",
+    "basis": "verified"
+   },
+   "sha256": "04f8615ee322a303cb7e6338cba770aa5aeed1c9466d9ff1376a70baaa4f28d8"
+  },
+  {
+   "id": "kernels.linear_hybrid.sequence_split_cp_and_step_checkpoint",
+   "topic": "kernels.linear_hybrid",
+   "domain": "kernels",
+   "title": "长序列时间维两阶段状态传递并行与核内步进检查点直写",
+   "summary": "利用线性递推结合律将超长序列沿时间维切段，首遍从零初态并行计算各段局部增量，次遍跨段归约固定维状态并修正输出，同时在核内按缓存页对齐步距直接写出状态检查点。",
+   "kind": "established",
+   "evidence_tier": "supported",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 15,
+    "high_pct": 45,
+    "metric": "TTFT",
+    "basis": "supported"
+   },
+   "sha256": "17a03007a2961d22f15721de762b7a48b30fcca9bed2eb959372c0d84232e2dd"
+  },
+  {
+   "id": "kernels.linear_hybrid.fp8_block_wy_linear_prefill",
+   "topic": "kernels.linear_hybrid",
+   "domain": "kernels",
+   "title": "块内 FP8 矩阵乘与 FP32 状态链混合精度线性预填核",
+   "summary": "设想方案：在分块线性预填核中让块内三角求逆与跨块主状态全程保持 FP32，仅把占预填运算量超 90% 的规整块矩阵乘在线按行量化至 FP8 Tensor Core 执行后再累加回主状态。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "cap:fp8_tc"
+   ],
+   "gain": {
+    "low_pct": 4,
+    "high_pct": 12,
+    "metric": "TTFT",
+    "basis": "theory"
+   },
+   "sha256": "9b426509fbc85af158afc01682f8880bc8d054097e603b0667174baa8a08ab80"
+  },
+  {
+   "id": "kernels.mla_sparse.mla_absorb_and_flashmla_fp8",
+   "topic": "kernels.mla_sparse",
+   "domain": "kernels",
+   "title": "MLA 潜变量吸收、运行时大页直通与混合精度 FP8 注意力核",
+   "summary": "通过键值上投影矩阵吸收让局部多头共享单份潜变量缓存，配合局部头数对齐、16B 大页直通及保留 RoPE 精度的混合 FP8 核，压减缓存显存并提升张量核算力。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "attn:mla"
+   ],
+   "gain": {
+    "low_pct": 4,
+    "high_pct": 40,
+    "metric": "单步时间",
+    "basis": "verified"
+   },
+   "sha256": "90879a687db49c83c41db9d8c0db263a416dbf7247bd8ace8c817c6ec5b85f59"
+  },
+  {
+   "id": "kernels.mla_sparse.nvfp4_mla_2d_block_and_rope_residual",
+   "topic": "kernels.mla_sparse",
+   "domain": "kernels",
+   "title": "原生 FP4 张量核全操作数 MLA：16×16 二维共享块与 RoPE 残差核",
+   "summary": "对 NoPE 潜变量采用 16×16 二维共享块缩放直通两次原生 FP4 张量核，对敏感的 RoPE 通道补充低比特残差块或保留 FP8，在倍增算力与再省四成缓存的同时守住长文精度。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "attn:mla",
+    "cap:fp4_tc"
+   ],
+   "gain": {
+    "low_pct": 25,
+    "high_pct": 90,
+    "metric": "吞吐",
+    "basis": "supported"
+   },
+   "sha256": "d2acbf47f8ac2cfec5ef7f62de294cbc24cc69c95169e328fbf8c48ed208cbaa"
+  },
+  {
+   "id": "kernels.mla_sparse.sparse_indexer_and_block_sparse",
+   "topic": "kernels.mla_sparse",
+   "domain": "kernels",
+   "title": "分层候选表分页稀疏索引、L2 感知扫键与两阶段粗筛块稀疏核",
+   "summary": "打通按真实序列长度扫描的分页索引与 16k 候选表块缩放核，配合超 L2 容量串行扫键、步内瞬态粗筛复核及上界跳块核，消除空扫浪费并守住长尾召回率。多词验证时检查尾页对齐是否导致快速核回退。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "attn:dsa"
+   ],
+   "gain": {
+    "low_pct": null,
+    "high_pct": null,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "0f15d2f3546ebf01f051b8028a29952bb06e10ea47cda3833fc6a1df21621df0"
+  },
+  {
+   "id": "kernels.mla_sparse.wide_head_and_divisor_splitkv",
+   "topic": "kernels.mla_sparse",
+   "domain": "kernels",
+   "title": "稀疏 MQA 宽头单线程块核与全整除因子键值切分调度",
+   "summary": "在多头共享同一稀疏选页表的条件下，单波次并发用单线程块包揽全部局部头省去重复读键值与归约，低并发则枚举键值块数的全部正约数切分以消除高路数慢归约。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "attn:dsa"
+   ],
+   "gain": {
+    "low_pct": 3,
+    "high_pct": 12,
+    "metric": "单步时间",
+    "basis": "verified"
+   },
+   "sha256": "edb7e61f600d9fadea3ff18e6b9b7b33501f74f2089eebc88cb04067da28369c"
+  },
+  {
+   "id": "kernels.mla_sparse.streaming_topk_fused_indexer",
+   "topic": "kernels.mla_sparse",
+   "domain": "kernels",
+   "title": "片上流式阈值过滤与分块 Top-k 融合稀疏索引核",
+   "summary": "设想在打分线程块片上共享内存直接维护第 k 大动态阈值与候选槽，先扫序列首尾高分块拉高阈值并在寄存器内丢弃低分词元，省去中间分数显存往返与独立选页核。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "attn:dsa"
+   ],
+   "gain": {
+    "low_pct": 3,
+    "high_pct": 18,
+    "metric": "单步时间",
+    "basis": "theory"
+   },
+   "sha256": "b59d4721805cb28522176651fcca959e7a0b7e2d5f0034f1aa6c4756c601c976"
+  },
+  {
+   "id": "kernels.fusion_and_memory.epilogue_and_sublayer_fusion_boundary",
+   "topic": "kernels.fusion_and_memory",
+   "domain": "kernels",
+   "title": "矩阵乘收尾内联与子层内融合的拆合边界",
+   "summary": "将共享同一输入且量化格式一致的并列投影合并为单次矩阵乘，把逐元素后处理放进矩阵乘收尾阶段，子层内部优先选用复合核；当寄存器或共享内存超预算拉低占用率时，在输入行数越过拐点后拆回双核执行。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 2,
+    "high_pct": 10,
+    "metric": "单步时间",
+    "basis": "verified"
+   },
+   "sha256": "21d7e00ed53889ee817769c44182e3fb8cf6dfefcd00e6204ea083b5a599e90e"
+  },
+  {
+   "id": "kernels.fusion_and_memory.norm_rope_quant_and_view_fusion",
+   "topic": "kernels.fusion_and_memory",
+   "domain": "kernels",
+   "title": "访存链单核融合与去拷贝",
+   "summary": "将归一化、旋转位置编码、门控激活、动态量化与分页键值写入合进单个向量化访存核并直写下游所需的交错缩放布局；对纯内存拷贝则改用非连续步幅视图、原位直写或零维分支短路直接消除。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 2,
+    "high_pct": 6,
+    "metric": "单步时间",
+    "basis": "verified"
+   },
+   "sha256": "4e035ba594fd1dd1ecf22b8826731771d62780a42fe17417b52e302037028157"
+  },
+  {
+   "id": "kernels.fusion_and_memory.l2_chunk_residency_and_wide_residual",
+   "topic": "kernels.fusion_and_memory",
+   "domain": "kernels",
+   "title": "按可用 L2 切行分块与多流宽残差合核",
+   "summary": "当相邻访存核无法合并且长序列中间张量超出可用 L2 缓存时，沿行维切分子块使中间态留驻 L2 连续流转；若模型采用多流宽残差结构，则优先将慢速高精度回退投影替换为低精度多路补偿与归一化融合核。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 0,
+    "high_pct": 5,
+    "metric": "TTFT",
+    "basis": "verified"
+   },
+   "sha256": "63193db5df282440a9804ac91d2b43ff6eeb3447e622afb32593c8200507087a"
+  },
+  {
+   "id": "kernels.fusion_and_memory.compiler_auto_fusion",
+   "topic": "kernels.fusion_and_memory",
+   "domain": "kernels",
+   "title": "编译器自动融合与模式替换",
+   "summary": "利用图编译器将大批胶水算子自动内联为融合核，对自定义归一化量化链注册子图模式替换并配合 CUDA Graph 整图重放；落地时须守住组合核寄存器阈值、动态维度调优键完整性与浮点舍入精度。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 2,
+    "high_pct": 10,
+    "metric": "单步时间",
+    "basis": "verified"
+   },
+   "sha256": "35e46d2c1e3585c743289c3c972424ceafeea151182106b327c96d4d5407832b"
+  },
+  {
+   "id": "kernels.fusion_and_memory.pdl_l2_window_epilogue_chain",
+   "topic": "kernels.fusion_and_memory",
+   "domain": "kernels",
+   "title": "用 L2 持久化窗口与 PDL 衔接主核和量化核",
+   "summary": "当旋转变换与交错块缩放等复杂量化因寄存器超限无法塞进主核收尾时，用流级 L2 持久化窗口把前驱输出留在片上缓存，再借可编程依赖启动（PDL）提前拉起后继量化核直接从 L2 读入并写出低比特结果。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "cap:pdl"
+   ],
+   "gain": {
+    "low_pct": 1.5,
+    "high_pct": 4.5,
+    "metric": "单步时间",
+    "basis": "theory"
+   },
+   "sha256": "833b0dbe951b10de965ada656a58e96135299e4e1690c5c728157cce4c75bc62"
+  },
+  {
+   "id": "kernels.toolchain_and_agents.dsl_selection_jit_aot_and_ptx",
+   "topic": "kernels.toolchain_and_agents",
+   "domain": "kernels",
+   "title": "按芯片指令与局部形状选编程栈并管住编译与溢出",
+   "summary": "根据目标 GPU 的原生 Tensor Core 指令集、每 SM 片上容量及切分后的局部矩阵维度选择算子编程栈，配合受控 JIT 缓存或离线 AOT 预编译消除服务期编译停顿，并守住零寄存器溢出与在线递推的浮点舍入一致性。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 11,
+    "high_pct": 62,
+    "metric": "单步时间",
+    "basis": "verified"
+   },
+   "sha256": "d8c80d1b4c657edf5d5a4bdd7f76140bb8bf5b34424ddf346094391986ef0965"
+  },
+  {
+   "id": "kernels.toolchain_and_agents.graph_safe_and_anticheat_contract",
+   "topic": "kernels.toolchain_and_agents",
+   "domain": "kernels",
+   "title": "生成核接入契约：防作弊验收、零宿主同步与形状区间守卫",
+   "summary": "新生成的融合算子或第三方特化核合入引擎前，须通过多随机种子刷空 L2 的防作弊基准验收，满足零宿主同步、静态工作区与全卡一致调优键以兼容 CUDA Graph，并加装形状区间守卫仅在实测胜出区间启用。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 2,
+    "high_pct": 25,
+    "metric": "单步时间",
+    "basis": "verified"
+   },
+   "sha256": "9f6fb7e7e9fbb9b3749e70d35ae67cdba3dfe1e8a015025d6a2f0c40a017cb9e"
+  },
+  {
+   "id": "kernels.toolchain_and_agents.profiling_guided_agent_synthesis",
+   "topic": "kernels.toolchain_and_agents",
+   "domain": "kernels",
+   "title": "剖析反馈与知识检索驱动的算子 Agent 生成",
+   "summary": "无需微调模型权重，先检索同构算子模板与目标芯片容量约束生成参数化分块 DSL 骨架，再串起编译、多形状数值对拍与 Nsight Compute 瓶颈分类闭环逐轮定向改写，直至逼近持续态 Roofline 上限。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 2,
+    "high_pct": 15,
+    "metric": "单步时间",
+    "basis": "verified"
+   },
+   "sha256": "7ad4f99aa46a9317be90ade07b977a5946c0a3d4f2812d2f31f283eb9b1326b0"
+  },
+  {
+   "id": "kernels.toolchain_and_agents.search_and_rl_kernel_optimization",
+   "topic": "kernels.toolchain_and_agents",
+   "domain": "kernels",
+   "title": "用树搜索、演化或执行奖励 RL 扩大算子寻优",
+   "summary": "当单链对话改写卡在局部次优分块或存在大批同构长尾算子待调优时，采用蒙特卡洛树搜索（MCTS）、演化种群或基于硬件执行奖励的强化学习扩大寻优空间，离线固化最优核源码后配合形状守卫派发上线。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 2,
+    "high_pct": 18,
+    "metric": "单步时间",
+    "basis": "verified"
+   },
+   "sha256": "71b3dd0a729ce891cfe7b319894e05936d0ab7d050d431e4e17a7c7191e2b11c"
+  },
+  {
+   "id": "kernels.toolchain_and_agents.anatomy_roi_budgeted_dispatch",
+   "topic": "kernels.toolchain_and_agents",
+   "domain": "kernels",
+   "title": "按关键路径独占耗时与屋脊余量分配搜索预算",
+   "summary": "在启动自动算子生成或树搜索前，先根据单步关键路径的非重叠独占耗时与持续态 Roofline 剩余空间算出各候选算子的单步净收益上限，剔除低于测量噪声底的目标，并按上限比例分配轮数与动态早停。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 3,
+    "high_pct": 10,
+    "metric": "单步时间",
+    "basis": "theory"
+   },
+   "sha256": "fd9717e9ac4b422d50e51c1ff7388c003b7e2572f5ac0ccf12ff4517c89c1891"
+  },
+  {
+   "id": "kvcache.compression_eviction.online_fp8_fp4_int4_kv_quant",
+   "topic": "kvcache.compression_eviction",
+   "domain": "kvcache",
+   "title": "在线低比特 KV 量化与敏感通道保护（FP8 / MXFP8 / NVFP4 / INT4）",
+   "summary": "保留全部词元，在具备寄存器融合反量化核时将在线 KV 压为校准 8-bit 或带首尾窗、通道残差与 RoPE 保护的 4/3/2-bit 格式。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 25,
+    "high_pct": 150,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "67d3e5c9f88d2c98180abac7ba2dc14c1addcf15d8b485b42dbb7f14cc1c61f9"
+  },
+  {
+   "id": "kvcache.compression_eviction.cold_tier_ckpt_and_codec",
+   "topic": "kvcache.compression_eviction",
+   "domain": "kvcache",
+   "title": "冷页低比特压缩、INT8 状态快照与传输流编码（Cold-Page / Int8Ckpt / CacheGen）",
+   "summary": "保持 GPU 热池精度与注意力核不变，仅在换出主存/NVMe 冷层、存线性递归快照或经慢网传输时做低比特量化与算术流编码。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 35,
+    "high_pct": 70,
+    "metric": "TTFT",
+    "basis": "verified"
+   },
+   "sha256": "884e8f38cc2ff805e721622fea1b380919b9c599f2db61dd0d378d9295188a79"
+  },
+  {
+   "id": "kvcache.compression_eviction.page_selection_and_token_eviction",
+   "topic": "kvcache.compression_eviction",
+   "domain": "kvcache",
+   "title": "查询感知动态选页与首尾保护词元驱逐（Quest / ShadowKV / CAKE / SnapKV）",
+   "summary": "多轮保留全量历史并用页包围盒或低秩 Key 配主存 Value 卸载动态只读关键页；单轮放宽精度或草稿池则永久裁剪中间词并保留首尾各至少 10% 锚点。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 50,
+    "high_pct": 151,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "512276733bf3cd3387179443bbfcb63a7b90f306c1652408a5a30b8220903ca7"
+  },
+  {
+   "id": "kvcache.compression_eviction.temperature_tiered_kv_precision",
+   "topic": "kvcache.compression_eviction",
+   "domain": "kvcache",
+   "title": "基于前缀页访问热度的显存内自适应精度降级（热页 FP8 → 温页 4-bit）",
+   "summary": "在显存内按基数树访问热度分层，热页与首尾锚点页保持 FP8/BF16，高水位时将待淘汰中间温页原位压成 4-bit 以替代慢速跨 PCIe 换出。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 15,
+    "high_pct": 45,
+    "metric": "TTFT",
+    "basis": "theory"
+   },
+   "sha256": "47ab119d1bf6381ce74e7f3a06536051258f578108dcc104eb01228e2ca5eb14"
+  },
+  {
+   "id": "kvcache.hybrid_state.unified_arena_and_aliased_pools",
+   "topic": "kvcache.hybrid_state",
+   "domain": "kvcache",
+   "title": "异构单池动态借还、跨层源池别名与潜向量非对称布局",
+   "summary": "将全注意力、滑窗与线性状态合入单池并按重算代价驱逐，仅存储和传输跨层唯一源层，对潜向量做非对称通道压缩并将稀疏索引按 64 token 连续存放。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 15,
+    "high_pct": 69,
+    "metric": "显存",
+    "basis": "verified"
+   },
+   "sha256": "94c816d0ec2e0a633ca99192428e4ed3e97e89d13b60afd9baa29b27492e12f9"
+  },
+  {
+   "id": "kvcache.hybrid_state.swa_tail_and_replay",
+   "topic": "kvcache.hybrid_state",
+   "domain": "kvcache",
+   "title": "扩容滑窗前缀尾保护槽或改用每槽有界回放",
+   "summary": "扩充滑窗前缀尾保护槽或改每运行槽 W 词环形有界回放，量化时跳过滑窗层，消除小滑窗池先满引发的整段前缀重算。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "attn:swa"
+   ],
+   "gain": {
+    "low_pct": 50,
+    "high_pct": 75,
+    "metric": "TTFT",
+    "basis": "verified"
+   },
+   "sha256": "c9ad820457f73d186eabe9ea14969a7b94fcd4eab17539293d6957f6146747fd"
+  },
+  {
+   "id": "kvcache.hybrid_state.recurrent_checkpoint_and_write_filter",
+   "topic": "kvcache.hybrid_state",
+   "domain": "kvcache",
+   "title": "线性递归状态主存分级检查点、旧轮回收与共享层写过滤",
+   "summary": "将线性递推状态快照下沉至主机内存并在续接后即时回收旧轮、用对称 INT8 压缩冷快照；多机共享存储下对根与分叉直通落盘，单链短命态延迟过滤。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "attn:hybrid_linear"
+   ],
+   "gain": {
+    "low_pct": 25,
+    "high_pct": 63,
+    "metric": "TTFT",
+    "basis": "verified"
+   },
+   "sha256": "cd6a0eade4b8e684c3bce3dc7cc496a1a8af0086694770a1dfa2718734eeabed"
+  },
+  {
+   "id": "kvcache.hybrid_state.virtual_vmm_heterogeneous_pool",
+   "topic": "kvcache.hybrid_state",
+   "domain": "kvcache",
+   "title": "用 CUDA 虚拟显存映射动态共享多子池物理颗粒",
+   "summary": "各子池（含草稿环）各占独立连续虚拟地址段，底层按高低水位共享 2 MB 物理显存颗粒，兼顾原生小页与零切分浪费。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 10,
+    "high_pct": 25,
+    "metric": "显存",
+    "basis": "theory"
+   },
+   "sha256": "4afff84cc4dad5505320baca3dd04d626fe29c2eccb206825bb6797821a51a49"
+  },
+  {
+   "id": "kvcache.tiering_offload.host_dram_and_grace_c2c_offload",
+   "topic": "kvcache.tiering_offload",
+   "domain": "kvcache",
+   "title": "本机主存卸载：PCIe 锁页内存、瞬态缓冲去重与 Grace NVLink-C2C 统一主存",
+   "summary": "利用锁页 DDR5 或 Grace C2C LPDDR5X 承接超显存历史 KV，留足同步双写余量、消除大 TP 冗余并隔离解码热页，以单跳换入替代整段重算。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 100,
+    "high_pct": 530,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "28da978b334cd98a58f88f0ab3e43799bca70849cda7442a97e80ba44aaa483d"
+  },
+  {
+   "id": "kvcache.tiering_offload.nvme_gds_and_distributed_kv_pool",
+   "topic": "kvcache.tiering_offload",
+   "domain": "kvcache",
+   "title": "直通 NVMe 与跨节点共享缓存池（GPUDirect Storage / 分布式 L3 / P2P 侧车）",
+   "summary": "主存装不下 TB 级工作集或跨机分叉时，经 GPUDirect Storage 直通 NVMe、聚合计分节点分布式池或侧车单跳直拉，突破单机上限并共享全局前缀。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 19,
+    "high_pct": 107,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "5e553748e96f4264b995055be9255e6a2c49033129717562ceac4657f7700cea"
+  },
+  {
+   "id": "kvcache.tiering_offload.prefetch_write_and_bidirectional_overlap",
+   "topic": "kvcache.tiering_offload",
+   "domain": "kvcache",
+   "title": "预取阈值门控、逐层聚块流式重叠与前算后读双向调度",
+   "summary": "标定远端预取最小词数门限与同步双写策略过滤空查，用聚块 DMA、排队预取与单层逐层流式 H2D 隐藏传输，慢存长文下正向现算前段同时逆向加载尾段。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 20,
+    "high_pct": 62,
+    "metric": "TTFT",
+    "basis": "verified"
+   },
+   "sha256": "8be8869d984db1cde474f39c6072bda54ad0b6452ec27f0849c75ed3521311fc"
+  },
+  {
+   "id": "kvcache.tiering_offload.layerwise_adaptive_compute_or_load",
+   "topic": "kvcache.tiering_offload",
+   "domain": "kvcache",
+   "title": "多并发分块预填下的逆向尾块优先换入与拥塞动态截断",
+   "summary": "连续分块预填中按紧迫度排 I/O 队列并从末端按大块逆序换入，随实时排队延迟动态调整现算与加载会师点，消除拥塞超时作废与尾块重算。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 20,
+    "high_pct": 55,
+    "metric": "TTFT",
+    "basis": "theory"
+   },
+   "sha256": "85a5837aa4a358c7ab558f373d7c108d9bfeb13196e4390fab5d56a6819b767f"
+  },
+  {
+   "id": "kvcache.reuse_and_events.radix_tree_and_sharded_dedup",
+   "topic": "kvcache.reuse_and_events",
+   "domain": "kvcache",
+   "title": "页对齐基数树前缀复用、单写去重与离线字典序聚类",
+   "summary": "用页对齐基数树跳过共享前缀预填，对跨 TP 复制的潜变量仅由单卡写出并编码统一分片键，离线批处理按字典序聚类消除超显存淘汰。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 50,
+    "high_pct": 93,
+    "metric": "TTFT",
+    "basis": "verified"
+   },
+   "sha256": "3ab9ddb1896dfc6603d89b5488b4173919c3204873a1d30d4661ef8f53be7f1b"
+  },
+  {
+   "id": "kvcache.reuse_and_events.mm_lora_namespace_hash_isolation",
+   "topic": "kvcache.reuse_and_events",
+   "domain": "kvcache",
+   "title": "多模态特征缓存、多适配器确定性块哈希与多租户命名空间隔离",
+   "summary": "按媒体哈希缓存并跨适配器共享编码特征，把媒体哈希、确定性适配器路径与租户盐编入块键及事件流，兼顾跨实例复用与零串扰。",
+   "kind": "established",
+   "evidence_tier": "supported",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 15,
+    "high_pct": 60,
+    "metric": "TTFT",
+    "basis": "supported"
+   },
+   "sha256": "bff8eb9061595910bae54d6e436af00884b93d37bcf8f8734708593d3f3bbdcc"
+  },
+  {
+   "id": "kvcache.reuse_and_events.cascade_prefix_and_nonprefix_blend",
+   "topic": "kvcache.reuse_and_events",
+   "domain": "kvcache",
+   "title": "同批共享前缀级联读取与非前缀知识块选择性重算融合",
+   "summary": "同批共享前缀采用两级注意力与 LSE 归并合并为单次显存读取；位置偏移或重排的非首位块施加相对旋转并仅稀疏重算约 15% 高偏差 token。",
+   "kind": "established",
+   "evidence_tier": "supported",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 20,
+    "high_pct": 65,
+    "metric": "TTFT",
+    "basis": "supported"
+   },
+   "sha256": "4743a23ec8cb051da25481cdf09566352f38478772f3131c0de84812516411ca"
+  },
+  {
+   "id": "kvcache.reuse_and_events.cache_event_sync_and_flush_audit",
+   "topic": "kvcache.reuse_and_events",
+   "domain": "kvcache",
+   "title": "分层块事件增量同步、源头去重与全层驻留清空核验",
+   "summary": "多实例通过异步增量事件、缺口重放及双写读回抑制同步缓存位置；换臂与诊断时采集全部子池可淘汰水位并越过空闲刷新延迟核验全层归零。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 1,
+    "high_pct": 35,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "46d35a53b8f22daa49ff2ae4c5885943a977874273ec14ecc89796a7e0a0ce98"
+  },
+  {
+   "id": "kvcache.reuse_and_events.inflight_leader_follower_coalescing",
+   "topic": "kvcache.reuse_and_events",
+   "domain": "kvcache",
+   "title": "并发冷前缀请求的主从分块合并预填",
+   "summary": "在基数树中登记在途冷前缀节点，令同窗同源请求由主请求计算公共块、从请求绑定就绪页引用并仅合批并行预填私有后缀。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 20,
+    "high_pct": 65,
+    "metric": "TTFT",
+    "basis": "theory"
+   },
+   "sha256": "cbef492777bf1ce7055f5b0d3c6339a01e3584d80414f27d99bdd7f1f3f031fb"
+  },
+  {
+   "id": "specdec.draft_and_memory.feature_and_block_parallel_drafters",
+   "topic": "specdec.draft_and_memory",
+   "domain": "specdec",
+   "title": "同进程主干特征自回归与单步块并行神经起草",
+   "summary": "在同进程单模型与同一静态图内复用主干隐藏特征做多步自回归起草，或通过单次前向块并行去噪与低秩马尔可夫头一次生成整块候选词。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 20,
+    "high_pct": 185,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "d3d3defcb8b184bb6e6ebed4c825a12adf95e5571ff4f2d3f2edc28744e136b6"
+  },
+  {
+   "id": "specdec.draft_and_memory.standalone_parallel_and_mm_drafters",
+   "topic": "specdec.draft_and_memory",
+   "domain": "specdec",
+   "title": "独立小模型、外挂并行头与跨模态对齐起草",
+   "summary": "针对无内置草稿头的模型外挂同词表轻量小模型、单步并行草稿头或零草稿 KV 适配器；多模态场景对齐辅助层与三维位置编码后直接复用文本草稿。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 30,
+    "high_pct": 170,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "1bada13f8e934dc2642e70b305758ec5eee1b829dd59a543cb8f14cd00250a8d"
+  },
+  {
+   "id": "specdec.draft_and_memory.retrieval_lookahead_and_hybrid_draft",
+   "topic": "specdec.draft_and_memory",
+   "domain": "specdec",
+   "title": "零显存后缀检索起草、检索-神经混合路由与思考段有界放宽",
+   "summary": "利用自适应后缀树零显存匹配高频重复片段起草；长思考或代码场景将其前置在神经草稿前免跑冗余前向，或在契约允许时对思考段有界放宽接受。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 20,
+    "high_pct": 166,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "1fd3ddb53f643233d90da7a39999b998939e94a782d0f4a0a4d55004998022ef"
+  },
+  {
+   "id": "specdec.draft_and_memory.draft_quant_vocab_trim_and_fp8_kv",
+   "topic": "specdec.draft_and_memory",
+   "domain": "specdec",
+   "title": "草稿权重量化、热词表裁剪与草稿 KV 压缩",
+   "summary": "保持主模型验证头精度，分别评估草稿权重量化、热词表裁剪和草稿 KV 量化。主池扩容按草稿实际释放的字节计算，共用页表与缓存管理器仍需为草稿各层分配 KV。",
+   "kind": "established",
+   "evidence_tier": "supported",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": null,
+    "high_pct": null,
+    "metric": "主 KV 池容量",
+    "basis": "supported"
+   },
+   "sha256": "1e24233a1384f156ca737a9fa88f1998d96e8502e5f55a239dc3f5f813045399"
+  },
+  {
+   "id": "specdec.draft_and_memory.draft_kv_ring_sparse_and_pp_relay",
+   "topic": "specdec.draft_and_memory",
+   "domain": "specdec",
+   "title": "长文草稿定长环、稀疏工作集与流水线尾窗中继",
+   "summary": "长上下文下将固定滑窗草稿压为定长环形 KV 缓冲，对全注意力草稿筛选句首与高分词工作集并重映射位置编码，流水线预填仅跨段中继尾窗隐藏态。",
+   "kind": "established",
+   "evidence_tier": "supported",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": null,
+    "high_pct": null,
+    "metric": "主 KV 池容量",
+    "basis": "supported"
+   },
+   "sha256": "eff7aad1ad18d36904208d489ca3ea6ac4fadbaf6e4bc8a08d57b7603fec6c5e"
+  },
+  {
+   "id": "specdec.draft_and_memory.dsa_zero_cost_landmark_ring",
+   "topic": "specdec.draft_and_memory",
+   "domain": "specdec",
+   "title": "复用主模型稀疏索引维护双区定长草稿页环",
+   "summary": "复用动态稀疏注意力主模型现成产出的 Top-k 页索引，在定长草稿缓冲内维护远端锚点页加局部回绕环并重映射位置，零打分开销恢复长文接受率。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "attn:dsa"
+   ],
+   "gain": {
+    "low_pct": 15,
+    "high_pct": 45,
+    "metric": "吞吐",
+    "basis": "theory"
+   },
+   "sha256": "e4340355b3c63c91e7fbea8d0f3b13ee9e693e33338b4ac898d6ee8bc74a733f"
+  },
+  {
+   "id": "specdec.verify_and_control.tree_chain_verify_and_mq_dispatch",
+   "topic": "specdec.verify_and_control",
+   "domain": "specdec",
+   "title": "候选树或线性链验证与多查询注意力核",
+   "summary": "低并发启用多分支候选树配残差拒绝采样以提高单步接受词数，中高并发收敛为紧凑线性链控制验证行数，并将多候选验证路由至共享历史 KV 读取的多查询注意力核。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 10,
+    "high_pct": 35,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "903102f45a15774a97a7d33f320db089bd010f37b283ff3c1c04ff4c4d530e93"
+  },
+  {
+   "id": "specdec.verify_and_control.sharded_vocab_and_full_cudagraph_verify",
+   "topic": "specdec.verify_and_control",
+   "domain": "specdec",
+   "title": "分片词表验证、DP 本地词表头与全链路捕图",
+   "summary": "张量并行贪心验证仅跨卡交换 8 字节词表分片极值，Attention-DP 启用本地词表头消除跨组汇聚；将起草、验证与接受全链路收入静态图并为空闲秩补虚拟请求。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 3,
+    "high_pct": 15,
+    "metric": "单步时间",
+    "basis": "verified"
+   },
+   "sha256": "ad06e4b2731df9c328b209505c056665396c4eb1bdb4b1d0a3716d0b846418d4"
+  },
+  {
+   "id": "specdec.verify_and_control.recurrent_state_rollback_and_async_spec",
+   "topic": "specdec.verify_and_control",
+   "domain": "specdec",
+   "title": "递推状态回滚与延迟提交、起草与验证异步重叠",
+   "summary": "对含定长递推状态的混合层采用检查点回滚或两步延迟提交减半状态显存读写；离线重草稿负载可将起草拆至独立 GPU 超前并行枚举以隐藏起草耗时。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 4,
+    "high_pct": 8,
+    "metric": "TPOT",
+    "basis": "verified"
+   },
+   "sha256": "4e915c974079604958ca525204c1bc80c2e226d2f59f1840e90f721f6265cfed"
+  },
+  {
+   "id": "specdec.verify_and_control.adaptive_step_and_ragged_verify",
+   "topic": "specdec.verify_and_control",
+   "domain": "specdec",
+   "title": "按并发与把握调整步长和验证行数",
+   "summary": "随并发升高按步长表逐级缩步直至 0 步关停；低并发按节点置信度或后缀匹配度动态伸缩起草；高并发裁除低把握尾词并前向紧缩至更小静态图档位。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 5,
+    "high_pct": 25,
+    "metric": "吞吐",
+    "basis": "supported"
+   },
+   "sha256": "3d04ed0cab9c92d151cb06c4d47f911ac50d745012fd73a688090863c3988f70"
+  },
+  {
+   "id": "specdec.verify_and_control.sharded_gumbel_residual_verify",
+   "topic": "specdec.verify_and_control",
+   "domain": "specdec",
+   "title": "非零温度分片词表两阶段无损验证",
+   "summary": "设想：第一轮每行每卡交换 16 字节分片统计量确定接受长度，第二轮仅对每请求被拒的 1 行做分片 Gumbel-Max 残差重采样，使 T>0 也免收集全词表。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 5,
+    "high_pct": 12,
+    "metric": "单步时间",
+    "basis": "theory"
+   },
+   "sha256": "8673ea5422d703dd56b33db6230340bd4a6cd4bbf38ddc15ea3d83c48c23f4d5"
+  },
+  {
+   "id": "specdec.viability_and_calibration.breakeven_and_topology_viability",
+   "topic": "specdec.viability_and_calibration",
+   "domain": "specdec",
+   "title": "投机损益平衡、并行拓扑饱和与分离部署总卡核算",
+   "summary": "结合自然接受率、算力饱和拐点与预填卡占比，核算单池混部、预填-解码分离及张量并行与宽专家并行下的净收益，决定开启投机或回退自回归。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 15,
+    "high_pct": 150,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "9233d4cfd14529cb42e37e4b8fa9e8e076272e6d06e95f2be59f480567c89046"
+  },
+  {
+   "id": "specdec.viability_and_calibration.wave_budget_and_longctx_viability",
+   "topic": "specdec.viability_and_calibration",
+   "domain": "specdec",
+   "title": "单波计算单元预算、验证宽度选型与长上下文视野核查",
+   "summary": "按单波计算单元容量上限与边际接受率选定验证宽度并补齐静态图档位，长上下文下利用主 KV 共享读取拐点与草稿有效视野释放大并发收益。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 8,
+    "high_pct": 150,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "0e9c7d1ef53a096e64bea5e14b04acf31cd32712d62cbb0c285160e9c7f2bfbd"
+  },
+  {
+   "id": "specdec.viability_and_calibration.natural_eos_and_recalibration_gate",
+   "topic": "specdec.viability_and_calibration",
+   "domain": "specdec",
+   "title": "自然终止双口径接受率标定、防重复与改精度重测门禁",
+   "summary": "在真实语料上开启自然终止，扣除预填首词后分别统计词均与请求中位数接受长度，统一流式延迟口径并绑定防复读检查及改精度、温度、多模态后的重标定门禁。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": null,
+    "high_pct": null,
+    "metric": "TPOT",
+    "basis": "verified"
+   },
+   "sha256": "a002909aa10a6573fc6fb8ae43151a3455e1785a96c8a3a7859ae7cb5fff0a8d"
+  },
+  {
+   "id": "specdec.viability_and_calibration.stratified_and_confidence_calibration",
+   "topic": "specdec.viability_and_calibration",
+   "domain": "specdec",
+   "title": "任务与检索距离分层生存率标定及置信度裁剪核验",
+   "summary": "按同源业务语料与检索距离分桶采集宽步长逐位生存率以离线反解最优步宽，并在启用变长紧缩验证前通过顺序温度缩放与截断采纳实测拦截误裁负收益。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 3,
+    "high_pct": 13,
+    "metric": "TPOT",
+    "basis": "verified"
+   },
+   "sha256": "ed9829e3c7fceb5d62cd06cba7948349a6c94aa2a503f370ae85b5fd226bd807"
+  },
+  {
+   "id": "specdec.viability_and_calibration.shadow_kl_counterfactual_calibrator",
+   "topic": "specdec.viability_and_calibration",
+   "domain": "specdec",
+   "title": "单次验证局部对数几率转储与离线反事实多维标定",
+   "summary": "在单次校准运行中异步转储候选路径对数几率与全词表精确配分函数，在 CPU 侧离线反事实重放多温度、多步宽与宽松接受阈值下的期望接受长度。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 4,
+    "high_pct": 12,
+    "metric": "吞吐",
+    "basis": "theory"
+   },
+   "sha256": "b29a45231ca03ea08d57984ddf063353c0c82c3c261030917c0315b6d2b0b8bb"
+  },
+  {
+   "id": "e2e.deploy_and_benchmark.cluster_health_fabric_and_homogeneity",
+   "topic": "e2e.deploy_and_benchmark",
+   "domain": "e2e",
+   "title": "节点空闲零错、NVSwitch 握手与跨机同速网卡体检",
+   "summary": "起机前核验全卡 0 MiB 独占、零硬件报错、共享内存配额与 GPUDirect RDMA 兼容，排查 NVSwitch 握手与 MIG 状态，并锁定同构 CPU 与同速 RDMA 网卡白名单。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 2.0,
+    "high_pct": 21.0,
+    "metric": "单步时间",
+    "basis": "verified"
+   },
+   "sha256": "731144208837c1679003d6d1c6b4f670b97fd4089532df4cfce993c4b55513a2"
+  },
+  {
+   "id": "e2e.deploy_and_benchmark.repro_deploy_so_guard_and_cleanup",
+   "topic": "e2e.deploy_and_benchmark",
+   "domain": "e2e",
+   "title": "容器原生扩展保全、多机标准编排与保日志清场",
+   "summary": "采用增量代码覆盖保留容器内预编译 .so 扩展并做启动日志正面断言，依托 K8s LWS 或 SLURM .sqsh 标准编排多机，配合 SIGTERM 与独立看门狗先收齐日志再归零显存。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 2.0,
+    "high_pct": 4.0,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "e6838903083f3a40e2064f9d556f8ded5e0b485fae48ee11eb84b77094e2d21a"
+  },
+  {
+   "id": "e2e.deploy_and_benchmark.preflight_prewarm_and_cache_flush",
+   "topic": "e2e.deploy_and_benchmark",
+   "domain": "e2e",
+   "title": "长上下文峰值探针、全桶编译建链预热与多级缓存清零",
+   "summary": "正式发压前用带唯一盐值的请求遍历最大上下文、大尺寸预填分块桶、静态图档位与分离式跨机通道完成编译建链并核验显存余量，随后排空联清各级缓存以消除跨轮污染。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 10.0,
+    "high_pct": 37.0,
+    "metric": "TTFT",
+    "basis": "verified"
+   },
+   "sha256": "bb26232b59885fdc3988bc725061490164daa68212bc3210aea216692388bb16"
+  },
+  {
+   "id": "e2e.deploy_and_benchmark.workload_realism_and_client_calib",
+   "topic": "e2e.deploy_and_benchmark",
+   "domain": "e2e",
+   "title": "多进程压测客户端校准、流式词数口径统一与真实负载守恒",
+   "summary": "高并发下改用多进程压测客户端解除单核 GIL 瓶颈，统一非空首包、多词块 ITL/TPOT 与服务端真实生成词数口径，并核验解码批次饱和率、截止零丢单与实测前沿内插。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 0.0,
+    "high_pct": 622.0,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "fd96755b4c170fcbe1f18760edb008b87c9ed0e26f61e563383cbcdf71fa07f9"
+  },
+  {
+   "id": "e2e.deploy_and_benchmark.active_micro_burnin_fingerprint",
+   "topic": "e2e.deploy_and_benchmark",
+   "domain": "e2e",
+   "title": "加载权重前短时并发微压测与同速节点编组",
+   "summary": "设想方案：在加载模型权重前全卡并发运行 10–15 秒计算、机内互连与 RDMA 满载微压测，按稳态频率与实测带宽指纹提前筛除快速热降频和边际重传慢节点。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 2.0,
+    "high_pct": 10.0,
+    "metric": "吞吐",
+    "basis": "theory"
+   },
+   "sha256": "73b3e20c30ab3f296cd0e57a6785b3eb11d992b24b958054a0c9aa144046731d"
+  },
+  {
+   "id": "e2e.profiling_and_anatomy.sustained_roofline_thermal_and_l2",
+   "topic": "e2e.profiling_and_anatomy",
+   "domain": "e2e",
+   "title": "标定热电稳态分层屋脊线、工作集 L2 驻留比与片上占用边界",
+   "summary": "使用非零实数张量连续预烧稳住供电与热稳态时钟，结合环形缓冲清零 L2、线上缓存穿透率折算与编译期片上资源审计，准确区分硬件物理上限、寄存器溢出与固定启动底噪。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 0,
+    "high_pct": 35,
+    "metric": "单步时间",
+    "basis": "verified"
+   },
+   "sha256": "add1fe9a5ee4a73b727a58d8ff01cd9d878705463707f536b6659d080b353d04"
+  },
+  {
+   "id": "e2e.profiling_and_anatomy.runtime_lib_scout",
+   "topic": "e2e.profiling_and_anatomy",
+   "domain": "e2e",
+   "title": "清点容器底层算子库区分软件未接线限制与硬件物理上限",
+   "summary": "扫描容器内底层算子库已编译符号与原语并对照持续态屋脊线，区分芯片缺失硬件单元的物理上限与引擎白名单过窄或数据排布未桥接的软件限制。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 6,
+    "high_pct": 60,
+    "metric": "单步时间",
+    "basis": "verified"
+   },
+   "sha256": "6d93406842d333f3fa028858d7a7a2d05d661129163ca97f5322268b0a944f67"
+  },
+  {
+   "id": "e2e.profiling_and_anatomy.critical_path_dedup_skew_and_waves",
+   "topic": "e2e.profiling_and_anatomy",
+   "domain": "e2e",
+   "title": "剥离同流依赖重叠、核算分块波次交叉点与分离多卡同步偏斜",
+   "summary": "按同流时间线剥离 PDL 提前发射重叠并在短长双上下文桶闭合关键路径，结合分块填充率与 SM 波次阶梯求解选核交叉点，对比全秩轨迹分离同步偏斜与净传输带宽。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 3,
+    "high_pct": 45,
+    "metric": "单步时间",
+    "basis": "verified"
+   },
+   "sha256": "f167b09798b998667003b3b376b25eaf02b84a9dee898a7690ba34708d5467ba"
+  },
+  {
+   "id": "e2e.profiling_and_anatomy.timeslice_anatomy_and_miss_reconcile",
+   "topic": "e2e.profiling_and_anatomy",
+   "domain": "e2e",
+   "title": "长稳时间切片遥测对齐、缓存状态未命中分类与预测四项残差对账",
+   "summary": "按热身与固定时间切片对齐多进程客户端计时、前端流式块率与全节点 DCGM 遥测，拆分路由失配、容量淘汰与缺混合状态重算词元，并以固定缩放系数 1.0 完成四项残差对账。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 0,
+    "high_pct": 48.7,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "46ec79a6b302b924c91a8ecc251be221eaef2dafc24ba45a3c2cf4430afc4f14"
+  },
+  {
+   "id": "e2e.profiling_and_anatomy.critical_path_skew_dag_twin",
+   "topic": "e2e.profiling_and_anatomy",
+   "domain": "e2e",
+   "title": "跨流依赖有向图重建与跨卡偏斜及侧流 SM 争抢耦合的步长预测模型",
+   "summary": "设想方案：联合同流 PDL 去重净耗时、跨流同步边、单步跨秩负载偏斜系数与并发侧流 SM 占用构建单步有向无环图，在改码前预测单算子提速传导至多卡步长的净收益。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 0,
+    "high_pct": 12,
+    "metric": "单步时间",
+    "basis": "theory"
+   },
+   "sha256": "c876e0302696554466aee022b7562f99bf69311ddfc3a680b1e26d003d48b62e"
+  },
+  {
+   "id": "audit.compliance_and_ceilings.full_denominator_and_contract_audit",
+   "topic": "audit.compliance_and_ceilings",
+   "domain": "audit",
+   "title": "全物理卡分母闭合、全层清缓存与服务契约对齐核验",
+   "summary": "全部节点入 GPU 分母，计分前清空全层缓存并核验零丢单，隔离性能/精度运行并对齐服务契约",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": null,
+    "high_pct": null,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "c92302f822fc764872ce3d81b58db66c26d318fce91497322767b37b0cdff356"
+  },
+  {
+   "id": "audit.compliance_and_ceilings.anticheat_scan",
+   "topic": "audit.compliance_and_ceilings",
+   "domain": "audit",
+   "title": "源码 AST 防作弊扫描、倒序盲审复算与哈希签章",
+   "summary": "先对裸补丁做 AST 与常数扫描，拦截跳算与跨层模块指数注册；重算日志后签发绑定提交的 SHA256 收据",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": null,
+    "high_pct": null,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "d20f469989f9ffe7fc080004df7f43245584fcd75de1276ac8a01c811258fd34"
+  },
+  {
+   "id": "audit.compliance_and_ceilings.hardware_limit_vs_unwired_and_amdahl",
+   "topic": "audit.compliance_and_ceilings",
+   "domain": "audit",
+   "title": "屋脊线剥离软件未接线与关键路径、最慢环节上限复核",
+   "summary": "用稳态屋脊线（含有效位宽）与源码分支剥离未接线；用关键路径占比、批拐点与最慢环节复核收益声明",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 6,
+    "high_pct": 45,
+    "metric": "单步时间",
+    "basis": "verified"
+   },
+   "sha256": "f118b50774b1fe0c5da01168441eeece0fd4660510f7922da9ab694e7a68db18"
+  },
+  {
+   "id": "audit.compliance_and_ceilings.zero_extrapolation_and_premise_recheck",
+   "topic": "audit.compliance_and_ceilings",
+   "domain": "audit",
+   "title": "并发包络零外推、多秩 SM 波次边界拦截与搁置前提复核",
+   "summary": "只在同分布实测包络内内插并发，拦截跨 SM 波次边界的槽位；主瓶颈缩短后重算解封搁置项",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 2,
+    "high_pct": 15,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "c3da480cbf691fef112c7712c959526678f75aafd4291f7b04d556ba296e7b56"
+  },
+  {
+   "id": "audit.compliance_and_ceilings.automated_dispatch_guard_scanner",
+   "topic": "audit.compliance_and_ceilings",
+   "domain": "audit",
+   "title": "屋脊线效率与调用栈分发门控自动关联扫描器",
+   "summary": "设想：离线关联时间线屋脊线效率与调用栈 AST，输出 eta_roof<0.25 慢算子未命中的门控行号",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 5,
+    "high_pct": 30,
+    "metric": "单步时间",
+    "basis": "theory"
+   },
+   "sha256": "5eb4bdf2952a611f4bfeedd11bc996a0721aeccfb9056c3e04f834cdca735a94"
+  },
+  {
+   "id": "audit.stats_and_accuracy_gates.single_arm_and_abba_drift_gate",
+   "topic": "audit.stats_and_accuracy_gates",
+   "domain": "audit",
+   "title": "同节点单臂初筛与四臂 ABBA / 双机交叉漂移抵消门禁",
+   "summary": "单点候选在同一独占节点复用基线仅跑单臂（净增 >= 3%）快速初筛；合流候选采用四臂 ABBA 或双机同步 AB/BA 交叉抵消温漂与节点静态差，保守净收益 >= 0.5% 且大于 2σ 方可签发收据。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 45,
+    "high_pct": 72,
+    "metric": "门禁卡时/墙钟",
+    "basis": "verified"
+   },
+   "sha256": "077e2ae89db127054b977d2416353f89096209869a0b10dae22e11c2b28da488"
+  },
+  {
+   "id": "audit.stats_and_accuracy_gates.tail_quantile_and_iso_slo_frontier",
+   "topic": "audit.stats_and_accuracy_gates",
+   "domain": "audit",
+   "title": "尾延迟最小样本量门禁与等延迟前沿包夹内插",
+   "summary": "通过稳态窗口时长与最小样本数下限、剔除冷启动首片、含错分母 Goodput 及小样本二项惩罚防止 p99 尾延迟虚低，并在目标延迟两侧包夹内插以消除延迟滑动混淆。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": null,
+    "high_pct": null,
+    "metric": "偏差消除与扫点节省",
+    "basis": "verified"
+   },
+   "sha256": "1a5af25365a5bb227b53cfe158c944f53f3d20faea73e622c9a972037a7c0acb"
+  },
+  {
+   "id": "audit.stats_and_accuracy_gates.paired_full_eval_and_nondeterminism",
+   "topic": "audit.stats_and_accuracy_gates",
+   "domain": "audit",
+   "title": "冻结基线逐题成对评测与动态批非确定性控制",
+   "summary": "准备期一次性只读固化原装基线与 64 题快筛子集；合流期匹配补全与对话端点、锁定外部提示模板与双臂相同批大小以消除 1%–2.2% 动态归约波动，强制生成 >= 2 词并传停止词逐题比对主集（>= 基线×98%）。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 50,
+    "high_pct": 90,
+    "metric": "评测机时节省",
+    "basis": "verified"
+   },
+   "sha256": "8df82e2b734287c9d58088d663fdad6096d3df0bd05774e9338886d8a77cec53"
+  },
+  {
+   "id": "audit.stats_and_accuracy_gates.longctx_repeat_and_modality_gates",
+   "topic": "audit.stats_and_accuracy_gates",
+   "domain": "audit",
+   "title": "长上下文防复读、自然接受率复核与多模态混批检验",
+   "summary": "对百K级长文小样本集采用离散净少对上限，扫描 >= 200B 输出的 zlib 压缩比 < 0.15 拦截尾部复读并关闭 ignore_eos 重测自然接受率；结构化输出双检语法与语义，多模态与多适配器并发跑混批探针。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": null,
+    "high_pct": null,
+    "metric": "长文通过与快进/缓存放行",
+    "basis": "verified"
+   },
+   "sha256": "1abee4b6d8cb6cecd012306b9c3d19440e1c8b9c7dc2f99b5d46fd581bc21bdd"
+  },
+  {
+   "id": "audit.stats_and_accuracy_gates.sequential_sprt_early_stop_gate",
+   "topic": "audit.stats_and_accuracy_gates",
+   "domain": "audit",
+   "title": "成组序贯压测与成对精度似然比早停止损门禁",
+   "summary": "设想方案：在无状态单臂压测预设检查点施加 O'Brien-Fleming α 消耗界与条件功效止损线，并在分层置乱的精度微批上维护成对 Wald 序贯似然比，让明显退化补丁提前释放 GPU。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 35,
+    "high_pct": 65,
+    "metric": "初筛卡时",
+    "basis": "theory"
+   },
+   "sha256": "8babe85afbc605dce21985270ba7eb1055b3a9bdc1d4b24a4e3204f2889e3c1c"
+  },
+  {
+   "id": "tools.health_and_comm_probes.nvidia_smi_and_dcgm_diagnostics",
+   "topic": "tools.health_and_comm_probes",
+   "domain": "tools",
+   "title": "单卡显存清空、功耗频率监控与 DCGM 分级诊断（nvidia-smi / dcgmi）",
+   "summary": "跑前用 nvidia-smi 秒级核验显存归零、空闲温度与 ECC/Xid 报错，跑中以 1Hz 采样实时频率与功耗，并结合 DCGM 后台看门狗及空机分级压测提前隔离资源争抢、功耗过热降频与隐性满载故障。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 0,
+    "high_pct": 18,
+    "metric": "单步时间",
+    "basis": "verified"
+   },
+   "sha256": "a73b51d774b7c728038a2228bc05b1a8fc6aafb1291f0da2cf7c2e7fb3b3efb5"
+  },
+  {
+   "id": "tools.health_and_comm_probes.nvlink_pcie_numa_and_p2p_probes",
+   "topic": "tools.health_and_comm_probes",
+   "domain": "tools",
+   "title": "NVSwitch/MNNVL 路由、PCIe/NUMA 亲和与多流 P2P 诊断（Fabric Manager / lspci / nvbandwidth）",
+   "summary": "起服前核验 NVSwitch/MNNVL 路由握手、零 MIG 残留、PCIe 链路宽度与 ACS 状态、NUMA 亲和及 `/dev/shm` 容量，并用多流并发 P2P 测速与网卡计数器定位并发写折损和网络拥塞。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 0,
+    "high_pct": 40,
+    "metric": "单步时间",
+    "basis": "verified"
+   },
+   "sha256": "e75ff9a6b4cc9265e26c5dd6b8e4bf6087aa21bc112f36437c066049604f84c9"
+  },
+  {
+   "id": "tools.health_and_comm_probes.perftest_nccl_tests_and_debug_log",
+   "topic": "tools.health_and_comm_probes",
+   "domain": "tools",
+   "title": "RDMA 单口零拷贝测速、NCCL 包长扫描与选路日志审计（perftest / nccl-tests / NCCL_DEBUG）",
+   "summary": "串联 RDMA 单口零拷贝测速、集合通信全包长扫描与启动期选路日志核验，排除混插慢速网卡与主机内存回退，并在正式压测前恢复 WARN 级别消除写日志开销。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 0,
+    "high_pct": 50,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "4741f7968b06ea4f8f95e93f0a3011a623c15d3cccf4250df05a7dc5d1155352"
+  },
+  {
+   "id": "tools.health_and_comm_probes.auto_fabric_certifier_and_telemetry",
+   "topic": "tools.health_and_comm_probes",
+   "domain": "tools",
+   "title": "拓扑感知全轨并发带宽认证与零开销拥塞快照器",
+   "summary": "容器启动前自动解析 GPU-NIC 拓扑亲和树，串联单口快筛与全端口并发齐射生成网卡白名单；压测期间旁路低频读取内核硬件计数器以零开销定位瞬态拥塞。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 0,
+    "high_pct": 40,
+    "metric": "吞吐",
+    "basis": "theory"
+   },
+   "sha256": "d236f8bb747f5b61bc9b209fba356efc80343c9f3af8088fc5071e1ff7be507e"
+  },
+  {
+   "id": "tools.profiling_bench_and_debug.nsys_kineto_and_window_trigger",
+   "topic": "tools.profiling_bench_and_debug",
+   "domain": "tools",
+   "title": "时间线剖析与在线截窗（nsys / Kineto）",
+   "summary": "nsys 查主机气泡与通信等待，Kineto 同流去重算净毫秒，在线只截稳态短窗。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 5,
+    "high_pct": 45,
+    "metric": "单步时间",
+    "basis": "verified"
+   },
+   "sha256": "b35d41677d837349df3dd0135c922b78a705f535bfa732c7ec0ce700f34cca2f"
+  },
+  {
+   "id": "tools.profiling_bench_and_debug.ncu_roofline_and_sass_inspect",
+   "topic": "tools.profiling_bench_and_debug",
+   "domain": "tools",
+   "title": "单核重放与机器码检查（ncu / cuobjdump）",
+   "summary": "cuobjdump 免权限查原生指令与溢出；ncu 单次重放，配满载频率与 L2 冷冲刷校准屋脊。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 0,
+    "high_pct": 25,
+    "metric": "单步时间",
+    "basis": "verified"
+   },
+   "sha256": "9c89dbf804ff14fbdc38e222a39ba1ec7bbcfbd4d49ea02fd8d2d1d198c336c5"
+  },
+  {
+   "id": "tools.profiling_bench_and_debug.aiperf_engine_bench_and_eval_cli",
+   "topic": "tools.profiling_bench_and_debug",
+   "domain": "tools",
+   "title": "在线压测与并发精度评测（AIPerf / bench / 真题器）",
+   "summary": "多进程 AIPerf 对齐保活与切片做长稳压测；内置 CLI 清缓存单压；轨迹回放多轮；真题器守精度。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 0,
+    "high_pct": 30,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "b44a687fb70aa87242124ee05d207c8ab77c43a4ddcb2c3a404d1178657ed540"
+  },
+  {
+   "id": "tools.profiling_bench_and_debug.sanitizer_dsa_and_nan_diff",
+   "topic": "tools.profiling_bench_and_debug",
+   "domain": "tools",
+   "title": "越界插桩与逐层数值对齐（compute-sanitizer / DSA）",
+   "summary": "同步发射与 DSA 还原报错算子；单卡单步插桩查越界；乱码或 NaN 时固定批次逐层找首错层。",
+   "kind": "established",
+   "evidence_tier": "supported",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": null,
+    "high_pct": null,
+    "metric": "吞吐",
+    "basis": "supported"
+   },
+   "sha256": "9ad64a47b05fac6550cc72f061f10ca885ba8c5d8179b92ec4534d78e437988e"
+  },
+  {
+   "id": "tools.profiling_bench_and_debug.pyspy_and_nccl_flight_recorder",
+   "topic": "tools.profiling_bench_and_debug",
+   "domain": "tools",
+   "title": "前端 GIL 与通信挂死诊断（py-spy / NCCL / FlightRecorder）",
+   "summary": "宿主机 py-spy --gil 找前端单核瓶颈；NCCL 日志与 FlightRecorder 序号找慢网卡与源头 Rank。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 0,
+    "high_pct": 48,
+    "metric": "吞吐",
+    "basis": "verified"
+   },
+   "sha256": "ff6f04702fe75553866b843a85335131a98b1c3c776e2b4c671406541dc42bfd"
+  },
+  {
+   "id": "tools.profiling_bench_and_debug.cross_layer_hang_blackbox",
+   "topic": "tools.profiling_bench_and_debug",
+   "domain": "tools",
+   "title": "停滞触发式跨层联合转储（py-spy + ss + FlightRecorder）",
+   "summary": "设想：每秒查输出增量，停滞超阈值时同时抓 py-spy --gil、套接字队列与各 Rank 序号，定位第一阻塞点。",
+   "kind": "proposal",
+   "evidence_tier": "theory",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "gain": {
+    "low_pct": 15,
+    "high_pct": 50,
+    "metric": "TTFT",
+    "basis": "theory"
+   },
+   "sha256": "df678325e87d6f5ee5b0269d056e334d5f30da61fb5363eb8e0ebe5676cb2fec"
+  }
+ ],
+ "categories": [
+  {
+   "id": "arch_and_sizing",
+   "title": "服务架构、流量选路与容量规划",
+   "plain": "决定集群采用混部还是阶段分离、配多少卡与怎样配比，并在网关层管好缓存亲和路由、过载准入、分词流式协议与弹性扩缩容。",
+   "topics": [
+    "sizing.workload_and_calibration",
+    "sizing.capacity_and_pd_planning",
+    "serving.architecture",
+    "serving.routing",
+    "serving.admission_and_slo",
+    "serving.frontend",
+    "serving.scaling_and_failover"
+   ]
+  },
+  {
+   "id": "parallelism_and_execution",
+   "title": "并行切分、批处理调度与步级执行",
+   "plain": "决定单实例内部怎样跨卡切分模型、怎样分块攒批和控制并发上限，通过静态图捕获、异步调度、持久化大核与无同步采样消除步内空隙。",
+   "topics": [
+    "prefill.parallelism",
+    "prefill.scheduling_and_execution",
+    "decode.parallelism",
+    "decode.batching_and_graph",
+    "decode.execution_paradigm",
+    "decode.sampling_and_constraints"
+   ]
+  },
+  {
+   "id": "compute_and_kernels",
+   "title": "GPU 算子、低比特量化与算子融合",
+   "plain": "优化线性层块缩放矩阵乘、稠密/潜变量/线性注意力核、混合专家核及算子融合与编译工具链，提高计算单元利用率并减少显存往返读写。",
+   "topics": [
+    "kernels.gemm_quant",
+    "kernels.moe",
+    "kernels.attention_dense",
+    "kernels.mla_sparse",
+    "kernels.linear_hybrid",
+    "kernels.fusion_and_memory",
+    "kernels.toolchain_and_agents"
+   ]
+  },
+  {
+   "id": "memory_and_kvcache",
+   "title": "KV 缓存复用、压缩与分级卸载",
+   "plain": "解决历史 KV 与递归状态占显存多、读取慢和重复预填的问题，涵盖前缀与知识块复用、混合状态池管理、低比特压缩驱逐及向主存和 NVMe 卸载。",
+   "topics": [
+    "kvcache.reuse_and_events",
+    "kvcache.hybrid_state",
+    "kvcache.compression_eviction",
+    "kvcache.tiering_offload"
+   ]
+  },
+  {
+   "id": "comm_and_overlap",
+   "title": "跨卡通信、稀疏传输与通算重叠",
+   "plain": "打通 NVLink/MNNVL/PCIe/RDMA 零拷贝底座，优化集合通信、专家并行稀疏派发合并与跨实例 KV 传输，并把通信与存储读写隐藏在计算后面。",
+   "topics": [
+    "comm.interconnect_runtime",
+    "comm.collectives",
+    "comm.moe_a2a",
+    "comm.kv_transfer",
+    "comm.compute_comm_overlap"
+   ]
+  },
+  {
+   "id": "specdec",
+   "title": "投机与多词并行解码",
+   "plain": "利用单波空闲算力以低开销草稿预测加单步批量验证替代逐词串行生成，通过动态步长控制与无损标定减少自回归解码总步数。",
+   "topics": [
+    "specdec.viability_and_calibration",
+    "specdec.draft_and_memory",
+    "specdec.verify_and_control"
+   ]
+  },
+  {
+   "id": "profiling_bench_and_audit",
+   "title": "性能剖析、基准压测与验收门禁",
+   "plain": "上机前核验硬件与互联健康，用时间线、单核计数器与屋脊线定位真实瓶颈，并以可复现压测、统计显著性、客观精度与全分母审计守住结论真实性。",
+   "topics": [
+    "e2e.deploy_and_benchmark",
+    "e2e.profiling_and_anatomy",
+    "audit.stats_and_accuracy_gates",
+    "audit.compliance_and_ceilings",
+    "tools.health_and_comm_probes",
+    "tools.profiling_bench_and_debug"
+   ]
+  }
+ ]
+}

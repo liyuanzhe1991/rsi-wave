@@ -1,0 +1,786 @@
+{
+  "ok": true,
+  "observed_at": "2026-12-15T18:21:25.736438+00:00",
+  "elapsed_wait_s": 30.66,
+  "flush_requested": true,
+  "flush_results": [
+    {
+      "url": "http://10.0.0.1:30105",
+      "flushed_at": "2026-12-15T18:20:55.046201+00:00",
+      "http_status": 200,
+      "body": "Cache flushed.\nPlease check backend logs for more details. (When there are running or waiting requests, the operation will not be performed.)",
+      "ok": true
+    }
+  ],
+  "pre_score_max_cached_tokens": 0,
+  "all_instances_idle": true,
+  "zero_verified": true,
+  "instances": [
+    {
+      "url": "http://10.0.0.1:30105",
+      "observed_at": "2026-12-15T18:21:25.715087+00:00",
+      "ok": true,
+      "cached_tokens": 0,
+      "errors": [],
+      "metrics_http_status": 200,
+      "metrics_sha256": "f6b9043aa70e4f66441de5a10b6c404aa5de96f0e2b5679b04dda6552bb5c657",
+      "parsed_metrics": {
+        "sglang:num_running_reqs": [
+          {
+            "labels": {
+              "engine_type": "unified",
+              "model_name": "generic-model-v1",
+              "moe_ep_rank": "0",
+              "pp_rank": "0",
+              "tp_rank": "0"
+            },
+            "value": 0.0
+          }
+        ],
+        "sglang:num_queue_reqs": [
+          {
+            "labels": {
+              "engine_type": "unified",
+              "model_name": "generic-model-v1",
+              "moe_ep_rank": "0",
+              "pp_rank": "0",
+              "tp_rank": "0"
+            },
+            "value": 0.0
+          }
+        ],
+        "sglang:cache_hit_rate": [
+          {
+            "labels": {
+              "engine_type": "unified",
+              "model_name": "generic-model-v1",
+              "moe_ep_rank": "0",
+              "pp_rank": "0",
+              "tp_rank": "0"
+            },
+            "value": 0.0
+          }
+        ],
+        "sglang:token_usage": [
+          {
+            "labels": {
+              "engine_type": "unified",
+              "model_name": "generic-model-v1",
+              "moe_ep_rank": "0",
+              "pp_rank": "0",
+              "tp_rank": "0"
+            },
+            "value": 0.0
+          }
+        ],
+        "sglang:window_token_usage": [
+          {
+            "labels": {
+              "engine_type": "unified",
+              "model_name": "generic-model-v1",
+              "moe_ep_rank": "0",
+              "pp_rank": "0",
+              "tp_rank": "0",
+              "window": "window_128"
+            },
+            "value": 0.0
+          }
+        ],
+        "sglang:kv_available_tokens": [
+          {
+            "labels": {
+              "engine_type": "unified",
+              "model_name": "generic-model-v1",
+              "moe_ep_rank": "0",
+              "pp_rank": "0",
+              "tp_rank": "0"
+            },
+            "value": 19730432.0
+          }
+        ],
+        "sglang:kv_evictable_tokens": [
+          {
+            "labels": {
+              "engine_type": "unified",
+              "model_name": "generic-model-v1",
+              "moe_ep_rank": "0",
+              "pp_rank": "0",
+              "tp_rank": "0"
+            },
+            "value": 0.0
+          }
+        ],
+        "sglang:kv_used_tokens": [
+          {
+            "labels": {
+              "engine_type": "unified",
+              "model_name": "generic-model-v1",
+              "moe_ep_rank": "0",
+              "pp_rank": "0",
+              "tp_rank": "0"
+            },
+            "value": 0.0
+          }
+        ],
+        "sglang:window_available_tokens": [
+          {
+            "labels": {
+              "engine_type": "unified",
+              "model_name": "generic-model-v1",
+              "moe_ep_rank": "0",
+              "pp_rank": "0",
+              "tp_rank": "0",
+              "window": "window_128"
+            },
+            "value": 90368.0
+          }
+        ],
+        "sglang:window_evictable_tokens": [
+          {
+            "labels": {
+              "engine_type": "unified",
+              "model_name": "generic-model-v1",
+              "moe_ep_rank": "0",
+              "pp_rank": "0",
+              "tp_rank": "0",
+              "window": "window_128"
+            },
+            "value": 0.0
+          }
+        ],
+        "sglang:window_used_tokens": [
+          {
+            "labels": {
+              "engine_type": "unified",
+              "model_name": "generic-model-v1",
+              "moe_ep_rank": "0",
+              "pp_rank": "0",
+              "tp_rank": "0",
+              "window": "window_128"
+            },
+            "value": 0.0
+          }
+        ],
+        "sglang:mamba_available_tokens": [
+          {
+            "labels": {
+              "engine_type": "unified",
+              "model_name": "generic-model-v1",
+              "moe_ep_rank": "0",
+              "pp_rank": "0",
+              "tp_rank": "0"
+            },
+            "value": 0.0
+          }
+        ],
+        "sglang:mamba_evictable_tokens": [
+          {
+            "labels": {
+              "engine_type": "unified",
+              "model_name": "generic-model-v1",
+              "moe_ep_rank": "0",
+              "pp_rank": "0",
+              "tp_rank": "0"
+            },
+            "value": 0.0
+          }
+        ],
+        "sglang:mamba_used_tokens": [
+          {
+            "labels": {
+              "engine_type": "unified",
+              "model_name": "generic-model-v1",
+              "moe_ep_rank": "0",
+              "pp_rank": "0",
+              "tp_rank": "0"
+            },
+            "value": 0.0
+          }
+        ]
+      },
+      "server_info_http_status": 200,
+      "server_info_sha256": "bcb9abf03907b65035854bb19322b87638d9d3ba78496fcd8326ca6765ef54eb",
+      "server_version": "0.0.0.dev1+g25c1c4394",
+      "num_running_reqs": 0,
+      "num_queue_reqs": 0,
+      "kv_available_tokens": 19730432,
+      "pool_breakdown": {
+        "sglang:kv_used_tokens": {
+          "sum": 0,
+          "max": 0,
+          "series_count": 1
+        },
+        "sglang:kv_evictable_tokens": {
+          "sum": 0,
+          "max": 0,
+          "series_count": 1
+        },
+        "sglang:window_used_tokens": {
+          "sum": 0,
+          "max": 0,
+          "series_count": 1
+        },
+        "sglang:window_evictable_tokens": {
+          "sum": 0,
+          "max": 0,
+          "series_count": 1
+        },
+        "sglang:mamba_used_tokens": {
+          "sum": 0,
+          "max": 0,
+          "series_count": 1
+        },
+        "sglang:mamba_evictable_tokens": {
+          "sum": 0,
+          "max": 0,
+          "series_count": 1
+        }
+      },
+      "capacity_cross_check": {
+        "full_token_capacity_sum": 19730432,
+        "kv_available_tokens_sum": 19730432,
+        "full_capacity_minus_available": 0,
+        "window_token_capacity_sum": {
+          "window_128": 90368
+        },
+        "window_available_tokens_sum": 90368,
+        "window_capacity_minus_available": 0
+      },
+      "cached_tokens_sum": 0,
+      "cached_tokens_max_series": 0,
+      "is_idle": true,
+      "raw_metrics_path": "/data/model.prom",
+      "raw_server_info_path": "/data/model.json"
+    }
+  ],
+  "poll_count": 31,
+  "poll_history": [
+    {
+      "elapsed_s": 0.026,
+      "observed_at": "2026-12-15T18:20:55.102109+00:00",
+      "all_ok": true,
+      "all_idle": true,
+      "max_cached_tokens": 6144,
+      "per_url": [
+        {
+          "url": "http://10.0.0.1:30105",
+          "ok": true,
+          "cached_tokens": 6144,
+          "num_running_reqs": 0,
+          "num_queue_reqs": 0,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "elapsed_s": 1.047,
+      "observed_at": "2026-12-15T18:20:56.123380+00:00",
+      "all_ok": true,
+      "all_idle": true,
+      "max_cached_tokens": 6144,
+      "per_url": [
+        {
+          "url": "http://10.0.0.1:30105",
+          "ok": true,
+          "cached_tokens": 6144,
+          "num_running_reqs": 0,
+          "num_queue_reqs": 0,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "elapsed_s": 2.07,
+      "observed_at": "2026-12-15T18:20:57.146465+00:00",
+      "all_ok": true,
+      "all_idle": true,
+      "max_cached_tokens": 6144,
+      "per_url": [
+        {
+          "url": "http://10.0.0.1:30105",
+          "ok": true,
+          "cached_tokens": 6144,
+          "num_running_reqs": 0,
+          "num_queue_reqs": 0,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "elapsed_s": 3.091,
+      "observed_at": "2026-12-15T18:20:58.167562+00:00",
+      "all_ok": true,
+      "all_idle": true,
+      "max_cached_tokens": 6144,
+      "per_url": [
+        {
+          "url": "http://10.0.0.1:30105",
+          "ok": true,
+          "cached_tokens": 6144,
+          "num_running_reqs": 0,
+          "num_queue_reqs": 0,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "elapsed_s": 4.112,
+      "observed_at": "2026-12-15T18:20:59.188499+00:00",
+      "all_ok": true,
+      "all_idle": true,
+      "max_cached_tokens": 6144,
+      "per_url": [
+        {
+          "url": "http://10.0.0.1:30105",
+          "ok": true,
+          "cached_tokens": 6144,
+          "num_running_reqs": 0,
+          "num_queue_reqs": 0,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "elapsed_s": 5.133,
+      "observed_at": "2026-12-15T18:21:00.209671+00:00",
+      "all_ok": true,
+      "all_idle": true,
+      "max_cached_tokens": 6144,
+      "per_url": [
+        {
+          "url": "http://10.0.0.1:30105",
+          "ok": true,
+          "cached_tokens": 6144,
+          "num_running_reqs": 0,
+          "num_queue_reqs": 0,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "elapsed_s": 6.154,
+      "observed_at": "2026-12-15T18:21:01.230867+00:00",
+      "all_ok": true,
+      "all_idle": true,
+      "max_cached_tokens": 6144,
+      "per_url": [
+        {
+          "url": "http://10.0.0.1:30105",
+          "ok": true,
+          "cached_tokens": 6144,
+          "num_running_reqs": 0,
+          "num_queue_reqs": 0,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "elapsed_s": 7.175,
+      "observed_at": "2026-12-15T18:21:02.251842+00:00",
+      "all_ok": true,
+      "all_idle": true,
+      "max_cached_tokens": 6144,
+      "per_url": [
+        {
+          "url": "http://10.0.0.1:30105",
+          "ok": true,
+          "cached_tokens": 6144,
+          "num_running_reqs": 0,
+          "num_queue_reqs": 0,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "elapsed_s": 8.196,
+      "observed_at": "2026-12-15T18:21:03.272721+00:00",
+      "all_ok": true,
+      "all_idle": true,
+      "max_cached_tokens": 6144,
+      "per_url": [
+        {
+          "url": "http://10.0.0.1:30105",
+          "ok": true,
+          "cached_tokens": 6144,
+          "num_running_reqs": 0,
+          "num_queue_reqs": 0,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "elapsed_s": 9.217,
+      "observed_at": "2026-12-15T18:21:04.293945+00:00",
+      "all_ok": true,
+      "all_idle": true,
+      "max_cached_tokens": 6144,
+      "per_url": [
+        {
+          "url": "http://10.0.0.1:30105",
+          "ok": true,
+          "cached_tokens": 6144,
+          "num_running_reqs": 0,
+          "num_queue_reqs": 0,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "elapsed_s": 10.238,
+      "observed_at": "2026-12-15T18:21:05.314992+00:00",
+      "all_ok": true,
+      "all_idle": true,
+      "max_cached_tokens": 6144,
+      "per_url": [
+        {
+          "url": "http://10.0.0.1:30105",
+          "ok": true,
+          "cached_tokens": 6144,
+          "num_running_reqs": 0,
+          "num_queue_reqs": 0,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "elapsed_s": 11.259,
+      "observed_at": "2026-12-15T18:21:06.335913+00:00",
+      "all_ok": true,
+      "all_idle": true,
+      "max_cached_tokens": 6144,
+      "per_url": [
+        {
+          "url": "http://10.0.0.1:30105",
+          "ok": true,
+          "cached_tokens": 6144,
+          "num_running_reqs": 0,
+          "num_queue_reqs": 0,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "elapsed_s": 12.28,
+      "observed_at": "2026-12-15T18:21:07.356679+00:00",
+      "all_ok": true,
+      "all_idle": true,
+      "max_cached_tokens": 6144,
+      "per_url": [
+        {
+          "url": "http://10.0.0.1:30105",
+          "ok": true,
+          "cached_tokens": 6144,
+          "num_running_reqs": 0,
+          "num_queue_reqs": 0,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "elapsed_s": 13.301,
+      "observed_at": "2026-12-15T18:21:08.377362+00:00",
+      "all_ok": true,
+      "all_idle": true,
+      "max_cached_tokens": 6144,
+      "per_url": [
+        {
+          "url": "http://10.0.0.1:30105",
+          "ok": true,
+          "cached_tokens": 6144,
+          "num_running_reqs": 0,
+          "num_queue_reqs": 0,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "elapsed_s": 14.322,
+      "observed_at": "2026-12-15T18:21:09.398117+00:00",
+      "all_ok": true,
+      "all_idle": true,
+      "max_cached_tokens": 6144,
+      "per_url": [
+        {
+          "url": "http://10.0.0.1:30105",
+          "ok": true,
+          "cached_tokens": 6144,
+          "num_running_reqs": 0,
+          "num_queue_reqs": 0,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "elapsed_s": 15.342,
+      "observed_at": "2026-12-15T18:21:10.418793+00:00",
+      "all_ok": true,
+      "all_idle": true,
+      "max_cached_tokens": 6144,
+      "per_url": [
+        {
+          "url": "http://10.0.0.1:30105",
+          "ok": true,
+          "cached_tokens": 6144,
+          "num_running_reqs": 0,
+          "num_queue_reqs": 0,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "elapsed_s": 16.364,
+      "observed_at": "2026-12-15T18:21:11.440090+00:00",
+      "all_ok": true,
+      "all_idle": true,
+      "max_cached_tokens": 6144,
+      "per_url": [
+        {
+          "url": "http://10.0.0.1:30105",
+          "ok": true,
+          "cached_tokens": 6144,
+          "num_running_reqs": 0,
+          "num_queue_reqs": 0,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "elapsed_s": 17.384,
+      "observed_at": "2026-12-15T18:21:12.460971+00:00",
+      "all_ok": true,
+      "all_idle": true,
+      "max_cached_tokens": 6144,
+      "per_url": [
+        {
+          "url": "http://10.0.0.1:30105",
+          "ok": true,
+          "cached_tokens": 6144,
+          "num_running_reqs": 0,
+          "num_queue_reqs": 0,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "elapsed_s": 18.406,
+      "observed_at": "2026-12-15T18:21:13.482466+00:00",
+      "all_ok": true,
+      "all_idle": true,
+      "max_cached_tokens": 6144,
+      "per_url": [
+        {
+          "url": "http://10.0.0.1:30105",
+          "ok": true,
+          "cached_tokens": 6144,
+          "num_running_reqs": 0,
+          "num_queue_reqs": 0,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "elapsed_s": 19.427,
+      "observed_at": "2026-12-15T18:21:14.503307+00:00",
+      "all_ok": true,
+      "all_idle": true,
+      "max_cached_tokens": 6144,
+      "per_url": [
+        {
+          "url": "http://10.0.0.1:30105",
+          "ok": true,
+          "cached_tokens": 6144,
+          "num_running_reqs": 0,
+          "num_queue_reqs": 0,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "elapsed_s": 20.448,
+      "observed_at": "2026-12-15T18:21:15.524716+00:00",
+      "all_ok": true,
+      "all_idle": true,
+      "max_cached_tokens": 6144,
+      "per_url": [
+        {
+          "url": "http://10.0.0.1:30105",
+          "ok": true,
+          "cached_tokens": 6144,
+          "num_running_reqs": 0,
+          "num_queue_reqs": 0,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "elapsed_s": 21.469,
+      "observed_at": "2026-12-15T18:21:16.545596+00:00",
+      "all_ok": true,
+      "all_idle": true,
+      "max_cached_tokens": 6144,
+      "per_url": [
+        {
+          "url": "http://10.0.0.1:30105",
+          "ok": true,
+          "cached_tokens": 6144,
+          "num_running_reqs": 0,
+          "num_queue_reqs": 0,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "elapsed_s": 22.49,
+      "observed_at": "2026-12-15T18:21:17.566402+00:00",
+      "all_ok": true,
+      "all_idle": true,
+      "max_cached_tokens": 6144,
+      "per_url": [
+        {
+          "url": "http://10.0.0.1:30105",
+          "ok": true,
+          "cached_tokens": 6144,
+          "num_running_reqs": 0,
+          "num_queue_reqs": 0,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "elapsed_s": 23.511,
+      "observed_at": "2026-12-15T18:21:18.587252+00:00",
+      "all_ok": true,
+      "all_idle": true,
+      "max_cached_tokens": 6144,
+      "per_url": [
+        {
+          "url": "http://10.0.0.1:30105",
+          "ok": true,
+          "cached_tokens": 6144,
+          "num_running_reqs": 0,
+          "num_queue_reqs": 0,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "elapsed_s": 24.533,
+      "observed_at": "2026-12-15T18:21:19.609760+00:00",
+      "all_ok": true,
+      "all_idle": true,
+      "max_cached_tokens": 6144,
+      "per_url": [
+        {
+          "url": "http://10.0.0.1:30105",
+          "ok": true,
+          "cached_tokens": 6144,
+          "num_running_reqs": 0,
+          "num_queue_reqs": 0,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "elapsed_s": 25.554,
+      "observed_at": "2026-12-15T18:21:20.630584+00:00",
+      "all_ok": true,
+      "all_idle": true,
+      "max_cached_tokens": 6144,
+      "per_url": [
+        {
+          "url": "http://10.0.0.1:30105",
+          "ok": true,
+          "cached_tokens": 6144,
+          "num_running_reqs": 0,
+          "num_queue_reqs": 0,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "elapsed_s": 26.575,
+      "observed_at": "2026-12-15T18:21:21.651650+00:00",
+      "all_ok": true,
+      "all_idle": true,
+      "max_cached_tokens": 6144,
+      "per_url": [
+        {
+          "url": "http://10.0.0.1:30105",
+          "ok": true,
+          "cached_tokens": 6144,
+          "num_running_reqs": 0,
+          "num_queue_reqs": 0,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "elapsed_s": 27.597,
+      "observed_at": "2026-12-15T18:21:22.673031+00:00",
+      "all_ok": true,
+      "all_idle": true,
+      "max_cached_tokens": 6144,
+      "per_url": [
+        {
+          "url": "http://10.0.0.1:30105",
+          "ok": true,
+          "cached_tokens": 6144,
+          "num_running_reqs": 0,
+          "num_queue_reqs": 0,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "elapsed_s": 28.618,
+      "observed_at": "2026-12-15T18:21:23.694072+00:00",
+      "all_ok": true,
+      "all_idle": true,
+      "max_cached_tokens": 6144,
+      "per_url": [
+        {
+          "url": "http://10.0.0.1:30105",
+          "ok": true,
+          "cached_tokens": 6144,
+          "num_running_reqs": 0,
+          "num_queue_reqs": 0,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "elapsed_s": 29.639,
+      "observed_at": "2026-12-15T18:21:24.715018+00:00",
+      "all_ok": true,
+      "all_idle": true,
+      "max_cached_tokens": 6144,
+      "per_url": [
+        {
+          "url": "http://10.0.0.1:30105",
+          "ok": true,
+          "cached_tokens": 6144,
+          "num_running_reqs": 0,
+          "num_queue_reqs": 0,
+          "errors": []
+        }
+      ]
+    },
+    {
+      "elapsed_s": 30.659,
+      "observed_at": "2026-12-15T18:21:25.735863+00:00",
+      "all_ok": true,
+      "all_idle": true,
+      "max_cached_tokens": 0,
+      "per_url": [
+        {
+          "url": "http://10.0.0.1:30105",
+          "ok": true,
+          "cached_tokens": 0,
+          "num_running_reqs": 0,
+          "num_queue_reqs": 0,
+          "errors": []
+        }
+      ]
+    }
+  ]
+}

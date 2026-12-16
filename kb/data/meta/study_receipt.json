@@ -1,0 +1,59 @@
+{
+ "fields": [
+  {
+   "field": "schema_version",
+   "type": "string",
+   "required": "yes",
+   "desc": "固定契约版本标识 `\"v3.kb.1\"`，供框架门禁与 `core` 复核按版本解析"
+  },
+  {
+   "field": "stage_and_round",
+   "type": "object",
+   "required": "yes",
+   "desc": "`{stage: \"S0|S1|S2\", round: int}`，标识回执所属阶段与轮次（S2 落盘于 `round_plan/knowledge_receipt_r{n}.json`）"
+  },
+  {
+   "field": "index_manifest_sha256",
+   "type": "string",
+   "required": "yes",
+   "desc": "生成回执时所查询的 `kb_index.json` 完整 64 位小写 hex SHA256，用于跨轮增量比对与防篡改校验"
+  },
+  {
+   "field": "active_profile_hash",
+   "type": "string",
+   "required": "yes",
+   "desc": "当前 case 归一化画像（`traits` + 数值轴）的 64 位 SHA256（S0 填 `\"core_bootstrap\"`），防止合同或硬件变更后跨场景误复用旧回执"
+  },
+  {
+   "field": "query_trace",
+   "type": "array<object>",
+   "required": "yes",
+   "desc": "检索轨迹 `[{cmd, args, returned_count, returned_bytes}]`，证明遵循先查索引（单次 `<=4096 B`）再按需取全文的分层协议"
+  },
+  {
+   "field": "entries",
+   "type": "array<object>",
+   "required": "yes",
+   "desc": "已学条目明细列表，每项必填 `{id, level, path, sha256, bytes_read, read_mode, disposition}`：`id` 为索引全局唯一节点 ID（`dom.<d>` / `<d>.<topic>` / `<d>.<topic>.<method>` / `card:<id>` / `rn_<grp>_<slug>` / `tool:<id>`），`sha256` 为该节点在 `kb_index.json` 中登记的 64 位完整内容哈希，`read_mode` 为 `summary|full`，`disposition` 为 `inherit_guard|apply_short|spawn_long|retest_boundary|not_applicable`"
+  },
+  {
+   "field": "delta_since_prev_round",
+   "type": "object",
+   "required": "R2+ 必填",
+   "desc": "`{prev_index_sha256, bulletin_cursor, candidate_delta_ids[], studied_delta_ids[]}`，记录自上轮以来新增/原地演化且与当前画像匹配的节点全集及已读覆盖集"
+  },
+  {
+   "field": "summary_tier_and_digest",
+   "type": "object",
+   "required": "yes",
+   "desc": "`{summary_tier: \"light\", summary: string}`，由 `light` 对选中全文条目提炼结构化摘要（`<=800 B`），避免 `heavy` 裸读长文"
+  },
+  {
+   "field": "verification_quiz",
+   "type": "object",
+   "required": "S0 / S2 必填",
+   "desc": "`{answer_tier: \"heavy\", quiz: [{id, node_id, sha256, question}], answers: {q_id: answer}}`，框架从本次 `entries` 实读的物理公式拐点或 `VERSION_TRAP` 锚点抽题，由 `heavy` 作答核验真实理解"
+  }
+ ],
+ "rule": "1) 精确节点级哈希绑定：废除旧版遍历固定 9 域全量文件截取 16 位指纹的 `compute_knowledge_fingerprint`；框架只对照 `kb_index.json` 校验每条 `entries[i].id` 存在且 `entries[i].sha256 == kb_index.nodes[id].sha256`（文件节点取规范化 UTF-8 字节 SHA256，`refnote` 节点取单条规范化 JSON 片段 SHA256，64 位逐位匹配），任一 ID 缺失或哈希失配立即报 `KNOWLEDGE_RECEIPT_STALE_OR_INVALID` 拦截。2) S2 开局增量必学门禁（`NEW_KNOWLEDGE_UNSTUDIED`）：每轮开局比对上轮 `index_manifest_sha256` 与 `round_plan/bulletin.jsonl`，凡满足 `requires_traits` 硬过滤的新增/演化节点必须 100% 纳入 `entries` 并完成核验，否则硬拦截 `rsi plan-round --lock`。3) 提案与派单强引用：开局第③步每条 Lead 提案 `basis.kb_refs` 及 Worker 任务简报必须携带已入回执或当前索引可解析的 `<id>@<sha256>`，悬空或过期哈希当场拒收。4) 读预算硬护栏：仅登记经 `rsi kb route/find` 筛中后实际调用 `rsi kb show` 读取的条目，禁止全盘扫描凑数，阶段累计读字节受 `flow_spec` 读文档预算约束。"
+}

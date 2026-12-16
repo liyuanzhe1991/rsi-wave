@@ -1,0 +1,637 @@
+[
+ {
+  "trait": "arch:sm80",
+  "meaning": "Ampere(SM80/86)",
+  "derive_rule": "recon:cc in {8.0,8.6}"
+ },
+ {
+  "trait": "arch:sm89",
+  "meaning": "Ada(SM89)",
+  "derive_rule": "recon:cc==8.9"
+ },
+ {
+  "trait": "arch:sm90",
+  "meaning": "Hopper(SM90/90a)",
+  "derive_rule": "recon:cc==9.0"
+ },
+ {
+  "trait": "arch:sm100",
+  "meaning": "Blackwell DC(SM100)",
+  "derive_rule": "recon:cc==10.0"
+ },
+ {
+  "trait": "arch:sm103",
+  "meaning": "Blackwell Ultra(SM103)",
+  "derive_rule": "recon:cc==10.3"
+ },
+ {
+  "trait": "arch:sm120",
+  "meaning": "Blackwell PCIe(SM120)",
+  "derive_rule": "recon:cc==12.0"
+ },
+ {
+  "trait": "arch:cdna3",
+  "meaning": "AMD CDNA3(gfx942)",
+  "derive_rule": "recon:gcnArch~gfx942"
+ },
+ {
+  "trait": "arch:cdna4",
+  "meaning": "AMD CDNA4(gfx950)",
+  "derive_rule": "recon:gcnArch~gfx950"
+ },
+ {
+  "trait": "cap:wgmma",
+  "meaning": "异步wgmma指令",
+  "derive_rule": "recon:cc==9.0(sm_90a)"
+ },
+ {
+  "trait": "cap:tcgen05",
+  "meaning": "tcgen05矩阵指令",
+  "derive_rule": "recon:cc in {10.0,10.3}"
+ },
+ {
+  "trait": "cap:tmem",
+  "meaning": "片上Tensor Memory",
+  "derive_rule": "recon:cc in {10.0,10.3}"
+ },
+ {
+  "trait": "cap:tma",
+  "meaning": "异步张量搬运TMA",
+  "derive_rule": "recon:NV cc>=9.0"
+ },
+ {
+  "trait": "cap:pdl",
+  "meaning": "跨核尾头重叠PDL",
+  "derive_rule": "recon:NV cc>=9.0 & 驱动支持"
+ },
+ {
+  "trait": "cap:cluster_mc",
+  "meaning": "CTA Cluster多播",
+  "derive_rule": "recon:cc in {9.0,10.0,10.3}"
+ },
+ {
+  "trait": "cap:fp4_tc",
+  "meaning": "原生FP4矩阵核",
+  "derive_rule": "recon:cc in {10.0,10.3,12.0}|gfx950"
+ },
+ {
+  "trait": "cap:fp6_tc",
+  "meaning": "原生FP6矩阵核",
+  "derive_rule": "recon:cc in {10.0,10.3,12.0}|gfx950"
+ },
+ {
+  "trait": "cap:fp8_tc",
+  "meaning": "原生FP8矩阵核",
+  "derive_rule": "recon:NV cc>=8.9|gfx942/950"
+ },
+ {
+  "trait": "cap:int8_tc",
+  "meaning": "原生INT8矩阵核",
+  "derive_rule": "recon:NV cc>=8.0|gfx942/950"
+ },
+ {
+  "trait": "mem:hbm2e",
+  "meaning": "HBM2e显存",
+  "derive_rule": "recon:mem==hbm2e"
+ },
+ {
+  "trait": "mem:hbm3",
+  "meaning": "HBM3显存",
+  "derive_rule": "recon:mem==hbm3"
+ },
+ {
+  "trait": "mem:hbm3e",
+  "meaning": "HBM3e显存",
+  "derive_rule": "recon:mem==hbm3e"
+ },
+ {
+  "trait": "mem:hbm4",
+  "meaning": "HBM4显存",
+  "derive_rule": "recon:mem==hbm4"
+ },
+ {
+  "trait": "mem:gddr6",
+  "meaning": "GDDR6显存",
+  "derive_rule": "recon:mem==gddr6"
+ },
+ {
+  "trait": "mem:gddr7",
+  "meaning": "GDDR7显存",
+  "derive_rule": "recon:mem==gddr7"
+ },
+ {
+  "trait": "mem:lpddr5x",
+  "meaning": "LPDDR5X内存",
+  "derive_rule": "recon:mem==lpddr5x"
+ },
+ {
+  "trait": "intra:nvswitch",
+  "meaning": "单机NVSwitch全互联",
+  "derive_rule": "recon:全NV# & domain<=8"
+ },
+ {
+  "trait": "intra:mnnvl",
+  "meaning": "多节点NVLink交换域",
+  "derive_rule": "recon:跨机NVLink & domain>8"
+ },
+ {
+  "trait": "intra:nvlink_bridge",
+  "meaning": "点对点NVLink桥接",
+  "derive_rule": "recon:仅成对GPU含NV#"
+ },
+ {
+  "trait": "intra:pcie_pix",
+  "meaning": "单级PCIe Switch",
+  "derive_rule": "recon:无NVLink & topo==PIX"
+ },
+ {
+  "trait": "intra:pcie_pxb",
+  "meaning": "多级PCIe Switch",
+  "derive_rule": "recon:无NVLink & topo==PXB"
+ },
+ {
+  "trait": "intra:pcie_phb",
+  "meaning": "同路Host Bridge",
+  "derive_rule": "recon:无NVLink & topo==PHB"
+ },
+ {
+  "trait": "intra:pcie_sys",
+  "meaning": "跨Socket/NUMA(SYS)",
+  "derive_rule": "recon:无NVLink & topo含SYS"
+ },
+ {
+  "trait": "intra:xgmi",
+  "meaning": "AMD xGMI全互联",
+  "derive_rule": "recon:rocm-smi topo==XGMI"
+ },
+ {
+  "trait": "intra:none",
+  "meaning": "单卡无机内互联",
+  "derive_rule": "recon:gpus_per_node==1"
+ },
+ {
+  "trait": "inter:ib",
+  "meaning": "InfiniBand RDMA",
+  "derive_rule": "recon:nodes>1 & link==IB"
+ },
+ {
+  "trait": "inter:roce",
+  "meaning": "RoCEv2 RDMA",
+  "derive_rule": "recon:nodes>1 & Eth RDMA"
+ },
+ {
+  "trait": "inter:efa",
+  "meaning": "AWS EFA(SRD)",
+  "derive_rule": "recon:nodes>1 & fi==efa"
+ },
+ {
+  "trait": "inter:tcp",
+  "meaning": "TCP网络(无RDMA)",
+  "derive_rule": "recon:nodes>1 & 无RDMA"
+ },
+ {
+  "trait": "inter:none",
+  "meaning": "单机无跨节点通信",
+  "derive_rule": "recon:nodes==1"
+ },
+ {
+  "trait": "nic_ratio:1to1",
+  "meaning": "GPU与RDMA口1:1亲和",
+  "derive_rule": "recon:nics>=gpus & 同树"
+ },
+ {
+  "trait": "nic_ratio:shared",
+  "meaning": "多GPU共享RDMA口",
+  "derive_rule": "recon:0<nics<gpus_per_node"
+ },
+ {
+  "trait": "gdr:dmabuf",
+  "meaning": "dma-buf零拷贝GDR",
+  "derive_rule": "recon:dmabuf RDMA达线速"
+ },
+ {
+  "trait": "gdr:peermem",
+  "meaning": "peermem零拷贝GDR",
+  "derive_rule": "recon:peermem RDMA达线速"
+ },
+ {
+  "trait": "gdr:none",
+  "meaning": "无GDR(经主机中转)",
+  "derive_rule": "recon:RDMA直读显存关闭"
+ },
+ {
+  "trait": "gin:yes",
+  "meaning": "核内直接发起RDMA",
+  "derive_rule": "recon:IBGDA或GIN探针通"
+ },
+ {
+  "trait": "gin:no",
+  "meaning": "CPU代理发起通信",
+  "derive_rule": "recon:无IBGDA/GIN或gdr==none"
+ },
+ {
+  "trait": "rail:optimized",
+  "meaning": "同号卡同叶Rail直达",
+  "derive_rule": "recon:同rank同叶交换机"
+ },
+ {
+  "trait": "rail:shared",
+  "meaning": "非Rail对齐或共享网",
+  "derive_rule": "recon:跨脊或共用上行口"
+ },
+ {
+  "trait": "host:numa1",
+  "meaning": "单NUMA主机",
+  "derive_rule": "recon:NUMA nodes==1"
+ },
+ {
+  "trait": "host:numa2",
+  "meaning": "双/多NUMA主机",
+  "derive_rule": "recon:NUMA>=2 & c2c==0"
+ },
+ {
+  "trait": "host:grace_c2c",
+  "meaning": "NVLink-C2C一致性主机",
+  "derive_rule": "recon:c2c_gbps>0"
+ },
+ {
+  "trait": "store:nvme",
+  "meaning": "本地NVMe固态盘",
+  "derive_rule": "recon:检出本地可写NVMe"
+ },
+ {
+  "trait": "store:pfs",
+  "meaning": "共享并行文件系统",
+  "derive_rule": "recon:检出gpfs/lustre/3fs"
+ },
+ {
+  "trait": "store:object",
+  "meaning": "远端对象存储",
+  "derive_rule": "contract:S3/COS端点可达"
+ },
+ {
+  "trait": "store:remote_dram",
+  "meaning": "跨机DRAM缓存池",
+  "derive_rule": "recon:分布式DRAM池可用"
+ },
+ {
+  "trait": "engine:sglang",
+  "meaning": "SGLang",
+  "derive_rule": "recon:engine==sglang"
+ },
+ {
+  "trait": "engine:vllm",
+  "meaning": "vLLM",
+  "derive_rule": "recon:engine==vllm"
+ },
+ {
+  "trait": "engine:trtllm",
+  "meaning": "TensorRT-LLM",
+  "derive_rule": "recon:engine==trtllm"
+ },
+ {
+  "trait": "engine:lmdeploy",
+  "meaning": "LMDeploy",
+  "derive_rule": "recon:engine==lmdeploy"
+ },
+ {
+  "trait": "engine:tgi",
+  "meaning": "TGI",
+  "derive_rule": "recon:engine==tgi"
+ },
+ {
+  "trait": "attn:mha",
+  "meaning": "标准多头注意力",
+  "derive_rule": "cfg:无mla & h_kv==h_q"
+ },
+ {
+  "trait": "attn:gqa",
+  "meaning": "分组查询注意力",
+  "derive_rule": "cfg:无mla & 1<=h_kv<h_q"
+ },
+ {
+  "trait": "attn:mla",
+  "meaning": "低秩压缩注意力MLA",
+  "derive_rule": "cfg:kv_lora_rank>0"
+ },
+ {
+  "trait": "attn:dsa",
+  "meaning": "动态索引稀疏注意力",
+  "derive_rule": "cfg:含index_topk字段"
+ },
+ {
+  "trait": "attn:nsa",
+  "meaning": "原生分层稀疏注意力",
+  "derive_rule": "cfg:含nsa块选择结构"
+ },
+ {
+  "trait": "attn:swa",
+  "meaning": "滑窗/分块局部注意力",
+  "derive_rule": "cfg:sliding_window|chunk>0"
+ },
+ {
+  "trait": "attn:kda",
+  "meaning": "核驱动线性注意力",
+  "derive_rule": "cfg:layer_types含kda"
+ },
+ {
+  "trait": "attn:gdn",
+  "meaning": "Gated DeltaNet层",
+  "derive_rule": "cfg:含linear_num_value_heads"
+ },
+ {
+  "trait": "attn:mamba",
+  "meaning": "Mamba/SSD状态层",
+  "derive_rule": "cfg:含mamba_d_state|ssm"
+ },
+ {
+  "trait": "attn:hybrid_linear",
+  "meaning": "注意力+线性混合",
+  "derive_rule": "cfg:含注意力与kda/gdn/mamba"
+ },
+ {
+  "trait": "moe:dense",
+  "meaning": "稠密FFN无路由专家",
+  "derive_rule": "cfg:experts==0"
+ },
+ {
+  "trait": "moe:fine",
+  "meaning": "细粒度高稀疏MoE",
+  "derive_rule": "cfg:experts>=64 & topk/E<=1/8"
+ },
+ {
+  "trait": "moe:coarse",
+  "meaning": "粗粒度少专家MoE",
+  "derive_rule": "cfg:1<experts<64|topk/E>1/8"
+ },
+ {
+  "trait": "wq:bf16",
+  "meaning": "BF16权重",
+  "derive_rule": "cfg:无量化 & dtype==bf16"
+ },
+ {
+  "trait": "wq:fp16",
+  "meaning": "FP16权重",
+  "derive_rule": "cfg:无量化 & dtype==fp16"
+ },
+ {
+  "trait": "wq:fp8",
+  "meaning": "FP8权重(E4M3/FNUZ)",
+  "derive_rule": "cfg:quant_method==fp8"
+ },
+ {
+  "trait": "wq:int8",
+  "meaning": "INT8整型权重",
+  "derive_rule": "cfg:bits==8 & int量化"
+ },
+ {
+  "trait": "wq:int4",
+  "meaning": "INT4整型权重",
+  "derive_rule": "cfg:awq/gptq/qserve 4bit"
+ },
+ {
+  "trait": "wq:fp6",
+  "meaning": "FP6/MXFP6权重",
+  "derive_rule": "cfg:w_dtype in {fp6,mxfp6}"
+ },
+ {
+  "trait": "wq:nvfp4",
+  "meaning": "NVFP4权重(gs=16)",
+  "derive_rule": "cfg:quant_method~nvfp4"
+ },
+ {
+  "trait": "wq:mxfp4",
+  "meaning": "MXFP4权重(gs=32)",
+  "derive_rule": "cfg:quant_method~mxfp4"
+ },
+ {
+  "trait": "wq:mxfp8",
+  "meaning": "MXFP8权重(gs=32)",
+  "derive_rule": "cfg:quant_method~mxfp8"
+ },
+ {
+  "trait": "aq:bf16",
+  "meaning": "BF16激活",
+  "derive_rule": "engine:act==bf16"
+ },
+ {
+  "trait": "aq:fp16",
+  "meaning": "FP16激活",
+  "derive_rule": "engine:act==fp16"
+ },
+ {
+  "trait": "aq:fp8",
+  "meaning": "FP8激活",
+  "derive_rule": "engine:act==fp8"
+ },
+ {
+  "trait": "aq:int8",
+  "meaning": "INT8激活",
+  "derive_rule": "engine:act==int8"
+ },
+ {
+  "trait": "aq:mxfp8",
+  "meaning": "MXFP8激活",
+  "derive_rule": "engine:act==mxfp8"
+ },
+ {
+  "trait": "aq:nvfp4",
+  "meaning": "NVFP4激活",
+  "derive_rule": "engine:act==nvfp4"
+ },
+ {
+  "trait": "aq:mxfp4",
+  "meaning": "MXFP4激活",
+  "derive_rule": "engine:act==mxfp4"
+ },
+ {
+  "trait": "kvq:bf16",
+  "meaning": "16-bit KV",
+  "derive_rule": "engine:kv in {bf16,fp16}"
+ },
+ {
+  "trait": "kvq:fp8",
+  "meaning": "FP8 KV",
+  "derive_rule": "engine:kv~fp8"
+ },
+ {
+  "trait": "kvq:int8",
+  "meaning": "INT8 KV",
+  "derive_rule": "engine:kv==int8"
+ },
+ {
+  "trait": "kvq:int4",
+  "meaning": "INT4 KV",
+  "derive_rule": "engine:kv~int4"
+ },
+ {
+  "trait": "kvq:nvfp4",
+  "meaning": "NVFP4 KV",
+  "derive_rule": "engine:kv~nvfp4"
+ },
+ {
+  "trait": "qscale:per_tensor",
+  "meaning": "整张量单缩放",
+  "derive_rule": "cfg:per-tensor scale"
+ },
+ {
+  "trait": "qscale:per_channel",
+  "meaning": "按通道缩放",
+  "derive_rule": "cfg:per-channel scale"
+ },
+ {
+  "trait": "qscale:per_token",
+  "meaning": "按token动态缩放",
+  "derive_rule": "cfg:dynamic per-token"
+ },
+ {
+  "trait": "qscale:block128",
+  "meaning": "128×128块缩放",
+  "derive_rule": "cfg:block_size==[128,128]"
+ },
+ {
+  "trait": "qscale:group128",
+  "meaning": "128元素组缩放",
+  "derive_rule": "cfg:group_size==128"
+ },
+ {
+  "trait": "qscale:group32",
+  "meaning": "32元素微缩放(MX)",
+  "derive_rule": "cfg:group_size==32(E8M0)"
+ },
+ {
+  "trait": "qscale:group16",
+  "meaning": "16元素缩放(NVFP4)",
+  "derive_rule": "cfg:group_size==16(FP8)"
+ },
+ {
+  "trait": "qscale:fnuz",
+  "meaning": "CDNA3 FNUZ编码",
+  "derive_rule": "recon:cdna3 & e4m3fnuz"
+ },
+ {
+  "trait": "draft:none",
+  "meaning": "无投机草稿",
+  "derive_rule": "cfg:nextn==0 & 无外挂"
+ },
+ {
+  "trait": "draft:mtp",
+  "meaning": "内置MTP预测头",
+  "derive_rule": "cfg:nextn_layers>=1"
+ },
+ {
+  "trait": "draft:dspark",
+  "meaning": "DSpark伴生草稿头",
+  "derive_rule": "contract:启用dspark"
+ },
+ {
+  "trait": "draft:dflash",
+  "meaning": "DFlash块并行草稿",
+  "derive_rule": "contract:启用dflash"
+ },
+ {
+  "trait": "draft:eagle3",
+  "meaning": "外挂EAGLE-3草稿",
+  "derive_rule": "contract:挂载EAGLE-3"
+ },
+ {
+  "trait": "draft:ngram",
+  "meaning": "无参数前后缀投机",
+  "derive_rule": "contract:ngram/PLD/Suffix"
+ },
+ {
+  "trait": "xlayer:kv_share",
+  "meaning": "跨层共享KV",
+  "derive_rule": "cfg:kv_sharing_layers>0"
+ },
+ {
+  "trait": "xlayer:indexer_share",
+  "meaning": "跨层共享索引",
+  "derive_rule": "cfg:复用锚点层稀疏索引"
+ },
+ {
+  "trait": "xlayer:none",
+  "meaning": "无跨层共享",
+  "derive_rule": "cfg:无跨层共享配置"
+ },
+ {
+  "trait": "extra:engram",
+  "meaning": "Engram记忆模块",
+  "derive_rule": "cfg:含engram配置/分片"
+ },
+ {
+  "trait": "extra:vit",
+  "meaning": "多模态编码塔",
+  "derive_rule": "cfg:含vision/audio_config"
+ },
+ {
+  "trait": "extra:lora",
+  "meaning": "动态LoRA适配器",
+  "derive_rule": "contract:启用LoRA路由"
+ },
+ {
+  "trait": "work:chat",
+  "meaning": "通用交互对话",
+  "derive_rule": "contract:chat & isl<16384"
+ },
+ {
+  "trait": "work:rag",
+  "meaning": "多文档块RAG",
+  "derive_rule": "contract:含非前缀块重复"
+ },
+ {
+  "trait": "work:code",
+  "meaning": "代码生成补全",
+  "derive_rule": "contract:代码任务负载"
+ },
+ {
+  "trait": "work:agentic_multiturn",
+  "meaning": "Agent多轮轨迹",
+  "derive_rule": "contract:多轮且hit>=0.7"
+ },
+ {
+  "trait": "work:longctx",
+  "meaning": "长上下文负载",
+  "derive_rule": "contract:isl_p50>=24576"
+ },
+ {
+  "trait": "work:reasoning_long_out",
+  "meaning": "长思维链长输出",
+  "derive_rule": "contract:osl_p50>=4096"
+ },
+ {
+  "trait": "work:batch_offline",
+  "meaning": "离线批量吞吐",
+  "derive_rule": "contract:无实时延迟上限"
+ },
+ {
+  "trait": "work:structured_output",
+  "meaning": "语法结构化输出",
+  "derive_rule": "contract:含schema/grammar"
+ },
+ {
+  "trait": "work:multi_lora",
+  "meaning": "多LoRA混部",
+  "derive_rule": "contract:并发跨多LoRA"
+ },
+ {
+  "trait": "arrival:closed_loop",
+  "meaning": "并发闭环",
+  "derive_rule": "contract:closed_loop"
+ },
+ {
+  "trait": "arrival:open_qps",
+  "meaning": "速率开环",
+  "derive_rule": "contract:open_qps"
+ },
+ {
+  "trait": "acc_gate:strict",
+  "meaning": "严格精度",
+  "derive_rule": "contract:>=98%基线"
+ },
+ {
+  "trait": "acc_gate:relaxed",
+  "meaning": "放宽精度",
+  "derive_rule": "contract:允许受控近似"
+ }
+]

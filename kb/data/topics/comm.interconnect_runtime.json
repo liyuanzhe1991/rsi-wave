@@ -1,0 +1,994 @@
+{
+ "id": "comm.interconnect_runtime",
+ "category": "comm_and_overlap",
+ "owner_role": "comm",
+ "title": "物理互联拓扑（NVLink / MNNVL / PCIe / RDMA）与通信运行时",
+ "summary": "校准机内（NVSwitch/MNNVL/PCIe/NVLink-C2C）与机间（IB/RoCE/EFA）亲和拓扑、零拷贝直通、对称虚拟窗口及 NCCL 选路，消除绕行降速、静默回退与同步阻塞。",
+ "principles": [
+  "P02",
+  "P03",
+  "P06",
+  "P07"
+ ],
+ "core_idea": "建立跨卡互联路径的固定启动延迟、最窄有效带宽、零拷贝直通门控与通信缓冲显存账本：围绕 PCIe/NUMA 拓扑亲和、对称虚拟地址单边读写与 GPU 核内直写网卡门铃、按包长自适应选路、快慢互联域并行半径以及对齐缓冲池化五个旋钮，权衡小包延迟、大包带宽、SM 占用与常驻显存。",
+ "model": {
+  "objective": "在通信路径可被 CUDA Graph 捕获、通信核占用 SM 不拖慢主计算且常驻注册缓冲不挤压 KV 池容量的前提下，最小化各类跨卡传输耗时并消除静默回退。",
+  "equations": [
+   "路径耗时与最窄有效带宽：路径 p 传 V 字节耗时 T_comm(V, p) = α(p) + V / BW_eff(p) + 2(1 - g_zc) · V / BW_host，其中 α(p) 为固定启动同步延迟，g_zc ∈ {0, 1} 为零拷贝直通门控（缺设备挂载、锁页或页对齐即令 g_zc = 0 退回主机拷贝或 TCP）；BW_eff(p) = min_e[BW_wire(e) · η_topo · (1 - γ_arb) / (K_share · K_hash)] - ΔBW_retrans 受拓扑折损、并发写仲裁、链路共享与重传制约。",
+   "选路拐点、跨慢域代价与互斥池化：低延迟路径 1 与高带宽路径 2 的字节拐点 V_th = (α_2 - α_1) / (1/BW_1 - 1/BW_2)；把同步组扩入慢速域每步多付 ΔT ≈ V_step · (1/BW_slow - 1/BW_fast) + (s_skew - 1) · T_rank（s_skew 为最慢卡偏斜比）；将生命周期互斥的缓冲 W_i 归入统一对齐池后常驻显存由 Σ_i W_i 降至 max_t Σ_{i ∈ C_t} W_i。"
+  ],
+  "tradeoffs": [
+   "对称单边读写与核内门铃 vs 主机发起通信：单边直写与核内直敲网卡门铃可大幅压低固定延迟 α、把通信占用 SM 压至个位数并兼容 CUDA Graph 捕获，但需预留页对齐的常驻对称窗口与网卡注册内存，且硬件多播不能映射含主机 NUMA 内存的分段。",
+   "网卡交换机环回 vs 主机共享内存：当机内跨根桥受限但每卡配有同根桥高速 RDMA 网卡时，单包 V > V_th 走网卡环回可抬高大包有效带宽；但环回固定延迟 α 更高且与跨机 KV 或 EP 流量共享网口，仅适合大包分流。",
+   "按包长自适应选路 vs 全局固定算法：解码小包受 α 主导而长预填大包受 BW_eff 主导，全局固定单一算法会让另一端失配；靠代价模型、调优插件或按包长拆分子通信器才能兼顾大小包。",
+   "跨慢网拉宽 TP/EP vs 收敛同步半径：跨机扩卡能分摊权重给 KV 池腾出 HBM，但机间链路远慢于机内时，每层新增慢网字节与跨卡偏斜等待 (s_skew - 1) · T_rank 会抵消扩批收益。"
+  ],
+  "breaks_when": [
+   "PCIe 交换芯片在多源跨根端口并发投递写时触发上行口非线性仲裁拥塞，使实测写带宽远低于单向标称值。",
+   "漏挂 RDMA 设备、锁页受限、开启虚拟内存动态分段或漏配无损队列，导致静默退回主机内存拷贝、TCP 或高重传有损队列。",
+   "跨流并发重叠期间未按流依赖隔离缓冲池偏移，引发在途数据覆写与随机数值错误。"
+  ]
+ },
+ "physics": "路径耗时与最窄有效带宽：路径 p 传 V 字节耗时 T_comm(V, p) = α(p) + V / BW_eff(p) + 2(1 - g_zc) · V / BW_host，其中 α(p) 为固定启动同步延迟，g_zc ∈ {0, 1} 为零拷贝直通门控（缺设备挂载、锁页或页对齐即令 g_zc = 0 退回主机拷贝或 TCP）；BW_eff(p) = min_e[BW_wire(e) · η_topo · (1 - γ_arb) / (K_share · K_hash)] - ΔBW_retrans 受拓扑折损、并发写仲裁、链路共享与重传制约。；选路拐点、跨慢域代价与互斥池化：低延迟路径 1 与高带宽路径 2 的字节拐点 V_th = (α_2 - α_1) / (1/BW_1 - 1/BW_2)；把同步组扩入慢速域每步多付 ΔT ≈ V_step · (1/BW_slow - 1/BW_fast) + (s_skew - 1) · T_rank（s_skew 为最慢卡偏斜比）；将生命周期互斥的缓冲 W_i 归入统一对齐池后常驻显存由 Σ_i W_i 降至 max_t Σ_{i ∈ C_t} W_i。",
+ "glossary": [
+  {
+   "term": "PIX / PXB / PHB / SYS",
+   "plain": "拓扑层级：单交换机、多交换机、同 NUMA 经 CPU 根桥、跨 CPU 插槽互联。"
+  },
+  {
+   "term": "Posted Write / Non-Posted Read",
+   "plain": "PCIe 投递写发出即返，非投递读须等完成包返回。"
+  },
+  {
+   "term": "GPUDirect RDMA (DMA-BUF / peermem)",
+   "plain": "网卡直访显存；dma-buf 需 64 KiB 对齐，peermem 需非动态分段连续页。"
+  },
+  {
+   "term": "CUDA VMM / MNNVL / IMEX",
+   "plain": "VMM 映射对称窗口；MNNVL 与 IMEX 将多机显存组成统一地址域。"
+  },
+  {
+   "term": "NVLS / IB SHARP / IBGDA",
+   "plain": "交换机硬件在网归约多播（NVLS/SHARP），以及 GPU 核内直写网卡门铃（IBGDA）。"
+  },
+  {
+   "term": "LSA / Multimem / GIN / Direct NIC",
+   "plain": "NCCL 设备原语（同域直访、多播、核内单边 RDMA）；Direct NIC 为 CX8 Gen6 直连 GPU。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "机内 NVSwitch 多卡压延迟、省 SM 与核内直发",
+   "requires_traits": [
+    "intra:nvswitch"
+   ],
+   "num": {
+    "gpus_per_node": ">=2"
+   },
+   "first_methods": [
+    "comm.interconnect_runtime.symm_mem_and_nccl_device_api",
+    "comm.interconnect_runtime.nccl_cost_tuning_direct_nic_and_efa",
+    "comm.interconnect_runtime.unified_vmm_mr_pool"
+   ]
+  },
+  {
+   "when": "MNNVL 统一地址域单边 FIFO 捕图与 Direct NIC",
+   "requires_traits": [
+    "intra:mnnvl"
+   ],
+   "num": {
+    "nvlink_domain_gpus": ">=16"
+   },
+   "first_methods": [
+    "comm.interconnect_runtime.symm_mem_and_nccl_device_api",
+    "comm.interconnect_runtime.nccl_cost_tuning_direct_nic_and_efa"
+   ]
+  },
+  {
+   "when": "无 NVLink PCIe 多卡守 PXB/NUMA、防写折损或开 1:1 环回",
+   "num": {
+    "gpus_per_node": ">=2",
+    "nvlink_gbps": "==0"
+   },
+   "first_methods": [
+    "comm.interconnect_runtime.pcie_numa_and_gdr_topology",
+    "comm.interconnect_runtime.nccl_cost_tuning_direct_nic_and_efa"
+   ]
+  },
+  {
+   "when": "多机跨网打通 GDR 或 NET/OFI、对齐无损队列并控并行半径",
+   "num": {
+    "nodes": ">=2",
+    "nic_gbps": ">=100"
+   },
+   "first_methods": [
+    "comm.interconnect_runtime.pcie_numa_and_gdr_topology",
+    "comm.interconnect_runtime.nccl_cost_tuning_direct_nic_and_efa",
+    "comm.interconnect_runtime.symm_mem_and_nccl_device_api"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "comm.interconnect_runtime.pcie_numa_and_gdr_topology",
+   "kind": "established",
+   "title": "对准 PCIe/NUMA 亲和拓扑、打通 GPUDirect RDMA 直通与 1:1 网卡机内环回",
+   "summary": "按 PCIe 树与双路 NUMA 亲和关系约束读写路径与 CPU 绑核，规避交换芯片多源并发写降速，并借助 DMA-BUF / peermem、IBGDA 与 1:1 网卡环回打通零拷贝直通。",
+   "principles": [
+    "P02",
+    "P03",
+    "P07"
+   ],
+   "idea": {
+    "problem": "无 NVLink 双路节点跨插槽访问降速、PCIe 交换机并发写阻塞、RDMA 静默退回 TCP，以及跨桥大包带宽受限于主机共享内存。",
+    "insight": "跨 CPU 插槽（SYS）非投递读受往返停顿限制，部分 Gen5 交换芯片在多源跨根端口并发投递写时会出现上行口仲裁阻塞；守住同子树 PXB 与同域 NUMA 绑核可消除跨路等待。开启 GPUDirect RDMA 可省去主机内存二次拷贝；小包走 IBGDA 省去 CPU 代理唤醒，配有 1:1 400G 网卡的节点对 >=3.93 MB 大包走交换机环回可将有效带宽从 26.4 GB/s 提升至 47.5 GB/s。",
+    "how": [
+     "用 nvidia-smi topo -m、lspci 与 ibv_devinfo 核查拓扑、ACS 开关与 HCA 状态，通过 numactl 与网卡映射配置绑定同子树网卡与同域 NUMA。",
+     "容器挂载 /dev/infiniband 并开启 IPC_LOCK 与 memlock=-1；DMA-BUF 路径开启 NCCL_CUMEM_ENABLE=1 保证 64 KiB 对齐，peermem 路径关闭 expandable_segments。",
+     "无 1:1 网卡环回时跨插槽保留默认主机共享内存（禁用 SYS、P2P_READ 与 P2P_USE_CUDA_MEMCPY），命中并发写折损时切换同桥分步或 Non-Posted Read；有 1:1 400G 网卡时对大包分流走环回，同轨 IB 单通信组开启 SHARP。"
+    ],
+    "when_to_think": "无 NVLink 多卡节点或 IB/RoCE 跨机部署下实测带宽远低于线速、捕获 CUDA Graph 卡死或疑似静默退回 TCP 时。"
+   },
+   "physics": "Gen5 PXB 55.6 GB/s、SHM 26.4 GB/s、SYS+P2P_READ 17.3 GB/s；PEX890xx>=2 源（PM50100>=4）并发写跌至 2.7–7 GB/s（Read 51.1 GB/s）；1:1 400G 环回 47.5 GB/s（S_th≈3.93 MB）；SHARP SM<=6。",
+   "ceiling": "Gen5 PXB ~55 GB/s，400G 环回 ~47.5 GB/s，SHM ~26 GB/s；失配或退 TCP 跌至 2.7–20.9 GB/s。",
+   "variants": [
+    {
+     "name": "双路 PCIe PXB + 主机共享内存",
+     "when": "nvlink_gbps==0 且无 1:1 网卡环回的双路节点",
+     "note": "同子树走 PXB、跨插槽走主机共享内存，禁用 SYS / P2P_READ / P2P_USE_CUDA_MEMCPY。"
+    },
+    {
+     "name": "交换芯片并发写折损规避",
+     "when": "PEX890xx（>=2 源）或 PM50100（>=4 源）跨根端口并发写",
+     "note": "改用同桥分步归约或 Non-Posted Read 拉取读，避开投递写仲裁拥塞。"
+    },
+    {
+     "name": "1:1 400G 网卡机内环回",
+     "when": "pcie_pxb + 1to1 + nic>=400G + gdr，单包 S>=3.93 MB",
+     "note": "经交换机环回实测达 47.5 GB/s，混部场景仅分流大包以避免抬高小包延迟。"
+    },
+    {
+     "name": "跨机 GDR + IBGDA / SHARP",
+     "when": "nodes>=2 且 inter:ib 或 inter:roce",
+     "note": "保证 64 KiB 虚拟内存对齐或连续物理钉页，同轨 IB 主通信组开启 SHARP。"
+    }
+   ],
+   "merged_from": [
+    "comm.interconnect_runtime.pcie_topology",
+    "comm.interconnect_runtime.roce_gdr"
+   ],
+   "gain_sources": [
+    {
+     "source": "1:1 400G 环回替跨桥 SHM",
+     "why": "同桥网卡经交换机回环绕开 CPU 根桥",
+     "typical": "84 MB AR 5.56->3.09 ms，DEP8 AG/RS 2.80->1.58 ms，131K 冷预填 TTFT -21.65%",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，8×400GbE RoCEv2 GDR"
+     ],
+     "evidence": [
+      "rn_cm_t23_private_nccl_roce_loopback",
+      "rn2_cm_dsv41_t23_roce_loopback"
+     ]
+    },
+    {
+     "source": "守 PXB/NUMA、避写阻塞并开 IBGDA/SHARP",
+     "why": "省跨路停顿、写拥塞、代理与多跳 SM",
+     "typical": "SHM 保 26.4 GB/s（比 SYS+P2P_READ 快 53%）；Read 51.1 vs 写 2.7 GB/s；SHARP SM<=6",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8"
+     ],
+     "evidence": [
+      "rn2_cm_dsv41_t23_shm_cross_socket",
+      "rn_cm_pcie_pex890xx_posted_collapse",
+      "rn2_cm_nccl227_sharp_ag_rs_sm"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "漏挂 HCA 设备、缺少锁页配额或开启 expandable_segments 导致退回 TCP 或注册报错",
+     "symptom": "跨机吞吐跌落一个数量级，或网卡注册显存时报钉页失败",
+     "cause": "未挂载 /dev/infiniband 时传输层静默退回 TCP；动态内存分段破坏连续物理页钉扎",
+     "mitigation": "核验挂载 /dev/infiniband、开启 IPC_LOCK 与 memlock=-1，并关闭 expandable_segments",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，1P1D"
+     ],
+     "evidence": [
+      "rn_cm_mooncake_te_protocols",
+      "rn2_cm_dsv41_t34_pd_mooncake_env"
+     ]
+    },
+    {
+     "issue": "开启 P2P_USE_CUDA_MEMCPY 引发捕图卡死，或凭 RING_LL 核名误判通信协议",
+     "symptom": "40 KB 消息捕获 CUDA Graph 卡住超过 2 分钟，或剖析时看到 RING_LL 误判走低延迟协议",
+     "cause": "NCCL 2.30.7 开启异步 memcpy 捕图存在死锁；>=2.19 版本 Ring 核统一显示为 RING_LL",
+     "mitigation": "禁用 P2P_USE_CUDA_MEMCPY；按通信核 blockDim（512 / 544 / 640）区分真实协议",
+     "evidence": [
+      "rn_cm_t23_p2p_memcpy_graph_hang",
+      "rn_cm_t23_nccl_ring_ll_misleading_name"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TTFT",
+    "low_pct": 15,
+    "high_pct": 50,
+    "assumption": "无 NVLink 8 卡 + 1:1 400G 大包环回（-21.65%），或修复跨路/写阻塞回退",
+    "basis": "verified",
+    "evidence": [
+     "rn_cm_t23_private_nccl_roce_loopback",
+     "rn_cm_pcie_pex890xx_posted_collapse"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "NCCL P2P/SHM 选路、1:1 GDR 环回与 IB SHARP 插件",
+     "where": "NCCL P2P/GDR 变量；nccl-rdma-sharp-plugins",
+     "verified_platforms_dtypes": "SM90/100/120 PCIe Gen5 + 400G RoCEv2/Quantum IB；FP32/BF16/FP16/FP8",
+     "verified_models": "TP/DEP/DP 多卡与多机模型",
+     "perf_and_pitfalls": "环回 47.5 GB/s（禁全局关小包 SHM）；SHARP SM<=6（单叶限 2 流）。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn_cm_t23_private_nccl_roce_loopback",
+      "rn2_cm_ib_sharp_collnet_env",
+      "rn2_cm_ib_sharp_sat_resource_limit"
+     ]
+    },
+    {
+     "name": "Mooncake TransferEngine (IBGDA) 与 SGLang NIC JSON",
+     "where": "Mooncake IbGdaTransport；--disaggregation-ib-device",
+     "verified_platforms_dtypes": "SM90/100/120 + ConnectX-5+ IB/RoCEv2；BF16/FP8/NVFP4",
+     "verified_models": "DeepSeek-V4.1-Flash, GLM-5.3-Flash",
+     "perf_and_pitfalls": "DevX+gpu-dmabuf 零拷贝；mooncake.py:69 异构草稿需分键。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn_cm_mooncake_ibgda_devx_transport",
+      "rn2_cm_sglang_pd_nic_json_mapping",
+      "rn_cm_khub_commprobe_lifecycle"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_comm_roce_pxb_loopback",
+     "title": "无 NVLink 1:1 400G 节点开启 PXB + GDR 大包环回",
+     "track": "quick_cherry_pick",
+     "trigger": "pcie_pxb+1to1+gdr，>=4 MB 集合占步时 >25%",
+     "gain_estimate": {
+      "low_pct": 18,
+      "high_pct": 28,
+      "metric": "TTFT",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_cm_t23_private_nccl_roce_loopback"
+     ]
+    },
+    {
+     "id": "op_comm_pcie_numa_rdma_guard",
+     "title": "守 PXB/SHM、绑同域 NUMA/网卡并排查写折损与 RDMA 门控",
+     "track": "quick_cherry_pick",
+     "trigger": "nvlink_gbps==0 多卡或 inter:ib/roce 跨机",
+     "gain_estimate": {
+      "low_pct": 15,
+      "high_pct": 50,
+      "metric": "单步时间",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_cm_pcie_pex890xx_posted_collapse",
+      "rn2_cm_dsv41_t34_pd_mooncake_env"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "prefill",
+     "target": "prefill.parallelism.dp_and_chunked_pp",
+     "ask": "无 NVLink 无环回时对比 PP 与跨桥 TP/DEP",
+     "contract": "PP 与跨桥集合毫秒对比"
+    },
+    {
+     "to_role": "comm",
+     "target": "comm.moe_a2a.mooncake_ep",
+     "ask": "异构主模型与草稿模型专家拆 mooncake_ep_state 键",
+     "contract": "双路径独立 EPBuffer"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "PEX890xx/PM50100 多源跨根端口并发写折损",
+     "type": "PHYSICAL_WALL",
+     "detail": "PEX890xx>=2 源（PM50100>=4）并发写降 85%–93%，Read 51.1 GB/s 不降。",
+     "evidence": [
+      "rn_cm_pcie_pex890xx_posted_collapse"
+     ]
+    },
+    {
+     "title": "mooncake.py:69 单键冲突与 SHARP 双流上限",
+     "type": "VERSION_TRAP",
+     "detail": "SGLang 25c1c439 异构专家冲突；SHARP 叶交换机限 2 条 SAT 流。",
+     "evidence": [
+      "rn_cm_mooncake_ep_state_code_anchor",
+      "rn2_cm_ib_sharp_sat_resource_limit"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_cm_pcie_pex890xx_posted_collapse",
+    "rn_cm_t23_p2p_memcpy_graph_hang",
+    "rn_cm_t23_nccl_ring_ll_misleading_name",
+    "rn2_cm_dsv41_t23_shm_cross_socket",
+    "rn_cm_khub_commprobe_lifecycle",
+    "rn2_cm_sglang_pd_nic_json_mapping",
+    "rn_cm_t23_private_nccl_roce_loopback",
+    "rn2_cm_dsv41_t23_roce_loopback",
+    "rn_cm_mooncake_ibgda_devx_transport",
+    "rn_cm_mooncake_te_protocols",
+    "rn_cm_mooncake_ep_state_code_anchor",
+    "rn2_cm_dsv41_t34_pd_mooncake_env",
+    "rn2_cm_ib_sharp_collnet_env",
+    "rn2_cm_ib_sharp_sat_resource_limit",
+    "rn2_cm_nccl227_sharp_ag_rs_sm"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_comm",
+   "topic": "comm.interconnect_runtime",
+   "domain": "comm"
+  },
+  {
+   "id": "comm.interconnect_runtime.symm_mem_and_nccl_device_api",
+   "kind": "established",
+   "title": "对称虚拟内存窗口（VMM / MNNVL）与 NCCL Device API（LSA / Multimem / GIN）核内直发",
+   "summary": "通过 CUDA VMM 与 IMEX 建立对称虚拟地址窗口，结合 NCCL 2.28+ 设备侧 LSA、Multimem 多播与 GIN 核内 RDMA，省去核启动间隙、压低通信 SM 占用并支持动态长度捕获 CUDA Graph。",
+   "principles": [
+    "P02",
+    "P06",
+    "P07"
+   ],
+   "idea": {
+    "problem": "常规集合通信占用 >=16 个 SM、逐层起核间隙高、动态路由长度拷回 CPU 打断静态图，以及核内通信强绑定特定版本 NVSHMEM。",
+    "insight": "用 CUDA VMM 配合文件句柄或 IMEX 将单 NVLink 域映射为对称虚拟地址后，GPU 核内可直接单边读写（LSA）、触发多播归约（Multimem / NVLS）或从显存直读动态 token 数推入 FIFO。NCCL 2.28+ GIN（GDAKI 加多上下文轮转）省去起核间隙、双边握手、CPU 同步、单队列锁竞争与独立 NVSHMEM 堆占用，把通信 SM 压至 <=6 个。",
+    "how": [
+     "在 NVL8 / NVL72 开启 NCCL_CUMEM_ENABLE=1（>=2.27.3）集体注册对称窗口，多播原语严禁映射包含 HOST_NUMA 的内存段。",
+     "在 MNNVL 机柜核验 nvidia-imex 服务与 2048B Signal Pad，走 LL128 FIFO 免主机同步捕获 CUDA Graph；非 MNNVL 环境通过探针自动回退。",
+     "自定义融合核接入 LSA / Multimem（>=2.28.3）与多上下文同轨 GIN（>=2.28.7；DeepEP V2 需 CUDA>=13.1 且 NCCL>=2.32.3）。"
+    ],
+    "when_to_think": "intra:nvswitch / mnnvl 或 gin:yes 跨机 MoE 场景下小包延迟高、通信占 >=16 个 SM、动态长度打断静态图或旧版 NVSHMEM 缺少新架构二进制时。"
+   },
+   "physics": "对称单跳/NVLS 压小包延迟至 1–3 us（降 9x，中小包快 2.5–4x），跳数 2(p-1)->1，SM<=6；NVL72 130 TB/s；K_ctx 个 GIN 上下文降锁争用至 1/K_ctx。",
+   "ceiling": "单 NVLink/MNNVL 域达多播与单边直写下限，GIN GDAKI 逼近裸 DevX；跨 IB/RoCE 无统一地址。",
+   "variants": [
+    {
+     "name": "NVSwitch 对称窗口与 NVLS",
+     "when": "intra:nvswitch（SM90/100/103）且 NCCL>=2.27.3",
+     "note": "单跳网内归约将通信 SM 压至 <=6 个；注意 FP8 输入在交换机内按 FP16 累加。"
+    },
+    {
+     "name": "MNNVL 动态长度 FIFO",
+     "when": "intra:mnnvl（NVL72，>=16 卡）",
+     "note": "借 IMEX 与 2048B Signal Pad 免同步捕获 CUDA Graph；非 MNNVL 节点严禁调用。"
+    },
+    {
+     "name": "Device API LSA / Multimem",
+     "when": "intra:nvswitch / mnnvl 且 NCCL>=2.28.3 的融合算子",
+     "note": "核内直调单边读写或交换机多播以省去核间空隙；禁止映射含 HOST_NUMA 的分段。"
+    },
+    {
+     "name": "NCCL GIN 跨网卡核内 RDMA",
+     "when": "nodes>=2 且 inter:ib / roce、NCCL>=2.28.7",
+     "note": "通过 GDAKI 或 Proxy 多上下文轮转消除锁争用，替代独立 NVSHMEM 运行时。"
+    }
+   ],
+   "merged_from": [
+    "comm.interconnect_runtime.nccl_device_api",
+    "comm.interconnect_runtime.nvshmem_symm"
+   ],
+   "gain_sources": [
+    {
+     "source": "对称内存单跳多播降延迟、省 SM 并支撑 MNNVL 捕图",
+     "why": "省多跳握手与 CPU 长度同步，归还 >=10 SM",
+     "typical": "小包 AR 延迟最高降 9x（快 4x），中小包快 2.5x，SM<=6；72 卡 130 TB/s 捕图",
+     "evidence": [
+      "rn_cm_nccl_symm_mem_227",
+      "rn2_cm_nccl227_nvls_symm_ll",
+      "rn2_cm_trtllm_nvl72_mnnvl_ll128_fifo"
+     ]
+    },
+    {
+     "source": "Device API（LSA/GIN）省起核间隙、锁串行与 NVSHMEM",
+     "why": "核内直发 put 并轮转 ginContext",
+     "typical": "暂无可靠数字（视启动间隙与并发 CTA 数而定）",
+     "evidence": [
+      "rn_cm_nccl_device_api_modes",
+      "rn_cm_nccl_gin_contexts",
+      "rn_cm_deepep_v2_gin_refactor"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "非 MNNVL 节点误调统一地址算子引发死锁，或含 HOST_NUMA 内存段调用 Multimem 报错",
+     "symptom": "GPU 核函数空转超时卡死，或调用 ncclGetLsaMultimemPointer 直接返回错误",
+     "cause": "dcp_alltoall.py:1-44 强依赖跨机统一虚拟地址；硬件多播不支持映射主机 NUMA 内存段",
+     "mitigation": "非 MNNVL 机器切换至 ag_rs 或标准 RDMA 路径；多播窗口只注册纯设备显存段",
+     "evidence": [
+      "rn_cm_flashinfer_dcp_a2a_mnnvl",
+      "rn_cm_nccl_device_multimem_numa_limit"
+     ]
+    },
+    {
+     "issue": "底包版本不足阻断 GIN 编译，或 NVLS 对 FP8 走 FP16 累加引入深层精度偏移",
+     "symptom": "编译报缺少 ncclGin 符号、DeepEP V2 拒绝构建，或深层模型输出轻微掉点",
+     "cause": "NCCL<2.28.7 不含 GIN，DeepEP V2 要求 CUDA>=13.1 + NCCL>=2.32.3；NVLS 对 FP8 采用 FP16 累加器",
+     "mitigation": "短期改用 Mooncake IBGDA、长期升级底包，并在启用 NVLS FP8 后跑满并发真题门禁",
+     "evidence": [
+      "rn_cm_deepep_v2_gin_refactor",
+      "rn2_cm_nccl227_nvls_fp8_accum"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TPOT",
+    "low_pct": 5,
+    "high_pct": 25,
+    "assumption": "NVL8/NVL72 中小批解码集合 >=20% 步时切对称内存与多播",
+    "basis": "supported",
+    "evidence": [
+     "rn_cm_nccl_symm_mem_227",
+     "rn2_cm_nccl227_nvls_symm_ll"
+    ]
+   },
+   "evidence_tier": "supported",
+   "implementations": [
+    {
+     "name": "NCCL >=2.27.3 对称窗口、NVLS 与 MNNVL P2P FIFO",
+     "where": "NCCL 72d2432；custom_all_reduce_v2.py:1-29；flashinfer/comm/mnnvl.py:15-64",
+     "verified_platforms_dtypes": "SM90/100/103 (nvswitch/mnnvl)；BF16/FP16/FP32/FP8/NVFP4",
+     "verified_models": "单 NVLink/MNNVL 域 TP/Wide-EP/DCP 模型",
+     "perf_and_pitfalls": "小包降 9x、SM<=6，IMEX 捕图；禁跨 IB/RoCE 映射与共卡多 Rank。",
+     "status": "DOC_CLAIM",
+     "refnotes": [
+      "rn_cm_nccl_symm_mem_227",
+      "rn2_cm_nccl227_nvls_fp8_accum",
+      "rn_cm_sglang_carv2_planes",
+      "rn2_cm_trtllm_nvl72_mnnvl_ll128_fifo",
+      "rn_cm_mnnvl_fd_exchange_signal_pad",
+      "rn_cm_flashinfer_dcp_a2a_mnnvl"
+     ]
+    },
+    {
+     "name": "NCCL 2.28–2.32 Device API 与 DeepEP V2 GIN",
+     "where": "NCCL Device API 文档、arXiv:2511.15076、deepseek-ai/DeepEP",
+     "verified_platforms_dtypes": "SM90/100/103/120（V2 需 SM90/100+CUDA>=13.1+NCCL>=2.32.3）；BF16/FP16/FP8",
+     "verified_models": "核内融合算子与细粒度 MoE",
+     "perf_and_pitfalls": "GDAKI/Proxy 多上下文，V2 去 NVSHMEM；Multimem 禁 HOST_NUMA。",
+     "status": "DOC_CLAIM",
+     "refnotes": [
+      "rn_cm_nccl_device_api_modes",
+      "rn_cm_gin_paper_dual_backend",
+      "rn_cm_deepep_v2_gin_refactor"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_comm_symm_gin_quick",
+     "title": "开 CUMEM 对称窗口与 GIN 多上下文压延迟省 SM",
+     "track": "quick_cherry_pick",
+     "trigger": "nvswitch/mnnvl（>=2.27.3）或 gin:yes（>=2.30）解码通信突出",
+     "gain_estimate": {
+      "low_pct": 5,
+      "high_pct": 25,
+      "metric": "TPOT",
+      "basis": "supported"
+     },
+     "effort": "低",
+     "evidence": [
+      "rn_cm_nccl_symm_mem_227",
+      "rn_cm_nccl_gin_contexts"
+     ]
+    },
+    {
+     "id": "op_comm_mnnvl_gin_wiring",
+     "title": "MNNVL FIFO 捕图接线或升 CUDA>=13.1 接 DeepEP V2 GIN",
+     "track": "long_term",
+     "trigger": "mnnvl 断图，或 moe:fine 跨机受 NVSHMEM 限制且 A2A>15%",
+     "gain_estimate": {
+      "low_pct": 10,
+      "high_pct": 30,
+      "metric": "TPOT",
+      "basis": "theory"
+     },
+     "effort": "中",
+     "evidence": [
+      "rn2_cm_trtllm_nvl72_mnnvl_ll128_fifo",
+      "rn_cm_deepep_v2_gin_refactor"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "comm",
+     "target": "comm.collectives.symm_oneshot_twoshot_and_slotted_rs",
+     "ask": "基于对称窗口编排单级 FP32 归约与尾融合",
+     "contract": "兼容捕图无二次舍入"
+    },
+    {
+     "to_role": "comm",
+     "target": "comm.compute_comm_overlap.device_initiated_and_sm_budget",
+     "ask": "用 LSA/GIN 编排持久化核内通算流水",
+     "contract": "ncclGinAllContexts 零死锁"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "Multimem 多播不支持含 HOST_NUMA 段",
+     "type": "PHYSICAL_WALL",
+     "detail": "NVLink SHARP 仅支持纯 NVSwitch 显存段，含 HOST_NUMA 硬件拒绝。",
+     "evidence": [
+      "rn_cm_nccl_device_multimem_numa_limit"
+     ]
+    },
+    {
+     "title": "NVLS FP8 走 FP16 累加与非 MNNVL 调 dcp_alltoall 死锁",
+     "type": "ACCURACY_TRAP",
+     "detail": "NVLS FP8 需过真题门禁；dcp_alltoall.py:1-44 在非 MNNVL 空转死锁。",
+     "evidence": [
+      "rn2_cm_nccl227_nvls_fp8_accum",
+      "rn_cm_flashinfer_dcp_a2a_mnnvl"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_cm_nccl_device_api_modes",
+    "rn_cm_nccl_gin_contexts",
+    "rn_cm_gin_paper_dual_backend",
+    "rn_cm_nccl_device_multimem_numa_limit",
+    "rn_cm_deepep_v2_gin_refactor",
+    "rn_cm_nccl_symm_mem_227",
+    "rn2_cm_nccl227_nvls_symm_ll",
+    "rn2_cm_nccl227_nvls_fp8_accum",
+    "rn2_cm_trtllm_nvl72_mnnvl_ll128_fifo",
+    "rn_cm_mnnvl_fd_exchange_signal_pad",
+    "rn_cm_flashinfer_dcp_a2a_mnnvl",
+    "rn_cm_sglang_carv2_planes"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_comm",
+   "topic": "comm.interconnect_runtime",
+   "domain": "comm"
+  },
+  {
+   "id": "comm.interconnect_runtime.nccl_cost_tuning_direct_nic_and_efa",
+   "kind": "established",
+   "title": "保留 NCCL 代价模型选路、启用 Grace Direct NIC 并调优 RoCE/IB 无损多路径与 EFA 边界",
+   "summary": "清理无实测依据的全局固定算法宏以保留按字节自适应选路，开启 Grace Direct NIC Gen6 直连，对齐 RoCE 无损队列与多 QP 或 EFA NET/OFI 插件，并按快慢域带宽比收敛并行半径。",
+   "principles": [
+    "P03",
+    "P06",
+    "P07"
+   ],
+   "idea": {
+    "problem": "全局固定单一算法导致大小包失配、Grace 节点绕行 CPU Gen5 限速折半、RoCE 落入有损队列重传、EFA 漏装插件退回 TCP，以及跨慢网盲目拉宽 EP 受偏斜拖累。",
+    "insight": "NCCL 2.27+ 代价模型会按消息字节自动切换协议，清理硬编码全局宏即可兼顾解码小包与预填大包；Grace 配 ConnectX-8 开启 Direct NIC 后改走 PCIe Gen6 直连 GPU，单卡带宽翻倍至 800 Gb/s。RoCE 对齐 GID / TC 与多 QP、EFA 启用 NET/OFI 可消除重传与回退；面对约 18:1 的快慢域带宽差或多机负载偏斜，将高频同步 TP / EP 收敛在高速域内更省步时。",
+    "how": [
+     "清理无依据的全局 NCCL_ALGO / NCCL_PROTO 环境变量，需要分档时改用 Tuner 插件或独立子通信器；grace_c2c + ConnectX-8 环境开启 Direct NIC（NCCL>=2.27）。",
+     "多机 IB / RoCE 统一校准 GID_INDEX、IB_TC / IB_SL、QPS_PER_CONNECTION 与同轨网卡选路，跨机扩宽 EP 前实测最慢卡偏斜步时。",
+     "inter:efa 环境核验加载 NET/OFI 与 NIXL Libfabric 后端，旧驱动（<1.29.1）设置 CUDA_SYNC_MEMOPS=0 并将 EP 限制在单机 <=8 卡；同卡多进程保持 NVLS_ENABLE=2。"
+    ],
+    "when_to_think": "升级至 NCCL 2.27+、部署 host:grace_c2c + ConnectX-8、运行于 inter:efa 集群、多机 RoCE 延迟抖动或单卡多进程共驻时。"
+   },
+   "physics": "CX8 Direct NIC 800 Gb/s vs 绕 CPU Gen5 400 Gb/s；EFA 50 GB/s/卡较 NVSwitch 低 18 倍；共卡占 R*MAX_CTAS。",
+   "ceiling": "CX8 Direct NIC 800 Gb/s/卡，EFA 节点 400 GB/s（50 GB/s/卡）；退 TCP 或重传跌至数 GB/s。",
+   "variants": [
+    {
+     "name": "代价模型自适应选路与 Tuner",
+     "when": "同一通信器同时承载解码小包与预填大包",
+     "note": "清除全局固定 ALGO / PROTO，改用 Tuner 插件或拆分子通信器按包长选路。"
+    },
+    {
+     "name": "Grace ConnectX-8 Direct NIC",
+     "when": "host:grace_c2c + ConnectX-8 且 NCCL>=2.27",
+     "note": "流量不绕行 Grace CPU Gen5，经 Gen6 直连 GPU 达 800 Gb/s/卡。"
+    },
+    {
+     "name": "RoCE / IB 无损队列与 EP 半径控制",
+     "when": "nodes>=2 且 inter:roce 或 inter:ib",
+     "note": "对齐 GID / TC 与多 QP 队列，向 >=4 机扩宽 EP 前先测热点偏斜损益。"
+    },
+    {
+     "name": "AWS EFA SRD 与单机 EP 边界",
+     "when": "inter:efa 多机部署或单卡多进程共驻",
+     "note": "核验 NET/OFI 插件防止退回 TCP，受机间带宽制约将 EP 收敛在单机 <=8 卡。"
+    }
+   ],
+   "merged_from": [
+    "comm.interconnect_runtime.nccl_tuning_playbook",
+    "comm.interconnect_runtime.aws_efa_srd"
+   ],
+   "gain_sources": [
+    {
+     "source": "Direct NIC、EFA NET/OFI 防退 TCP 及 RoCE 无损多路径",
+     "why": "Gen6 直连省截断，SRD 绕内核 TCP，PFC+多 QP 消重传",
+     "typical": "Direct NIC 400->800 Gb/s（2x）；EFA AR 近 400 GB/s/节点（比 TCP 快 >10x）",
+     "evidence": [
+      "rn2_cm_nccl227_direct_nic_cx8",
+      "rn2_cm_aws_efa_allreduce_vs_a2a",
+      "rn2_cm_nccl_env_ib_roce_qps_gid"
+     ]
+    },
+    {
+     "source": "保代价模型选路并按快慢比与偏斜控跨机 EP",
+     "why": "大小包各走最优协议，避慢网或多机偏斜等待",
+     "typical": "4 机 RoCE DEP32（1008.3）因偏斜低于 2 机 DEP16（1026.7 tok/s/GPU）",
+     "observed_in": [
+      "GLM-5.3@RTX PRO 6000D(SM120)，2 机 vs 4 机 RoCE"
+     ],
+     "evidence": [
+      "rn2_cm_glm53_dep32_lab_record",
+      "rn2_cm_aws_efa_bw_asymmetry_ep",
+      "rn2_cm_nccl_tuner_plugin_cost_model"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "同卡多进程强开 NVLS 报错、全局固定 ALGO 拖慢另一端包长或流量掉入有损队列",
+     "symptom": "MULTI_RANK 叠加 NVLS_ENABLE=1 初始化失败，或跨机扩卡后吞吐反而倒退",
+     "cause": "NCCL 2.30+ 同卡多进程不支持 NVLS；单一固定算法失配大小包；未对齐 PFC 队列引发重传",
+     "mitigation": "保持默认 NVLS_ENABLE=2、限制专用组 MAX_CTAS、清除全局固定 ALGO 并校准 GID / TC",
+     "observed_in": [
+      "GLM-5.3@RTX PRO 6000D(SM120)，4 机 DEP32"
+     ],
+     "evidence": [
+      "rn2_cm_nccl230_multi_rank_nvls_trap",
+      "rn2_cm_nccl_env_algo_proto_ctas"
+     ]
+    },
+    {
+     "issue": "EFA 漏装插件静默退回 TCP，或旧驱动冲突报 RC:-22 及大页 fork 内存耗尽",
+     "symptom": "跨机带宽跌至数 GB/s，或启动时报 RC:-22 注册错误及子进程 fork 内存不足",
+     "cause": "缺少 aws-ofi-nccl 退回 TCP 且 NIXL 默认只开 UCX；旧驱动与 cuMem 冲突，开启大页后 fork 内存翻倍",
+     "mitigation": "核验日志命中 NET/OFI 并为 NIXL 显式选定 Libfabric；设置 CUDA_SYNC_MEMOPS=0 或 RDMAV_HUGEPAGES_SAFE / 关闭大页",
+     "evidence": [
+      "rn2_cm_aws_efa_ofi_nccl_versions",
+      "rn2_cm_nixl_backend_selection",
+      "rn2_cm_aws_efa_srd_fork_hugepage"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": null,
+    "high_pct": null,
+    "assumption": "暂无可靠估计（Direct NIC 单卡 +100%，EFA 修 TCP 回退 >10x）",
+    "basis": "supported",
+    "evidence": [
+     "rn2_cm_nccl227_direct_nic_cx8",
+     "rn2_cm_aws_efa_bw_asymmetry_ep"
+    ]
+   },
+   "evidence_tier": "supported",
+   "implementations": [
+    {
+     "name": "NCCL 2.27–2.32 代价模型、Direct NIC 与 IB/RoCE 控制",
+     "where": "NCCL 2.32 env.html 与 2.27 博客",
+     "verified_platforms_dtypes": "SM90/100/103/120（Direct NIC 需 SM100/103+grace_c2c）；FP32/BF16/FP16/FP8/INT8",
+     "verified_models": "通用多卡与多机模型",
+     "perf_and_pitfalls": "CX8 Direct NIC 800 Gb/s/卡；对齐 GID/TC/QPS；禁固定 ALGO。",
+     "status": "DOC_CLAIM",
+     "refnotes": [
+      "rn2_cm_nccl227_direct_nic_cx8",
+      "rn2_cm_nccl_env_algo_proto_ctas",
+      "rn2_cm_nccl_env_ib_roce_qps_gid",
+      "rn2_cm_nccl230_multi_rank_nvls_trap"
+     ]
+    },
+    {
+     "name": "aws-ofi-nccl + libfabric SRD 与 NIXL Libfabric",
+     "where": "AWS efa-setup 指南及 NIXL 文档",
+     "verified_platforms_dtypes": "SM90/100 + inter:efa；aq:{bf16,fp16,fp8}、kvq:{bf16,fp8,int8,int4}",
+     "verified_models": "机内 TP/EP（<=8 卡）+ 跨机 DP/PP 模型",
+     "perf_and_pitfalls": "400 GB/s/节点（50 GB/s/卡）；防退 TCP，驱动 <1.29.1 关 CUDA_SYNC_MEMOPS。",
+     "status": "DOC_CLAIM",
+     "refnotes": [
+      "rn2_cm_aws_efa_ofi_nccl_versions",
+      "rn2_cm_nixl_backend_selection"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_comm_nccl_direct_roce_audit",
+     "title": "清固定 ALGO、开 Direct NIC、对齐 RoCE GID/TC/QPS 并限共卡 CTA",
+     "track": "quick_cherry_pick",
+     "trigger": "含固定 ALGO、grace_c2c+CX8、多机 RoCE/IB 或单卡多进程",
+     "gain_estimate": {
+      "low_pct": null,
+      "high_pct": null,
+      "metric": "吞吐",
+      "assumption": "暂无可靠估计",
+      "basis": "supported"
+     },
+     "effort": "低",
+     "observed_in": [
+      "GLM-5.3@RTX PRO 6000D(SM120)，RoCEv2"
+     ],
+     "evidence": [
+      "rn2_cm_nccl227_direct_nic_cx8",
+      "rn2_cm_nccl_env_ib_roce_qps_gid"
+     ]
+    },
+    {
+     "id": "op_comm_efa_ofi_ep_bound",
+     "title": "核验 EFA NET/OFI 与 NIXL Libfabric 生效并将 EP 限单机 <=8 卡",
+     "track": "quick_cherry_pick",
+     "trigger": "inter:efa <300 GB/s/节点、报 RC:-22 或多机 MoE",
+     "gain_estimate": {
+      "low_pct": null,
+      "high_pct": null,
+      "metric": "吞吐",
+      "assumption": "暂无可靠估计",
+      "basis": "supported"
+     },
+     "effort": "低",
+     "evidence": [
+      "rn2_cm_aws_efa_ofi_nccl_versions",
+      "rn2_cm_aws_efa_bw_asymmetry_ep"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "e2e",
+     "target": "e2e.deploy_and_benchmark.cluster_health_fabric_and_homogeneity",
+     "ask": "巡检记 NCCL 版本、Direct NIC / NET-OFI 及 GID/TC",
+     "contract": "NCCL_DEBUG=INFO 摘要"
+    },
+    {
+     "to_role": "decode",
+     "target": "decode.parallelism.wide_ep_and_mnnvl_hybrid",
+     "ask": "inter:efa 保 EP<=8 卡，多机 RoCE 扩 EP 前测偏斜",
+     "contract": "快慢比与步时净收益"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "单卡 EFA 仅 50 GB/s（较 NVSwitch 低约 18 倍）",
+     "type": "PHYSICAL_WALL",
+     "detail": "8 卡共享 400 GB/s EFA，跨机细粒度 A2A 受慢网限制。",
+     "evidence": [
+      "rn2_cm_aws_efa_bw_asymmetry_ep"
+     ]
+    },
+    {
+     "title": "共卡多 Rank 与 NVLS 冲突及旧 EFA 驱动报 RC:-22",
+     "type": "VERSION_TRAP",
+     "detail": "2.30+ 共卡强开 NVLS_ENABLE=1 报错；驱动 <1.29.1 设 CUDA_SYNC_MEMOPS=0。",
+     "evidence": [
+      "rn2_cm_nccl230_multi_rank_nvls_trap",
+      "rn2_cm_aws_efa_ofi_nccl_versions"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_cm_nccl227_direct_nic_cx8",
+    "rn2_cm_nccl_env_algo_proto_ctas",
+    "rn2_cm_nccl_env_ib_roce_qps_gid",
+    "rn2_cm_nccl_tuner_plugin_cost_model",
+    "rn2_cm_nccl230_multi_rank_nvls_trap",
+    "rn2_cm_glm53_dep32_lab_record",
+    "rn2_cm_aws_efa_bw_asymmetry_ep",
+    "rn2_cm_aws_efa_ofi_nccl_versions",
+    "rn2_cm_aws_efa_srd_fork_hugepage",
+    "rn2_cm_aws_efa_allreduce_vs_a2a",
+    "rn2_cm_nixl_backend_selection"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_comm",
+   "topic": "comm.interconnect_runtime",
+   "domain": "comm"
+  },
+  {
+   "id": "comm.interconnect_runtime.unified_vmm_mr_pool",
+   "kind": "proposal",
+   "title": "启动早期建立统一对齐虚拟内存池完成单次 RDMA 与对称窗口预注册",
+   "summary": "设想方案：在分配模型权重与 KV 池之前预建 2 MiB / 64 KiB 对齐的统一物理内存池，一次性完成对称映射与大块网卡 MR 注册，在生命周期互斥的通信阶段间按切片分时复用以节省显存并消除对齐碎片。",
+   "principles": [
+    "P02",
+    "P06",
+    "P07"
+   ],
+   "idea": {
+    "problem": "对称通信窗口、主模型与草稿模型的双套 EP 缓冲及 KV 暂存区各自独立分配注册，易因堆碎片违背 64 KiB 对齐报错并浪费数 GiB 常驻显存挤压 KV 池。",
+    "insight": "对称内存窗口与 IBGDA / GIN 均要求页对齐物理段及网卡 MR 注册，而顺序执行的张量归约与专家派发工作区生命周期天然互斥。在启动早期预建 2 MiB 对齐物理池，单次完成对称映射与大 MR 注册后按阶段发放 64 KiB 对齐切片分时复用，既省常驻显存与网卡页表项，又保持固定地址兼容 CUDA Graph 捕获。",
+    "how": [
+     "在分配权重与 KV 池之前盘点自定义 AllReduce、主模型与草稿模型 EPBuffer 及 KV staging 缓冲的尺寸与并发流关系，计算峰值并发容量 M_pool。",
+     "支持 dma-buf 时用 cuMemCreate 创建 2 MiB 对齐池，仅支持 peermem 时切换早期单次连续 cudaMalloc 池，一次性注册网卡 MR 与对称虚拟窗口。",
+     "按 64 KiB 对齐发放切片视图与对应 lkey / rkey；顺序互斥阶段用 CUDA Event 保护复用，双微批或异步传 KV 等并发阶段分配独立隔离偏移。"
+    ],
+    "when_to_think": "单卡通信缓冲总占用 >=1.5 GiB 明显挤压 KV 容量，或运行期懒分配触发 64 KiB 对齐与网卡钉页失败时。"
+   },
+   "physics": "分开分配 M_sep=sum ceil(W_i,A_i)；统一池 M_pool=ceil(max_t sum_{i in C_t} W_i, 2 MiB)，省 M_sep-M_pool，MR 注册 1 次且 addr%65536==0。",
+   "ceiling": "单流串行压至单项最大缓冲；全重叠受并发活跃缓冲总和限制。",
+   "variants": [
+    {
+     "name": "DMA-BUF + CUDA VMM 2 MiB 统一池",
+     "when": "gdr:dmabuf 且同时开启对称窗口与 IBGDA / GIN",
+     "note": "用 cuMemCreate 分配 2 MiB 物理段并单次导出文件描述符完成网卡注册。"
+    },
+    {
+     "name": "peermem 早期连续分配池",
+     "when": "仅支持 gdr:peermem 的内核环境",
+     "note": "启动初期单次调用 cudaMalloc 拿连续物理段并按 64 KiB 切片发放，规避 VMM 注册报 EFAULT。"
+    }
+   ],
+   "merged_from": [
+    "comm.interconnect_runtime.unified_vmm_mr_pool"
+   ],
+   "gain_sources": [
+    {
+     "source": "合并互斥工作区省显存给 KV cache",
+     "why": "顺序执行的对称通信区与主模型及草稿模型 EP 缓冲共享同一物理池",
+     "typical": "暂无可靠数字（理论回收约 0.5–2.0 GiB/卡）",
+     "evidence": [
+      "rn_cm_sglang_carv2_planes",
+      "rn_cm_mooncake_ep_state_code_anchor"
+     ]
+    },
+    {
+     "source": "早期保障 64 KiB 对齐与单 MR 注册",
+     "why": "消堆碎片慢速回退，减网卡页表项",
+     "typical": "暂无可靠数字",
+     "evidence": [
+      "rn_cm_gin_paper_dual_backend",
+      "rn2_cm_dsv41_t34_pd_mooncake_env"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "跨流并发重叠下过早复用同一池内偏移引发数据覆写",
+     "symptom": "开启双微批交错或异步流式传 KV 后出现偶发随机数值错误",
+     "cause": "两条并发 CUDA 流在同一时刻读写同一块复用切片",
+     "mitigation": "按流依赖图对存活区间着色，为并发活跃流分配物理隔离的池内偏移",
+     "evidence": [
+      "rn_cm_sglang_carv2_planes"
+     ]
+    },
+    {
+     "issue": "peermem 内核模块对 CUDA VMM 虚拟段注册报 EFAULT",
+     "symptom": "Linux<6.1 等环境对 cuMemCreate 内存调用 ibv_reg_mr 直接失败",
+     "cause": "nvidia-peermem 要求传统连续物理地址段，不识别 VMM 拼接映射",
+     "mitigation": "初始化时先跑 4 MiB 注册探针，失败则自动回退至早期连续 cudaMalloc 内存池",
+     "evidence": [
+      "rn_cm_gin_paper_dual_backend",
+      "rn2_cm_dsv41_t34_pd_mooncake_env"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "显存",
+    "low_pct": 2,
+    "high_pct": 6,
+    "assumption": "同启集合对称区、主模型与草稿模型 EP 缓冲与 KV 暂存占单卡显存比",
+    "basis": "theory",
+    "evidence": [
+     "rn_cm_sglang_carv2_planes",
+     "rn_cm_mooncake_ep_state_code_anchor"
+    ]
+   },
+   "evidence_tier": "theory",
+   "implementations": [],
+   "opt_points": [
+    {
+     "id": "op_comm_unified_vmm_pool_proto",
+     "title": "实现启动期统一对齐通信内存池原型合并对称区与 EP 缓冲",
+     "track": "long_term",
+     "trigger": "单卡缓冲 >=1.5 GiB 或懒分配触发 64 KiB 对齐报错",
+     "gain_estimate": {
+      "low_pct": 2,
+      "high_pct": 6,
+      "metric": "显存",
+      "basis": "theory"
+     },
+     "effort": "高",
+     "evidence": [
+      "rn_cm_sglang_carv2_planes",
+      "rn_cm_mooncake_ep_state_code_anchor"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "comm",
+     "target": "comm.compute_comm_overlap.microbatch_and_branch_interleaving",
+     "ask": "开重叠前声明并发流生命周期禁重叠复用",
+     "contract": "并发流物理隔离且过千题校验"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "peermem 环境用 VMM 虚拟段注册 RDMA 报 EFAULT",
+     "type": "CONFIG_TRAP",
+     "detail": "无 dma-buf 时 VMM ibv_reg_mr 失败，回退早期连续 cudaMalloc 池。",
+     "evidence": [
+      "rn_cm_gin_paper_dual_backend",
+      "rn2_cm_dsv41_t34_pd_mooncake_env"
+     ]
+    }
+   ],
+   "validation_plan": {
+    "minimal_experiment": "0 卡时盘点自定义 AllReduce、主模型与草稿模型 EPBuffer 及 KV 暂存字节与流重叠关系；单机 8 卡用 2 MiB 统一池合并前两类缓冲验证网卡注册与 CUDA Graph 捕获。",
+    "success_criteria": "切片 100% 过 64 KiB 对齐与单次注册，净省 >=0.5 GiB/卡且精度零退化。",
+    "kill_criteria": "可复用缓冲 <256 MiB，或闭源库拒绝注入外部指针。",
+    "effort": "中"
+   },
+   "risks": [
+    "跨流异步漏依赖致数据覆写",
+    "部分 C++ 库需扩接口接收外部缓冲与 rkey"
+   ],
+   "refnotes": [
+    "rn_cm_sglang_carv2_planes",
+    "rn_cm_mooncake_ep_state_code_anchor",
+    "rn_cm_gin_paper_dual_backend",
+    "rn2_cm_dsv41_t34_pd_mooncake_env"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_comm",
+   "topic": "comm.interconnect_runtime",
+   "domain": "comm"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "comm.interconnect_runtime.amd_xgmi_rccl",
+   "why": "非NV：面向非 NVIDIA 芯片机内总线与通信栈，按 v3 范围移除"
+  },
+  {
+   "v2_method": "comm.interconnect_runtime.non_nv_amd_fabrics",
+   "why": "非NV：面向非 NVIDIA 加速器互联栈与阻塞原语，按 v3 范围移除"
+  },
+  {
+   "v2_method": "comm.interconnect_runtime.auto_topo_tuner",
+   "why": "重复/收敛：与 NCCL Tuner 代价模型及启动微测重合，保留统一内存池设想"
+  }
+ ],
+ "domain": "comm"
+}

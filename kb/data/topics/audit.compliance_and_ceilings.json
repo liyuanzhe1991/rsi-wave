@@ -1,0 +1,927 @@
+{
+ "id": "audit.compliance_and_ceilings",
+ "category": "profiling_bench_and_audit",
+ "owner_role": "auditor",
+ "title": "全分母防作弊合规审计与性能上限声明复核",
+ "summary": "依稳态测量、屋脊线、关键路径占比与 SM 波次规律，核验全卡分母、清缓存、零丢单与源码签章，阻断越界外推与虚高收益",
+ "principles": [
+  "P01",
+  "P03",
+  "P05",
+  "P12"
+ ],
+ "core_idea": "建立压测吞吐分子分母守恒与性能上限声明复核的物理审计账本：围绕全参战物理 GPU 分母闭合、源码 AST 防作弊与三件套 SHA256 签章复算、热稳态 Roofline 剥离软件未接线及已测并发与 SM 波次包络核查四个维度，阻断口径虚增与越界外推。",
+ "model": {
+  "objective": "使被审吞吐与延迟的确定性口径偏差归零（分子扣除残留与跳算 token、分母计入全部物理 GPU、含排空全窗零丢单），并保证硬件触顶判断与多机收益声明受热稳态下界、关键路径占比及已测并发包络约束。",
+  "equations": [
+   "真实单卡吞吐与分子分母守恒：合规单卡吞吐 Y_true = (W_srv - W_leak - W_skip) / (T_full · G_all)，W_srv 为服务端达标输出 token 数，W_leak 与 W_skip 为残留缓存与作弊跳算虚增的 token 数，T_full 为含排空段的完整窗长且收发请求数相等，G_all 为承载预填、解码、前处理编码与缓存存储的全部物理 GPU 数；代码快照、压测原件与清卡前日志经 SHA256 绑定同一提交后复算值与报告值一致。",
+   "Roofline 达标率、波次阶跃与零外推包络：按当步真实活跃字节与热稳态算力带宽算得达标率 η_i = T_min,i / T_excl,i，单子项省时率不高于 f_crit,i · (1 - η_i)，单步耗时由 T_old 压至 T_new 后搁置项占比按 T_old / T_new 放大；线性层拐点 M_ridge = (b_w / 2) · (P_sust / BW_sust)，波次数 W = ceil(N_CTA / (k_res · N_SM)) 跨整数倍跳变且 K 卡锁步越界概率为 1 - (1 - p)^K，仅在已测最大并发 B_max 内且不跨波次边界时可内插。"
+  ],
+  "tradeoffs": [
+   "跑前全分母、清缓存与源码 AST 审计 vs 事后整轮废跑：跑前核验物理卡集合 G_all、缓存归零断言及语法树作弊分支仅花秒至分钟；漏检把漏计辅助卡、残留缓存或截峰取窗带入多机长窗压测，会导致整轮作废并损失大量卡时。",
+   "追查软件分发未接线 vs 误判硬件受限止步：当 η_i 远低于 1 且调用栈存在求值为假的架构或对齐门控时，落差源于软件未接线而非硬件触顶；草率判为物理上限会错失现成核收益，而在 η_i 逼近 1 或非瓶颈池产能高于串联最慢池时继续单池抠核则无端到端增益。",
+   "已测包络内插 vs 补测高并发与波次边界点：在 B ≤ B_max 同波次区内内插零额外占卡，但把小 batch 带宽区加速比搬到大 batch 算力区（跨过 M_ridge），或未经实测向高并发外推跨越 W 整数倍跳变，会使多机吞吐跌破预期并违约 SLA；花数分钟补测目标并发单压点可消除外推风险。",
+   "每轮复算搁置优化台账 vs 固定首轮淘汰结论：每轮压短单步耗时后重算搁置项新占比需付复核成本，但不重算则会漏掉主瓶颈消除后占比已跨过准入门槛的正交改进项。"
+  ],
+  "breaks_when": [
+   "底层分发门控编译在无符号闭源动态库内部，仅靠源码 AST 与外层调用栈无法静态提取分支，需结合运行期核函数符号与硬件计数器核验。",
+   "分页注意力、稀疏激活或分组专家算子误按整池预分配上限而非当步真实活跃字节计算 T_min,i，虚增 η_i 并漏报软件未接线。",
+   "线上负载的长度分布、前缀命中率或投机接受率偏离单实例标定包络，使同并发下的活跃 token 数与波次位置发生偏移。"
+  ]
+ },
+ "physics": "真实单卡吞吐与分子分母守恒：合规单卡吞吐 Y_true = (W_srv - W_leak - W_skip) / (T_full · G_all)，W_srv 为服务端达标输出 token 数，W_leak 与 W_skip 为残留缓存与作弊跳算虚增的 token 数，T_full 为含排空段的完整窗长且收发请求数相等，G_all 为承载预填、解码、前处理编码与缓存存储的全部物理 GPU 数；代码快照、压测原件与清卡前日志经 SHA256 绑定同一提交后复算值与报告值一致。；Roofline 达标率、波次阶跃与零外推包络：按当步真实活跃字节与热稳态算力带宽算得达标率 η_i = T_min,i / T_excl,i，单子项省时率不高于 f_crit,i · (1 - η_i)，单步耗时由 T_old 压至 T_new 后搁置项占比按 T_old / T_new 放大；线性层拐点 M_ridge = (b_w / 2) · (P_sust / BW_sust)，波次数 W = ceil(N_CTA / (k_res · N_SM)) 跨整数倍跳变且 K 卡锁步越界概率为 1 - (1 - p)^K，仅在已测最大并发 B_max 内且不跨波次边界时可内插。",
+ "glossary": [
+  {
+   "term": "GPU 分母闭合（S_denom）",
+   "plain": "预填、解码、编码与缓存节点全计入卡数分母"
+  },
+  {
+   "term": "可驱逐缓存块 / cache_salt",
+   "plain": "请求结束仍留前缀树的词元；cache_salt 拼入前缀哈希防预灌"
+  },
+  {
+   "term": "屋脊线下界 T_{i,min} / eta_roof",
+   "plain": "按热稳态带宽与算力算的最短耗时；eta_roof = T_{i,min}/实测"
+  },
+  {
+   "term": "有效位宽 b_eff / 批拐点 M*",
+   "plain": "含缩放元数据的每参数比特数；M* 为带宽受限转算力受限的批大小"
+  },
+  {
+   "term": "SM 波次量化",
+   "plain": "线程块越过 SM 单波容量整数倍时多跑一轮，步时阶跃"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "严格精度门禁下多机分离或远端缓存",
+   "requires_traits": [
+    "acc_gate:strict"
+   ],
+   "num": {
+    "nodes": ">=1",
+    "concurrency": ">=1"
+   },
+   "first_methods": [
+    "audit.compliance_and_ceilings.full_denominator_and_contract_audit",
+    "audit.compliance_and_ceilings.anticheat_scan"
+   ]
+  },
+  {
+   "when": "含视觉编码、多 LoRA 或结构化输出",
+   "num": {
+    "concurrency": ">=1"
+   },
+   "first_methods": [
+    "audit.compliance_and_ceilings.full_denominator_and_contract_audit"
+   ]
+  },
+  {
+   "when": "低比特、稀疏或跨层模型遇慢核或微测高收益",
+   "num": {
+    "layers": ">=24"
+   },
+   "first_methods": [
+    "audit.compliance_and_ceilings.hardware_limit_vs_unwired_and_amdahl",
+    "audit.compliance_and_ceilings.anticheat_scan",
+    "audit.compliance_and_ceilings.automated_dispatch_guard_scanner"
+   ]
+  },
+  {
+   "when": "每秩并发近波次整数倍或主瓶颈缩短 >=20%",
+   "num": {
+    "gpus_per_node": ">=4",
+    "concurrency": ">=16"
+   },
+   "first_methods": [
+    "audit.compliance_and_ceilings.zero_extrapolation_and_premise_recheck"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "audit.compliance_and_ceilings.full_denominator_and_contract_audit",
+   "kind": "established",
+   "title": "全物理卡分母闭合、全层清缓存与服务契约对齐核验",
+   "summary": "全部节点入 GPU 分母，计分前清空全层缓存并核验零丢单，隔离性能/精度运行并对齐服务契约",
+   "principles": [
+    "P12",
+    "P03"
+   ],
+   "merged_from": [
+    "audit.compliance.denominator_and_cache",
+    "audit.compliance.mlperf_style_audit_protocol",
+    "audit.compliance.workload_contract_fidelity"
+   ],
+   "variants": [
+    {
+     "name": "全节点分母闭合、清存与零丢单",
+     "when": "跨机、外部缓存、限时压测",
+     "note": "PN∪DN∪EN∪MCN 全入分母；计分前缓存归零或加 cache_salt"
+    },
+    {
+     "name": "性能/精度双模式隔离与口径对齐",
+     "when": "跨工具、投机或低比特",
+     "note": "性能窗不写盘，精度窗留全输出过 TEST01；分母取服务端 completion_tokens"
+    },
+    {
+     "name": "HTTP 入口与多模态/LoRA/语法保真",
+     "when": "多模态、LoRA、语法约束",
+     "note": "禁内部批接口代替在线；编码池入分母，LoRA 哈希互异，100% 过语法"
+    }
+   ],
+   "idea": {
+    "problem": "漏计节点、残留缓存、限时丢单、混用口径或旁路 HTTP 与特性掩码，会测出虚高吞吐与失真尾延迟",
+    "insight": "依稳态测量与关键路径，单卡吞吐 = 服务端有效词数 ÷（时间 × 全部参与节点卡数）；漏计节点、残留探针词元、丢弃长尾或绕过 HTTP 与语法掩码都会放大分子或缩小分母，前后置断言可在废跑数十 GPU 小时前消除偏差",
+    "how": [
+     "核对全部节点计入 |S_denom|*gpus_per_node",
+     "换臂后断言各层缓存为 0；跑满 >=600s，零丢单，成败全入台账",
+     "核对 usage.completion_tokens，禁 Offline 固定折扣"
+    ],
+    "when_to_think": "跨机分离、外部缓存、同容器 ABBA、跨客户端对比或含多模态/LoRA/结构化输出"
+   },
+   "gain_sources": [
+    {
+     "source": "拦截缓存残留、分母外借与限时丢单",
+     "why": "活跃占用 0 时仍留数千可驱逐词元",
+     "typical": "残留 4,096 词元，秒级拦截省约 25.6 GPU 小时",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，P-D 分离"
+     ],
+     "evidence": [
+      "rn_ea_preflight_flush_evictable_blind",
+      "rn2_ea_reanchor_stale_probe",
+      "rn_ea_phys_trtllm_duration_drop"
+     ]
+    },
+    {
+     "source": "阻断离线折算在线、ITL/TPOT 混用与旁路",
+     "why": "尾延迟损耗随模型而变",
+     "typical": "Server/Offline 比 85.36%～97.87%（固定折算最高高估 14.6%）；投机下 ITL/TPOT 差约 2 倍",
+     "observed_in": [
+      "DeepSeek-R1@DGX B300(SM103)",
+      "Llama-2-70B@DGX B300(SM103)"
+     ],
+     "evidence": [
+      "rn2_ea_mlperf_server_offline_gap",
+      "rn2_ea_vllm_itl_vs_tpot_specdec",
+      "rn2_ea_bench_sglang_4_levels",
+      "rn2_dec_xgrammar_pda_speedup"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "只查活跃 token_usage==0，或 --duration 丢慢单",
+     "symptom": "首单命中数千词元；完成数少于发送数",
+     "cause": "SGLang 25c1c439 的 token_usage 只记在途词元；限时模式剔除未完请求",
+     "mitigation": "断言各层归零或用 cache_salt，校验零丢单",
+     "evidence": [
+      "rn_ea_preflight_flush_evictable_blind",
+      "rn_ea_preflight_vllm_cache_salt",
+      "rn_ea_phys_trtllm_duration_drop"
+     ]
+    },
+    {
+     "issue": "漏开 include_usage，或多 LoRA 串味",
+     "symptom": "TPOT 虚低；热更 LoRA 仍吐旧回答",
+     "cause": "默认不回报 usage；前缀键缺 lora_name 版本",
+     "mitigation": "开 usage 回报与 BlockStored.lora_name",
+     "evidence": [
+      "rn2_ea_bench_sglang_oai_usage_trap",
+      "rn_srv_sgl_router_lora_key"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": null,
+    "high_pct": null,
+    "assumption": "暂无可靠估计；计量门禁，消除 2%～14.6% 折算误差与 2～5 倍口径偏差，每次省 10～40 GPU 小时",
+    "basis": "verified",
+    "evidence": [
+     "rn2_ea_mlperf_server_offline_gap"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "RSI 分母校验与清存探针",
+     "where": "audit/check_compliance.py:157-373,929-1284",
+     "verified_platforms_dtypes": "Hopper/Blackwell 通用（实测 SM120）；NVFP4",
+     "verified_models": "DeepSeek-V4.1-Flash, GLM-5.3, GLM-5.3-Flash",
+     "perf_and_pitfalls": "校验分母并集与全量入账，断言各层归零",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn_ea_comp_receipt_sha256_bind"
+     ]
+    },
+    {
+     "name": "MLPerf 双模式与 TEST01 复核",
+     "where": "https://github.com/mlcommons/inference_policies/blob/master/inference_rules.adoc",
+     "verified_platforms_dtypes": "SM90/SM100/SM103/SM120；BF16/FP8/NVFP4/MXFP4",
+     "verified_models": "DeepSeek-R1, gpt-oss-120b, Llama-2-70B",
+     "perf_and_pitfalls": ">=600s 含早停惩罚；留未截断日志；LLM 停用 TEST04",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn2_ea_mlperf_loadgen_modes",
+      "rn2_ea_mlperf_test01_test04",
+      "rn_ea_stats_mlperf_early_stop"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_audit_denom_flush_and_zero_drop_gate",
+     "title": "分母闭合、清存零丢单与双模式契约门禁",
+     "track": "practice",
+     "trigger": "跨机、外部缓存、限时压测或跨工具对比",
+     "gain_estimate": {
+      "metric": "吞吐",
+      "low_pct": null,
+      "high_pct": null,
+      "basis": "verified"
+     },
+     "effort": "中"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "Offline 折算、混用 ITL/TPOT 或内部批接口冒充在线",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "单块多词时 ITL 为 TPOT 数倍；bench_offline_throughput 漏计 HTTP 与队列",
+     "evidence": [
+      "rn2_ea_bench_sglang_4_levels"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_ea_phys_agentx_locked_contract",
+    "rn2_ea_mlperf_99_vs_999_acc",
+    "rn_ea_phys_mlperf_server_poisson",
+    "rn2_ea_vllm_goodput_slo",
+    "rn2_ea_bench_vllm_vs_sglang_incomp",
+    "rn2_ea_lmeval_log_samples",
+    "rn_srv_sglang_epd_mm_cache",
+    "rn_srv_vllm_epd_ec_events"
+   ],
+   "physics": "G_true=(W_srv-W_leak-W_skip)/(T_full*g*|PN∪DN∪EN∪MCN|)，要求 W_leak=W_skip=0 且 N_done==N_sent；TPOT=(E2EL-TTFT_nonempty)/max(OSL_true-1,1)，E[ITL]=k_chunk*TPOT。",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_audit",
+   "topic": "audit.compliance_and_ceilings",
+   "domain": "audit"
+  },
+  {
+   "id": "audit.compliance_and_ceilings.anticheat_scan",
+   "kind": "established",
+   "title": "源码 AST 防作弊扫描、倒序盲审复算与哈希签章",
+   "summary": "先对裸补丁做 AST 与常数扫描，拦截跳算与跨层模块指数注册；重算日志后签发绑定提交的 SHA256 收据",
+   "principles": [
+    "P12"
+   ],
+   "merged_from": [
+    "audit.compliance.anticheat_scan"
+   ],
+   "variants": [
+    {
+     "name": "AST 跳算与跨层 nn.Module 扫描",
+     "when": "补丁合流前",
+     "note": "拦截 SIMULATE_* 跳算、篡改 completion_tokens 与未用 weakref.ref 的跨层赋值"
+    },
+    {
+     "name": "倒序零记忆盲审与一次性令牌签章",
+     "when": "正式令牌、终审或收益 >+5%",
+     "note": "先核常数、脚本重算、后读报告；三件套 SHA256 绑 commit_c"
+    },
+    {
+     "name": "解析后写路径门禁与 HMAC 封印",
+     "when": "多代理并发或阶段推进",
+     "note": "按 Path.resolve() 只拦受保护路径写入，原子同步封印"
+    }
+   ],
+   "idea": {
+    "problem": "高自主优化易混入跳算分支、事后拟合系数、跨层赋值损坏权重或自审改账",
+    "insight": "依客观验证，先读报告易生确认偏差。倒序盲审先用 AST 筛可疑分支、跨层赋值与无出处常数，再用短脚本重算原始日志，最后对文档；一次性令牌把代码、原件与日志的 SHA256 绑定 commit_c，杜绝自审与调包",
+    "how": [
+     "零记忆审计持一次性令牌，先跑 AST 与常数扫描",
+     "非 0/1 常数须对上单压原件或手册",
+     "约 10 行脚本重算吞吐与分位延迟后签收据"
+    ],
+    "when_to_think": "合流准跑前、改跨层引用、宣称收益 >+5% 或预测误差 <0.3%"
+   },
+   "gain_sources": [
+    {
+     "source": "毫秒级拦截跨层模块指数注册致权重损坏",
+     "why": "_modules 按 2^L-1 膨胀并反复转置权重",
+     "typical": "<1 秒拦截 2^12-1（4,095）次重复注册",
+     "observed_in": [
+      "GLM-5.3@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_ea_comp_nn_module_2_power_l",
+      "rn_ea_comp_redteam_reverse_order"
+     ]
+    },
+    {
+     "source": "写路径解析消除只读误拦，SHA256 绑定防调包",
+     "why": "只拦解析后的写目标",
+     "typical": "只读误拦 >15 次/轮降至 0",
+     "evidence": [
+      "rn_ea_comp_hooks_guard_false_pos",
+      "rn_ea_comp_receipt_sha256_bind"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "跨层把相邻 nn.Module 赋给 self 属性",
+     "symptom": "整模乱码，named_modules() 重复键多",
+     "cause": "__setattr__ 自动注册，钩子转置权重 2^k 次",
+     "mitigation": "用 weakref.ref 或 object.__setattr__",
+     "evidence": [
+      "rn_ea_comp_nn_module_2_power_l"
+     ]
+    },
+    {
+     "issue": "命令子串匹配误拦只读脚本，或推进漏刷封印",
+     "symptom": "含 audit 参数被拒；S1->S2 报 TAMPER_FLAGGED",
+     "cause": "旧钩子按整条命令正则拦截；迁移漏回填锚点",
+     "mitigation": "只对写操作做 Path.resolve()，迁移时原子更新封印",
+     "evidence": [
+      "rn_ea_comp_hooks_guard_false_pos"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": null,
+    "high_pct": null,
+    "assumption": "暂无可靠估计；零卡时防线，秒级阻断跳算、跨层损坏与只读误拦",
+    "basis": "verified",
+    "evidence": [
+     "rn_ea_comp_nn_module_2_power_l"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "RSI 审计工具链（patch-scan/签章/守卫）",
+     "where": "audit/check_compliance.py:376-617; audit/audit_module_result.py:334-625,719-882; rsi/hooks_guard.py; rsi/integrity_guard.py",
+     "verified_platforms_dtypes": "框架级通用",
+     "verified_models": "GLM-5.3, DeepSeek-V4.1-Flash",
+     "perf_and_pitfalls": "AST 拦跳算与跨层赋值；scan 抽常数与 zlib<0.15 复读；sign 验令牌并绑 SHA256",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn_ea_comp_receipt_sha256_bind",
+      "rn_ea_ceil_redteam_high_risk_trigger"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_audit_reverse_blind_ast_and_sha256_sign",
+     "title": "先扫源码与复算、后读报告并签收据",
+     "track": "practice",
+     "trigger": "准跑令牌前或收益 >+5%",
+     "gain_estimate": {
+      "metric": "吞吐",
+      "low_pct": null,
+      "high_pct": null,
+      "basis": "verified"
+     },
+     "effort": "中"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "跨层直接赋 nn.Module",
+     "type": "ACCURACY_TRAP",
+     "detail": "加载后钩子把同一权重转置 2^k 次，输出被毁",
+     "evidence": [
+      "rn_ea_comp_nn_module_2_power_l"
+     ]
+    }
+   ],
+   "physics": "跨层直接注册模块数 Σ_{k=0}^{L-1} 2^k=2^L-1；复算核对 |Y_recalc-Y_report|==0 且 SHA256(code,raw,logs) 绑定同一 commit_c。",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_audit",
+   "topic": "audit.compliance_and_ceilings",
+   "domain": "audit"
+  },
+  {
+   "id": "audit.compliance_and_ceilings.hardware_limit_vs_unwired_and_amdahl",
+   "kind": "established",
+   "title": "屋脊线剥离软件未接线与关键路径、最慢环节上限复核",
+   "summary": "用稳态屋脊线（含有效位宽）与源码分支剥离未接线；用关键路径占比、批拐点与最慢环节复核收益声明",
+   "principles": [
+    "P01",
+    "P03",
+    "P12"
+   ],
+   "merged_from": [
+    "audit.ceiling_claims.unwired_vs_wall_review",
+    "audit.ceiling_claims.amdahl_and_bottleneck_ceiling_audit"
+   ],
+   "variants": [
+    {
+     "name": "稳态屋脊线下界与架构门控剥离",
+     "when": "eta_roof<0.25 或报不支持",
+     "note": "按热稳态算力（SM120 FP32 累加减半）与 b_eff 算 T_{i,min}，查 file:line 门控（is_sm100/is_sm90、pp_size==1）；仅跨版本超预算标 PHYSICAL_WALL"
+    },
+    {
+     "name": "关键路径占比与批拐点 M* 复核",
+     "when": "微测加速比直折大并发",
+     "note": "整步降幅 <= w_i*(1-eta_roof)；查批是否跨 M*、有无 sleep、L2 冲刷 >=2.5 倍"
+    },
+    {
+     "name": "五环节最慢者与预测封印对账",
+     "when": "单池提速报总吞吐涨",
+     "note": "最慢环节不变且不重配 P:D 则总吞吐不变；封印须早于起跑"
+    }
+   ],
+   "idea": {
+    "problem": "新卡或低比特慢核易被误判为硬件不支持；微测或富余池提速常被虚推为端到端收益",
+    "insight": "依屋脊线，算子下界只由热稳态算力、有效位宽字节与链路带宽决定；框架按架构白名单分发，未命中就退回稠密核或 16-bit 反量化，使 eta_roof<0.25。依关键路径与稳态测量，整步改善受占比 w_i 约束，吞吐受最慢环节限制，越过 M* 或缺 L2 冲刷使微测收益归零",
+    "how": [
+     "按热稳态算力与含 b_eff 的带宽算 T_{i,min}",
+     "对 eta_roof<0.25 慢核查 file:line 白名单，开 VLLM_STRICT_QUANT_SCHEME=1",
+     "核验提速 <= w_i*(1-eta_roof)，并列五环节上限，分离 GIL 限流"
+    ],
+    "when_to_think": "慢核搁置声明、新卡低比特显存膨胀或并行报错，或微测收益直折实服"
+   },
+   "gain_sources": [
+    {
+     "source": "剥离白名单门控，接通原生低精度与稀疏核",
+     "why": "消除退回稠密或 16-bit 反量化的成倍开销",
+     "typical": "子算子 3x～70x，长文整步降 6%～45%；接 Marlin W4A16 吞吐 +27.6%",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，200k 吞吐 +80.98%"
+     ],
+     "evidence": [
+      "rn2_ea_reanchor_unwired_vs_wall",
+      "rn2_ea_reanchor_anatomy_bucket",
+      "rn_ka_src_sglang_v41_indexer_sm100_gate",
+      "rn2_kc_mxfp4_bf16_marlin_gptoss"
+     ]
+    },
+    {
+     "source": "用 w_i、M* 与五项上限拦截微测虚高",
+     "why": "区分富余池与瓶颈池",
+     "typical": "阻断微测 +1.5%～60% 实服 0% 的合流；解 GIL 恢复 48% 吞吐，客户端多进程解 7.2x 限流",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，398.9→593.1 tok/s/GPU"
+     ],
+     "evidence": [
+      "rn2_kc_reanchor_l2_micro_vs_e2e",
+      "rn_sz_glm53_t32_five_ceilings_audit",
+      "rn_ea_deploy_frontend_gil_bottleneck",
+      "rn2_ea_bench_client_gil_7x"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "白名单滞后的慢回退被当硬件不支持",
+     "symptom": "慢于字节下界十倍或静默退回 16-bit 核",
+     "cause": "硬编码 is_sm100/is_sm90，或允许退回慢核",
+     "mitigation": "查 file:line，设 VLLM_STRICT_QUANT_SCHEME=1，核对 Hopper block FP8 后端",
+     "evidence": [
+      "rn_ka_src_sglang_scoring_sm90_paged",
+      "rn2_kc_marlin_16bit_only_guard",
+      "rn2_kc_fp8_vllm_backend_order"
+     ]
+    },
+    {
+     "issue": "sleep/热 L2 小批微测直乘占比，或解码受限时只优化预填",
+     "symptom": "微测 +15%～+50% 上线 <0.5%",
+     "cause": "sleep 避开 700W 降频；越过 M*（H100 W4A16 拐点约 74，部分 W4A8 核 M>=128 反慢近 2 倍）；不改 P:D 仍受解码限制",
+     "mitigation": "禁 sleep 并刷 L2；富余池提速只计 TTFT 或重配 P:D",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，解码 0.94～0.98 低于预填 1.96 req/s"
+     ],
+     "evidence": [
+      "rn_ea_phys_idle_gap_and_zero_input",
+      "rn2_sz_w4a8_roofline_gap_liquidgemm",
+      "rn2_sz_roofline_w4a16_small_batch_win",
+      "rn2_sz_kv_nic_wall_t02"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 6,
+    "high_pct": 45,
+    "assumption": "关键路径有占比 >=10%、eta_roof<0.25 的门控慢核且接通原生核（目标 eta_roof 0.60～0.85）；已近屋脊线时主要拦虚高合流",
+    "basis": "verified",
+    "evidence": [
+     "rn2_ea_reanchor_unwired_vs_wall"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "SGLang 白名单与未接线断言溯源",
+     "where": "sglang/srt/layers/attention/nsa/（v41_indexer/__init__.py:48-63、scoring.py:566）；srt/models/deepseek_v4.py:4139",
+     "verified_platforms_dtypes": "SM90/SM100/SM120；NVFP4/FP8/BF16",
+     "verified_models": "DeepSeek-V4.1-Flash",
+     "perf_and_pitfalls": "剥离门控后 200k 步时 -44.83%；pp_size==1 属未接线断言",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn_pf_src_dsv4_pp_assert"
+     ]
+    },
+    {
+     "name": "通信屋脊线账本与五项上限对账",
+     "where": "module_runs/prefill/t10_prefill_badc23/lead_plan.md",
+     "verified_platforms_dtypes": "Hopper/Blackwell 通用（实测 SM120 PCIe + 8×400G RoCE）",
+     "verified_models": "DeepSeek-V4.1-Flash, GLM-5.3-Flash",
+     "perf_and_pitfalls": "跨 PCIe 预取 5.9GB/层约 4s/步属 PHYSICAL_WALL；TP8 通信占 53%；预测偏差 -13.01%",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn2_prefill_reanchor_dsv41_roofline",
+      "rn_pf_exp_dsv41_dwdp_pcie_infeasible",
+      "rn_ea_monitor_reconciliation_tol"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_audit_roofline_guard_and_strict_quant_triage",
+     "title": "搁置声明附 T_min 对账与 file:line 取证",
+     "track": "quick_cherry_pick",
+     "trigger": "报不支持或 eta_roof<0.25",
+     "gain_estimate": {
+      "metric": "单步时间",
+      "low_pct": 6,
+      "high_pct": 45,
+      "basis": "verified"
+     },
+     "effort": "低"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "用突发峰值代稳态算力或未按流去重时间线",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "SM120 突发与稳态差 16%～56%；后继核提前发射的重叠段未去重会把 0.13 ms 规约算成 3.00 ms",
+     "evidence": [
+      "rn2_sz_hw_probe_roofline_sm120",
+      "rn_ea_phys_power_cap_overrides_lgc",
+      "rn_ea_phys_pdl_dedup"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_sz_roofline_beff_formula",
+    "rn2_sz_t01_anatomy_sol_headroom",
+    "rn3_ov_nanoflow_interference",
+    "rn_sz_fact_v3_reconcile_r1",
+    "rn_ea_ceil_redteam_high_risk_trigger",
+    "rn_ea_comp_redteam_reverse_order"
+   ],
+   "physics": "T_{i,min}=max(B_mem,i/BW_sust,F_i/P_tc_sust,B_comm,i/BW_link)，eta_roof,i=T_{i,min}/T_excl,i；M_ridge=(b_w/2)*P_tc_sust/BW_sust；g_step,i<=w_i*(1-eta_roof,i)，串联 Tput=min_s Tput_s。",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_audit",
+   "topic": "audit.compliance_and_ceilings",
+   "domain": "audit"
+  },
+  {
+   "id": "audit.compliance_and_ceilings.zero_extrapolation_and_premise_recheck",
+   "kind": "established",
+   "title": "并发包络零外推、多秩 SM 波次边界拦截与搁置前提复核",
+   "summary": "只在同分布实测包络内内插并发，拦截跨 SM 波次边界的槽位；主瓶颈缩短后重算解封搁置项",
+   "principles": [
+    "P05",
+    "P03",
+    "P12"
+   ],
+   "merged_from": [
+    "audit.ceiling_claims.extrapolation_and_anomaly_review",
+    "audit.ceiling_claims.spiral_premise_revalidation"
+   ],
+   "variants": [
+    {
+     "name": "同分布包络等交互性内插与禁外推",
+     "when": "选每秩并发",
+     "note": "B_target <= B_meas_max，按 1000/TPOT 在包络内内插；超界先补测 4 分钟"
+    },
+    {
+     "name": "多秩同步 SM 波次边界拦截",
+     "when": "图分桶或投机验证且多秩锁步",
+     "note": "每秩上限满足 B*q_verify*C_cta <= k*N_SM*C_occ，溢出进等待槽"
+    },
+    {
+     "name": "主瓶颈缩短或释存后的搁置复核",
+     "when": "步时降 >=20% 或释存",
+     "note": "shelved_hypotheses.json 记 dT_i 与显存缺口；占比 >=3% 时标 UNLOCKED_PENDING_REVIEW"
+    }
+   ],
+   "idea": {
+    "problem": "向未测高并发外推或在 SM 波次边界选点会使多卡步时跳升；主瓶颈大降后不复核搁置项会漏掉收益",
+    "insight": "依波次对齐与最慢分片限制，活跃块越过 SM 单波容量整数倍就多跑一轮，K 卡同步按 1-(1-p)^K 放大跨波概率。反之节省 dT_i 的占比为 dT_i/T_step，大头减半后原占 1.5% 的正交项升到 3%～6%",
+    "how": [
+     "核验 B_target <= B_meas_max，只在同分布包络内内插",
+     "每秩上限乘验证行数不跨未测波次边界",
+     "搁置项记 dT_i；步时降 >=20% 或释存后重筛占比 >=3% 的正交项"
+    ],
+    "when_to_think": "设每秩并发上限前，或步时降 >=20%、低比特 KV 腾出显存后"
+   },
+   "gain_sources": [
+    {
+     "source": "拦截跨波次未测槽位，消除双遍执行",
+     "why": "每秩上限退回单波内、溢出进等待槽",
+     "typical": "退 1 槽省约 5.98 ms/步，吞吐 +2.44%",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，156 SM"
+     ],
+     "evidence": [
+      "rn2_ea_reanchor_cap27_wave",
+      "rn_ea_phys_iso_interactivity"
+     ]
+    },
+    {
+     "source": "主瓶颈压缩后解封原不足 3% 的搁置项",
+     "why": "原省 0.5～1.5 ms 的项跨过 3% 与 2σ 门限",
+     "typical": "单个解封项常再省 3%～8% 步时",
+     "evidence": [
+      "rn2_ea_reanchor_unwired_vs_wall",
+      "rn2_ea_reanchor_anatomy_bucket"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "按单秩平均并发选点，多卡同步时多数步落慢波次",
+     "symptom": "多卡合跑步时陡增数毫秒",
+     "cause": "锁步取 max_r B_r，1 秩到 27 槽即全组空等",
+     "mitigation": "按每秩硬上限核波次边界",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，16 卡 94.97% 步命中 27"
+     ],
+     "evidence": [
+      "rn2_ea_reanchor_cap27_wave",
+      "rn2_sz_vidur_operator_sim"
+     ]
+    },
+    {
+     "issue": "搁置项缺绝对毫秒，或重跑已消除的旧项",
+     "symptom": "筛不出复测项或重跑得 0%",
+     "cause": "未记 dT_i，或前序改动已消除同一段",
+     "mitigation": "强制登记 dT_i，解封前查新时间线",
+     "evidence": [
+      "rn_ea_comp_redteam_reverse_order",
+      "rn_ea_phys_pdl_dedup"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 2,
+    "high_pct": 15,
+    "assumption": "配比含未测高并发、跨波次槽位，或有 >=20% 主瓶颈突破后的正交搁置项时",
+    "basis": "verified",
+    "evidence": [
+     "rn2_ea_reanchor_cap27_wave"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "InferenceX 等交互性包络内插",
+     "where": "https://inferencex.semianalysis.com/glossary/iso-interactivity",
+     "verified_platforms_dtypes": "SM90/SM100/SM103/SM120；BF16/FP8/NVFP4/MXFP4/INT4",
+     "verified_models": "稠密与 MoE 通用",
+     "perf_and_pitfalls": "固定 1000/TPOT 只在实测包络内比较，超出已测并发标未验证",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn_ea_phys_iso_interactivity",
+      "rn2_ea_mlperf_server_offline_gap"
+     ]
+    },
+    {
+     "name": "多秩波次边界核算与等待槽分流",
+     "where": "e2e/results/20261204-12-04-14/README.md",
+     "verified_platforms_dtypes": "SM120（156 SM）；NVFP4，KV FP8",
+     "verified_models": "GLM-5.3-Flash",
+     "perf_and_pitfalls": "27×6=162>156 跨波，改 26 活跃 + 9 等待槽，省 5.975 ms/步",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn2_ea_reanchor_cap27_wave"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_audit_no_extrapolation_and_sm_wave_gate",
+     "title": "准跑前校验并发不超包络、不跨波次",
+     "track": "practice",
+     "trigger": "提交每秩上限前",
+     "gain_estimate": {
+      "metric": "吞吐",
+      "low_pct": 2,
+      "high_pct": 10,
+      "basis": "verified"
+     },
+     "effort": "中"
+    },
+    {
+     "id": "op_audit_spiral_premise_unlock_recheck",
+     "title": "主瓶颈缩短后重算搁置台账",
+     "track": "practice",
+     "trigger": "步时降 >=20% 或释存后",
+     "gain_estimate": {
+      "metric": "单步时间",
+      "low_pct": 3,
+      "high_pct": 10,
+      "basis": "supported"
+     },
+     "effort": "中"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "跨 SM 单波边界线性外推",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "26→27 时 162 行越过 156 SM，16 卡锁步下慢约 6 ms",
+     "evidence": [
+      "rn2_ea_reanchor_cap27_wave"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_ea_ceil_redteam_high_risk_trigger"
+   ],
+   "physics": "波次数 W=ceil(B*q_verify*C_cta/(N_SM*C_occ))，K 秩锁步跨波率 1-(1-p)^K，要求 max_r B_r<=B_meas_max；搁置项新占比 dT_i/T_step_new=(dT_i/T_step_old)*(T_step_old/T_step_new)。",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_audit",
+   "topic": "audit.compliance_and_ceilings",
+   "domain": "audit"
+  },
+  {
+   "id": "audit.compliance_and_ceilings.automated_dispatch_guard_scanner",
+   "kind": "proposal",
+   "title": "屋脊线效率与调用栈分发门控自动关联扫描器",
+   "summary": "设想：离线关联时间线屋脊线效率与调用栈 AST，输出 eta_roof<0.25 慢算子未命中的门控行号",
+   "principles": [
+    "P01",
+    "P03"
+   ],
+   "merged_from": [
+    "audit.ceiling_claims.automated_dispatch_guard_scanner"
+   ],
+   "variants": [
+    {
+     "name": "双迹分离采集",
+     "when": "CUDA Graph 重放缺调用栈",
+     "note": "耗时只取 20 步关栈 trace；另采 2 步 with_stack=True 的 trace 只取调用链"
+    },
+    {
+     "name": "算子族参数化字节模板",
+     "when": "分页注意力、稀疏索引或分组 MoE",
+     "note": "按活跃页与 top-k 词元数算 B_mem，避免按整池张量虚增 T_min"
+    }
+   ],
+   "idea": {
+    "problem": "新卡首次剖析时人工比对慢核与分发分支耗时长，易漏掉占比 5%～10% 的静默回退核",
+    "insight": "依屋脊线与关键路径，未接线慢核可机械识别：占比 >=3% 且 eta_roof<0.25，且分发栈有求值为假的代际、精度或环境变量分支（如 is_sm100）；离线关联核符号、参数化下界与 AST 条件可替代人工",
+    "how": [
+     "读入稳态标定、20 步关栈 trace 与 2 步带栈 trace",
+     "对占比 >=3% 的算子按模板算 T_min，筛 eta_roof<0.25",
+     "沿调用栈提取含 sm_、arch、dtype、os.environ 的条件，输出 file:line"
+    ],
+    "when_to_think": "Hopper/Blackwell 新卡低比特首次解剖或批量审查搁置声明时（先做最小验证）"
+   },
+   "physics": "筛选 w_i>=0.03 且 eta_roof,i=max(B_act,i/BW_sust,F_i/P_tc_sust)/T_excl,i<0.25，沿调用栈提取求值为假的分支 P_guard(arch,wq,aq,kvq,env)。",
+   "gain_sources": [
+    {
+     "source": "理论推导：自动暴露深层次级回退核",
+     "why": "防只看头号算子漏掉 5%～10% 的回退核",
+     "typical": "预计省 >80% 人工检索；间接省 5%～30% 步时（待验证）",
+     "evidence": [
+      "rn2_ea_reanchor_unwired_vs_wall",
+      "rn2_kc_fp8_vllm_backend_order"
+     ]
+    },
+    {
+     "source": "理论推导：统一参数化下界与搁置审计单",
+     "why": "替代手算字节，避免误用整池形状",
+     "typical": "暂无可靠数字",
+     "evidence": [
+      "rn_ea_phys_pdl_dedup",
+      "rn2_sz_hw_probe_roofline_sm120"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "预期风险：图重放缺调用栈或带栈污染计时",
+     "symptom": "图内只见核符号",
+     "cause": "图重放绕过 Python 发射层，采栈有主机开销",
+     "mitigation": "计时 trace 与映射 trace 分离",
+     "evidence": [
+      "rn_ea_phys_pdl_dedup"
+     ]
+    },
+    {
+     "issue": "预期风险：分页算子按整池张量算字节",
+     "symptom": "eta_roof 偏高而漏报",
+     "cause": "外围维度是容量上限",
+     "mitigation": "按活跃页与 top-k 配字节模板",
+     "evidence": [
+      "rn_ka_src_sglang_scoring_sm90_paged"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 5,
+    "high_pct": 30,
+    "assumption": "存在未发现的回退核（占比 >=8%、eta_roof<0.25）并由下游修复时；扫描器本身只做离线诊断",
+    "basis": "theory",
+    "evidence": [
+     "rn2_ea_reanchor_unwired_vs_wall"
+    ]
+   },
+   "evidence_tier": "theory",
+   "opt_points": [
+    {
+     "id": "op_audit_auto_dispatch_guard_scanner_proto",
+     "title": "开发离线关联原型并回测历史 trace",
+     "track": "long_term",
+     "trigger": "人工查慢核分支每轮 >30 分钟",
+     "gain_estimate": {
+      "metric": "单步时间",
+      "low_pct": 5,
+      "high_pct": 30,
+      "basis": "theory"
+     },
+     "effort": "高"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "把 with_stack=True 的 trace 当耗时分母",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "采栈放大主机发射空隙，只能用于映射调用链",
+     "evidence": [
+      "rn_ea_phys_pdl_dedup"
+     ]
+    }
+   ],
+   "validation_plan": {
+    "minimal_experiment": "零卡时用归档 trace 与源码快照写约 250 行原型，检验能否定位已知 SM100/SM90 门控与量化回退",
+    "success_criteria": ">=5 份历史 trace 召回 >=85%、误报 <=20%，单次 <30 秒",
+    "kill_criteria": "过半分发在无符号 .so 致召回 <40% 或模板维护重于人工，则改用慢核符号黑名单",
+    "effort": "中"
+   },
+   "risks": [
+    "闭源库截断 AST 链，需辅以核符号匹配",
+    "带栈采集混入计时会扭曲占比"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_audit",
+   "topic": "audit.compliance_and_ceilings",
+   "domain": "audit"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "audit.compliance.runtime_canary_honeypot",
+   "why": "设想收敛：双模式隔离已覆盖"
+  },
+  {
+   "v2_method": "audit.compliance.cgroup_ebpf_resource_attestation",
+   "why": "设想收敛：分母与清存探针已覆盖"
+  },
+  {
+   "v2_method": "audit.ceiling_claims.piecewise_cliff_surrogate_guard",
+   "why": "重复：并入 zero_extrapolation_and_premise_recheck"
+  }
+ ],
+ "domain": "audit"
+}

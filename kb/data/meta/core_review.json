@@ -1,0 +1,149 @@
+{
+ "summary": "定义中央知识库 Core 审查的三层权限分工、三档裁决准则（合入 / 要求修改 / 拒绝）及 14 条可逐项核验的审查清单，结合自动化契约门禁与零记忆独立盲审保障入库知识的客观性、通用性与可检索性。",
+ "review_roles_and_workflow": [
+  {
+   "layer": "第 1 层：确定性自动门禁（`gatekeeper`）",
+   "actor": "零 Token 后台进程（`.core_board_watch` / CI）",
+   "responsibility": "按 `(pr_number, head_sha, main_sha)` 幂等在隔离工作树预合并 `origin/main`，自动执行禁区文件保护、`rsi kb index --check`、`rsi kb lint --strict --check-privacy` 与 T18 契约测试（对标 kernel-hub `CONF-*` 机检绑定 `rn2_meta_khub_conformance`）。指令仅对评论发布前已推送的 `head_sha` 生效，编辑旧评论无效（`rn2_meta_sglang_ci_approval`）。"
+  },
+  {
+   "layer": "第 2 层：零记忆独立盲审与领域把关（`blind_auditor` + `codeowner`）",
+   "actor": "全新零记忆只读 `heavy` 盲审子 Agent + 领域 Codeowner",
+   "responsibility": "每个过门禁的 PR 及每次新推送，均拉起零记忆只读盲审员按“先查 `refnote` 原文锚点与原始 `summary.json`/`engine_logs/`、独立脚本重算数字，最后核对文字叙述”倒序核查；关键领域目录需对应 `Codeowner` 确认（参考 SGLang 角色分离 `rn2_meta_sglang_roles`），严禁自审自签。"
+  },
+  {
+   "layer": "第 3 层：终审裁决与生命周期签发（`core_maintainer`）",
+   "actor": "Core 维护端主控（Maintainer 专属权限）",
+   "responsibility": "参考 kernel-hub 生命周期治理（`rn2_meta_khub_govctl_rfc`），仅 Maintainer 可执行 Squash Merge、批准结构性 RFC、确认方案从 `proposal/long_term` 晋升为 `verified` 或置 `yanked`。公开评论禁露内部评分权重；新硬件、新模型结构或宣称提升 >10% 强制触发原始数据深审（`rn2_meta_mlperf_audit_select`, `rn2_meta_mlperf_audit_exemption`）。"
+  }
+ ],
+ "verdict_definitions": [
+  {
+   "verdict": "合入（APPROVE_MERGE）",
+   "condition": "CR-01 至 CR-14 全部必检项通过，因果清晰、归因准确、引文与实测数字经独立复算无误、新 Agent 检索可命中。",
+   "action": "执行 Squash Merge 合入 `main`，校验主干 `kb_index.json` 一致性，并在维护端私有台账登记合入贡献。"
+  },
+  {
+   "verdict": "要求修改（REQUEST_CHANGES）",
+   "condition": "底层实验或外部事实真实有价值，但存在分支落后、索引未同步、超字节预算、含黑话或模型名越位、缺 `observed_in`/前提假设、把版本守卫错标为模型限制或物理上限、未原地合并同类条目、或 `proposal` 缺最小验证与放弃条件。",
+   "action": "回帖列出违规检查项编号（`CR-xx`）、精确路径/字段及修改要求；推送新 commit 后重走第 1 层与第 2 层盲审。"
+  },
+  {
+   "verdict": "拒绝关单（REJECT_CLOSE）",
+   "condition": "触碰 `eval_vault/` 或评分/审计禁区；伪造实验数据、篡改收据哈希、含基准检测或跳过计算的作弊逻辑（`rn2_meta_mlperf_nondet`）；无原始证据伪标 `verified`；纯拆单刷量（`rn2_meta_vllm_ai_policy`）；重大结构改动拒不先提 RFC（`rn2_meta_vllm_rfc_threshold`）；或打回后连续多轮无实质修复（`rn2_meta_pytorch_rfc_lifecycle`）。",
+   "action": "关闭 PR 不予合入并记录原因；若查获新型测量漏洞或隐蔽错标模式，同步固化进 `rsi kb lint` 静态规则库。"
+  }
+ ],
+ "checklist": [
+  {
+   "id": "CR-01",
+   "category": "门禁与合规",
+   "check_item": "禁区保护、分支零落后与责任签名",
+   "how_to_verify": "核查未触碰 `eval_vault/`、`audit/`、`checks/` 与评分模块；分支相对 `origin/main` 零落后（`rn2_meta_vllm_ci_freshness`, `rn2_meta_sglang_ci_maint`）；commit 含 `Signed-off-by:` 及 AI 协作披露（`rn2_meta_vllm_dco`, `rn2_meta_vllm_ai_policy`）。",
+   "decision_rule": "全满足→合入；分支落后或漏签 DCO→要求修改；触碰禁区或无实质内容刷量→拒绝。"
+  },
+  {
+   "id": "CR-02",
+   "category": "门禁与合规",
+   "check_item": "零私密泄露与提交卫生",
+   "how_to_verify": "运行 `rsi kb lint --check-privacy` 并审查补丁，排查内网 IP、跳板机、节点名、个人路径及脚本中硬编码的机器特定环境变量或 GPU 编号（`rn2_meta_khub_hygiene`）。",
+   "decision_rule": "零泄露零硬编码→合入；含本地路径或机器特定设置→要求修改（脱敏并清理历史）；恶意导出敏感信息→拒绝。"
+  },
+  {
+   "id": "CR-03",
+   "category": "结构与出处",
+   "check_item": "单一事实源、去旧库与外链锚点真实性",
+   "how_to_verify": "确认零旧版扁平卡片路径或前缀残留，未跨文件手抄他人维护的配置表（`rn2_meta_khub_single_owner`）；抽查 `refs/<ref_id>.json` 的 URL/原始报告路径、版本、`anchor`（章节/`file:line`/PR#）、`quotes`（<=3条×200字）及 `snippet_sha256` 与原文一致。",
+   "decision_rule": "锚点精确且原文一致→合入；引用旧库、缺锚点或抄存全文→要求修改；捏造源码行或论文结论→拒绝。"
+  },
+  {
+   "id": "CR-04",
+   "category": "结构与出处",
+   "check_item": "原地扩充与零平行重复条目",
+   "how_to_verify": "检索同专题与相邻领域（`kernels` vs `comm` vs `decode/prefill` 边界）：核查同一方法正文只在归属域写一次（他域仅写 `handoffs`），补充新硬件/新精度/反例均在原 L2/L3 原地并列补充条件对比。",
+   "decision_rule": "权责唯一且原地更新→合入；跨领域重复写正文或另建重复条目→要求修改（合并回原处）；故意拆单刷量→拒绝。"
+  },
+  {
+   "id": "CR-05",
+   "category": "结构与出处",
+   "check_item": "分层字节预算、词表合法性与索引同步",
+   "how_to_verify": "运行 `rsi kb index --check` 与 T18 测试：核查 L0<=3KB、L1<=6KB、L2<=8KB、ref<=1KB、refnote<=600B、索引节点<=400B、`summary`<=120字；`requires_traits` 全属注册词表且量化拆清 `wq/aq/kvq/qscale`。",
+   "decision_rule": "全绿→合入；超预算、漏重建索引或用未注册 trait→要求修改（词表扩充未提 RFC→打 `rfc-required` 暂缓）。"
+  },
+  {
+   "id": "CR-06",
+   "category": "实测与复现",
+   "check_item": "测试系统（SUT）账实一致与算力/带宽口径",
+   "how_to_verify": "对标 MLPerf SUT 核验（`rn2_meta_mlperf_sut_check`）：核对硬件型号、显存代数（HBM2e/3/3e/GDDR6/7/LPDDR5X）、Dense 算力峰值（禁把 2:4 稀疏峰值当 Dense 分母 `rn2_meta_nv_sparse_vs_dense`，区分消费卡 FP32 累加减半 `rn2_meta_geforce_fp32_accum_halving` 与 AMD FNUZ/OCP FP8 `rn2_meta_amd_fp8_fnuz_vs_ocp`）、互联单双向口径、commit SHA 与补丁。",
+   "decision_rule": "口径一致→合入；漏标条件或混淆稀疏/单双向口径→要求修改；隐瞒私有补丁伪装原装基线→拒绝。"
+  },
+  {
+   "id": "CR-07",
+   "category": "实测与复现",
+   "check_item": "独立复算、统计显著性与反作弊核查",
+   "how_to_verify": "盲审员直读原始 `summary.json` 与 `engine_logs/` 独立重算吞吐、延迟分位、流量守恒与屋脊线占比；核验 `audit_receipt_sha256`、单点 >=3% 或合流 ABBA 保守收益 >=0.5% 且 >2σ、复现偏差 <=2%（`rn2_meta_mlperf_repro_tol`）；排查截峰取窗、卡数分母漏计与基准检测（`rn2_meta_mlperf_nondet`）。",
+   "decision_rule": "复算一致且过统计门禁→合入；笔误或噪声大却标 `verified`→要求修改；作弊分支或截峰凑数→拒绝。"
+  },
+  {
+   "id": "CR-08",
+   "category": "实测与复现",
+   "check_item": "精度与生成质量双门禁",
+   "how_to_verify": "对标 SGLang 双门禁（`rn2_meta_sglang_pr_tpl`）：非逐位等价改动必查对比冻结原装 base 的客观真题结果（主集 >= base×98%、长文净少对不超限、第 2+ token 作答、`zlib` 复读零超标，改精度后关 `ignore_eos` 重测接受率），禁以单层误差或自然接受率替代。",
+   "decision_rule": "逐位等价或真题全过→合入；缺真题对比或未关 `ignore_eos` 重测→要求修改；产乱码复读仍报正向收益→拒绝。"
+  },
+  {
+   "id": "CR-09",
+   "category": "物理与内容",
+   "check_item": "“思路”因果完整性与物理模型可算性",
+   "how_to_verify": "检查 `idea`（解决什么问题、为什么更快即省了哪部分时间/字节/同步、3-5步做法、看到什么现象想到它）及 `physics` 公式、变量与交叉条件能否自洽解释不同实现快慢。",
+   "decision_rule": "因果清楚且公式可算→合入；只罗列开关不讲省什么开销、或公式缺变量与拐点→要求修改。"
+  },
+  {
+   "id": "CR-10",
+   "category": "物理与内容",
+   "check_item": "已知收益来源、常见问题与收益估计诚实度",
+   "how_to_verify": "检查 `gain_sources`（>=2条）与 `common_issues`（>=2条）是否使用“目前已知”非穷举表述；检查 `gain_estimate` 区间、`assumption`、`basis` 与 `evidence_tier` 是否诚实匹配，未消除假设是否显式保留（`rn2_meta_khub_lean_proof_hygiene`）。",
+   "decision_rule": "依据充分且前提明确→合入；无实测却报确定高收益或漏写前提假设→要求修改。"
+  },
+  {
+   "id": "CR-11",
+   "category": "措辞与归因",
+   "check_item": "去模型绑定与“现象 + 见于”隔离",
+   "how_to_verify": "扫描标题、摘要、`idea`、`physics`、`method_compare` 与 `routing_rules`：确认零具体模型名，全用结构特征与数值表达；具体模型实测统一归入 `observed_in`（`<模型>@<硬件>(<架构>)[，<配置>]`）及括号“（见于 …）”。",
+   "decision_rule": "完全去模型绑定→合入；路由条件、标题或思路正文含具体模型名→要求修改。"
+  },
+  {
+   "id": "CR-12",
+   "category": "措辞与归因",
+   "check_item": "三分归因准确性与反无据否定（§4, §14）",
+   "how_to_verify": "核查框架/库 `ValueError`/`assert`/缺核/未接线是否写成“<框架 版本> 禁用/不支持 X（`file:line`）”并标 `VERSION_TRAP` + 配对 `long_term` 优化点；`PHYSICAL_WALL` 是否有跨版本硬件依据；暂无实现的可行方案是否归入 `proposal`/`long_term`；私有分支开关是否标 `LEGACY_BRANCH`。",
+   "decision_rule": "归因准确→合入；把框架守卫写成模型限制/物理上限、漏标 `LEGACY_BRANCH` 或无据否定→要求修改。"
+  },
+  {
+   "id": "CR-13",
+   "category": "措辞与归因",
+   "check_item": "平实用语、术语一句话解释与检索验证",
+   "how_to_verify": "检查无自造黑话与情绪夸张词；专题首次出现的非通用术语已入 `glossary`；用全新视角模拟查询运行 `rsi kb find` / `rsi kb route` 验证可命中（`rn2_meta_vllm_docs_test`）。",
+   "decision_rule": "平实易懂且检索命中→合入；含黑话、漏解释非通用缩写或检索词失配→要求修改。"
+  },
+  {
+   "id": "CR-14",
+   "category": "设想与自检",
+   "check_item": "设想方案（Proposal）验证计划与八问自检",
+   "how_to_verify": "检查 `kind==\"proposal\"` 是否标 `evidence_tier=\"theory\"`、`basis=\"theory\"`，具备 `minimal_experiment`、`success_criteria`、`kill_criteria` 与 `risks[]`；检查 `first_principles_check`（`q1..q8`）是否如实通过。",
+   "decision_rule": "设想边界清晰且八问全过→合入；缺验证/放弃条件、伪装成已证实或八问走过场→要求修改。"
+  },
+  {
+   "id": "CR-15",
+   "title": "原子级本质建模与零诱导结论",
+   "verify": "专题 core_idea + model <= 1500 字，仅用不可拆分的底层原子量表达，零具体模型/注意力架构/框架名、零 CLI 开关、零 rn_*、零无条件诱导词（优先/首选/必须/一律/总是）。",
+   "verdict_rule": "违反任一条 -> REQUEST_CHANGES"
+  },
+  {
+   "id": "CR-16",
+   "title": "三档工作量、去裸编号与现代平台边界",
+   "verify": "opt_points[].effort 与 validation_plan.effort 统一为 低/中/高（零具体工时天数）；正文零裸 P01..P12 代号；严守 NVIDIA Hopper+ 范围，零淘汰旧技术或复活 merged_from/dropped 旧卡。",
+   "verdict_rule": "违反任一条 -> REQUEST_CHANGES"
+  }
+ ]
+}

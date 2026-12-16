@@ -1,0 +1,960 @@
+{
+ "id": "kvcache.compression_eviction",
+ "category": "memory_and_kvcache",
+ "owner_role": "kvcache",
+ "title": "KV 低比特在线压缩、查询感知选页与词元驱逐",
+ "summary": "通过在线 FP8/MXFP8/NVFP4/INT4 量化、冷页与慢网编码、动态选页及保首尾词驱逐，降低每词显存占用与解码访存字节。",
+ "principles": [
+  "P01",
+  "P02",
+  "P09",
+  "P11"
+ ],
+ "core_idea": "建立历史 KV 状态的驻留容量、每步访存耗时与数值误差账本：围绕在线每 token 存储字节 b_s、显存驻留词元比例 s_cap、每步动态选页读取比例 s_bw 以及冷层与网络编码压缩比 r_io 四个正交旋钮，在显存容量、HBM 带宽、外存链路速率与注意力归一化误差之间权衡压缩路径。",
+ "model": {
+  "objective": "在满足满并发客观题准确率、长文无退化、零新增复读及 TTFT/TPOT 延迟预算的前提下，最小化单请求驻留 KV 字节与每步解码读取字节，抬高可服务并发上限与每张卡的 token 吞吐。",
+  "equations": [
+   "驻留显存与保护窗口字节：状态跨卡复制倍数 R_dup(s) = P_a / (min(P_a, G_s) · C_seq)，单条长 L 请求占用字节 M_s = L · b_s · s_cap · R_dup(s) + M_meta，最大并发上限与 Σ_s M_s 成反比；对首尾 N_guard 个锚点保留高精度 b_high、中段压为 b_low（每 G 元素配缩放 b_scale）时，等效每 token 字节为 ((L - N_guard) · b_low + N_guard · b_high) / L + b_scale / G。",
+   "解码访存耗时与冷层编码损益：解码注意力受带宽限制时，单步读取耗时 T_read = B · L · b_s · s_bw / BW_mem + T_sel + T_deq，仅当算子在寄存器内原位反量化时压低 b_s 才减少 HBM 流量；冷层或跨网启用压缩比 r_io 的流编码后耗时为 L_hit · b_s / (r_io · BW_tier) + T_codec，满足 BW_tier < (1 - 1/r_io) · L_hit · b_s / T_codec 时才有净省时。",
+   "量化步长与误差传播：分组缩放步长 δ_g = max|x_g| / Q_max，单元素舍入方差约 δ_g² / 12；Key 离群维与旋转位置维误差经内积与指数归一化放大，而冷页和静态快照仅在换入时单次反量化，误差不随解码步累加。"
+  ],
+  "tradeoffs": [
+   "压低在线字节 b_s vs 保护敏感维与窗口：缩小 b_s 同比例降低 M_s 与读取耗时，但增大步长 δ_g；靠离线校准、长序列两级累加、跳过短滑窗层及保留高精度旋转维、残差缓冲和首尾窗口可稳住长文精度，代价是拉高等效 b_s。",
+   "动态选页（s_bw << 1, s_cap = 1）vs 不可逆词元驱逐（s_cap = s_bw < 1）：按当前查询挑关键页仅在 (1 - s_bw) · T_read_full > T_sel 时省带宽，且保留全页不省显存（需配合将 Value 卸载主存才扩容）；直接裁剪中间 token 同时省存省流，但被删词不可恢复，多轮追问会丢信息。",
+   "外存流编码与温页原位降级 vs 编解码及归并开销：冷页与慢网编码不改热池注意力核，但在高速 RDMA 上编解码 T_codec 会反超省下的传输时间；显存内把温页降为低比特免去慢速 PCIe 换页，但增加两遍注意力与 LSE 归并开销。"
+  ],
+  "breaks_when": [
+   "注意力后端缺寄存器原位融合反量化核，先将低比特 KV 反量化写回高精度显存再读，使实际 HBM 流量反增并拖慢步时。",
+   "超长序列用未校准缩放或单级低精度累加引发下溢，或无保护按平均得分驱逐删空首尾锚点致输出崩坏；此外改 KV 精度会改变投机接受率，需重测损益。"
+  ]
+ },
+ "physics": "驻留显存与保护窗口字节：状态跨卡复制倍数 R_dup(s) = P_a / (min(P_a, G_s) · C_seq)，单条长 L 请求占用字节 M_s = L · b_s · s_cap · R_dup(s) + M_meta，最大并发上限与 Σ_s M_s 成反比；对首尾 N_guard 个锚点保留高精度 b_high、中段压为 b_low（每 G 元素配缩放 b_scale）时，等效每 token 字节为 ((L - N_guard) · b_low + N_guard · b_high) / L + b_scale / G。；解码访存耗时与冷层编码损益：解码注意力受带宽限制时，单步读取耗时 T_read = B · L · b_s · s_bw / BW_mem + T_sel + T_deq，仅当算子在寄存器内原位反量化时压低 b_s 才减少 HBM 流量；冷层或跨网启用压缩比 r_io 的流编码后耗时为 L_hit · b_s / (r_io · BW_tier) + T_codec，满足 BW_tier < (1 - 1/r_io) · L_hit · b_s / T_codec 时才有净省时。；量化步长与误差传播：分组缩放步长 δ_g = max|x_g| / Q_max，单元素舍入方差约 δ_g² / 12；Key 离群维与旋转位置维误差经内积与指数归一化放大，而冷页和静态快照仅在换入时单次反量化，误差不随解码步累加。",
+ "glossary": [
+  {
+   "term": "RoPE / NoPE",
+   "plain": "RoPE 是对误差敏感的旋转位置通道；NoPE 是 MLA 不带旋转的潜变量通道。"
+  },
+  {
+   "term": "fp8_ds_mla / nvfp4_ds_mla",
+   "plain": "MLA 格式：656B/词（保 BF16 RoPE）与 352B/词（E2M1 NoPE+FP8 RoPE+缩放）。"
+  },
+  {
+   "term": "UE8M0 / nvfp4_4over6",
+   "plain": "UE8M0 为 MX 32 元素纯指数缩放（0xFF 为 NaN）；4over6 在 max/6 与 max/4 中择优。"
+  },
+  {
+   "term": "流式残差缓冲 R",
+   "plain": "按通道量化 Key 时暂存最近 R 个全精度新词、凑满一组再归池的缓冲。"
+  },
+  {
+   "term": "Attention Sink",
+   "plain": "序列开头在归一化中吸收大量剩余权重的基准位置。"
+  },
+  {
+   "term": "Cold-Page / CacheGen",
+   "plain": "冷页换出时压至 2–4 bit；CacheGen 将 KV 编成比特流压慢网流量。"
+  },
+  {
+   "term": "页级包围盒",
+   "plain": "记录每页通道极值 [K_min,K_max] 与 Query 算上界选 Top-K 页的元数据。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "16-bit KV 限并发或解码带宽，须保全部词元",
+   "requires_traits": [
+    "kvq:bf16",
+    "cap:fp8_tc"
+   ],
+   "num": {
+    "kv_bytes_per_tok": ">=65536",
+    "isl_p50": ">=16384"
+   },
+   "first_methods": [
+    "kvcache.compression_eviction.online_fp8_fp4_int4_kv_quant"
+   ]
+  },
+  {
+   "when": "跨机走 TCP/慢网，或冷池与状态池先满",
+   "requires_traits": [],
+   "num": {
+    "nic_gbps": "<=25",
+    "prefix_hit": ">=0.5"
+   },
+   "first_methods": [
+    "kvcache.compression_eviction.cold_tier_ckpt_and_codec"
+   ]
+  },
+  {
+   "when": "非原生稀疏 GQA/MHA 32K+ 注意力占优，或单轮放宽精度超限",
+   "requires_traits": [
+    "work:longctx"
+   ],
+   "num": {
+    "isl_p50": ">=32768"
+   },
+   "first_methods": [
+    "kvcache.compression_eviction.page_selection_and_token_eviction"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "kvcache.compression_eviction.online_fp8_fp4_int4_kv_quant",
+   "kind": "established",
+   "title": "在线低比特 KV 量化与敏感通道保护（FP8 / MXFP8 / NVFP4 / INT4）",
+   "summary": "保留全部词元，在具备寄存器融合反量化核时将在线 KV 压为校准 8-bit 或带首尾窗、通道残差与 RoPE 保护的 4/3/2-bit 格式。",
+   "principles": [
+    "P01",
+    "P02",
+    "P09",
+    "P11"
+   ],
+   "merged_from": [
+    "kvcache.compression_eviction.kv_state_quant",
+    "kvcache.compression_eviction.fp8_nvfp4_int4_kv_quant"
+   ],
+   "variants": [
+    {
+     "name": "校准 8-bit（FP8 / MXFP8 / INT8）",
+     "when": "SM90–SM120 通用稳妥档，16K–128K 上下文",
+     "note": "位宽压缩比 ρ_bit≈1.8×–2×；100K+ 长文需配合两级累加与正交变换平滑离群值，混合架构跳过短滑窗层。"
+    },
+    {
+     "name": "Blackwell NVFP4 首尾窗与 4over6",
+     "when": "具备 cap:fp4_tc 且 >=64K 长文在 FP8 下仍受限",
+     "note": "采用 16 元素块缩放或 4over6 双标度择优，配合保留首尾各 256 个高精度 token 窗口获得约 3.4×–4× 压缩。"
+    },
+    {
+     "name": "MLA 非对称布局（656B / 352B）",
+     "when": "attn:mla 模型压缩潜变量缓存",
+     "note": "656B 布局对 NoPE 用 FP8 并保留 BF16 RoPE；352B 布局对 NoPE 用 16×16 块缩放 FP4 并保留 FP8 RoPE 或残差补偿。"
+    },
+    {
+     "name": "通道 Key + 流式残差 4/2-bit（INT4 / KIVI）",
+     "when": "无原生 cap:fp4_tc 的 SM90 平台跑 >=64K 长文",
+     "note": "Key 按通道消除固定离群维、Value 按 token 量化并配流式全精度残差缓冲 R，峰值显存降低约 2.6×。"
+    }
+   ],
+   "idea": {
+    "problem": "16-bit 全精度 KV 迅速占满显存并限制解码访存带宽；但直接使用未校准默认缩放的 FP8 或全维度统一 4-bit 量化，容易在超长上下文、局部滑窗层或 RoPE 旋转位置通道上明显掉点。",
+    "insight": "保留全部历史位置（s_cap = s_bw = 1）并将每 token 位宽压缩 ρ_bit 倍，只要注意力算子在寄存器内原位反量化，就能按同比例扩大并发槽位并削减解码 HBM 读取字节。控制量化误差在 8-bit 档依靠离线校准缩放、100K+ 两级分段累加以及跳过显存封顶的短滑窗层；在 4/2-bit 档则依靠 Key 按通道量化配流式残差缓冲、首尾高精度保护窗以及对敏感 RoPE 相位通道保留高精度或残差补偿。",
+    "how": [
+     "核实当前模型头维与架构在引擎中命中 FA3/FA4、FlashInfer、XQA 或 FlashMLA 寄存器原位反量化融合核，未退回先反量化写回显存的慢路径。",
+     "启用带校准缩放因子的在线 FP8 KV（或分配时清零 UE8M0 缩放缓冲的 MXFP8），混合模型跳过短滑窗层并在 100K+ 超长序列开启两级累加与正交变换。",
+     "FP8 后在 >=64K 长文仍受容量或带宽限制时，Blackwell 平台选用带首尾保护窗的 NVFP4 或保留高精度 RoPE 的 352B MLA 布局，Hopper 平台评估通道 Key 加流式残差的 INT4 方案。",
+     "开启低比特 KV 后关闭 ignore_eos 重新标定投机解码接受率，并跑通满并发主集与长文客观题精度门禁。"
+    ],
+    "when_to_think": "每 token KV 字节 kv_bytes_per_tok>=65536 或上下文 >=16K 导致显存容量与解码带宽受限，且业务要求保留全部历史词元禁止删词时。"
+   },
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "s_cap=s_bw=1：8-bit GQA ρ_bit=2×（成本 54%），MLA 656B 为 1.76×，128 词滑窗斜率 96% 跳；4-bit 首尾窗 ρ_bit,eff=L/(N_guard+(L-N_guard)/ρ_mid)，MLA 352B 为 3.27×，b_eff=b_low+16·(R/L)+b_scale/G。",
+   "ceiling": "8-bit 获 1.76×–2× 容量与约 1.8× 带宽提速；4/2-bit 获 2.6×–4× 容量压缩。",
+   "gain_sources": [
+    {
+     "source": "位宽压缩扩并发槽位",
+     "why": "缩字节 1.76×–4× 消除抢占",
+     "typical": "GQA 320→160 KiB/tok；MLA 省 43%/69%；2–4 bit 降 2.6×–4×",
+     "observed_in": [
+      "Llama-3.1-70B@H100(SM90)",
+      "DeepSeek-V3.2@H800(SM90)",
+      "DeepSeek-R1@B200(SM100)"
+     ],
+     "evidence": [
+      "rn2_kv_gqa_llama70b_bf16_vs_fp8",
+      "rn2_kv_flashmla_fp8_656b_layout",
+      "rn2_kv_vllm_nvfp4_ds_mla_352b_layout"
+     ]
+    },
+    {
+     "source": "原位反量化减 HBM 流量",
+     "why": "省一半至四分之三显存读取",
+     "typical": "FP8 读取成本降至 54%（正交变换降 RMSE 2.6×）；NVFP4 352B 省 69% 字节",
+     "observed_in": [
+      "Llama-3.1-70B@H100(SM90)",
+      "DeepSeek-R1@B200(SM100)"
+     ],
+     "evidence": [
+      "rn2_dec_fp8_kv_bandwidth_gain",
+      "rn2_ka_fa3_fp8_incoherent",
+      "rn2_kv_vllm_nvfp4_ds_mla_352b_layout"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "缺失寄存器融合核退回显存反量化、架构守卫拦截或大头维预填变慢",
+     "symptom": "开启低比特 KV 后 TPOT 或 head_dim=256 预填反而变慢，或在非 SM100 平台开启 NVFP4 直接报错",
+     "cause": "未命中融合核时先将 KV 反量化写回 BF16 显存（等效压缩比 <1），且框架对原生 NVFP4 校验计算能力 major>=10",
+     "mitigation": "确认走寄存器原位融合核并实测 head_dim=256 预填耗时；缺少在线 4-bit 融合核时改用校准 FP8 或冷页 4-bit 压缩",
+     "observed_in": [
+      "head_dim=256@B200(SM100)"
+     ],
+     "evidence": [
+      "rn2_kv_sgl_kv_dtype_and_scales",
+      "rn2_dec_vllm_fp8_kv_b200_hd256",
+      "rn2_kv_trtllm_modelopt_calib_sm100"
+     ]
+    },
+    {
+     "issue": "缺少缩放校准、100K+ 单级累加下溢或压低 RoPE 通道引发长文掉点",
+     "symptom": "128K 大海捞针准确率从 91% 跌至 13%，或 MLA 全维度直压 NVFP4 后客观题掉 5–16 分",
+     "cause": "默认 scale=1.0 发生动态范围截断，超长序列单级累加出现指数下溢，4-bit 粗量化扭曲了共享 RoPE 旋转相位",
+     "mitigation": "加载校准缩放并开启两级累加（可将 128K 恢复至 89%），跳过滑窗层，对 RoPE 通道保留高精度或叠加 1×16 FP4 残差",
+     "observed_in": [
+      "LongCtx-LLM@H100(SM90)，128K NIAH 91%->13%->89%",
+      "DeepSeek-R1@B200(SM100)，掉 5.71 pts"
+     ],
+     "evidence": [
+      "rn2_dec_fp8_kv_twolevel_accum",
+      "rn2_dec_fp8_kv_skip_swa",
+      "rn_ka_nvfp4_mla_rope_residual"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 25,
+    "high_pct": 150,
+    "assumption": "受容量或带宽限，原位直读校准 8/4-bit 块并过门禁",
+    "basis": "verified",
+    "evidence": [
+     "rn2_dec_fp8_kv_bandwidth_gain",
+     "rn_ka_nvfp4_mla_rope_residual"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "具原位融合核且主草稿池对齐",
+    "具校准缩放并关 ignore_eos 过门禁"
+   ],
+   "implementations": [
+    {
+     "name": "vLLM / SGLang FP8·MXFP8·INT4·NVFP4 & TRT-LLM KV V2",
+     "where": "vllm/config/cache.py; sglang/kv_cache_dtype.py; TRT-LLM V2",
+     "verified_platforms_dtypes": "SM90–SM120（352B 与 TRT-LLM NVFP4 限 SM100+，未列出不代表不支持）；kvq:{fp8,int8,int4,nvfp4}",
+     "verified_models": "Llama-3.1-70B, Qwen3, DeepSeek-V3/R1/V3.2/V4.1-Flash, Kimi-K2",
+     "perf_and_pitfalls": "FP8 读取成本 54%，UE8M0 清零，首尾窗或残差降 NMSE 60.3%",
+     "status": "MEASURED_EXTERNAL",
+     "observed_in": [
+      "DeepSeek-V3.2@H800(SM90)",
+      "DeepSeek-R1@B200(SM100)"
+     ],
+     "refnotes": [
+      "rn2_kv_flashmla_fp8_656b_layout",
+      "rn2_kv_vllm_nvfp4_ds_mla_352b_layout",
+      "rn2_kv_trtllm_mixed_prec_kv",
+      "rn_ka_nvfp4_mla_rope_residual"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kvcache_comp_fp8_online",
+     "title": "开启校准、跳滑窗与两级累加的在线 FP8 KV",
+     "track": "quick_cherry_pick",
+     "trigger": "cap:fp8_tc 且 kvq:bf16 限并发或 auto 退 BF16",
+     "expected_gain": "显存减半，吞吐提 25%–90%",
+     "gain_estimate": {
+      "low_pct": 25,
+      "high_pct": 90,
+      "metric": "吞吐",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "kvcache",
+     "handoffs": [
+      "kernels",
+      "audit"
+     ],
+     "observed_in": [
+      "Llama-3.1-70B@H100(SM90)"
+     ],
+     "evidence": [
+      "rn2_dec_fp8_kv_bandwidth_gain",
+      "rn2_dec_fp8_kv_skip_swa"
+     ]
+    },
+    {
+     "id": "op_kvcache_comp_4bit_guarded",
+     "title": "64K+ 启用带保护的在线 4-bit KV",
+     "track": "long_term",
+     "trigger": "FP8 后 >=64K 或单卡仍限并发",
+     "expected_gain": "吞吐提 30%–150%",
+     "gain_estimate": {
+      "low_pct": 30,
+      "high_pct": 150,
+      "metric": "吞吐",
+      "basis": "verified"
+     },
+     "effort": "中",
+     "owner_role": "kvcache",
+     "handoffs": [
+      "kernels",
+      "audit"
+     ],
+     "observed_in": [
+      "DeepSeek-R1@B200(SM100)"
+     ],
+     "evidence": [
+      "rn_ka_nvfp4_mla_rope_residual",
+      "rn2_kv_paper_kivi_2bit"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "kernels",
+     "target": "kernels.attention_dense.paged_gqa_xqa_fp8_and_splitkv_decode",
+     "ask": "确认原位解码核与两级累加",
+     "contract": "零 BF16 写回且快于 BF16"
+    },
+    {
+     "to_role": "kernels",
+     "target": "kernels.mla_sparse.nvfp4_mla_2d_block_and_rope_residual",
+     "ask": "接通 MLA 656B/352B 融合核",
+     "contract": "消除 RoPE 失真"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "auto 退 BF16 或在线 NVFP4 限 major >= 10",
+     "type": "VERSION_TRAP",
+     "detail": "SGLang b498f462 auto 仅对 SM100+ 无 sink DSA 选 fp8；TRT-LLM/vLLM nvfp4_ds_mla 限 SM100+。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_kv_sgl_dsa_auto_fp8_sm100",
+      "rn2_kv_trtllm_modelopt_calib_sm100"
+     ]
+    },
+    {
+     "title": "MLA 直压 NVFP4 省 RoPE 保护或漏清零 UE8M0",
+     "type": "ACCURACY_TRAP",
+     "detail": "直压扭曲相位须保 RoPE 或加残差；UE8M0 残留 0xFF 变 NaN。",
+     "observed_in": [
+      "DeepSeek-R1@B200(SM100)，掉 5.71 pts"
+     ],
+     "evidence": [
+      "rn_ka_nvfp4_mla_rope_residual",
+      "rn2_kv_src_int8_ckpt_mxfp8_ue8m0"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_dec_fp8_kv_bandwidth_gain",
+    "rn2_dec_fp8_kv_twolevel_accum",
+    "rn2_kv_flashmla_fp8_656b_layout",
+    "rn2_kv_paper_kivi_2bit",
+    "rn2_kv_sgl_dsa_auto_fp8_sm100",
+    "rn2_kv_src_int8_ckpt_mxfp8_ue8m0",
+    "rn2_kv_trtllm_mixed_prec_kv",
+    "rn2_kv_vllm_nvfp4_ds_mla_352b_layout",
+    "rn_ka_nvfp4_mla_rope_residual"
+   ],
+   "group": "G_kvcache",
+   "topic": "kvcache.compression_eviction",
+   "domain": "kvcache"
+  },
+  {
+   "id": "kvcache.compression_eviction.cold_tier_ckpt_and_codec",
+   "kind": "established",
+   "title": "冷页低比特压缩、INT8 状态快照与传输流编码（Cold-Page / Int8Ckpt / CacheGen）",
+   "summary": "保持 GPU 热池精度与注意力核不变，仅在换出主存/NVMe 冷层、存线性递归快照或经慢网传输时做低比特量化与算术流编码。",
+   "principles": [
+    "P02",
+    "P09",
+    "P11"
+   ],
+   "merged_from": [
+    "kvcache.compression_eviction.cold_tier_ckpt_and_codec"
+   ],
+   "variants": [
+    {
+     "name": "冷页低比特压缩（Cold-Page NVFP4 / TurboQuant）",
+     "when": "缺少在线低比特融合核，或主机与 NVMe 冷池容量受限",
+     "note": "GPU 热池与注意力核保持不变，仅将换出冷页压至 2–4 bit，命中换入时做单次反量化还原。"
+    },
+    {
+     "name": "混合线性 INT8 状态池（Int8CheckpointStore）",
+     "when": "attn:hybrid_linear 模型的百 MB 级递推快照占满主存状态池",
+     "note": "将冷快照对称量化为 INT8 使状态槽容量翻倍，命中加载时单次还原回 FP32。"
+    },
+    {
+     "name": "慢网比特流编码（CacheGen / FP16-K+FP8-V）",
+     "when": "跨机走 inter:tcp 或实测链路带宽 <5–10 GB/s",
+     "note": "按层与通道分箱加 GPU 算术编码将传输体积压缩 3.5×–4.3×；400G RDMA 高速直连网络应保持关闭。"
+    }
+   ],
+   "idea": {
+    "problem": "当目标平台缺少在线低比特融合注意力核，或系统瓶颈卡在主存/磁盘冷池容量与慢速 PCIe/TCP 跨机链路带宽时，仅改动显存热池无法缓解冷淘汰重算与传输排队。",
+    "insight": "将 GPU 在线热计算与下级冷存储及跨网传输解耦：显存热池保持原始精度（ρ_bit = 1）且不改动任何注意力内核，仅在换出冷池、保存递推状态快照或走慢网发送时压缩 ρ_io 倍，直接倍增冷池与状态槽容量。冷页与静态快照在命中换入时仅执行单次反量化，舍入误差保持 O(Δ) 不会随解码步累积；且只要链路带宽满足 BW_link < (1 - 1/ρ_io) · R_codec，流编码即可净省换入耗时。",
+    "how": [
+     "先实测下级存储或跨网有效带宽 BW_link 与冷池淘汰率，确认瓶颈确实位于冷层容量或慢链路传输。",
+     "跨机走 TCP 或低带宽链路（<5–10 GB/s）传输 KV 时开启 remote_serde=cachegen 流编码或非对称 FP16-K / FP8-V 传输格式。",
+     "主机或 NVMe 冷池容量受限时开启冷页低比特压缩（如 Cold-Page NVFP4）；含线性递推层的模型配合旧轮快照回收开启 Int8CheckpointStore。"
+    ],
+    "when_to_think": "跨节点传输走 TCP 或慢速网络（有效带宽 <5–10 GB/s）、主存冷池或递推状态池频繁满池淘汰，或当前模型头维缺少在线低比特注意力核时。"
+   },
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "热池 ρ_bit=1；冷/网 T_xfer=(L_hit·B_tok)/(ρ_io·BW_link)+T_codec，CacheGen ρ_io=3.5×–4.3×，冷页 2×–4×，Int8Ckpt 2× 且单次误差 O(Δ) 不累积。",
+   "ceiling": "冷池扩 2×–4.3×，慢网 TTFT 较 8-bit 再降 1.67×–1.81×；400G RDMA 受编解码吞吐限制。",
+   "gain_sources": [
+    {
+     "source": "缩减慢网字节降冷命中 TTFT",
+     "why": "体积缩 2×–4.3× 减低速耗时",
+     "typical": "CacheGen 缩 3.5×–4.3×，慢网较 8-bit 快 1.67×–1.81×",
+     "observed_in": [],
+     "evidence": [
+      "rn_kv_cachegen_sigcomm24",
+      "rn_kv_lmcache_cachegen_cfg"
+     ]
+    },
+    {
+     "source": "零算子改动倍增冷池与状态槽",
+     "why": "同容量驻留 2×–4× 会话与快照",
+     "typical": "INT8 翻 2×；冷页压至 2–4 bit",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，单快照 147.6 MB"
+     ],
+     "evidence": [
+      "rn2_kv_trtllm_cold_page_nvfp4",
+      "rn2_kv_src_int8_ckpt_mxfp8_ue8m0",
+      "rn2_kv_exp_glm53f_host_only_ckpt"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "在高速 RDMA 网络上强开流编码反而拉高 TTFT",
+     "symptom": "400G InfiniBand 或 RoCE 环境开启 CacheGen 后跨机传 KV 比裸传更慢",
+     "cause": "高速链路上裸传仅需数毫秒，GPU 算术编解码固定开销超过了省下的传输时间",
+     "mitigation": "仅在慢速 TCP 或受限链路上开启流编码，高速 RDMA 环境直接走零拷贝裸传",
+     "observed_in": [],
+     "evidence": [
+      "rn_kv_cachegen_sigcomm24",
+      "rn_kv_lmcache_p2p_mp"
+     ]
+    },
+    {
+     "issue": "工作集完全装得进显存热池时开启冷页压缩产生无效开销",
+     "symptom": "显存 L1 池未发生冷换入，后台仍消耗带宽与算力打包压缩冷页",
+     "cause": "冷页压缩不减少显存热池占用，没有冷层换出与读回需求时不会产生加速收益",
+     "mitigation": "仅在活跃工作集超出 L1 容量且冷池空间或换入带宽吃紧时启用",
+     "observed_in": [],
+     "evidence": [
+      "rn2_kv_trtllm_cold_page_no_kernel_chg"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TTFT",
+    "low_pct": 35,
+    "high_pct": 70,
+    "assumption": "受限慢网或冷池/状态池不足触发淘汰重算",
+    "basis": "verified",
+    "evidence": [
+     "rn_kv_cachegen_sigcomm24",
+     "rn2_kv_trtllm_cold_page_nvfp4"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "工作集超 L1 且具前缀复用",
+    "流编码满足 T_codec+T_xfer_comp<T_xfer_raw"
+   ],
+   "implementations": [
+    {
+     "name": "TRT-LLM Cold-Page & SGLang Int8Ckpt / LMCache CacheGen",
+     "where": "TRT-LLM KV Compression; sglang/mamba_checkpoint_pool.py; LMCache v0.5.0",
+     "verified_platforms_dtypes": "SM90–SM120+DRAM/C2C/NVMe/TCP（冷页 NVFP4 限 SM100+，未列出不代表不支持）",
+     "verified_models": "DeepSeek-V3/R1, GLM-5.3-Flash, Qwen3-Next, Llama-3.1",
+     "perf_and_pitfalls": "冷页省 50%–75% 流量；INT8 翻 2× 无递推误差；CacheGen 快 1.67×–1.81×",
+     "status": "MEASURED_EXTERNAL",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，扩至 5000+ 请求"
+     ],
+     "refnotes": [
+      "rn2_kv_trtllm_cold_page_nvfp4",
+      "rn2_kv_src_int8_ckpt_mxfp8_ue8m0",
+      "rn2_kv_exp_glm53f_host_only_ckpt",
+      "rn_kv_cachegen_sigcomm24"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kvcache_comp_cold_and_wire",
+     "title": "慢网启用 CacheGen，冷池或状态池开冷页 NVFP4 / INT8 快照",
+     "track": "quick_cherry_pick",
+     "trigger": "inter:tcp（<5 GB/s）或冷池与状态池先满",
+     "expected_gain": "慢网 TTFT 降 40%–70%，冷池翻 2×–4×",
+     "gain_estimate": {
+      "low_pct": 35,
+      "high_pct": 70,
+      "metric": "TTFT",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "kvcache",
+     "handoffs": [
+      "comm",
+      "audit"
+     ],
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，TTFT p90 22.0s->8.1s"
+     ],
+     "evidence": [
+      "rn_kv_cachegen_sigcomm24",
+      "rn2_kv_src_int8_ckpt_mxfp8_ue8m0",
+      "rn2_kv_exp_glm53f_host_only_ckpt"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "comm",
+     "target": "comm.kv_transfer.layerwise_streaming_and_wire_compression",
+     "ask": "对比直传与流编码延迟",
+     "contract": "快于直传才启用"
+    },
+    {
+     "to_role": "kvcache",
+     "target": "kvcache.hybrid_state.recurrent_checkpoint_and_write_filter",
+     "ask": "先开写过滤再叠 INT8",
+     "contract": "占用率 <85%"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "未限制 L1 容量致冷压缩被热命中绕过",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "小并发命中原精度 L1，冷页与流编码未介入；须压小 L1 强制冷读回。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_kv_trtllm_cold_page_no_kernel_chg",
+      "rn_kv_cachegen_sigcomm24"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_kv_exp_glm53f_host_only_ckpt",
+    "rn2_kv_src_int8_ckpt_mxfp8_ue8m0",
+    "rn2_kv_trtllm_cold_page_no_kernel_chg",
+    "rn2_kv_trtllm_cold_page_nvfp4",
+    "rn_kv_cachegen_sigcomm24"
+   ],
+   "group": "G_kvcache",
+   "topic": "kvcache.compression_eviction",
+   "domain": "kvcache"
+  },
+  {
+   "id": "kvcache.compression_eviction.page_selection_and_token_eviction",
+   "kind": "established",
+   "title": "查询感知动态选页与首尾保护词元驱逐（Quest / ShadowKV / CAKE / SnapKV）",
+   "summary": "多轮保留全量历史并用页包围盒或低秩 Key 配主存 Value 卸载动态只读关键页；单轮放宽精度或草稿池则永久裁剪中间词并保留首尾各至少 10% 锚点。",
+   "principles": [
+    "P01",
+    "P02",
+    "P09",
+    "P11"
+   ],
+   "merged_from": [
+    "kvcache.compression_eviction.query_aware_page_select",
+    "kvcache.compression_eviction.token_eviction_sink_guard"
+   ],
+   "variants": [
+    {
+     "name": "页级包围盒动态选页（Quest）",
+     "when": "非原生稀疏 MHA/GQA 多轮 >=32K 长文受解码带宽限制",
+     "note": "保留全量驻留页（s_cap=1），按每页通道极值 [K_min, K_max] 与当前 Query 算上界选 Top-K 页读取，省带宽但不省显存。"
+    },
+    {
+     "name": "低秩 Key + 主存/C2C Value 卸载（ShadowKV）",
+     "when": "非原生稀疏多轮 >=64K 长文同时受显存容量与解码带宽限制",
+     "note": "GPU 仅驻留低秩压缩 Key 与少量地标，大体积 Value 放锁页主存或 C2C 按需稀疏拉取，兼顾扩容与降访存。"
+    },
+    {
+     "name": "首尾 10% 锚点保护驱逐（CAKE / SnapKV + Guard）",
+     "when": "单轮任务且精度门禁放宽（acc_gate:relaxed）下显存超限",
+     "note": "永久裁剪中间低重要度词（s_cap=s_bw=C/L<<1），强制掩码保留首尾各 max(4, 0.1·C) 个位置，被裁页禁止入共享池。"
+    },
+    {
+     "name": "严格精度仅裁剪草稿池（MagicDec）",
+     "when": "严格精度门禁（acc_gate:strict）下 64K+ 长文投机草稿读取变慢",
+     "note": "仅对无滑窗草稿模型的 KV 池做裁剪提速，目标大模型保留全量 KV 做并行验证，输出分布严格无损。"
+    }
+   ],
+   "idea": {
+    "problem": "超长上下文每步全量读取历史 KV 会耗尽解码带宽与显存；但若在多轮对话中直接永久删词会在后续追问时丢失关键信息，而无保护地纯按历史平均得分裁剪又会删空序列首尾锚点导致输出崩坏。",
+    "insight": "将每步实际读取比例压至 s_bw << 1 可省去 80%–96% 的注意力访存流量。依据复用损益与误差边界分流：多轮对话与严格精度门禁需保留完整历史（s_cap = 1，或将大体积 Value 卸载至主存），每步按当前 Query 动态挑出关键页读取；仅单轮放宽精度场景或投机解码草稿池才可永久裁剪中间 token（s_cap = s_bw = C/L << 1），且需强制掩码保留平均分偏低的首尾各至少 10% 锚点位置。",
+    "how": [
+     "若模型本身采用原生稀疏注意力（attn:dsa），直接打通原生分页核与索引链路，不再叠加外部包围盒选页。",
+     "非原生稀疏 MHA/GQA 在多轮或严格精度门禁下采用页级包围盒选页（Quest）；同时受显存容量限制时采用 GPU 低秩 Key 配主存/C2C Value 稀疏拉取（ShadowKV）或叠加在线 FP8。",
+     "单轮放宽精度场景（或严格精度门禁下的无滑窗草稿模型池）采用首尾保护驱逐（CAKE / SnapKV），硬性保留首尾各 max(4, 0.1·C) 个位置并将被裁页标记为请求私有、禁止写回跨请求共享池。"
+    ],
+    "when_to_think": "非原生稀疏 MHA/GQA 在 >=32K 长文下解码注意力占主导、单轮放宽精度负载显存不足，或 >=64K 长文下投机草稿模型被自身 KV 读取拖慢时。"
+   },
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "选页 s_bw=K_sel·P/L<<1（Quest s_cap=1，ShadowKV GPU s_cap<<1）；驱逐 s_cap=s_bw=C/L<<1，留 C_guard=2·max(4,0.1·C)<=C（C=256 恢复 69%–90% 质量）。",
+   "ceiling": "选页读取上限缩至 1/(s_bw+c_sel)（省 80%–90% 流量）；单轮驱逐 128K 快 >10×；H100 草稿裁剪 100K 快 2.51×。",
+   "gain_sources": [
+    {
+     "source": "页包围盒动态选页与低秩卸载机制",
+     "why": "按 [K_min,K_max] 跳 80%–95% 低权页，低秩 Key 配主存/C2C Value 稀疏重建兼省容量",
+     "typical": "每步注意力读取压至 s_bw=K_sel·P/L<<1（机制级降流与扩容）",
+     "observed_in": [],
+     "evidence": [
+      "rn_kv_quest_icml24",
+      "rn_kv_shadowkv_offload"
+     ]
+    },
+    {
+     "source": "跨层裁剪与草稿稀疏配首尾保护",
+     "why": "活跃词缩 80%–96% 且守住边界锚点",
+     "typical": "CAKE 留 3.2% KV 在 128K 快 >10×；MagicDec H100 100K 快 2.51×",
+     "observed_in": [
+      "Llama-3.1-8B@8xH100(SM90)，100K 快 2.51×"
+     ],
+     "evidence": [
+      "rn_kv_cake_iclr25_eviction",
+      "rn_kv_sink_boundary_protection",
+      "rn_sd_magicdec_kv_inflection"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "词元驱逐漏配首尾位置保护导致长文生成乱码崩坏",
+     "symptom": "裁剪后模型持续输出无意义符号与死循环复读，长文问答 F1 跌至 0.064 以下",
+     "cause": "序列开头 Attention Sink 与末尾局部窗口在全局历史平均得分上偏低，纯按得分排序会把首尾锚点删空",
+     "mitigation": "实施驱逐时硬性掩码保留序列开头与末尾各至少 10% 预算（且不少于 4 个 token）",
+     "observed_in": [],
+     "evidence": [
+      "rn_kv_sink_boundary_protection"
+     ]
+    },
+    {
+     "issue": "误以为纯包围盒选页能省显存，或把永久裁剪误用于多轮对话目标池",
+     "symptom": "开启 Quest 后调高并发依然触发 OOM；多轮对话首轮正常但次轮追问前文细节时答非所问",
+     "cause": "Quest 为支持后续不同 Query 动态命中保留了全部物理页；永久驱逐删掉的中间词无法在次轮恢复",
+     "mitigation": "需要扩充显存并发时改用 ShadowKV 卸载或在线 FP8；多轮对话严禁在目标模型池做不可逆词元驱逐",
+     "observed_in": [],
+     "evidence": [
+      "rn_kv_quest_icml24",
+      "rn_kv_snapkv_obs_window"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 50,
+    "high_pct": 151,
+    "assumption": "非原生稀疏 MHA/GQA >=32K 受带宽或容量限（多轮选页，单轮 relaxed 或草稿驱逐）",
+    "basis": "verified",
+    "evidence": [
+     "rn_sd_magicdec_kv_inflection",
+     "rn_kv_cake_iclr25_eviction"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "选页限无 attn:dsa/nsa 的 MHA/GQA 且 isl_p50>=16384",
+    "目标池驱逐限单轮 acc_gate:relaxed 且留首尾 >=10%"
+   ],
+   "implementations": [
+    {
+     "name": "Quest/ShadowKV 选页机制 & CAKE/SnapKV/MagicDec 裁剪",
+     "where": "arXiv:2406.10774; 2410.21465; antgroup/cakekv; 2605.18053; 2408.11049",
+     "verified_platforms_dtypes": "SM90–SM120 CUDA+PCIe/C2C（未列出不代表不支持）；kvq:{fp16,bf16}",
+     "verified_models": "Llama-3/3.1, GLM-4-9B-1M, Mistral-7B, Qwen2",
+     "perf_and_pitfalls": "页包围盒选页与低秩卸载按 s_bw<<1 降流扩容；CAKE 128K >10×；MagicDec H100 100K 快 2.51×",
+     "status": "MEASURED_EXTERNAL",
+     "observed_in": [
+      "Llama-3.1-8B@8xH100(SM90)，100K 快 2.51×"
+     ],
+     "refnotes": [
+      "rn_kv_quest_icml24",
+      "rn_kv_shadowkv_offload",
+      "rn_kv_cake_iclr25_eviction",
+      "rn_kv_sink_boundary_protection",
+      "rn_sd_magicdec_kv_inflection"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kvcache_comp_select_or_evict",
+     "title": "多轮接入选页/卸载，单轮 relaxed 或草稿池开保护驱逐",
+     "track": "long_term",
+     "trigger": "isl_p50>=32768，非原生稀疏 MHA/GQA 注意力占优或草稿慢",
+     "expected_gain": "读取省 80%+，吞吐提 50%–151%",
+     "gain_estimate": {
+      "low_pct": 50,
+      "high_pct": 151,
+      "metric": "吞吐",
+      "basis": "verified"
+     },
+     "effort": "高",
+     "owner_role": "kvcache",
+     "handoffs": [
+      "kernels",
+      "specdec",
+      "audit"
+     ],
+     "observed_in": [
+      "Llama-3.1-8B@8xH100(SM90)"
+     ],
+     "evidence": [
+      "rn_kv_quest_icml24",
+      "rn_kv_shadowkv_offload",
+      "rn_sd_magicdec_kv_inflection"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "kernels",
+     "target": "kernels.mla_sparse.sparse_indexer_and_block_sparse",
+     "ask": "含 attn:dsa 打通原生分页核，禁叠包围盒",
+     "contract": "消除双重打分"
+    },
+    {
+     "to_role": "specdec",
+     "target": "specdec.draft_and_memory.draft_kv_ring_sparse_and_pp_relay",
+     "ask": "strict 仅裁无滑窗草稿池",
+     "contract": "目标池全量校验"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "原生 DSA 叠选页反慢，或多轮删词不可逆丢信息",
+     "type": "PHYSICAL_WALL",
+     "detail": "原生 DSA 已是 O(k)；被删词后续无法恢复且禁入共享池。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，分页索引 131K 降 41.2%"
+     ],
+     "evidence": [
+      "rn_ka_exp_dsv41_t18_paged_idx",
+      "rn_kv_snapkv_obs_window"
+     ]
+    },
+    {
+     "title": "漏配首尾 10% 保护致退化至 F1 <= 0.064",
+     "type": "ACCURACY_TRAP",
+     "detail": "纯按分排序删空边界位；须强留首尾各 >=10%（>=4 词）。",
+     "observed_in": [],
+     "evidence": [
+      "rn_kv_sink_boundary_protection"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_ka_exp_dsv41_t18_paged_idx",
+    "rn_kv_cake_iclr25_eviction",
+    "rn_kv_quest_icml24",
+    "rn_kv_shadowkv_offload",
+    "rn_kv_sink_boundary_protection",
+    "rn_sd_magicdec_kv_inflection"
+   ],
+   "group": "G_kvcache",
+   "topic": "kvcache.compression_eviction",
+   "domain": "kvcache"
+  },
+  {
+   "id": "kvcache.compression_eviction.temperature_tiered_kv_precision",
+   "kind": "proposal",
+   "title": "基于前缀页访问热度的显存内自适应精度降级（热页 FP8 → 温页 4-bit）",
+   "summary": "在显存内按基数树访问热度分层，热页与首尾锚点页保持 FP8/BF16，高水位时将待淘汰中间温页原位压成 4-bit 以替代慢速跨 PCIe 换出。",
+   "principles": [
+    "P01",
+    "P02",
+    "P09",
+    "P11"
+   ],
+   "merged_from": [
+    "kvcache.compression_eviction.temperature_tiered_kv_precision"
+   ],
+   "variants": [
+    {
+     "name": "两段级联注意力 + LSE 无损归并",
+     "when": "快速原型验证，或避免在单一注意力核内引入逐页精度分支发散",
+     "note": "将同一请求的 FP8/BF16 热页与 4-bit 温页拆成两遍批算，再用对数和指数（LSE）归并输出。"
+    },
+    {
+     "name": "统一字节池双向分配与温页直写冷层",
+     "when": "冷热页比例随流量波动，且部分温页最终仍需换出至主机内存",
+     "note": "高低地址相向分配消除双池外部碎片；温页溢出时直接写出 4-bit 压缩页使 PCIe 流量减半。"
+    }
+   ],
+   "idea": {
+    "problem": "当多轮活跃工作集略微超出显存热池容量（约为 L1 的 1.2×–2.2×）时，常规 LRU 会把休眠的中间温页跨慢速 PCIe 换出再换入，每次造成上百毫秒的传输等待。",
+    "insight": "利用片内 HBM 与跨总线 PCIe 之间数十倍的带宽差：在数 TB/s 的显存内将待淘汰温页原位重压缩为 4-bit 仅需数毫秒即可腾出一半空间，远快于跨 PCIe 往返换页。对高频复用的根页、序列首尾锚点页及在途活跃热页保持 FP8/BF16 高精度，仅对引用归零的中间温页做原位降级，在不跨总线换页的前提下将显存池有效容量扩大约 2 倍。",
+    "how": [
+     "先做零卡时轨迹离线回放，核实将温页体积压半能否显著拉高显存 L1 直接命中率。",
+     "在单一连续显存字节池内从高低两端双向分配高精度页帧与半体积 4-bit 页帧，并在基数树页表中记录每页当前精度标记。",
+     "当显存池水位超过 80% 时跳过根页与首尾锚点页，在后台低优先级流上将零引用温页原位压入 4-bit 段。",
+     "注意力计算分两遍分别批处理高精度页段与 4-bit 温页段并用 LSE 无损归并；温页仍需溢出主存时直接写出已压缩的 4-bit 页。"
+    ],
+    "when_to_think": "纯 PCIe 节点上多轮对话工作集略超显存热池（1.2×–2.2× L1）导致换页带宽饱和拖慢 TTFT，且不愿将整条序列全部压成 4-bit 牺牲精度时。"
+   },
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "s_cap=s_bw=1，温页比 α_warm、压缩比 ρ_w∈[2,4] 时 ρ_bit,eff=1/(1-α_warm+α_warm/ρ_w)（0.7 与 4 得 2.11×）；显存降级比 PCIe 往返快 70×–300×。",
+   "ceiling": "理论扩 L1 容量 1.5×–2.2× 并消除 1.2×–2× L1 换页抖动；受两遍启动与 LSE 合并限制。",
+   "gain_sources": [
+    {
+     "source": "显存内降级替代跨 PCIe 往返",
+     "why": "显存带宽远高于 PCIe，省换页排队",
+     "typical": "理论推导：1.2×–2.2× L1 下 TTFT 预计降 15%–45%（暂无可靠数字）",
+     "observed_in": [],
+     "evidence": [
+      "rn2_kv_trtllm_mixed_prec_kv",
+      "rn2_kv_trtllm_cold_page_nvfp4"
+     ]
+    },
+    {
+     "source": "溢出冷层天然为紧凑 4-bit",
+     "why": "免二次转换，减 50%–75% 写字节",
+     "typical": "理论推导：冷溢出流量降 50%–75%（暂无可靠数字）",
+     "observed_in": [],
+     "evidence": [
+      "rn2_kv_trtllm_cold_page_nvfp4"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "小批量短序列下两遍注意力与 LSE 归并的固定开销偏高",
+     "symptom": "显存命中率上升，但单步解码注意力耗时增加超过 8%",
+     "cause": "短序列访存基数小，多一次内核启动与归约的固定延迟无法被省下的带宽摊薄",
+     "mitigation": "仅对包含温页的长序列启用两遍批算，纯热页与短序列继续走单遍原精度核",
+     "observed_in": [],
+     "evidence": [
+      "rn2_kv_trtllm_mixed_prec_kv"
+     ]
+    },
+    {
+     "issue": "静态划分高精度池与 4-bit 池比例造成单侧先满碎片",
+     "symptom": "热页突发增多时高精度段提前耗尽，而预留的 4-bit 段大量闲置",
+     "cause": "固定静态配比无法跟随线上冷热工作集比例动态伸缩",
+     "mitigation": "改用单一连续字节池从两端相向动态分配高精度页帧与 4-bit 页帧",
+     "observed_in": [],
+     "evidence": [
+      "rn2_kv_src_int8_ckpt_mxfp8_ue8m0"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TTFT",
+    "low_pct": 15,
+    "high_pct": 45,
+    "assumption": "PCIe 多轮工作集约 1.2×–2.2× L1，具 FP8 与 4-bit 分页核",
+    "basis": "theory",
+    "evidence": [
+     "rn2_kv_trtllm_mixed_prec_kv",
+     "rn2_kv_trtllm_cold_page_nvfp4"
+    ]
+   },
+   "evidence_tier": "theory",
+   "preconditions": [
+    "具高精度与 4-bit 分页核及 LSE 合并算子",
+    "回放确认工作集在 1.2×–2.2× L1"
+   ],
+   "implementations": [],
+   "validation_plan": {
+    "minimal_experiment": "回放统计温页压半后 L1 命中增量；单卡微测 FP8+NVFP4 两遍加 LSE 合并步耗与 64 题精度。",
+    "success_criteria": "命中升 >=15%，步耗增 <=5%，64 题与长文退化 <=0.5%。",
+    "kill_criteria": "工作集超 3× L1 致命中增量 <5%，或 LSE 使 TPOT 慢 >8%。",
+    "effort": "中"
+   },
+   "risks": [
+    "小批短文两遍启动抵消收益",
+    "后台量化高并发争用显存带宽"
+   ],
+   "opt_points": [
+    {
+     "id": "op_kvcache_comp_hot_warm_pool",
+     "title": "温页回放达标后立项显存内热温双精度页池",
+     "track": "long_term",
+     "trigger": "(intra:pcie_pix 或 intra:pcie_pxb 或 intra:pcie_sys) 且工作集 1.2×–2.2× L1",
+     "expected_gain": "TTFT 预计降 15%–45%（需先验证）",
+     "gain_estimate": {
+      "low_pct": 15,
+      "high_pct": 45,
+      "metric": "TTFT",
+      "basis": "theory"
+     },
+     "effort": "高",
+     "owner_role": "kvcache",
+     "handoffs": [
+      "kernels",
+      "audit"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn2_kv_trtllm_mixed_prec_kv",
+      "rn2_kv_trtllm_cold_page_nvfp4"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "kernels",
+     "target": "kernels.attention_dense.cascade_and_pod_fusion",
+     "ask": "微测两遍批算加 LSE 合并开销",
+     "contract": ">=32K 耗时 <= 纯 FP8 的 105%"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "未做工作集回放直接改页池",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "工作集超 5× L1 时显存 2× 扩容仍被冲刷，须先回放确认区间。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_kv_trtllm_cold_page_no_kernel_chg"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_kv_src_int8_ckpt_mxfp8_ue8m0",
+    "rn2_kv_trtllm_cold_page_no_kernel_chg",
+    "rn2_kv_trtllm_cold_page_nvfp4",
+    "rn2_kv_trtllm_mixed_prec_kv"
+   ],
+   "group": "G_kvcache",
+   "topic": "kvcache.compression_eviction",
+   "domain": "kvcache"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "kvcache.compression_eviction.bandwidth_adaptive_delta_state_codec",
+   "why": "价值低：设想限 1 项，已由 INT8 快照覆盖。"
+  },
+  {
+   "v2_method": "kvcache.compression_eviction.dense_gqa_capacity_planning",
+   "why": "重复：已并入 sizing.capacity_and_pd_planning。"
+  }
+ ],
+ "domain": "kvcache"
+}

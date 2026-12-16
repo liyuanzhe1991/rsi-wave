@@ -1,0 +1,119 @@
+{
+ "summary": "规定实验结论与外部调研如何转化为知识库条目：从原始实验报告或一手资料出发，先落盘 L3 实验记录与原子 refnote，再原地更新 L2 方法的思路、实现表、见于、已知收益来源与常见问题，按需同步 L1/L0 并重建索引通过静态检查后提交 PR。",
+ "experiment_to_kb_flow": [
+  {
+   "step": "1. 固化原始证据源",
+   "target": "Case 实验目录（只读源）",
+   "action": "保留完整的单模块或端到端原始实验产物（`module_runs/<role>/<task>/REPORT.md`、`client_raw/summary.json`、`Perf_Report*.md`、`postmortem*.md`、清卡前拉回的 `engine_logs/` 及独立盲审签发的 `audit_receipt.json`）。遵循单一事实所有者原则（`rn2_meta_khub_single_owner`），知识库只引用一手原始实验报告或外部权威出处，严禁引用或二次转述旧知识库条目。",
+   "output": "具备 SHA256 指纹与复现命令的原始实验报告"
+  },
+  {
+   "step": "2. 登记原子 refnote 与 L3 实验记录",
+   "target": "`refs/<ref_id>.json` + L3 实验记录",
+   "action": "为本次实验报告或新引用的外部源码/论文/PR 建立 `ref`（<=1KB）与拆细到具体章节、`file:line` 或结果表的 `refnote`（<=600B，`rn_meta_pf_refnote_split`）。在目标方法下新增或原地扩充 L3 实验记录：若同一方法已有同类记录但本次覆盖了新硬件、新量化组合（`wq/aq/kvq/qscale`）或新序列长度边界，直接在原记录内并列补充不同条件下的对比结果，不另建平行重复文件。",
+   "output": "新增 `rn_*` / `rn2_*` 引注与脱敏 L3 实验记录"
+  },
+  {
+   "step": "3. 更新 L2 方法核心字段",
+   "target": "`domains/<d>/<topic>/<method>/GUIDE.md`（<=8KB）",
+   "action": "将验证过的结论上浮同步至所属 L2 方法：① 在 `implementations[]` 补充所在位置、已证实支持的平台与精度（拆清权重 `wq` × 激活 `aq` × KV `kvq` × 缩放粒度 `qscale`）、已验证模型及简要性能与注意事项；② 在 `observed_in[]` 追加 `<模型名>@<硬件>(<架构>)[，<关键配置>]`；③ 在 `gain_sources[]` 与 `common_issues[]` 增补“目前已知”的一般性收益机制或常见问题；④ 按实测更新 `gain_estimate`、`evidence_tier` 及方案生命周期状态（如从 `proposal`/`long_term` 晋升为 `prototype` 或 `verified`）；⑤ 若定位到框架版本守卫，记入 `pitfalls[]`（`VERSION_TRAP` + `file:line`）并配对 `long_term` 优化点。",
+   "output": "更新后的 L2 方法指南（保持开放世界口径）"
+  },
+  {
+   "step": "4. 按需同步 L1 专题与 L0 领域路由",
+   "target": "`TOPIC.md`（<=6KB）与 `OVERVIEW.md`（<=3KB）",
+   "action": "仅当本次贡献新增了 L2 方法、修正了物理关系式的交叉条件（`physics.crossovers` / `method_compare`）或改变了画像路由条件（`routing_rules`）时，才同步修改 L1 或 L0；具体实验百分比与参数细节一律留在 L2/L3，禁止堆入 L0。",
+   "output": "零超预算的 L1 专题对比与 L0 路由表"
+  },
+  {
+   "step": "5. 重建紧凑索引与执行静态门禁",
+   "target": "`kb_index.json` + `rsi kb lint`",
+   "action": "运行 `python3 -m rsi kb index --out kb_index.json` 重算全库节点摘要、`bytes`（<=400B/节点）与 `sha256`，再运行 `python3 -m rsi kb lint --strict --check-privacy --json` 与新 Agent 检索可命中自测（`rn2_meta_vllm_docs_test`），全部通过后发起 PR。",
+   "output": "索引哈希一致、静态检查全绿的待审 PR"
+  }
+ ],
+ "pr_granularity_and_governance": [
+  {
+   "rule_id": "PR-01",
+   "topic": "单机理原子 PR 与反刷量上限",
+   "spec": "每个知识 PR 聚焦一个独立方法族或同一专题内的连贯修订，同 PR 包含 L3 记录、L2 方法更新、`refs/` 引注及重建后的 `kb_index.json`。禁止把一次实验拆成多笔零碎水单刷量（对标 vLLM 禁刷量政策与最多 6 个开放 PR 上限 `rn2_meta_vllm_ai_policy`, `rn2_meta_vllm_ci_freshness`）；仅合入（`MERGED`）的高质量 PR 计正向贡献且单轮封顶，废弃关单与重复条目逐篇扣分。",
+   "refnotes": [
+    "rn2_meta_vllm_ai_policy",
+    "rn2_meta_vllm_ci_freshness"
+   ]
+  },
+  {
+   "rule_id": "PR-02",
+   "topic": "标题标签、三段式说明与 DCO 责任签名",
+   "spec": "PR 标题须以 `[KB][<domain>]`、`[Trap][<domain>]`、`[Tools][<topic>]` 或 `[Proposal][<domain>]` 开头以便按领域路由审查（`rn2_meta_vllm_pr_tags`）。PR 正文采用 `Motivation`（解决什么知识缺口或修正哪条旧边界）、`Modifications`（变更节点 ID 列表）、`Result`（复现命令、实测/核验摘要、测试 commit SHA 与 `rsi kb lint` 输出）三段式（`rn2_meta_vllm_pr_tpl`）。每次提交须带 `Signed-off-by:` 与 AI 协作 `Co-authored-by:` 披露，提交者对全部数字与引文真实性负责（`rn2_meta_vllm_dco`, `rn2_meta_vllm_ai_policy`）。",
+   "refnotes": [
+    "rn2_meta_vllm_pr_tags",
+    "rn2_meta_vllm_pr_tpl",
+    "rn2_meta_vllm_dco"
+   ]
+  },
+  {
+   "rule_id": "PR-03",
+   "topic": "结构级变更先走设计提案（RFC Gate）",
+   "spec": "凡新增或拆分领域（如新增 `tools`）、修改 `profile_schema` 或 `trait_vocabulary` 受控词表、新增跨多域 L1 专题、或单次改动正文超 500 行（不含自动生成索引与 `refs/` 数据），必须先提交结构化设计提案，写清衡量指标（`Metrics`）、潜在维护负担（`Drawbacks`）、备选方案（`Alternatives`）与未决问题，经 Core 原则同意后再合入（对标 vLLM `>500 LOC` RFC 门禁与 PyTorch RFC 规范 `rn2_meta_vllm_rfc_threshold`, `rn2_meta_pytorch_rfc_sections`, `rn2_meta_khub_govctl_rfc`）。",
+   "refnotes": [
+    "rn2_meta_vllm_rfc_threshold",
+    "rn2_meta_pytorch_rfc_sections",
+    "rn2_meta_khub_govctl_rfc"
+   ]
+  },
+  {
+   "rule_id": "PR-04",
+   "topic": "基线零落后与护航到底",
+   "spec": "提 PR 及触发预审前必须相对最新 `origin/main` 零落后（对标 vLLM `zero commits behind` 与 SGLang `MIN_BASE_SHA` `rn2_meta_vllm_ci_freshness`, `rn2_meta_sglang_ci_maint`），并在独立工作树由 `pr_shepherd`（`light` 角色）执行 `rsi pr-wait` 跟进审查修改直至 `MERGED`。",
+   "refnotes": [
+    "rn2_meta_vllm_ci_freshness",
+    "rn2_meta_sglang_ci_maint"
+   ]
+  }
+ ],
+ "required_fields_and_evidence": [
+  {
+   "artifact": "L2 方法（`established` 与 `proposal`）",
+   "must_have_fields": "`id`, `kind` (`established|proposal`), `title`, `summary` (<=120字), `idea` (`problem`, `insight`, `how`[3-5条], `when_to_think`), `requires_traits` (按 `wq/aq/kvq/qscale` 标明精度前提), `physics`, `ceiling`, `gain_sources` (>=2条), `common_issues` (>=2条), `gain_estimate` (`metric`, `low_pct`, `high_pct`, `assumption`, `basis`, `evidence`), `evidence_tier` (`verified|supported|theory`), `implementations`, `opt_points`, `pitfalls`, `refnotes`；若 `kind==\"proposal\"` 还须填 `validation_plan` (`minimal_experiment`, `success_criteria`, `kill_criteria`, `effort`：低/中/高) 与 `risks`。",
+   "evidence_bar": "`verified` 须有本库经盲审签章的实测报告或公开权威基准数字（`MEASURED_LOCAL` / `MEASURED_EXTERNAL`）；`supported` 须有源码实现或官方文档明确支持（`DOC_CLAIM`）；`theory` 须有可复算的物理推导。无法可靠估计收益区间时，`low_pct/high_pct` 置 `null` 并在 `assumption` 写明“暂无可靠估计”。"
+  },
+  {
+   "artifact": "性能与精度双门禁证据（算子/量化/调度/缓存/投机改动）",
+   "must_have_fields": "SUT 软硬件完整画像（GPU SKU、Dense 算力口径、显存类型与带宽、机内/机间互联单双向口径、引擎 `commit_sha`、底层库版本与非默认补丁）、同口径性能对比、客观真题精度对比、`audit_receipt_sha256`。",
+   "evidence_bar": "对标 SGLang 双门禁与 MLPerf 复现准则（`rn2_meta_sglang_pr_tpl`, `rn2_meta_mlperf_sut_check`, `rn2_meta_mlperf_repro_tol`）：单点筛选收益 >=3% 或合流 ABBA 保守收益 >=0.5% 且 >2σ，复现偏差 <=2%；非逐位等价改动须附真题精度结果（主集准确率 >= 原装 base×98%，长文子集净少对 <= max(2题,3%)，新增 `zlib` 复读 <= max(3题,0.3%) 且总占比 <1%，第 2+ 解码 token 作答；改精度后须关闭 `ignore_eos` 重测投机接受率）。"
+  },
+  {
+   "artifact": "`refs/<ref_id>.json` 与 `refnote`",
+   "must_have_fields": "`ref`: `ref_id`, `kind`, `title`, `url`, `version_or_commit`, `date`, `verified_on`；`refnote`: `rn_id`, `ref_id`, `anchor`（章节/`file:line`/PR#/页码）, `summary` (<=120字), `quotes` (1-3条, 每条<=200字), `numbers` (数字+单位+测试条件), `traits`, `versions`, `status`, `topics`, `snippet_sha256`。",
+   "evidence_bar": "严禁存整篇网页或论文全文；严禁脱离硬件、批次或累加精度条件裸写百分比（如 NVIDIA 峰值须用 Dense 而非带 `*` 的 2:4 稀疏值 `rn2_meta_nv_sparse_vs_dense`；RTX 5090 须注明 FP16/FP32 累加差异 `rn2_meta_geforce_fp32_accum_halving`；AMD 须区分 CDNA3 FNUZ 与 CDNA4 OCP FP8 `rn2_meta_amd_fp8_fnuz_vs_ocp`）。"
+  }
+ ],
+ "wording_attribution_and_lint_rules": [
+  {
+   "code": "WL-01",
+   "rule": "思路先行与平实用语",
+   "detail": "每个方法先用直白中文写清解决什么问题、本质省掉哪一部分时间/字节搬运/同步等待、具体怎么做（3-5步）、看到什么监控现象该想到它。一句话只讲一件事，禁止使用自创复合词、比喻行话和情绪化夸大词；专题内首次出现的非通用技术名词必须在 `glossary` 中用一句话解释。"
+  },
+  {
+   "code": "WL-02",
+   "rule": "去模型名绑定与 `observed_in` 规范",
+   "detail": "标题、摘要、思路、物理模型、方法对比、路由条件中严禁出现具体模型名称，统一用结构特征与数值参数表达（如“含跨层共享 KV 与滑窗注意力的细粒度 MoE 模型”）。具体模型上的实验表现统一按 `<模型名>@<硬件>(<架构>)[，<关键配置>]` 填入 `observed_in`，正文中只在括号内写“（见于 …）”。"
+  },
+  {
+   "code": "WL-03",
+   "rule": "三分归因与“未实现不等于无法做成”",
+   "detail": "① 框架或底层库的代码检查、缺预编译核或未接线，必须写成“<框架 版本> 对 <配置> 禁用/未接入 X（`file:line`）”，标 `VERSION_TRAP` 并附 `long_term` 优化点，严禁写成“模型不支持 X”；② 仅模型数学结构决定的属性才归因于模型；③ 仅跨版本成立的硬件算力/带宽/容量/指令上限才标 `PHYSICAL_WALL` 并给物理关系式。物理上可行但暂无实现的方案一律归为 `proposal` 或 `long_term`（生命周期：`proposal` -> `long_term` -> `prototype` -> `verified`），禁止无物理依据否定；历史私有分支专属开关必须标 `LEGACY_BRANCH`。"
+  },
+  {
+   "code": "WL-04",
+   "rule": "开放世界、非穷举表述与零私密耦合",
+   "detail": "实现表只列已核实的平台与精度，明确未列出不代表不支持；`gain_sources` 与 `common_issues` 均写明为“目前已知”而非穷举；未验证假设必须显式保留在 `assumption`/`preconditions` 中（`rn2_meta_khub_lean_proof_hygiene`）；提交文件严禁出现内网 IP、节点名、个人路径或机器特定环境变量（`rn2_meta_khub_hygiene`）。"
+  },
+  {
+   "code": "WL-05",
+   "rule": "提交前必过静态门禁与第一性原理八问",
+   "detail": "写完必须逐条自检 `first_principles_check`（`q1..q8` 全部答“是 + 依据”），并运行 `rsi kb index --check` 与 `rsi kb lint --strict --check-privacy`（校验字节预算、词表合法性、零悬空引用、零旧卡残留、零黑话与模型名越位、归因合规 T18-13）。"
+  }
+ ]
+}

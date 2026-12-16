@@ -1,0 +1,230 @@
+{
+ "id": "audit",
+ "title": "审计门禁",
+ "owner_role": "auditor",
+ "mission": "以零记忆独立身份先核验源码改动、原始压测产物与引擎日志再审阅总结，守住扣除热漂移后的统计显著性、目标并发下的成对真题生成质量、物理 GPU 全分母闭合与防作弊底线，并区分搁置假设中的软件版本限制与真实硬件物理上限。注意：本领域路由规则仅覆盖目前已知的审计风险点，不保证全面；当画像包含未覆盖特征（如新型加速器、新模态或新型状态结构）或主要偏差不在候选规则范围内时，须先执行全面检索与第一性原理分析。",
+ "routing_rules": [
+  {
+   "when": "闭环初筛或合流消漂移（不保证全面）",
+   "traits_all": [
+    "arrival:closed_loop"
+   ],
+   "traits_any": [],
+   "numeric": "tpot_ms<9999",
+   "then_topics": [
+    "audit.stats_and_accuracy_gates"
+   ],
+   "first_methods": [
+    "audit.stats_and_accuracy_gates.single_arm_and_abba_drift_gate"
+   ]
+  },
+  {
+   "when": "开环严 p99 或延迟偏移内插（不保证全面）",
+   "traits_all": [
+    "arrival:open_qps"
+   ],
+   "traits_any": [],
+   "numeric": "ttft_p99_s<=5 && tpot_ms<=100",
+   "then_topics": [
+    "audit.stats_and_accuracy_gates"
+   ],
+   "first_methods": [
+    "audit.stats_and_accuracy_gates.tail_quantile_and_iso_slo_frontier",
+    "audit.stats_and_accuracy_gates.single_arm_and_abba_drift_gate"
+   ]
+  },
+  {
+   "when": "严精度验证量化、算子或缓存（不保证全面）",
+   "traits_all": [
+    "acc_gate:strict"
+   ],
+   "traits_any": [],
+   "numeric": "",
+   "then_topics": [
+    "audit.stats_and_accuracy_gates"
+   ],
+   "first_methods": [
+    "audit.stats_and_accuracy_gates.paired_full_eval_and_nondeterminism",
+    "audit.stats_and_accuracy_gates.longctx_repeat_and_modality_gates"
+   ]
+  },
+  {
+   "when": "长文、稀疏滑窗、结构化或多模态（不保证全面）",
+   "traits_all": [
+    "work:longctx"
+   ],
+   "traits_any": [],
+   "numeric": "isl_p50>=24576",
+   "then_topics": [
+    "audit.stats_and_accuracy_gates"
+   ],
+   "first_methods": [
+    "audit.stats_and_accuracy_gates.longctx_repeat_and_modality_gates",
+    "audit.stats_and_accuracy_gates.sequential_sprt_early_stop_gate"
+   ]
+  },
+  {
+   "when": "严格精度门禁下多机分离或远端缓存",
+   "traits_all": [
+    "acc_gate:strict"
+   ],
+   "traits_any": [],
+   "numeric": "nodes>=1 && concurrency>=1",
+   "then_topics": [
+    "audit.compliance_and_ceilings"
+   ],
+   "first_methods": [
+    "audit.compliance_and_ceilings.full_denominator_and_contract_audit",
+    "audit.compliance_and_ceilings.anticheat_scan"
+   ]
+  },
+  {
+   "when": "含视觉编码、多 LoRA 或结构化输出",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "concurrency>=1",
+   "then_topics": [
+    "audit.compliance_and_ceilings"
+   ],
+   "first_methods": [
+    "audit.compliance_and_ceilings.full_denominator_and_contract_audit"
+   ]
+  },
+  {
+   "when": "低比特、稀疏或跨层模型遇慢核或微测高收益",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "layers>=24",
+   "then_topics": [
+    "audit.compliance_and_ceilings"
+   ],
+   "first_methods": [
+    "audit.compliance_and_ceilings.hardware_limit_vs_unwired_and_amdahl",
+    "audit.compliance_and_ceilings.anticheat_scan",
+    "audit.compliance_and_ceilings.automated_dispatch_guard_scanner"
+   ]
+  },
+  {
+   "when": "每秩并发近波次整数倍或主瓶颈缩短 >=20%",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "gpus_per_node>=4 && concurrency>=16",
+   "then_topics": [
+    "audit.compliance_and_ceilings"
+   ],
+   "first_methods": [
+    "audit.compliance_and_ceilings.zero_extrapolation_and_premise_recheck"
+   ]
+  }
+ ],
+ "routing_disclaimer": "路由结果不保证全面，仅基于知识库现有规则给出已知审计门禁候选；遇到未覆盖的硬件、量化格式、模态或异常现象时，必须补充全面检索与独立物理分析后再定门禁。",
+ "north_star_metrics": [
+  "统计准入误放行率 == 0%（单点改动同机单臂相对提升 >= 3% 方可进合流；合流候选经同机四臂对称 ABBA 或双机同步 AB/BA 实测，保守收益 = 均值相对提升 - 首尾相对漂移 >= 0.5% 且显著性 > 2σ，标准差 σ 设 0.25% 测量噪声下限，双机同臂相对偏差 <= 20%）",
+  "成对真题精度与防复读达标率 == 100%（一切非逐位一致改动在目标并发下逐题对比冻结基线：主评测集准确率 >= 基线 × 98%，长上下文小样本子集净少对题数 <= max(2 题, 3%)，输出 >= 200 字节样本中 zlib 压缩比 < 0.15 的新增复读 <= max(3 题, 0.3%) 且总占比 < 1%，有效回答强制 >= 2 个解码 token）",
+  "物理卡分母闭合与合规签章完整率 == 100%（承载预填、解码、多模态编码、路由前处理与分布式缓存的全部节点 100% 计入物理 GPU 分母，计分前全层活跃及可驱逐缓存归零，离线批量吞吐零折算替代在线服务吞吐，源码 AST 防作弊扫描违规 == 0，统计收据、盲审收据与准跑令牌绑定同一完整 commit SHA256）",
+  "上限归因与外推拦截准确率 == 100%（0 例将框架或算子库版本守卫误判为硬件物理上限结案，0 例超出单压实测最大并发或跨过未测 SM 单波容量边界的线性外推流入正式压测）"
+ ],
+ "owns": [
+  "单模块与合流性能统计门禁（同机受控单臂 >= 3% 快速筛选、同机四臂对称 ABBA 与双机交叉 AB/BA 线性热漂移扣除、共用容器仅由基线双臂估算噪声 σ、最短稳态窗口与请求完结率核验）",
+  "全栈成对精度、标准题库与自然接受率复核门禁（S1 冻结原装基线逐题结果、S2 64 题分层冒烟与合流满并发全集逐题对比、`lm-evaluation-harness` 端点与对话模板一致性约束、动态批浮点累加波动隔离、长上下文小样本净少对与 zlib 复读检测、补全接口停止词与 >= 2 解码 token 校验、改动数值精度后关闭 ignore_eos 重测自然投机接受长度）",
+  "物理全分母核算、MLPerf 风格双模式隔离与源码防作弊盲审（全部参与计算/编码/缓存的 GPU 与主机节点计入分母、PerformanceOnly 与 AccuracyOnly 运行分离、TEST01 随机种子复验、禁止将离线批量吞吐乘固定折扣换算为在线延迟达标吞吐、计分前清空 L1/L2/L3 与混合状态残留、倒序盲审原始三件套与 AST 扫描跑分跳过分支及跨层模块重复引用、一次性令牌 SHA256 签章）",
+  "搁置假设“软件未接线 vs 硬件物理上限”甄别与未测外推拦截（结合持续态算力/带宽物理下界与源码 file:line 甄别架构白名单、FP8 FNUZ/OCP 编码或低比特张量核能力差异、消费级显卡 FP32 累加吞吐减半等边界，拦截超出单压实测并发上限或跨过 SM 单波容量边界的外推，并对单点 > +5% 异常高收益执行独立反事实复核）"
+ ],
+ "not_owns": [
+  {
+   "what": "GPU 计算核开发、解除算子库架构门控的具体代码改动及混合精度敏感层调优",
+   "handoff_to": "kernels"
+  },
+  {
+   "what": "解码并行拓扑实现、静态图分档、SM 单波并发上限落地及采样/结构化输出接入",
+   "handoff_to": "decode"
+  },
+  {
+   "what": "预填流水线切分、上下文并行及变长预填分块调度的工程实现",
+   "handoff_to": "prefill"
+  },
+  {
+   "what": "机内/机间集合通信、RDMA 传输层及 MoE All-to-All 通信底座调优",
+   "handoff_to": "comm"
+  },
+  {
+   "what": "多级 KV 与混合线性状态缓存池实现、全层清空接口开发及分层水位指标暴露",
+   "handoff_to": "kvcache"
+  },
+  {
+   "what": "投机解码草稿头选型、验证图化实现及关闭 ignore_eos 后的接受率重标定实验执行",
+   "handoff_to": "specdec"
+  },
+  {
+   "what": "负载轨迹回放、受控单压扫点执行、排队论建模与多机 P:D 整数配比搜索",
+   "handoff_to": "sizing"
+  },
+  {
+   "what": "服务部署形态切换、前缀感知路由、多模态编码器池化与多 LoRA 服务编排",
+   "handoff_to": "serving"
+  },
+  {
+   "what": "集群上机前硬件体检执行、Docker/K8s/SLURM 复现部署、压测客户端校准与在线分块监控采集",
+   "handoff_to": "e2e"
+  }
+ ],
+ "input_axes": [
+  {
+   "axis": "hardware",
+   "routes_to": [
+    "audit.compliance_and_ceilings",
+    "audit.stats_and_accuracy_gates"
+   ]
+  },
+  {
+   "axis": "network",
+   "why": "跨节点或机柜级 MNNVL 部署须核验全部参与节点计入物理 GPU 分母；双机交叉 AB/BA 须校验两节点同臂性能差 <= 20%；无 NVLink 的 PCIe 节点须区分真实链路带宽上限与框架禁用流水线并行的软件版本限制",
+   "routes_to": [
+    "audit.compliance_and_ceilings",
+    "audit.stats_and_accuracy_gates"
+   ]
+  },
+  {
+   "axis": "storage",
+   "signal": "主机内存架构（host:numa1/numa2/grace_c2c, host_dram_gb）与外部缓存存储介质（store:nvme/pfs/object/remote_dram）",
+   "why": "启用 Grace C2C 主机内存、本地 NVMe 或分布式远端 DRAM 缓存池时，易遗漏可驱逐前缀块造成计分前预热残留污染，或借用分母外存储节点违反资源闭合",
+   "routes_to": [
+    "audit.compliance_and_ceilings"
+   ]
+  },
+  {
+   "axis": "software",
+   "why": "框架或算子库特定版本的架构白名单断言、未接线分支或预编译扩展缺失常被误认为硬件不支持，须对照源码 file:line 剥离版本守卫并核验提交分支与历史定制开关隔离",
+   "routes_to": [
+    "audit.compliance_and_ceilings"
+   ]
+  },
+  {
+   "axis": "model",
+   "signal": "权重×激活×KV 三维量化与缩放粒度（wq:*/aq:*/kvq:*/qscale:*）、注意力与状态机制（attn:gqa/mla/dsa/swa/hybrid_linear）、MoE 稀疏度（moe:dense/coarse/fine）、投机草稿（draft:*）及附加模块（extra:vit/lora/engram, xlayer:*）",
+   "why": "8-bit/6-bit/4-bit 量化、稀疏注意力、混合线性状态检查点、多模态视觉特征缓存与投机验证改造均可能改变数值输出或引入跨层权重共享副作用，须过满并发成对精度、复读与编码器分母核验",
+   "routes_to": [
+    "audit.stats_and_accuracy_gates",
+    "audit.compliance_and_ceilings"
+   ]
+  },
+  {
+   "axis": "task",
+   "signal": "负载形态（work:chat/code/rag/agentic_multiturn/longctx/batch_offline）、到达模式（arrival:closed_loop/open_qps）及输入输出长度分位数（isl_p50/p99, osl_p50/p99）",
+   "why": "长上下文与长输出推理易暴露稀疏剪枝掉点与周期性重复生成；代码、RAG 与多轮任务须对齐评测模板与停止词；离线批量吞吐严禁折算替代在线延迟吞吐，且计分窗截止须保证零在途慢单丢弃",
+   "routes_to": [
+    "audit.stats_and_accuracy_gates",
+    "audit.compliance_and_ceilings"
+   ]
+  },
+  {
+   "axis": "sla",
+   "signal": "精度门槛档位（acc_gate:strict/relaxed）与实时交互延迟目标（tpot_ms, ttft_p50_s, ttft_p99_s）",
+   "why": "严格精度门槛要求逐题对比冻结基线；紧延迟目标要求在实测等交互性包络内插值比对、严禁未测高并发外推，并通过 > 2σ 统计显著性门禁",
+   "routes_to": [
+    "audit.stats_and_accuracy_gates",
+    "audit.compliance_and_ceilings"
+   ]
+  }
+ ]
+}

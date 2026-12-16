@@ -1,0 +1,26 @@
+[
+ {
+  "item": "职责与交付物切分（Draft PR vs B2）",
+  "desc": "知识库重构会话通过独立 Draft PR 交付 `domains/**` 四级树、`refs/*.json` 外链拆细、`kb_index.json`、`rsi kb {index,find,show,route,fetch}` 实现与 T18 契约测试；并行重构 B2（G1/G0/G2）不改 `domains/**`，仅在 `rsi/flow_spec.py` 定义知识库消费契约与角色注册表，清理旧硬编码并预留标准调用接入点。"
+ },
+ {
+  "item": "`flow_spec` 知识库契约（唯一耦合面）",
+  "desc": "B2 在 `flow_spec` 声明纯数据契约 `KBContractSpec`：索引路径（`kb_index.json`）、节点必填字段（`id, level, parent_id, owner_role, title, summary, requires_traits, status, path, sha256, bytes`）、预算常量（`kb_find_max_bytes=4096`, `l0_max_bytes=3072`, `l1_max_bytes=6144`, `l2_max_bytes=8192`, `summary_max_chars=120`）及回执/提案引用语法 `<node_id>@<sha256>`；`rsi/` 任何模块严禁写死领域名元组（删去 `ALL_DOMAINS`、`REQUIRED_DOMAINS` 9 域常量）或固定卡片数/Markdown 排版正则。"
+ },
+ {
+  "item": "角色注册表与 `comm` 一等角色接入",
+  "desc": "所有角色统一在 `flow_spec` 角色注册表声明（含 `role_id, tier, kb_role_tag, can_hold_proposal, stages_active`）：新增 `comm` 为一等 `medium` 角色（`kb_role_tag=\"comm\"`, `can_hold_proposal=True`）；B2 G2 删除 `orchestrator.py:106` 的 `\"comm\": \"decode\"` 映射与 `round_plan.py:30` 的硬编码 `LEAD_ROLES`；S1 维持仅派 `sizing` 业务子 Agent（主会话可派无角色通用 `medium/light` 助手测通信曲线与算子），`comm` 在 S2 作为完整 Lead/Worker 参与。T19 验证仅在夹具注册表新增角色即可零改码走通派单、调度、看板与按标签选卡。"
+ },
+ {
+  "item": "S0 / S1 / S2 学习与选卡接口对接（G1 `study_align.py`）",
+  "desc": "B2 G1 将 `study_align.py` 改为消费索引适配器接口 `KBProvider`（知识库 PR 合入前可由轻量索引垫片兼容现有 `domains/*/cards/*.md`，合入后直读 `kb_index.json`）：S0 读取索引中全部 `level==\"L0\"` 节点；S1 `scout` 与 S2-7 `rsi study targeted` 均按节点 `id + 64位 sha256` 生成/校验回执（替代 16 位全仓指纹 `compute_knowledge_fingerprint`）；删除 `suggest.py` 重复硬件打分与 `study_align` 旧兼容桩。"
+ },
+ {
+  "item": "S2 开局、跨岗交接与派单打包预算对接（G2 `round_plan.py` & `orchestrator.py`）",
+  "desc": "B2 G2 按 12-11 确认的 S2 开局新流程实现：撤销 `--bottleneck` 枚举与静态角色权重预设；提案 schema 增加单一 `owner_role`、`handoffs:[{to_role, target_methods, ask, contract}]` 与必填可解析 `basis.kb_refs`（`id@sha256`）；`orchestrator.py` 派发 Worker 时不再整篇塞入 6–9KB 的 `OVERVIEW.md` 与盲截前 3 张 P0 卡，而是打包 Lead 任务简报中显式点名的 L2/L3/`refnote` 摘要，严格守住 `dispatch_prompt_max_bytes = 12288`（12KB）。"
+ },
+ {
+  "item": "门禁与测试夹具解耦（G0 `rsi_gate.py` & `tests/v3/`）",
+  "desc": "B2 G0 将 `checks/rsi_gate.py` 中写死 9 域与旧四键路径扫描的检查替换为调用知识库契约校验入口（对应 T18）；B2 全部功能/调度/门禁测试（T1–T17, T19）统一挂载 3–5 节点的合成微型知识库夹具（synthetic fixture），与真实 `domains/**` 内容演进完全解耦，保证两边 PR 独立测试、平滑合流。"
+ }
+]

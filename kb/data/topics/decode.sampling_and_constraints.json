@@ -1,0 +1,947 @@
+{
+ "id": "decode.sampling_and_constraints",
+ "category": "parallelism_and_execution",
+ "owner_role": "decode",
+ "title": "末层词表投影、图内无同步采样与结构化输出约束",
+ "summary": "管理末层隐藏态到输出词元全链路：单秩本地或分片词表投影并守住目标头 BF16 精度，将无排序采样、增量惩罚与确定性控制收进静态图，用异步语法位图与规范词快进消除同步和冗余前向步。",
+ "principles": [
+  "P02",
+  "P04",
+  "P06",
+  "P07",
+  "P10",
+  "P11"
+ ],
+ "core_idea": "建立末层隐藏态到输出 token 的词表投影、跨卡归约、语法掩码与采样尾部账本：围绕词表切分度 P_v（或 Attention-DP 本地头）、尾段流式融合、CPU 异步掩码流水与规范词段快进比 r_ff 四个旋钮，在输出分布无偏下最小化有效每 token 耗时。",
+ "model": {
+  "objective": "在目标输出分布无偏且额外权重与缓冲不挤占 KV 状态池引发回退的前提下，最小化有效每 token 解码耗时。",
+  "equations": [
+   "尾部关键路径与确定性快进：尾部耗时 T_tail = T_lmhead + T_comm + max(0, T_gram - T_gpu_prev) + T_mask + T_logits_io + T_sample + T_sync，后台语法耗时 T_gram 仅在超出上一步设备耗时 T_gpu_prev 时暴露，锁页拷贝配图内采样令 T_sync 趋近零；对占比 r_ff 的规范词段做单步 k_ff 词快进验证（耗时比 c_ext），有效每词耗时乘约 (1 - r_ff) + (r_ff / k_ff) · (c_ext - 1)。",
+   "词表跨卡摘要与尾段融合：词表切 P_v 份时，把全量收集 logits 的 2 · M_glob · V · (1 - 1/P_v) 字节改为仅传每行极值或 FP32 对数配分加前 K 大摘要，流量压至 (8 + 8K) · M_glob · (P_v - 1) 字节；将位图屏蔽与流式采样融合进矩阵乘尾段可免去 M_loc · V 中间 logits 的 HBM 往返。",
+   "目标词表头误差传播：有限精度量化误差正比于分组极值 Q_max 除以编码档位数；草稿头误差可由拒绝采样修正，而目标词表头无后续纠偏，误差经指数归一化放大后会偏移输出分布并拉低投机接受率。"
+  ],
+  "tradeoffs": [
+   "Attention-DP 单秩本地头 vs 收集隐藏态加分片投影：D 个秩各留完整词表头可令末层跨秩 AllGather 与收集 logits 通信归零，代价是每卡额外读取 (1 - 1/D) · H · V · b_w 字节权重；中小并发下省掉的通信大于额外读取权重的耗时且显存富余时本地头更快，高并发或显存吃紧时分片更优。",
+   "跨卡摘要与尾段融合 vs 全量分离算子：摘要归约把跨卡流量削减数个数量级，尾段融合省去中间 logits 的 HBM 往返与 L2 冲刷；但尾段内联逻辑推高寄存器占用并压低 SM 占用率，遇到词频惩罚、大 K 对数概率或自定义处理时需回退分离算子或全量收集。",
+   "图内无排序采样与确定性归约：流式极值或枢轴采样免去全词表排序读写并连同惩罚槽收进 CUDA Graph；开启跨 batch 严格一致的确定性归约时，固定分块与归约树禁止按行数动态切分，以额外耗时换贪心输出逐位可复现。",
+   "语法预编译与规范分词快进：预编译自动机压低 T_gram 使其藏进上一步 GPU 计算，但动态模式首次编译慢；确定性快进仅在 c_ext < 1 + k_ff 时有正收益，且快进片段需严格对齐规范分词边界。"
+  ],
+  "breaks_when": [
+   "采样或惩罚路径残留标量回读，或释放槽位时漏重置词频计数与位图缓冲，会打断静态图流水或污染新请求分布。",
+   "复杂语法在特定分支出现 CPU 计算长尾使 T_gram > T_gpu_prev，或快进跳过规范重分词导致条件分布偏移。",
+   "目标词表头降比特量化在小样本冒烟中常呈假阳性，需在大规模成对客观评测及关闭强制续写下重测准确率、复读率与接受率。"
+  ]
+ },
+ "physics": "尾部关键路径与确定性快进：尾部耗时 T_tail = T_lmhead + T_comm + max(0, T_gram - T_gpu_prev) + T_mask + T_logits_io + T_sample + T_sync，后台语法耗时 T_gram 仅在超出上一步设备耗时 T_gpu_prev 时暴露，锁页拷贝配图内采样令 T_sync 趋近零；对占比 r_ff 的规范词段做单步 k_ff 词快进验证（耗时比 c_ext），有效每词耗时乘约 (1 - r_ff) + (r_ff / k_ff) · (c_ext - 1)。；词表跨卡摘要与尾段融合：词表切 P_v 份时，把全量收集 logits 的 2 · M_glob · V · (1 - 1/P_v) 字节改为仅传每行极值或 FP32 对数配分加前 K 大摘要，流量压至 (8 + 8K) · M_glob · (P_v - 1) 字节；将位图屏蔽与流式采样融合进矩阵乘尾段可免去 M_loc · V 中间 logits 的 HBM 往返。；目标词表头误差传播：有限精度量化误差正比于分组极值 Q_max 除以编码档位数；草稿头误差可由拒绝采样修正，而目标词表头无后续纠偏，误差经指数归一化放大后会偏移输出分布并拉低投机接受率。",
+ "glossary": [
+  {
+   "term": "LM Head",
+   "plain": "末层词表投影矩阵 [H,V]，将隐藏态映射为 logits。"
+  },
+  {
+   "term": "Philox",
+   "plain": "计数器并行伪随机算法，多卡同种子独立算一致序列。"
+  },
+  {
+   "term": "LSE / Batch-Invariant",
+   "plain": "LSE 为对数配分函数跨分片算 logprobs；批不变模式固定归约序保跨批一致。"
+  },
+  {
+   "term": "PDA / Pinned Memory",
+   "plain": "带栈下推自动机算合法词位图；锁页内存支持 DMA 与计算异步拷贝。"
+  },
+  {
+   "term": "ff-tokens",
+   "plain": "语法唯一确定且合分词边界的规范快进词序列。"
+  },
+  {
+   "term": "Gumbel-Max",
+   "plain": "对 logits 加 Gumbel 噪声取极值的无排序采样法。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "含 JSON Schema、正则或工具调用约束",
+   "requires_traits": [
+    "work:structured_output"
+   ],
+   "num": {},
+   "first_methods": [
+    "decode.sampling_and_constraints.structured_grammar_and_jump_forward",
+    "decode.sampling_and_constraints.graph_sampling_and_penalties"
+   ]
+  },
+  {
+   "when": "大词表多卡去同步、省全收集、开惩罚或对拍",
+   "requires_traits": [],
+   "num": {
+    "vocab": ">=128000",
+    "gpus_per_node": ">=2"
+   },
+   "first_methods": [
+    "decode.sampling_and_constraints.graph_sampling_and_penalties",
+    "decode.sampling_and_constraints.epilogue_masked_gumbel_verify"
+   ]
+  },
+  {
+   "when": "PCIe 跨秩数据并行中小并发且显存充裕",
+   "requires_traits": [
+    "intra:pcie_pxb"
+   ],
+   "num": {
+    "gpus_per_node": ">=4",
+    "mem_gb": ">=80",
+    "concurrency": "<=256"
+   },
+   "first_methods": [
+    "decode.sampling_and_constraints.dp_local_lmhead",
+    "decode.sampling_and_constraints.graph_sampling_and_penalties"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "decode.sampling_and_constraints.graph_sampling_and_penalties",
+   "kind": "established",
+   "title": "图内无排序采样、增量词频惩罚与分片词表归约",
+   "summary": "将免排序枢轴采样、按槽维护的增量词频惩罚与同源随机数收进静态图；多卡切分词表时用 8 字节极值对或分片 FP32 LSE+TopK 归约替代全词表收集，并仅在对拍时启用批不变确定性内核。",
+   "principles": [
+    "P02",
+    "P06",
+    "P07",
+    "P11"
+   ],
+   "idea": {
+    "problem": "解码尾部若残留主机同步、全词表排序采样、逐拍回扫历史序列计算惩罚，或在多卡切分词表后执行全词表 AllGather 收集完整 logits，都会打断静态图并多耗数百微秒至数毫秒；动态合批改变浮点归约顺序还会使贪心输出随并发波动。",
+    "insight": "将注意力张量并行组共享的设备端 Philox 随机数种子、张量化采样阈值与按请求槽位定址的词频计数表全部放入 GPU，就能清除尾部主机同步点并收进同一张 CUDA Graph。在大词表访存与跨卡通信上，二分枢轴免排序拒绝采样省去了全词表排序的多趟读写；多卡切分词表时，贪心解码每行只需跨卡归约 8 字节局部极值对 `(max_val, id)`，返回前 K（K<=20）个 logprobs 时也只需交换各分片的 FP32 对数配分函数与局部前 K 大候选（每行 `8+8K` 字节），将每步数百 KB 的跨卡收集压缩两到三个数量级。",
+    "how": [
+     "在本地 attn_tp_group 内绑定同源设备端 Philox 随机数生成器，清除采样与停止判据路径上的 `.item()` 主机回读，将整段尾部纳入静态图捕获。",
+     "把每条请求的温度与 Top-K/Top-P 参数拷入锁页张量异步下发给免排序采样核；用定址槽位表在每步产出新词时原地增量更新词频计数，并在槽位释放或撤回时清零（纯贪心请求直接走 argmax 分支）。",
+     "当词表切分度 TP_lm>=2 且无需返回 logprobs 时开启 8 字节极值归约；需要返回 K<=20 的 logprobs 时改走分片 FP32 `(lse_r, topk_r)` 摘要归约替代全词表 AllGather。",
+     "开启 attn_dp>1 时关闭未适配多秩索引的采样接受图开关；仅在严格复现或对拍时打开批大小不变（Batch-Invariant）确定性内核，并同时开启 CUDA Graph 重放。"
+    ],
+    "when_to_think": "剖析显示尾部采样含主机同步或耗时超过 0.1 ms/步、多卡收集全词表 logits 超过 0.5 ms/步、开启词频惩罚或 logprobs 就打断静态图，或遇到 temp=0 输出随并发变化影响对拍时，应采用该方案。"
+   },
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "全词表收集 logits 通信量为 2*M_glob*V*(1-1/TP_lm)（15 万词表 TP=8 时每行约 266 KB）；8 字节极值归约压缩数千倍；分片 LSE+TopK 通信量为 (8+8*K)*M_glob*(TP_lm-1)（K=5、TP=8 时每行 336 字节）；免排序采样核单步约 10–30 µs。",
+   "ceiling": "采样与增量惩罚全程驻留静态图内、单步低于 0.08 ms 且零主机同步，跨卡分片归约低于 0.1 ms/步；确定性模式配静态图可在跨批大小下保持逐位一致输出。",
+   "gain_sources": [
+    {
+     "source": "用二分枢轴免排序采样与槽位增量词频表替代全词表排序和历史重扫",
+     "why": "双枢轴拒绝采样免去了全词表排序读写与全量随机数生成，按槽位增量统计词频省去了每步回扫变长历史序列。",
+     "typical": "单张 H100 在 128K 词表下采样核耗时降低超过 50%（由常规排序采样的 100–500 µs 压至 10–30 µs）。",
+     "observed_in": [
+      "Llama-3.1-8B@H100(SM90)"
+     ],
+     "evidence": [
+      "rn3_fu_fi_sorting_free_sampling"
+     ]
+    },
+    {
+     "source": "用跨卡极值与摘要归约省去全词表收集，并用静态图挽回确定性内核开销",
+     "why": "每行跨卡只传 8 字节至几百字节摘要替代数百 KB 词表张量；CUDA Graph 消除了批不变确定性小算子的逐次启动空隙。",
+     "typical": "PCIe 多卡下分片归约使单步 TPOT 降低 3.27%–11.66%；开启批不变确定性模式后配 CUDA Graph 可挽回 2.8 倍回退。",
+     "observed_in": [
+      "GLM-5.3@RTX PRO 6000D(SM120)，DP4",
+      "Qwen3-8B@H100(SM90)"
+     ],
+     "evidence": [
+      "rn2_sd_glm53_t16_sharded_verify",
+      "rn2_dec_batch_inv_cg_recovery"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "生产服务常驻开启批大小不变（Batch-Invariant）确定性内核导致吞吐下滑",
+     "symptom": "开启确定性模式后，稳态解码单步耗时比默认高性能内核上升 24.4%–62%。",
+     "cause": "为保证任意批大小下浮点累加顺序恒定，算子禁用了动态切分并退回固定分块，拉低了硬件利用率。",
+     "mitigation": "仅在对拍或确定性审计任务中按需开启，且开启时挂载完整 CUDA Graph。",
+     "observed_in": [
+      "Qwen3-8B@H100(SM90)"
+     ],
+     "evidence": [
+      "rn2_dec_batch_invariant_overhead"
+     ]
+    },
+    {
+     "issue": "请求开启 logprobs 后退回全词表收集，或槽位释放时漏清零词频惩罚表",
+     "symptom": "少量请求带上 return_logprob 后跨卡通信耗时明显上升，或新接入请求莫名回避上个请求刚用过的常见词。",
+     "cause": "仅传 8 字节局部极值无法还原全局归一化分母而触发全量收集回退；请求结束或撤回时漏清零对应槽位的词频表。",
+     "mitigation": "为小 K logprobs 接通分片 FP32 LSE+TopK 归约；在请求释放和撤回两条路径上统一清零词频计数槽。",
+     "observed_in": [],
+     "evidence": [
+      "rn_sd_local_sharded_verify_contract"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TPOT",
+    "low_pct": 3,
+    "high_pct": 12,
+    "assumption": "128K 以上大词表多卡部署，用图内免排序采样与分片极值归约替代尾部同步或全词表收集。",
+    "basis": "verified",
+    "evidence": [
+     "rn2_sd_glm53_t16_sharded_verify"
+    ]
+   },
+   "evidence_tier": "verified",
+   "variants": [
+    {
+     "name": "张量化无排序采样与增量惩罚",
+     "when": "同一批次内混跑不同温度、Top-K/Top-P 或重复惩罚参数的请求",
+     "note": "把各请求的采样阈值装入设备张量调用二分枢轴免排序采样核，按固定请求槽位增量累加词频计数，全贪心批次自动走 argmax 快速路径。"
+    },
+    {
+     "name": "分片 8B 极值与 FP32 LSE+TopK",
+     "when": "词表投影跨多卡张量切分（TP_lm>=2），处于 PCIe 互联、多词投机校验或请求小 K（K<=20）logprobs 时",
+     "note": "不取 logprobs 的贪心采样每行只跨卡归约 8 字节 (max_val, token_id) 键值包；开启小 K logprobs 时每分片仅交换 FP32 局部对数配分函数与前 K 大候选。"
+    },
+    {
+     "name": "Batch-Invariant 确定性模式",
+     "when": "严格对拍评测或审计要求 temp=0 输出与并发批大小无关",
+     "note": "强制矩阵乘、归一化与注意力采用固定切分归约顺序（裸跑增耗 24%–62%），需配合完整 CUDA Graph 重放以挽回启动开销。"
+    }
+   ],
+   "merged_from": [
+    "decode.sampling_and_constraints.sampling_kernels",
+    "decode.sampling_and_constraints.penalties_hetero_logprobs"
+   ],
+   "preconditions": [
+    "同一 attn_tp_group 内各卡共享相同的设备端 Philox 随机数种子与步进",
+    "请求正常结束或满池撤回时均会清零对应槽位的增量词频计数"
+   ],
+   "implementations": [
+    {
+     "name": "FlashInfer 无排序采样核",
+     "where": "FlashInfer>=v0.0.5",
+     "verified_platforms_dtypes": "SM90–SM120；FP32/BF16/FP16",
+     "verified_models": "32K–152K 词表模型",
+     "perf_and_pitfalls": "支持异构采样参数同批进入静态图，在 H100 大词表上耗时降低超 50%（10–30 µs），且快于全词表在线生成 Gumbel 噪声。",
+     "status": "MEASURED_EXTERNAL",
+     "observed_in": [
+      "Llama-3.1-8B@H100(SM90)"
+     ],
+     "refnotes": [
+      "rn3_fu_fi_sorting_free_sampling",
+      "rn3_fu_fi_gumbel_tradeoff"
+     ]
+    },
+    {
+     "name": "SGLang/vLLM 图内采样、分片与确定性",
+     "where": "sampler.py & sharded_verify.py；vLLM>=v0.12",
+     "verified_platforms_dtypes": "SM90/SM100/SM120；bf16/fp8/nvfp4/mxfp4",
+     "verified_models": "Llama-3.1-70B, Qwen3-8B, GLM-5.3, DeepSeek-V4.1-Flash",
+     "perf_and_pitfalls": "PCIe 多卡开启 8 字节极值归约降低 TPOT 3.27%–11.66%（请求 logprobs 时仍回退全收集）；确定性模式配图可挽回 2.8 倍回退。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8"
+     ],
+     "refnotes": [
+      "rn_dec_src_sampler_determ",
+      "rn2_cm_dsv41_v3_sharded_verify",
+      "rn2_dec_batch_invariant_overhead"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_decode_sync_free_sharded",
+     "title": "启用图内免排序采样、按槽增量词频惩罚与多卡词表 8 字节极值归约",
+     "track": "quick_cherry_pick",
+     "trigger": "尾部采样含主机同步、历史惩罚 >0.15 ms/步，或跨卡收集完整 logits >0.5 ms/步",
+     "expected_gain": "采样核压至 10–30 µs，PCIe 多卡单步 TPOT 降低 3%–12%",
+     "gain_estimate": {
+      "low_pct": 3,
+      "high_pct": 12,
+      "metric": "TPOT",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "decode",
+     "handoffs": [
+      "comm",
+      "specdec"
+     ],
+     "observed_in": [
+      "GLM-5.3@RTX PRO 6000D(SM120)，DP4"
+     ],
+     "evidence": [
+      "rn2_sd_glm53_t16_sharded_verify"
+     ]
+    },
+    {
+     "id": "op_decode_sharded_lse_logprobs",
+     "title": "接通分片 FP32 LSE+TopK 摘要归约以消除小 K logprobs 的全词表收集回退",
+     "track": "long_term",
+     "trigger": "PCIe 机型在 TP>=4 下开启 return_logprob（K<=20）导致跨卡收集超过 0.5 ms/步",
+     "expected_gain": "跨卡尾部通信压缩数百倍，单步 TPOT 预计降低 3%–12%",
+     "gain_estimate": {
+      "low_pct": 3,
+      "high_pct": 12,
+      "metric": "TPOT",
+      "basis": "theory"
+     },
+     "effort": "高",
+     "owner_role": "decode",
+     "handoffs": [
+      "comm",
+      "audit"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn_sd_local_sharded_verify_contract"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "comm",
+     "target": "comm.collectives.sharded_lse_topk_push",
+     "ask": "实现 8 字节极值对及分片 FP32 (lse_r, topk_r) 的低延迟点对点推送归约原语",
+     "contract": "单次归约延迟低于 0.15 ms 且对数概率相对误差小于 1e-5"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "在 attn_dp>1 下误开未适配的采样接受图导致投机接受率大幅下跌",
+     "type": "VERSION_TRAP",
+     "detail": "SGLang c6f7be0e 开启 Attention-DP 时若同时打开 DsparkSamplingAcceptGraph 会因多秩索引错位使平均接受长度跌至 1.16，修复前须关闭；严格对拍时还需固定静态图档位。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_sd_dsv41f_factory_t15_dp_accept_trap",
+      "rn2_dec_t20_cg_buckets"
+     ]
+    },
+    {
+     "title": "分片 LSE 归约误用 BF16 累加，或对数似然评测接错聊天接口端点",
+     "type": "ACCURACY_TRAP",
+     "detail": "跨分片归并局部对数配分函数须全程使用 FP32 累加，否则会算错小概率词的 logprobs；跑对数似然评测时须走原始补全接口（local-completions）而非带模板的 chat 端点。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_ea_acc_lmeval_endpoints",
+      "rn2_ea_lmeval_log_samples"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn3_fu_fi_sorting_free_sampling",
+    "rn3_fu_fi_gumbel_tradeoff",
+    "rn_dec_src_sampler_determ",
+    "rn2_dec_batch_invariant_overhead",
+    "rn2_dec_batch_inv_cg_recovery",
+    "rn_sd_local_sharded_verify_contract",
+    "rn2_sd_glm53_t16_sharded_verify",
+    "rn2_cm_dsv41_v3_sharded_verify"
+   ],
+   "group": "G_decode",
+   "topic": "decode.sampling_and_constraints",
+   "domain": "decode"
+  },
+  {
+   "id": "decode.sampling_and_constraints.structured_grammar_and_jump_forward",
+   "kind": "established",
+   "title": "异步语法位图掩码流水线与规范确定性词段快进",
+   "summary": "用后台 C++ 自动机在上一拍 GPU 计算期预先生成紧凑位图并经锁页内存异步拷入屏蔽非法词，同时在语法单出边路径截取规范确定性词段单步写齐 KV 缓存，消除编译阻塞与逐词前向浪费。",
+   "principles": [
+    "P02",
+    "P04",
+    "P06",
+    "P11"
+   ],
+   "idea": {
+    "problem": "面对 JSON Schema、正则表达式或工具调用格式约束时，若在主线程同步编译自动机并逐词构造掩码，会阻塞 GPU 引发秒级首词延迟与步间气泡；而对固定字段名、引号和括号等本已唯一确定的语法片段仍逐词跑前向，又会重复读取多遍完整模型权重。",
+    "insight": "结构化输出有两层正交优化手段：一是把每个请求全词表的合法性压缩成每 token 占 1 比特的 32 位整型位图（128K 词表每请求仅 16 KB），由后台 C++ 自动机在上一拍 GPU 前向期间提前生成并经锁页内存异步拷入显存，将 CPU 语法推进隐藏在 GPU 步时之下；二是当状态机走到只有唯一合法字符串的单出边路径时，经字节级 BPE 前缀闭合检查截取不会破坏后续合词边界的规范快进词段（canonical ff-tokens），借用多词验证静态图一次前向写齐全部快进位置的 KV 缓存并预测下一个自由词，把总前向步数按 (1-r_ff) 缩减。",
+    "how": [
+     "按 Schema 复用率选定语法引擎：固定模板高复用场景启用带编译缓存的 XGrammar，每请求动态生成 Schema 的场景切换为零预编译起步的 LLGuidance（>=1.4.0）。",
+     "开启异步语法掩码流水线，让后台线程在上一拍 GPU 执行期间将下一拍位图写入锁页缓冲，经 non_blocking 异步拷入 GPU 并在图内将 0 比特位置设为 -inf。",
+     "对接快进投机通道（Fast-Forward Speculator）：对确定性字符串做分词前缀闭合检查，截取出规范 ff-tokens 后走多词验证静态图一步写齐 KV 缓存（接受率恒为 100%）。",
+     "请求释放槽位时将对应行位图刷回全 1（0xFFFFFFFF），并在启动时核验前后端分词器词表哈希一致。"
+    ],
+    "when_to_think": "携带新 JSON Schema 的请求出现 TTFT 超过 1 s、时间线步间存在造掩码空白、输出中固定语法骨架占比达到 20% 以上，或受约束请求跑完后同槽普通请求缺词乱码时，应采用该方案。"
+   },
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "单请求位图大小 B_mask = 4*ceil(V/32)（128K 词表为 16 KB），步间暴露耗时为 max(0, T_grammar_cpu - T_gpu_prev) + B*B_mask/BW_pcie + T_apply；规范快进词占比 r_ff、单次快进 k_ff 词相对单步耗时比 c_ext（约 1.0–1.15）时，步数缩为 N_out*(1-r_ff)，等效每词耗时比约 (1-r_ff) + (r_ff/k_ff)*(c_ext-1)。",
+   "ceiling": "当 T_grammar_cpu <= T_gpu_prev 时步间掩码等待归零、位屏蔽低于 0.05 ms/步；规范确定性词段均可跳过逐词前向（占 30%–35% 时单流 TPOT 理论提速 1.4–1.5 倍）。",
+   "gain_sources": [
+    {
+     "source": "用后台 C++ 下推自动机与锁页紧凑位图替代主线程同步状态机",
+     "why": "消除请求级秒级预编译并将状态转移压至微秒级，16 KB 位图的异步拷贝被上一拍 GPU 前向耗时掩盖。",
+     "typical": "当后台转移耗时不超过上一拍 GPU 步时时，可消除同步状态机每步数毫秒阻塞，GPU 端位屏蔽耗时不足 0.05 ms/步。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_dec_xgrammar_pda_speedup"
+     ]
+    },
+    {
+     "source": "截取规范确定性词段（ff-tokens）复用多词验证静态图一步补齐 KV 缓存",
+     "why": "唯一确定的语法骨架词无需逐个跑前向抽样，一次多词前向即可无损写齐 KV 缓存（接受率 100% 且零草稿显存）。",
+     "typical": "在 JsonSchemaBench 上输出无损，单词等效 TPOT 提速 1.24–1.44 倍（耗时降低 19%–31%）。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_dec_sglang_llguidance_ff"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "未做分词边界闭合检查就强行切分非规范快进串，导致后续生成退化或死循环",
+     "symptom": "固定 JSON 键名虽然正确，但紧随其后的自由文本值准确率下降或陷入重复复读。",
+     "cause": "字节级 BPE 原本会把固定前缀与后续字符合并成单个完整词元（如 orderId），提前强拆成碎片子词后偏离了预训练见过的正常词元分布。",
+     "mitigation": "严格启用分词器前缀闭合校验，仅对不跨边界合并后续字符的规范前缀做快进，残余前缀留给模型正常采样。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_dec_ff_noncanonical_trap"
+     ]
+    },
+    {
+     "issue": "槽位释放漏将位图重置回全 1 污染后续请求，或沿用已下线的旧快进开关",
+     "symptom": "跑过结构化约束的槽位随后承接普通对话时丢失大量合法词；或打开旧快进配置后前向步数仍等于输出词数。",
+     "cause": "位图残留的 0 比特把后续普通请求的合法词继续屏蔽成了 -inf；同时新版引擎已将快进迁移至 Speculator 插件接口。",
+     "mitigation": "在释放与撤回逻辑中将位图刷回 0xFFFFFFFF，并改接 LLGuidance Fast-Forward Speculator 后核验前向步数小于输出词数。",
+     "observed_in": [],
+     "evidence": [
+      "rn_dec_src_sampler_determ",
+      "rn2_dec_sglang_llguidance_ff"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TPOT",
+    "low_pct": 19,
+    "high_pct": 31,
+    "assumption": "JSON Schema 输出场景下启用规范 ff-tokens 快进降低等效 TPOT 19%–31%（异步位图同时消除步间造掩码阻塞）。",
+    "basis": "verified",
+    "evidence": [
+     "rn2_dec_xgrammar_pda_speedup",
+     "rn2_dec_sglang_llguidance_ff"
+    ]
+   },
+   "evidence_tier": "verified",
+   "variants": [
+    {
+     "name": "XGrammar 预编译 PDA + 锁页位图",
+     "when": "预定义固定或跨请求高频复用的 JSON Schema 与上下文无关文法",
+     "note": "预先缓存上下文无关词集并复用编译产物，解码期由 C++ 线程微秒级生成紧凑位图异步拷入 GPU。"
+    },
+    {
+     "name": "LLGuidance 近零编译 + 规范 ff-tokens",
+     "when": "每个请求携带动态生成的不同 Schema，且固定语法结构词占比 r_ff>=20%",
+     "note": "免去每请求预编译等待，并在自动机遇到唯一合法后续串时导出满足分词边界的规范快进词段（ff-tokens）交由验证图单步补齐 KV。"
+    }
+   ],
+   "merged_from": [
+    "decode.sampling_and_constraints.structured_output",
+    "decode.sampling_and_constraints.jump_forward_ff"
+   ],
+   "preconditions": [
+    "请求携带显式的 JSON Schema、正则表达式或上下文无关文法（CFG）约束",
+    "前后端分词器词表哈希一致，且释放槽位时会将位图重置为 0xFFFFFFFF"
+   ],
+   "implementations": [
+    {
+     "name": "vLLM/SGLang 异步结构化后端",
+     "where": "vLLM PR #10785；grammar_manager.py:37-90",
+     "verified_platforms_dtypes": "SM90–SM120；全量化兼容",
+     "verified_models": "主流 BPE 模型",
+     "perf_and_pitfalls": "后台预造锁页位图与上一拍 GPU 重叠消除步间等待；动态变化 Schema 时应选用 llguidance 避开编译延迟。",
+     "status": "MEASURED_EXTERNAL",
+     "observed_in": [],
+     "refnotes": [
+      "rn2_dec_xgrammar_pda_speedup",
+      "rn_dec_src_sampler_determ"
+     ]
+    },
+    {
+     "name": "SGLang LLGuidance Fast-Forward Speculator",
+     "where": "SGLang PR #17062（llguidance>=1.4.0）",
+     "verified_platforms_dtypes": "SM90–SM120；全量化兼容",
+     "verified_models": "字节级 BPE 模型",
+     "perf_and_pitfalls": "JsonSchemaBench 实现 1.24–1.44 倍无损 TPOT 提速；需保留规范分词边界检查以防破坏后续分布。",
+     "status": "MEASURED_EXTERNAL",
+     "observed_in": [],
+     "refnotes": [
+      "rn2_dec_sglang_llguidance_ff",
+      "rn2_dec_ff_noncanonical_trap"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_decode_llguidance_ff",
+     "title": "切换至异步紧凑位图语法后端并开启 LLGuidance 规范 ff-tokens 快进",
+     "track": "quick_cherry_pick",
+     "trigger": "动态 Schema 导致 TTFT 超过 1 s，或结构化 JSON 中固定骨架占比 >=20% 仍在逐词解码",
+     "expected_gain": "规范词段快进缩短等效 TPOT 19%–31%，异步位图消除步间等待",
+     "gain_estimate": {
+      "low_pct": 19,
+      "high_pct": 31,
+      "metric": "TPOT",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "decode",
+     "handoffs": [
+      "serving",
+      "specdec"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn2_dec_xgrammar_pda_speedup",
+      "rn2_dec_sglang_llguidance_ff"
+     ]
+    },
+    {
+     "id": "op_decode_joint_ff_draft",
+     "title": "在同一个多词验证静态图内融合确定性规范 ff-tokens 与神经草稿续写",
+     "track": "long_term",
+     "trigger": "工具调用同时包含固定 JSON 骨架和较长自由文本参数",
+     "expected_gain": "兼得语法骨架快进与自由值投机，等效 TPOT 预计再降 15%–25%",
+     "gain_estimate": {
+      "low_pct": 15,
+      "high_pct": 25,
+      "metric": "TPOT",
+      "basis": "theory"
+     },
+     "effort": "高",
+     "owner_role": "decode",
+     "handoffs": [
+      "specdec"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn2_dec_sglang_llguidance_ff"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "serving",
+     "target": "serving.frontend.api_scaleout_and_tokenization",
+     "ask": "对齐网关外置分词器与引擎内部语法自动机的词表哈希",
+     "contract": "词表完全一致且线上语法合格率达 100%"
+    },
+    {
+     "to_role": "specdec",
+     "target": "specdec.verify_and_control.adaptive_step_and_ragged_verify",
+     "ask": "支持变长规范 ff-tokens 注入多词验证图并跳过随机拒收",
+     "contract": "规范词段接受率 100% 且验证静态图命中率 >=95%"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "跳过 BPE 合并边界检查强拆确定性前缀引发分布失真与死循环",
+     "type": "ACCURACY_TRAP",
+     "detail": "不能把确定性字符串直接按局部贪心切词送入快进通道，截断原本会与后续字符合并的前缀会喂出非常见子词序列并诱发复读。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_dec_ff_noncanonical_trap"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_dec_xgrammar_pda_speedup",
+    "rn_dec_src_sampler_determ",
+    "rn2_dec_sglang_llguidance_ff",
+    "rn2_dec_ff_noncanonical_trap",
+    "rn2_dec_compressed_fsm_radix"
+   ],
+   "group": "G_decode",
+   "topic": "decode.sampling_and_constraints",
+   "domain": "decode"
+  },
+  {
+   "id": "decode.sampling_and_constraints.dp_local_lmhead",
+   "kind": "established",
+   "title": "Attention-DP 单秩本地词表投影与目标词表头精度保护",
+   "summary": "在跨卡 Attention-DP 中小并发区间，各秩驻留完整词表头在本地静态图内完成归一化与词表投影以省去跨卡通信；同时守住目标词表头 BF16 精度，把低比特压缩定向交给带拒绝采样纠偏的草稿侧。",
+   "principles": [
+    "P02",
+    "P06",
+    "P07",
+    "P10",
+    "P11"
+   ],
+   "idea": {
+    "problem": "在 Attention-DP 架构下，若末层词表投影退回全局张量并行（TP_lm=D），每步都需先跨全体 DP 秩收集隐藏态、算完分片投影后再跨卡归约，在 PCIe 或多机网络上多花一两毫秒；而直接把目标词表头量化到低比特以省带宽，又容易在千题客观真题门禁上掉点并拉低投机接受率。",
+    "insight": "末层词表头同时存在通信—带宽权衡与精度不对称性：只要单卡扣除所需 KV 池后还有 1.3–2 GB 显存余量，让每个 DP 秩保存一份完整 BF16 `lm_head` 在本地静态图内直算，中小并发下多读本地词表权重的时间小于两次跨卡集合通信延迟，可令跨 DP 尾部通信归零。精度上，目标词表头输出的 logits 没有下游纠偏，量化舍入误差经低温指数归一化放大后会扭曲输出分布；而投机草稿头的误差会被拒绝采样严格修正回原分布，因此低比特压缩只应施于草稿侧。",
+    "how": [
+     "启用 attn_dp>1 且确认单卡扣除零撤回 KV 水位后仍有 >=2 GB 余量时，开启本地词表头（如 --enable-dp-lm-head），将末层 RMSNorm 与 BF16 词表头收入单秩静态图。",
+     "仅在跨 DP 通信耗时大于多读 (1-1/D) 份词表权重耗时的中小并发区间（如 PCIe 或 RoCE 下 b_rank<=32）启用本地头；大批次区间切回分片归约。",
+     "将目标模型的 lm_head 显式锁定为 BF16 排除在低比特量化外；将带宽压缩交接给投机岗对草稿头做 Block-FP8 量化，且任何尾部精度改动均须跑通 --no-ignore-eos 接受率复测与千题门禁。"
+    ],
+    "when_to_think": "Attention-DP 部署在 PCIe 或跨机 RDMA 上、单秩并发 b_rank<=32 且末层跨卡词表头耗时超过 1 ms/步，或正在评估词表头与草稿头量化方案时，适合采用该方法。"
+   },
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "全局切分词表头（TP_lm=D）耗时为 T_ag(D) + T_gemm(D*M_loc, H, V/D) + T_comm(D)；单秩本地头为 (H*V*bytes_w + 2*M_loc*V)/BW_mem 且 T_comm=0。当跨卡通信超过 (1-1/D)*H*V*bytes_w/BW_mem 且余量 >=2 GB 时本地头更优。",
+   "ceiling": "末层跨 Attention-DP 通信降至 0；8 卡 DEP8 微测单步降低 3.52%–10.12%（剔除未过门禁的目标头 FP8 后，纯本地 BF16 头稳定省 2%–7%）。",
+   "gain_sources": [
+    {
+     "source": "单秩本地执行末层归一化与词表投影，省去跨 Attention-DP 集合通信",
+     "why": "每个 DP 秩只对本卡活跃请求乘以本地完整词表权重并直接采样，省去跨秩隐藏态收集与结果归约。",
+     "typical": "8 卡 PCIe DEP8 微测在 b=16、b=32 下总步时分别降低 10.12% 与 3.52%；保目标头 BF16 净省单步 2%–7%。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，DEP8"
+     ],
+     "evidence": [
+      "rn_dec_factory_t15_dp_lmhead"
+     ]
+    },
+    {
+     "source": "守住目标词表头 BF16 无偏分布，将 Block-FP8 压缩定向用于投机草稿头",
+     "why": "拒绝采样保证最终接受词服从目标分布 p(x)，对草稿分布 q(x) 减半词表头读取字节不影响主分布精度。",
+     "typical": "目标头保 BF16、仅将并行块草稿模型量化为 Block-FP8 配 DP 静态图，在 b=1 下每步省约 2.0 ms。",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_sd_leviathan_rejection_sampling",
+      "rn2_sd_glm53f_dflash_draft_fp8"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "仅看 64 题快速冒烟未报错就放行目标词表头 FP8，在千题真题门禁上被否决",
+     "symptom": "64 题冒烟看似通过，但合流跑数千道客观真题时准确率跌破下限或新增复读。",
+     "cause": "目标头无拒绝采样纠偏，低比特量化改变了相近候选词排序，而 64 题小样本检验力不足。",
+     "mitigation": "严守目标 lm_head 为 BF16；凡触碰尾部精度均须跑通全量千题门禁并关闭 ignore_eos 复测接受率。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_dec_factory_t15_dp_lmhead"
+     ]
+    },
+    {
+     "issue": "本地完整词表头挤占 KV 容量，或在高并发长文本下净收益收窄",
+     "symptom": "开启本地头后高并发触发满池 retract，或单秩 b>=48 后端到端收益不足 0.5%。",
+     "cause": "每卡多驻留 1.3–2 GB 词表头压缩了 KV 池；高并发长文本下主干耗时增长摊薄尾部占比，且各秩批次不均时全组仍受最忙秩 max_r M_r 制约。",
+     "mitigation": "先核算扣除 2 GB 词表头后仍满足零撤回 KV 水位，且仅在中小并发区间开启。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_sd_dsv41f_factory_t15_dp_accept_trap"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 2,
+    "high_pct": 7,
+    "assumption": "PCIe 或 RoCE 运行 Attention-DP 且单秩 b_rank=16..32，用本地 BF16 静态尾部替代跨秩切分（已扣除目标头 FP8）。",
+    "basis": "verified",
+    "evidence": [
+     "rn_dec_factory_t15_dp_lmhead"
+    ]
+   },
+   "evidence_tier": "verified",
+   "variants": [
+    {
+     "name": "单秩本地 BF16 目标头静态尾部",
+     "when": "PCIe 或跨机 RDMA 下运行 Attention-DP、单秩批大小 b_rank<=32 且显存余量 >=2 GB",
+     "note": "每卡保留完整 BF16 词表头，将末层 RMSNorm、本地 lm_head 与采样一并捕获进单秩 CUDA Graph，实现尾部零跨卡通信与零精度折损。"
+    },
+    {
+     "name": "目标头保 BF16 + 草稿 Block-FP8",
+     "when": "开启投机解码且需进一步削减词表头权重读取带宽",
+     "note": "目标词表头锁定 BF16 保证最终分布无偏，仅对可通过拒绝采样无损纠偏的草稿头施加 Block-FP8 量化或高频词表裁剪。"
+    }
+   ],
+   "merged_from": [
+    "decode.sampling_and_constraints.dp_local_lmhead"
+   ],
+   "preconditions": [
+    "单卡扣除 1.3–2 GB 本地词表头后，剩余显存仍满足零撤回 KV 容量要求",
+    "涉及词表头精度的改动须通过千题真题门禁及 --no-ignore-eos 接受率复测"
+   ],
+   "implementations": [
+    {
+     "name": "SGLang Attention-DP 单秩本地尾部",
+     "where": "Factory v3 t15（c6f7be0e）",
+     "verified_platforms_dtypes": "SM120（通用 SM90/SM100）；nvfp4 + 目标头 BF16",
+     "verified_models": "DeepSeek-V4.1-Flash",
+     "perf_and_pitfalls": "在 8 卡 DEP8 下消除尾部跨卡通信；实测目标头改 FP8 会被千题门禁否决，须保目标头 BF16。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，DEP8"
+     ],
+     "refnotes": [
+      "rn_dec_factory_t15_dp_lmhead"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_decode_dp_static_epilogue",
+     "title": "在中小并发 Attention-DP 实例上开启单秩本地 BF16 词表头静态尾部",
+     "track": "quick_cherry_pick",
+     "trigger": "attn_dp>1 下末层跨卡通信 >1 ms/步、b_rank<=32 且显存余量 >=2 GB",
+     "expected_gain": "单秩并发 16–32 区间解码单步缩短 2%–7%",
+     "gain_estimate": {
+      "low_pct": 2,
+      "high_pct": 7,
+      "metric": "单步时间",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "decode",
+     "handoffs": [
+      "specdec",
+      "kernels"
+     ],
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_dec_factory_t15_dp_lmhead"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "specdec",
+     "target": "specdec.draft_and_memory.draft_quant_vocab_trim_and_fp8_kv",
+     "ask": "保持目标头 BF16，仅对投机草稿头实施 Block-FP8 量化或高频词表裁剪",
+     "contract": "草稿步耗时下降且关闭 ignore_eos 的平均接受长度偏差 <=2%"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "SGLang 在 PD 分离解码端暂不支持投机草稿缩减词表映射开关",
+     "type": "VERSION_TRAP",
+     "detail": "当前 SGLang PD 分离解码实例不支持 `--speculative-token-map` 裁剪草稿词表，分离部署下压缩草稿头访存宜改走草稿 Block-FP8 量化。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_sd_sglang_fr_spec_vocab"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_dec_factory_t15_dp_lmhead",
+    "rn2_dec_factory_t15_dp_lmhead",
+    "rn2_sd_dsv41f_factory_t15_dp_accept_trap",
+    "rn_sd_leviathan_rejection_sampling",
+    "rn2_sd_glm53f_dflash_draft_fp8",
+    "rn2_sd_glm53_t08_mtp_acc",
+    "rn2_sd_sglang_fr_spec_vocab"
+   ],
+   "group": "G_decode",
+   "topic": "decode.sampling_and_constraints",
+   "domain": "decode"
+  },
+  {
+   "id": "decode.sampling_and_constraints.epilogue_masked_gumbel_verify",
+   "kind": "proposal",
+   "title": "融合语法位图掩码与流式 Gumbel/拒绝采样的零落盘词表投影尾核",
+   "summary": "（设想方案）在大词表投影矩阵乘尾段直接融合 32 位语法位图屏蔽、流式 Gumbel-Max 采样与投机验证在线统计，不再将完整 logits 写回显存，消除每步上百 MB 中间张量的往返读写。",
+   "principles": [
+    "P02",
+    "P06",
+    "P10",
+    "P11"
+   ],
+   "idea": {
+    "problem": "词表达到 128K 以上且开启多词投机验证（q_verify>=4）或语法位图时，每卡每步验证行数 M_loc 常达 32–128 行，把完整的 `[M_loc, V]` 中间 logits 先写回 HBM 再重读做位屏蔽和采样，每步多耗上百 MB 显存往返流量并冲刷 L2 缓存。",
+    "insight": "词表矩阵乘的线程块在 Tensor Core 累加完一块 `[tile_M, tile_V]` 局部 logits 时，结果本就驻留在片上寄存器中。只要把紧凑语法位图、Philox 种子及草稿词 ID 一并传入矩阵乘尾段，就能在片上当场把位图为 0 的非法词置为 `-inf`，同时在线递推维护局部极值、FP32 指数和 `(max_logit, sum_exp)`、Gumbel-Max 极值索引与草稿词分数，每分块只写出几 KB 摘要使中间 logits 的 HBM 往返归零。对带词频惩罚或请求 logprobs 的批次自动回退分离路径防寄存器溢出；T>0 投机遇到拒收时，也只需对首个拒收位置补跑一行 `M=1` 投影构造 `(p-q)_+` 残差分布。",
+    "how": [
+     "扩展 Hopper/Blackwell 词表矩阵乘（CUTLASS/CuTe）尾段参数，按行传入 32 位紧凑位图指针、Philox 种子与草稿 token ID，片上将掩码比特为 0 的列置为 `-inf`。",
+     "单步解码直接在寄存器内计算分块 `logit/T + Gumbel` 局部极值与词 ID；多词投机验证则在片上用 FP32 递推统计 `(max_logit, sum_exp)` 并写出草稿词目标 logit。",
+     "紧跟轻量级跨分块归约小核完成全局归一化与接受判定；T>0 出现拒收时仅抽出首个拒收位隐藏态（M=1）补跑单行投影重采 `(p-q)_+` 残差，全程收进静态图。"
+    ],
+    "when_to_think": "vocab>=128000、开启多词投机验证（q_verify>=4）或语法掩码使单秩行数 M_loc 达 32–128，且剖析显示『logits 写回 + 位屏蔽 + 采样校验』合计耗时超过 0.5 ms/步时，可评估该设想。"
+   },
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "传统三核分离总访存约 W_lm + 6*M_loc*V 字节；尾段融合核降至 W_lm + b_rank*(V/8) + 12*M_loc*ceil(V/tile_V) 字节。V=152064、M_loc=128、tile_V=256 时每步省约 115 MB 读写（0.15–0.6 ms/步）及 150–400 MB 峰值缓冲。",
+   "ceiling": "位屏蔽与采样合并进尾段后额外耗时低于 0.05 ms/步，免分配 `[M_loc, V]` 大张量缓冲；请求携带词频惩罚或 logprobs 时回退常规分离核。",
+   "gain_sources": [
+    {
+     "source": "（理论推导）消除每步上百 MB 多行中间 logits 张量的 HBM 写回与重读",
+     "why": "在词表矩阵乘片上尾段原地完成位图屏蔽与在线归约，省去 `[M_loc, V]` 张量的 1 次写回与 1–2 次重读。",
+     "typical": "无掩码前置核 FlashSampling 在 B<=64 下较 FlashInfer 快 1.74 倍（B200）、较 multinomial 快 2.23 倍（B300）；外推融合位图与验证后尾部预计降 30%–55%，整步缩短 1%–4%（待实测）。",
+     "observed_in": [],
+     "evidence": [
+      "rn3_fu_flashsampling_lmhead_fused"
+     ]
+    },
+    {
+     "source": "（理论推导）省去峰值大词表激活缓冲并避免大张量写回冲刷 L2 缓存",
+     "why": "无需物化 `[max_bs*q_verify, V]` 大张量，保护了 L2 缓存中的热点数据。",
+     "typical": "预计每卡省出 150–400 MB 峰值工作区显存回补 KV 池（待实测）。",
+     "observed_in": [],
+     "evidence": [
+      "rn3_fu_flashsampling_lmhead_fused"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "T>0 投机验证发生拒收时，标准拒绝采样需按全词表残差 (p-q)_+ 重采样",
+     "symptom": "片上单遍归约未落盘完整目标概率向量 p(v)，遇到拒收时无法直接从显存读取逐词残差。",
+     "cause": "无损拒绝采样在拒收位置须从 norm(max(0, p(v)-q(v))) 抽样，依赖全词表逐元素差值。",
+     "mitigation": "T=0 贪心直接取片上全局 argmax 零重算；T>0 仅对首个拒收位置（M=1）补跑单行投影重算残差。",
+     "observed_in": [],
+     "evidence": [
+      "rn_sd_leviathan_rejection_sampling"
+     ]
+    },
+    {
+     "issue": "往尾段塞入复杂词频惩罚或 Top-K logprobs 会推高寄存器占用拖慢主矩阵乘",
+     "symptom": "尾段融合过多分支和状态表后线程束驻留率下滑，矩阵乘变慢盖过了省读写的收益。",
+     "cause": "窄词表矩阵乘依赖充足的活跃线程束驻留来掩盖显存读取延迟。",
+     "mitigation": "尾段只保留轻量 1 比特位屏蔽与标量归约，携带惩罚或 logprobs 的批次自动回退分离核。",
+     "observed_in": [],
+     "evidence": [
+      "rn_sd_local_sharded_verify_contract"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 1,
+    "high_pct": 4,
+    "assumption": "vocab>=128000、开启 q_verify>=4 投机验证或语法掩码使 M_loc=32..128（预计尾部降 30%–55%，整步降 1%–4%）。",
+    "basis": "theory",
+    "evidence": [
+     "rn3_fu_flashsampling_lmhead_fused"
+    ]
+   },
+   "evidence_tier": "theory",
+   "variants": [
+    {
+     "name": "单步无落盘位图 + Gumbel-Max 尾核",
+     "when": "常规自回归解码（q_verify=1、单秩行数 M_loc<=64）叠加结构化语法位图约束",
+     "note": "在无落盘词表采样核（FlashSampling）的矩阵乘尾段顺带读取紧凑位图屏蔽非法词，直接在片上产出采样词 ID。"
+    },
+    {
+     "name": "多词投机在线 LSE + 单行残差尾核",
+     "when": "开启多词投机验证（q_verify>=4、单秩有效行数 M_loc=32..128）且不请求返回 logprobs",
+     "note": "尾段在寄存器内流式统计每行 FP32 `(max_logit, sum_exp)` 并提取草稿候选词分数以判定接受长度；非零温度下若拒收，仅对首个拒收位做单行 M=1 投影补算残差。"
+    }
+   ],
+   "merged_from": [
+    "decode.sampling_and_constraints.epilogue_masked_gumbel_verify"
+   ],
+   "preconditions": [
+    "当前批次不请求返回 logprobs 且未开启逐词历史频率惩罚",
+    "采用单秩本地词表头，或已对齐跨 TP 词表分片摘要归约接口"
+   ],
+   "implementations": [
+    {
+     "name": "FlashSampling（前置部件：无掩码融合尾核）",
+     "where": "arXiv:2603.15854（未含位图与投机验证）",
+     "verified_platforms_dtypes": "SM90/SM100/SM103（H100/B200/B300）；BF16/FP16",
+     "verified_models": "大词表模型（B<=64）",
+     "perf_and_pitfalls": "免写回 [B, V] 张量，B<=64 下较 FlashInfer 快 1.74 倍（B200）、较 multinomial 快 2.23 倍（B300），尚不含语法位图与投机验证。",
+     "status": "MEASURED_EXTERNAL",
+     "observed_in": [],
+     "refnotes": [
+      "rn3_fu_flashsampling_lmhead_fused"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_decode_fused_masked_epilogue",
+     "title": "基于 CUTLASS/CuTe 词表投影尾段开发融合语法位图与流式 Gumbel/LSE 归约的零落盘内核",
+     "track": "long_term",
+     "trigger": "vocab>=128000 且单秩验证行数 M_loc>=32 时，『写回 + 掩码 + 采样』合计超过 0.5 ms/步",
+     "expected_gain": "解码尾部耗时预计降低 30%–55%（折合整步缩短 1%–4%）",
+     "gain_estimate": {
+      "low_pct": 1,
+      "high_pct": 4,
+      "metric": "单步时间",
+      "basis": "theory"
+     },
+     "effort": "高",
+     "owner_role": "decode",
+     "handoffs": [
+      "kernels",
+      "specdec"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn3_fu_flashsampling_lmhead_fused"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "kernels",
+     "target": "kernels.fusion_and_memory.epilogue_and_sublayer_fusion_boundary",
+     "ask": "实现零寄存器溢出的词表 GEMM 位图屏蔽与流式 Gumbel/LSE 统计尾段",
+     "contract": "相对原 GEMM 主体退化不超过 3%，且尾部总耗时下降 >=25%"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "T>0 投机拒收位置直接用目标分布 p(v) 的 Gumbel-Max 极值替代残差重采样",
+     "type": "ACCURACY_TRAP",
+     "detail": "草稿词被拒绝后须从残差分布 norm(max(0, p(v)-q(v))) 重新抽样；直接取 p(v) 的 Gumbel-Max 结果会让高概率词被重复偏置，破坏输出无偏性。",
+     "observed_in": [],
+     "evidence": [
+      "rn_sd_leviathan_rejection_sampling"
+     ]
+    }
+   ],
+   "validation_plan": {
+    "minimal_experiment": "先用 0 卡时查看 S1 剖析中『写回 + 掩码 + 采样/验证』总耗时；若 >=0.4 ms/步，再在单卡测 M=64..128、V=152064 融合尾核对比三核分离路径。",
+    "success_criteria": "M=32..128 区间尾部总耗时降低 >=30%，入图后同机 ABBA 净收益 >2σ 且千题真题精度无损。",
+    "kill_criteria": "原尾部耗时不足 0.25 ms/步，或寄存器压力使词表 GEMM 变慢抵消收益时放弃。",
+    "effort": "低"
+   },
+   "risks": [
+    "极小行数（M<=8）下融合尾段可能限制窄矩阵乘切分策略而退回次优分块",
+    "T>0 且草稿接受率很低时，频繁补跑单行残差投影会削弱净节省幅度"
+   ],
+   "refnotes": [
+    "rn3_fu_flashsampling_lmhead_fused",
+    "rn_sd_leviathan_rejection_sampling",
+    "rn_sd_local_sharded_verify_contract"
+   ],
+   "group": "G_decode",
+   "topic": "decode.sampling_and_constraints",
+   "domain": "decode"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "decode.sampling_and_constraints.sampling_kernels（非NV项）",
+   "why": "非NV"
+  },
+  {
+   "v2_method": "decode.sampling_and_constraints.dp_local_lmhead（非NV项）",
+   "why": "非NV"
+  },
+  {
+   "v2_method": "decode.sampling_and_constraints.structured_output（旧代见于）",
+   "why": "前代硬件"
+  },
+  {
+   "v2_method": "decode.sampling_and_constraints.jump_forward_ff（旧FSM项）",
+   "why": "重复/价值低"
+  }
+ ],
+ "domain": "decode"
+}

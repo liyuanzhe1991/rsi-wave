@@ -1,0 +1,1027 @@
+{
+ "id": "decode.batching_and_graph",
+ "category": "parallelism_and_execution",
+ "owner_role": "decode",
+ "title": "解码并发上限、状态槽准入与静态图波次编排",
+ "summary": "决定每个解码秩同时跑多少请求（CAP）及怎样用 CUDA Graph 重放：CAP 取延迟、单波次、显存三界最小值并入档；状态槽按传输延迟配；空闲秩也重放图。",
+ "principles": [
+  "P01",
+  "P02",
+  "P03",
+  "P05",
+  "P06",
+  "P08",
+  "P09"
+ ],
+ "core_idea": "建立单解码秩的并发上限 CAP、预留状态槽与 CUDA Graph 分档重放的步时—容量账本：围绕在跑请求数 b、在途预留槽 N_extra、静态图档位数 K_g 与混部预填占空比 ρ_P 四个旋钮，权衡读取权重分摊、SM 整波次阶跃、填充行损耗与 KV 状态池容量。",
+ "model": {
+  "objective": "在单步等效 TPOT 达标、KV 状态池不因耗尽触发抢占回退且启动捕图开销可控的前提下，最大化每张卡每秒产出的有效解码 token 吞吐。",
+  "equations": [
+   "带宽平台、整波阶跃与混部放大：本步有效行数 M = b · q 低于 Roofline 拐点时，读取权重耗时近似恒定、读取 KV 随总上下文线性增长；对齐到 CUDA Graph 档位 M_pad 后按行扩网格的算子呈整波阶跃 ceil(M_pad / M_w) · t_w（M_w 为单波行数，t_w 为单波耗时）并付 (M_pad - M) 行填充成本；混部预填占步时比例为 ρ_P 时，平均解码步时放大为 1 / (1 - ρ_P)。",
+   "静态图显存、在途槽与三界上限：录制 K_g 档 CUDA Graph 占显存 M_cg = M_pool + K_g · m_priv（激活共享 M_pool，每档私有缓冲 m_priv 累加），跨池接收 KV 的在途槽需满足 N_extra >= ceil(λ_r · T_xfer)（λ_r 为到达率，T_xfer 为传输耗时）；CAP 取 TPOT 界、单波次界与扣除 M_cg 及定址槽后的 KV 容量界三者最小值。"
+  ],
+  "tradeoffs": [
+   "调高并发上限 CAP vs 守住整波与容量边界：带宽受限区内只要新增 1 条请求的边际步时增幅 ΔT_step / T_step < 1/b，提高并发就能摊薄权重读取推高吞吐；一旦 b · q 越过单波容量 M_w 触发尾波、超 TPOT 或撑满 KV 池回退，吞吐转跌，且 D 个 Attention-DP 秩锁步时跨波概率按 1 - (1 - p_r)^D 放大。",
+   "加密 CUDA Graph 档位数 K_g vs 保护 KV 池：加密档位减少 (M_pad - M) 填充行，但每档多占 m_priv 私有显存；仅当省下的填充耗时比例大于挤压 KV 池造成的并发损失比例时加密才有正收益，同波次内用单图配设备端有效行数让超界 CTA 提前退出可兼顾减少录图与降低填充损耗。",
+   "在途槽配额、混部预填分块与满池回退：N_extra < ceil(λ_r · T_xfer) 会使传完 KV 的请求因等待空闲槽而断流，过度预留则占用显存；缩小混部预填 chunk 仅削平单步峰值停顿而不改变 1 / (1 - ρ_P) 均值放大；满池回退时 2 · b_kv / BW_host < 1 / R_pf 则换出更省，反之重算更快。",
+   "Attention-DP 空闲秩重放占位图 vs 逐算子发射：多秩锁步中若 batch = 0 的空闲秩退回主机逐算子发射，其余忙秩每层通信都要停等其发射耗时；用隔离占位槽重放最小静态图仅耗极小显存即可消除全组等待。"
+  ],
+  "breaks_when": [
+   "前向热路径残留主机条件分支或标量回读，会打断整图捕获并迫使分段重放或退回逐算子发射。",
+   "开环突发流量使在跑数长期偏离 CAP，或开启投机解码及改变精度后每步行数 q 与接受长度变化，需重测波次与延迟边界。",
+   "请求结束或抢占回收状态槽时未等设备异步流跑完就立即清零复用，会导致在跑静态图读写脏状态破坏输出。"
+  ]
+ },
+ "physics": "带宽平台、整波阶跃与混部放大：本步有效行数 M = b · q 低于 Roofline 拐点时，读取权重耗时近似恒定、读取 KV 随总上下文线性增长；对齐到 CUDA Graph 档位 M_pad 后按行扩网格的算子呈整波阶跃 ceil(M_pad / M_w) · t_w（M_w 为单波行数，t_w 为单波耗时）并付 (M_pad - M) 行填充成本；混部预填占步时比例为 ρ_P 时，平均解码步时放大为 1 / (1 - ρ_P)。；静态图显存、在途槽与三界上限：录制 K_g 档 CUDA Graph 占显存 M_cg = M_pool + K_g · m_priv（激活共享 M_pool，每档私有缓冲 m_priv 累加），跨池接收 KV 的在途槽需满足 N_extra >= ceil(λ_r · T_xfer)（λ_r 为到达率，T_xfer 为传输耗时）；CAP 取 TPOT 界、单波次界与扣除 M_cg 及定址槽后的 KV 容量界三者最小值。",
+ "glossary": [
+  {
+   "term": "CAP",
+   "plain": "每秩同时运行的请求数上限（--max-running-requests / --max-num-seqs）。"
+  },
+  {
+   "term": "SM 与波次",
+   "plain": "执行线程块的单元（H100 132、B200 148、RTX PRO 6000D 156 个）；全部 SM 一次驻留的块数为一波。"
+  },
+  {
+   "term": "CUDA Graph 与档位",
+   "plain": "核启动录成图后一次重放；档位是预录批大小，真实批向上填充；FULL_DECODE_ONLY 只为纯解码录图。"
+  },
+  {
+   "term": "Attention-DP / eager",
+   "plain": "注意力数据并行加 MoE 专家并行，每层各秩同步；eager 指逐个发射核。"
+  },
+  {
+   "term": "extra_slots / retract",
+   "plain": "为 KV 在途请求预留的解码槽；KV 满时把在解请求退回队列。"
+  },
+  {
+   "term": "custom op / csgmv / 核首早退",
+   "plain": "分段图在自定义算子切开；csgmv 为多 LoRA 同核矩阵乘；核首早退让超界线程块直接返回。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "启用投机且 TPOT 紧（只给起点，不保证全面）",
+   "requires_traits": [],
+   "num": {
+    "tpot_ms": "<=25"
+   },
+   "first_methods": [
+    "decode.batching_and_graph.wave_aligned_concurrency_cap",
+    "decode.batching_and_graph.cudagraph_buckets_and_special_models"
+   ]
+  },
+  {
+   "when": "细粒度 MoE 用 Attention-DP",
+   "requires_traits": [
+    "moe:fine"
+   ],
+   "num": {},
+   "first_methods": [
+    "decode.batching_and_graph.idle_dp_dummy"
+   ]
+  },
+  {
+   "when": "线性注意力混合模型",
+   "requires_traits": [
+    "attn:hybrid_linear"
+   ],
+   "num": {},
+   "first_methods": [
+    "decode.batching_and_graph.cudagraph_buckets_and_special_models",
+    "decode.batching_and_graph.slot_quota_and_preemption_guard"
+   ]
+  },
+  {
+   "when": "多 LoRA",
+   "requires_traits": [
+    "extra:lora"
+   ],
+   "num": {},
+   "first_methods": [
+    "decode.batching_and_graph.cudagraph_buckets_and_special_models"
+   ]
+  },
+  {
+   "when": "离线批量",
+   "requires_traits": [
+    "work:batch_offline"
+   ],
+   "num": {},
+   "first_methods": [
+    "decode.batching_and_graph.slot_quota_and_preemption_guard"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "decode.batching_and_graph.wave_aligned_concurrency_cap",
+   "kind": "established",
+   "title": "按延迟、单波次、显存三界定 CAP 并落在图档位上",
+   "summary": "将每个解码秩的并发上限 CAP 设为延迟达标界、SM 单波次容量界与零撤回显存界三者的最小值，并对齐到已录制的 CUDA Graph 档位；开环负载大幅波动时在档位间动态收放。",
+   "principles": [
+    "P01",
+    "P05",
+    "P03",
+    "P02",
+    "P08"
+   ],
+   "idea": {
+    "problem": "单秩并发设得过低会浪费显存带宽分摊机会，而盲目调高一两路请求又可能刚巧越过 GPU 单波次线程块上限、超出 TPOT 预算或耗尽 KV 缓存触发撤回重算（retract）。",
+    "insight": "在矩阵行数低于 Roofline 拐点的带宽受限区内，增加并发请求几乎不增加权重读取耗时；但一旦本步有效行数 b·q 越过全卡单波次可驻留容量，按行派发线程块的算子就得多跑一整轮稀疏尾波；同时多秩锁步执行受最忙秩制约，KV 池耗尽则会触发高代价重算。因此将并发上限取延迟界、单波次界和显存界三者最小值并精确落在 CUDA Graph 档位上，可同时消除尾波空转、档位填充与满池重算。",
+    "how": [
+     "先在关闭 ignore_eos 的真实输出分布下跑单实例扫点，找出满足『单步耗时 ÷ 平均接受词数 <= tpot_ms』的最大并发数作为延迟界 CAP_sla。",
+     "按 CAP_wave = floor(N_SM·C_occ / (q·G_cta)) 计算单波次上限（每行占 1 个线程块且单块驻留时即为 floor(N_SM/q)，若有常驻通信核需先扣减其占用的 SM 数）。",
+     "待 CUDA Graph 录制完毕后读取日志中的真实可用 KV 池容量算出零撤回显存界 CAP_mem，取三界最小值写入配置并确保该数值在捕图档位列表中；开环波动大时结合步时回归与 0.5×KV 水位在档位间动态调整。"
+    ],
+    "when_to_think": "引擎日志出现 retract>0 撤回重算、单秩并发仅加 1–2 路就引起单步 TPOT 跳升数毫秒，或刚开启投机解码、KV 缓存量化改变每请求行数与字节数后，应立即重新定标。"
+   },
+   "physics": "多秩锁步触发跨波的概率为 P(b_max>=k)=1-(1-p_r)^D；单波次界 CAP_wave=floor(N_SM*C_occ/(q*G_cta))；显存容量界 CAP_mem=floor(η*M_kv_pool/(R_dup*L_dec*kv_bytes))-N_extra。",
+   "ceiling": "实现运行期零撤回重算（retract=0）且消除微超单波边界导致的跨波慢步。",
+   "variants": [
+    {
+     "name": "静态三界定标",
+     "when": "稳态请求长度与到达率相对稳定",
+     "note": "离线单压测定延迟界、按 SM 数与每请求验证行数核算单波次界、按捕图后真实 KV 池核算零重算显存界，取三者最小值固定设置并发上限并对齐静态图档位。"
+    },
+    {
+     "name": "单波次钳位",
+     "when": "TPOT 预算较紧且开启多词投机验证",
+     "note": "验证步每个请求占 q=1+γ 行，将单秩并发严格钳制在 floor(N_SM/q) 以内并扣减常驻通信 SM，避免总行数微超单波上限触发整轮尾波空转。"
+    },
+    {
+     "name": "在线自适应上限",
+     "when": "开环到达且请求输出长度相差 10 倍以上",
+     "note": "根据近期单步耗时滑动回归与 KV 池水位（如超过 50% 水位提前收紧）在已录制的静态图档位之间动态升降并发上限，并配合网关侧早拒防过载。"
+    }
+   ],
+   "merged_from": [
+    "decode.batching_admission.concurrency_cap",
+    "decode.graph_and_wave.sm_wave_cap",
+    "decode.batching_admission.sla_adaptive_cap"
+   ],
+   "gain_sources": [
+    {
+     "source": "消除总行数微超单波次上限引发的第二波尾波空转",
+     "why": "当总行数仅比全卡 SM 单波容量多出 1–6 行时，硬件仍需额外拉起第二波线程块跑完整轮计算，收紧 1 路并发即可省掉整轮尾波。",
+     "typical": "在 156 SM 显卡上开启 q=6 投机验证时，将单秩 CAP 从 27 收紧至 26（26×6=156），单步耗时由 66.67 ms 降至 60.69 ms，单卡吞吐由 695 升至 712 tok/s。",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，DEP16"
+     ],
+     "evidence": [
+      "rn2_srv_reanchor_pd_slots_wave"
+     ]
+    },
+    {
+     "source": "将投机草稿宽度 q 与并发上限 CAP 联合取整优化",
+     "why": "验证步算子耗时主要取决于本步总查询行数 b·q，联合挑选使乘积贴合单波容量的 (q, CAP) 组合能获得更高的有效产出比。",
+     "typical": "在 15 ms TPOT 约束下，草稿宽度取 2 或 3 时整机吞吐达 508/501 tok/s，而拉大到宽度 5 因压低并发且跨波跌至 450 tok/s。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_sd_dsv41f_t37_block_sweep"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "核算波次上限时漏乘每请求验证行数 q，或设定的 CAP 未落在图档位上",
+     "symptom": "设定并发后实测每步耗时反而比少跑 1 路请求慢 4–6 ms。",
+     "cause": "开启投机验证后每条请求每步实际占用 q=1+γ 个查询行；或者 CAP 设为 26 却只录了 24 和 32 档静态图，运行时被向上填充到 32 行照算。",
+     "mitigation": "按 floor(N_SM/q) 截断并发上限，并将最终选定的 CAP 值显式加入 --cuda-graph-bs 捕图档位列表。",
+     "evidence": [
+      "rn2_srv_reanchor_pd_slots_wave",
+      "rn_dec_src_cg_bucket_align"
+     ]
+    },
+    {
+     "issue": "把多卡重复存储的 KV 池日志容量误当成单秩独占容量",
+     "symptom": "按单卡日志打印的 KV token 数放开并发上限后，压测频繁触发 retract 撤回重算。",
+     "cause": "当注意力组内总卡数大于状态张量的独立头组数（R_dup>1）时，多张卡存储的是同一份重复 KV 缓存，全组唯一容量远小于各卡数字直接相加。",
+     "mitigation": "严格除以跨卡复制倍数 R_dup 核算唯一 KV 容量，或改用机内小 TP 乘跨组 Attention-DP 释放真实容量。",
+     "observed_in": [
+      "GLM-5.3@RTX PRO 6000D(SM120)，Attn-TP4×DP4：KV ×2.05、吞吐 +55%"
+     ],
+     "evidence": [
+      "rn2_dec_glm53_t10_hybrid"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 5,
+    "high_pct": 12,
+    "assumption": "原并发配置使有效行数 b·q 落在 (N_SM, 1.3·N_SM] 跨波区间，收紧至单波上限并将 CAP 加入静态图档位。",
+    "basis": "verified",
+    "evidence": [
+     "rn2_srv_reanchor_pd_slots_wave"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "在供流充足的单实例压测下测定步时曲线，并在 CUDA Graph 捕图完成后读取真实剩余 KV 池大小"
+   ],
+   "implementations": [
+    {
+     "name": "SGLang --max-running-requests + --cuda-graph-bs",
+     "where": "base_cuda_graph_runner.py:83-128（25c1c439）",
+     "verified_platforms_dtypes": "与架构无关；本库实测 SM120，wq:nvfp4",
+     "verified_models": "GLM-5.3-Flash, DeepSeek-V4.1-Flash",
+     "perf_and_pitfalls": "SGLang 会将 max-running-requests 自动补入最大图档位，但满足 CAP·q<=N_SM 的单波次截断仍需人工计算给定。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，CAP=26+9，707.85 tok/s/GPU"
+     ],
+     "refnotes": [
+      "rn_dec_src_cg_bucket_align",
+      "rn2_dec_glm53f_repro_dep16"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_decode_batching_and_graph_wave_cap_clamp",
+     "title": "将单秩 CAP 钳制到 floor(N_SM/q) 并加入静态图档位，联合扫点选定草稿宽度",
+     "track": "quick_cherry_pick",
+     "trigger": "当前有效行数 b·q 落在 (N_SM, 1.3·N_SM] 刚越过单波次边界的区间",
+     "expected_gain": "解码单步耗时降低 8%–15%",
+     "gain_estimate": {
+      "low_pct": 8,
+      "high_pct": 15,
+      "metric": "单步时间",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "decode",
+     "handoffs": [
+      "specdec"
+     ],
+     "evidence": [
+      "rn2_srv_reanchor_pd_slots_wave",
+      "rn2_sd_dsv41f_t37_block_sweep"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "specdec",
+     "target": "specdec.viability_and_calibration.wave_budget_and_longctx_viability",
+     "ask": "结合真实数据集投机接受率与显卡 N_SM 波次边界联合扫描草稿宽度 q",
+     "contract": "输出使每卡有效吞吐最高的 (q, CAP) 配对参数"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "有效行数仅超出单波容量几行就会触发整轮第二波硬件派发",
+     "type": "PHYSICAL_WALL",
+     "detail": "SM 按整数波次派发线程块属于底层硬件调度规律；在 16 秩 Attention-DP 锁步运行下，原配置有高达 95.9% 的步数被拖进慢波次（该规律针对网格规模随有效行数线性增长的算子成立）。",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_srv_reanchor_pd_slots_wave"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_srv_reanchor_pd_slots_wave",
+    "rn2_dec_glm53f_repro_dep16",
+    "rn2_sd_dsv41f_t37_block_sweep",
+    "rn2_dec_glm53_t10_hybrid",
+    "rn_dec_src_cg_bucket_align",
+    "rn2_dec_dynamo_sla_planner",
+    "rn2_dec_aisim_kv_cap"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_decode",
+   "topic": "decode.batching_and_graph",
+   "domain": "decode"
+  },
+  {
+   "id": "decode.batching_and_graph.slot_quota_and_preemption_guard",
+   "kind": "established",
+   "title": "状态槽配额、混批词预算与满池回退选择",
+   "summary": "按到达率乘以跨池传输耗时精确配置在途预留槽，按运行上限加在途槽分配定址状态槽并在流同步后清零；混部场景按 TPOT 余量限制单步预填词数，满池回退按主机互联带宽择优选重算或换出。",
+   "principles": [
+    "P02",
+    "P08",
+    "P09"
+   ],
+   "idea": {
+    "problem": "在途与定址状态槽预留过多会白占数 GB 显存挤压 KV 池，预留过少又会卡住跨池 KV 传输导致断流；槽位复用清零时机不当会把残值带入新请求引发乱码或 NaN；混部预填分块过大则会周期性阻塞在跑解码。",
+    "insight": "滑窗环缓冲、线性层递推状态等按请求槽位定址的张量无论槽位是否空闲都实际占用显存，而跨池接收 KV 的在途槽只需按 Little 定律覆盖『单秩到达率 × 单次传输耗时』即可不断流。共池混部时若预填占总步时比例为 ρ_pf，平均解码步时固定放大约 1/(1-ρ_pf)，缩小单步预填分块虽不改变该均值放大因子，但能显著削平单步停顿峰值；满池回退则直接比较往返主机内存换出耗时 2·kv_bytes/BW_host 与重算耗时 1/R_pf，取更快者。",
+    "how": [
+     "PD 分离解码端按 N_extra = ceil(λ_r·T_xfer)（常见为 6–12 个槽）显式传入 extra_slots，并在协调器侧改为等预填算完后再申请解码槽位。",
+     "将定址状态池总槽数收敛为 CAP + N_extra；槽位释放复用时须等待上一请求前向 CUDA 事件完成后再执行清零，且静态图填充行统一用 zeros_like 初始化。",
+     "在线混部将单步预填预算 max_num_batched_tokens 控制在 2048 量级以限制单步停顿（离线批量放宽至 8192 以上）；单词 KV 字节很小或具备 NVLink-C2C 高带宽主机内存时满池选换出（SWAP），常规 PCIe 大 KV 模型选后进先出（LIFO）重算。"
+    ],
+    "when_to_think": "PD 分离单秩并发刚调过 32、压测出现请求卡在传输握手、满载复用后偶发输出 NaN，或运行日志频繁出现满池 retract 时，应排查该项。"
+   },
+   "physics": "总定址槽数 S_tot = CAP + N_extra（其中 N_extra = ceil(λ_r*T_xfer)），状态槽显存为 S_tot*B_slot；混部平均解码 TPOT ≈ T_step/(1-ρ_pf)；满池回退在换出耗时 T_swap = 2*L*kv_bytes/BW_host 与重算耗时 T_recomp ≈ L/R_pf 间取小者。",
+   "ceiling": "实现跨池 KV 传输零排队断流、定址状态池零冗余显存浪费，且槽位高并发复用零精度污染。",
+   "variants": [
+    {
+     "name": "在途槽与流序清零",
+     "when": "PD 分离部署或模型含滑窗、线性递推等按请求定址的固定状态槽",
+     "note": "按管道深度显式指定 extra_slots 避免超配浪费显存或零配断流，并在前向流完成事件之后用 zeros_like 安全清零复用槽位。"
+    },
+    {
+     "name": "混批预算与回退",
+     "when": "预填解码共池混部、离线批量处理或输出长度呈重尾分布",
+     "note": "混部收紧单步预填分块预算以压低单步峰值停顿，满池时对比主机互联换出耗时与重算耗时择优选择换出（SWAP）或后进先出重算（动态分块细节归预填岗）。"
+    }
+   ],
+   "merged_from": [
+    "decode.batching_admission.slot_policy",
+    "decode.batching_admission.preemption_and_mixed_guard"
+   ],
+   "gain_sources": [
+    {
+     "source": "按传输管道深度显式收敛在途预留槽数",
+     "why": "避免框架未传参时在低并发下默认多配 2 倍冗余槽白占数 GB 显存，或在高并发下默认置零引发跨池传输阻塞。",
+     "typical": "单秩并发设为 32 时默认会多配 64 个冗余槽，显式收敛为 6 个槽后 44/44 请求零撤回跑通；另一带滑窗配置砍掉默认的 52 个多余槽直接省出约 7 GB 显存。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，32+6"
+     ],
+     "evidence": [
+      "rn2_srv_reanchor_pd_slots_perworker32",
+      "rn2_srv_reanchor_pd_slots_wave"
+     ]
+    },
+    {
+     "source": "按 SLA 与主机互联带宽匹配混批预填预算及满池回退策略",
+     "why": "限制单步混批预填词数可削平解码单步峰值停顿（平均步时仍按 1/(1-ρ_pf) 放大）；在 900 GB/s 主机互联上换出复用快于重算长前缀。",
+     "typical": "混部预填占步时 6.9% 与 10.9% 时实测平均 TPOT 分别放大 1.074 倍与 1.123 倍；GH200 借助 900 GB/s NVLink-C2C 卸载复用 KV 使多轮对话 TTFT 最高加快 2 倍。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，混部",
+      "Llama-3-70B@GH200(SM90)"
+     ],
+     "evidence": [
+      "rn_pf_overview_tpot_stall_formula",
+      "rn2_kv_gh200_multiturn_2x_ttft"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "请求在预填开始前就过早锁定解码槽位引发解码端饥饿",
+     "symptom": "解码实例显示请求槽位已占满，但每步实际参与计算的活跃解码请求很少。",
+     "cause": "协调器在请求刚进预填队列时就提前占住了解码槽，一旦预填端因冷启动编译或排队变慢，解码槽就会被未就绪请求长时间空占。",
+     "mitigation": "改为预填计算完成后再申请解码槽位传输 KV，并在压测计分前做足全链路预热。",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，6P1D：TTFT p50 56.6 s→热身后 0.38 s"
+     ],
+     "evidence": [
+      "rn2_srv_reanchor_early_slot_slow_p"
+     ]
+    },
+    {
+     "issue": "槽位释放时过早在主机端清零或用未初始化内存造填充张量",
+     "symptom": "压测吞吐读数看似正常，但跑客观真题评测时偶发输出乱码或 NaN。",
+     "cause": "异步调度下旧请求最后一拍 GPU 内核尚未执行完就覆写清零了状态槽，或静态图填充行误用 empty_like 带入了显存脏残值。",
+     "mitigation": "严格在流同步事件确认旧步完成后再清零状态槽，图填充张量一律改用 zeros_like，并用超出槽位数的高并发长跑做 temp=0 一致性对拍。",
+     "evidence": [
+      "rn2_dec_qwen3_next_sglang_pcg"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "显存",
+    "low_pct": 5,
+    "high_pct": 20,
+    "assumption": "PD 分离部署或含按请求定址的固定状态槽模型，显式收敛在途槽对比默认 2 倍超配节省显存。",
+    "basis": "verified",
+    "evidence": [
+     "rn2_srv_reanchor_pd_slots_perworker32"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "清点引擎内所有按请求 slot_idx 索引的状态张量，修改槽位复用与清零逻辑后通过满槽高并发真题对拍"
+   ],
+   "implementations": [
+    {
+     "name": "SGLang --disaggregation-decode-extra-slots",
+     "where": "pd_disaggregation_hook.py:133-143；allocator/swa.py:299-366（25c1c439）",
+     "verified_platforms_dtypes": "与架构无关；本库实测 SM120",
+     "verified_models": "DeepSeek-V4.1-Flash, GLM-5.3-Flash",
+     "perf_and_pitfalls": "滑窗状态池按 per_req×CAP + (window+page)×extra_slots 实配显存，显式收紧 extra_slots 可直接省回大块 KV 空间。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，32+6 槽 0 retract"
+     ],
+     "refnotes": [
+      "rn_srv_sglang_extra_slots_hook",
+      "rn2_ea_reanchor_extra_slots_zero",
+      "rn_kv_sgl_swa_req_ring"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_decode_batching_and_graph_explicit_extra_slots",
+     "title": "按跨池传输管道深度显式设定 --disaggregation-decode-extra-slots",
+     "track": "quick_cherry_pick",
+     "trigger": "PD 分离未显式配置 extra_slots，尤其是单秩并发刚调至 >32 或含滑窗/线性状态槽时",
+     "expected_gain": "消除跨池传输饥饿断流，或单卡省出数 GB 状态显存",
+     "gain_estimate": {
+      "low_pct": 5,
+      "high_pct": 20,
+      "metric": "显存",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "decode",
+     "handoffs": [
+      "serving"
+     ],
+     "evidence": [
+      "rn2_srv_reanchor_pd_slots_perworker32"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "serving",
+     "target": "serving.admission_and_slo.pd_slot_reservation_and_quota",
+     "ask": "网关总并发上限对齐 CAP×attn_dp_size，并确保预填完成后再占用解码槽位",
+     "contract": "正式压测全程 retract=0 且跨池传输无阻塞"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "SGLang 25c1c439 在单秩并发超过 32 时默认将额外在途槽静默置 0",
+     "type": "VERSION_TRAP",
+     "detail": "pd_disaggregation_hook.py:133-143 在未显式传参时采用分段默认逻辑：单秩并发 <=32 时给 2 倍超配槽，一旦 >32 则直接设为 0 导致在途传输无槽可接。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_srv_sglang_extra_slots_hook"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_srv_sglang_extra_slots_hook",
+    "rn2_srv_reanchor_pd_slots_perworker32",
+    "rn2_ea_reanchor_extra_slots_zero",
+    "rn2_srv_reanchor_pd_slots_wave",
+    "rn2_srv_reanchor_early_slot_slow_p",
+    "rn_kv_sgl_swa_req_ring",
+    "rn2_dec_qwen3_next_sglang_pcg",
+    "rn_pf_overview_tpot_stall_formula",
+    "rn2_sz_offline_chunk_budget_tuning",
+    "rn2_kv_c2c_bandwidth_unified_mem",
+    "rn2_kv_gh200_multiturn_2x_ttft"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_decode",
+   "topic": "decode.batching_and_graph",
+   "domain": "decode"
+  },
+  {
+   "id": "decode.batching_and_graph.cudagraph_buckets_and_special_models",
+   "kind": "established",
+   "title": "CUDA Graph 模式、档位密度与混合线性层、多 LoRA 入图",
+   "summary": "纯解码池录制完整静态图、共池混部启用完整图加分段图；在不挤压所需 KV 容量前提下加密常用并发区间的档位并让 CAP 精确入档；将混合线性层与多 LoRA 改造成固定槽加设备端索引以收进静态图。",
+   "principles": [
+    "P06",
+    "P05",
+    "P02"
+   ],
+   "idea": {
+    "problem": "逐算子动态发射每步要白付上百次主机启动空隙；静态图档位过稀会让落在两档之间的批次多算大量填充行，档位过密又会占用数 GB 显存挤占 KV 池；此外混合线性层和多 LoRA 常因依赖主机端动态形状或切片而掉出静态图。",
+    "insight": "CUDA Graph 重放能把单步数百次内核启动合并为一次微秒级图提交；但真实批次须向上对齐到最近的已录档位 M_pad，多出的 (M_pad - M) 行填充数据也会照常参与计算。同时录制 K_g 个档位的总显存 M_cg = M_pool + K_g·m_priv 中，中间激活共享同一内存池，而每个档位的私有元数据与工作区缓冲 m_priv 会逐档累加挤占 KV 空间。混合线性层与多 LoRA 掉出静态图是因为部分索引或切片在主机端动态生成，只要改造成预留固定槽位加设备端张量寻址即可完整入图。",
+    "how": [
+     "PD 分离纯解码实例启用 FULL_DECODE_ONLY 整图模式，共池混部实例启用 FULL_AND_PIECEWISE 模式；开启宽 EP 在线负载均衡时预留固定物理专家槽数（如 288 槽）原地更新权重，避免重捕静态图。",
+     "先实测增加 1 个档位多占用的私有显存 m_priv（通常每档 0.01–0.12 GB）；低并发区间按步长 1–2 加密档位，中高并发区间采用 +64 等中等步长替代 ×2 粗糙倍增，确保单秩上限 CAP 精确入档且剩余 KV 池满足零撤回需求。",
+     "对混合线性层模型缩小自定义算子包裹边界至核心递推核并用 zeros_like 填充；对多 LoRA 服务预留固定适配器槽位，通过设备端槽位映射表配合分段分组矩阵乘内核（csgmv）收进同一张静态图。"
+    ],
+    "when_to_think": "性能剖析显示每步算子间存在超过 0.3 ms 的主机发射空隙、稳态并发常落在 2 的幂次档位中间多算填充行，或捕图后可用 KV 容量缩水超过 5% 时，应调整图模式与档位。"
+   },
+   "physics": "静态图显存 M_cg = M_pool + |G|*m_priv（共享激活池加每档私有缓冲累加）；单步耗时 T_step = N_seg*τ_replay + N_eager*τ_launch + ceil(M_pad/M_wave)*T_tile + (M_pad-M)*c_pad。",
+   "ceiling": "稳态并发零档位填充浪费、全步零逐算子发射空隙。",
+   "variants": [
+    {
+     "name": "图模式与档位密度",
+     "when": "所有启用 CUDA Graph 的解码实例",
+     "note": "纯解码实例开整图捕获（FULL_DECODE_ONLY），混部实例开整图加分段图（FULL_AND_PIECEWISE）；按单档私有显存开销在高频并发带合理加密档位并把 CAP 加入档位。"
+    },
+    {
+     "name": "混合线性层入图",
+     "when": "包含门控增量网络或状态空间等混合线性注意力层（attn:hybrid_linear）",
+     "note": "仅将核心递推内核封装为固定形状的自定义算子（custom op），外围路由与归一化留给图编译器自动融合，并用 zeros_like 构造填充输入防止脏状态泄漏。"
+    },
+    {
+     "name": "多 LoRA 固定槽入图",
+     "when": "单实例同时挂载多个动态切换的低秩适配器（extra:lora）",
+     "note": "预分配固定上限的活跃适配器显存槽位，把原本在主机端切片的适配器路由改为写入设备端槽位索引数组，配合分段分组矩阵乘（如 csgmv）在单张静态图内合批重放。"
+    }
+   ],
+   "merged_from": [
+    "decode.graph_and_wave.cuda_graph_buckets",
+    "decode.graph_and_wave.hybrid_linear_cg",
+    "decode.graph_and_wave.multi_lora_slot_cg"
+   ],
+   "gain_sources": [
+    {
+     "source": "加密高频并发区间档位以消除向上取整的填充行白算",
+     "why": "让捕图档位贴近线上实际运行的批大小，省掉 (M_pad - M) 行无效填充数据的索引准备与计算。",
+     "typical": "将低并发 8 档加密至 24 档后，b=3/5/6/7 非对齐点吞吐提升 5.3%–9.8%（每档私有缓冲约 0.121 GB）；GB200 将 ×2 倍增档改为 +64 档后 PD 解码吞吐最高提升至 1.5 倍。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)",
+      "DeepSeek-R1@GB200(SM100)"
+     ],
+     "evidence": [
+      "rn2_dec_t20_cg_buckets",
+      "rn_dec_trtllm_cg_plus64"
+     ]
+    },
+    {
+     "source": "将掉出静态图的递推状态小核与多适配器旁路收进静态图",
+     "why": "消除线性递推层、确定性批不变算子或低秩旁路小核在图外逐次动态启动的主机瓶颈。",
+     "typical": "混合线性层重构分段静态图后解码吞吐提升 14.3%；确定性批不变内核开启 CUDA Graph 挽回 2.8 倍性能回退；多 LoRA 采用固定槽与分段分组矩阵乘合批入图后消除逐请求串行发射。",
+     "evidence": [
+      "rn2_dec_qwen3_next_sglang_pcg",
+      "rn2_dec_batch_inv_cg_recovery",
+      "rn_srv_punica_sgmv"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "在单档私有缓冲较大的模型上盲目录制两百多个细密档位挤占 KV 池",
+     "symptom": "按步长 +8 录制 200 余个档位后，可用 KV 容量缩水超过 10%，高并发总吞吐不升反降。",
+     "cause": "带有稀疏注意力索引工作区的模型每档私有缓冲 m_priv 约为常规模型的 2.4 倍，几百个档位累加占掉近 5 GB 显存。",
+     "mitigation": "中高并发区间改用 +64 适度步长，仅在确认不压缩所需 KV 水位的显存余量内加密热点档位。",
+     "observed_in": [
+      "DeepSeek-V3.2@GB200(SM100)，+8 共 259 档多占 4.86 GB，KV −17.2%，吞吐 −5%"
+     ],
+     "evidence": [
+      "rn_dec_trtllm_cg_plus8_trap"
+     ]
+    },
+    {
+     "issue": "非 SM90 平台上稀疏注意力索引器走稠密准备路径导致填充行代价异常偏高",
+     "symptom": "批次向上填充几行后，每行填充数据消耗的额外步时达到真实请求行的一半以上。",
+     "cause": "SGLang 25c1c439 的 scoring.py:566 仅对 SM90 放行分页索引路径，其他架构退回稠密索引准备（实测 b=5 填充到 8 时该步占总填充成本的 82%）。",
+     "mitigation": "短期在高频并发点加密图档位避开填充，长期交由算子岗解除架构守卫打通分页索引路径。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_dec_dsv41f_t20_dense_cg",
+      "rn_ka_src_sglang_scoring_sm90_paged"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 5,
+    "high_pct": 50,
+    "assumption": "稳态并发原先落在 2 倍粗粒度档位中间，且加密档位后 KV 池缩水不超过 5%。",
+    "basis": "verified",
+    "evidence": [
+     "rn2_dec_t20_cg_buckets",
+     "rn_dec_trtllm_cg_plus64"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "模型前向热路径已清除主机同步点，且新增档位累加的私有显存不压低业务所需的最小 KV 容量"
+   ],
+   "implementations": [
+    {
+     "name": "TensorRT-LLM CUDA Graph 档位",
+     "where": "cuda_graph_config（Tech Blog 20）",
+     "verified_platforms_dtypes": "SM100（GB200）",
+     "verified_models": "DeepSeek-R1, DeepSeek-V3.2",
+     "perf_and_pitfalls": "按 +64 录制 49 档仅比 ×2 的 23 档多占约 260 MB 显存；宽 EP 在线负载均衡固定 num_slots=288 可原地更新不破图。",
+     "status": "MEASURED_EXTERNAL",
+     "observed_in": [
+      "DeepSeek-R1@GB200(SM100)，PD 解码 1.5×"
+     ],
+     "refnotes": [
+      "rn_dec_trtllm_cg_plus64",
+      "rn_dec_trtllm_wideep_eplb"
+     ]
+    },
+    {
+     "name": "SGLang 图运行器",
+     "where": "base_cuda_graph_runner.py:83-128；PR #17613/#13081",
+     "verified_platforms_dtypes": "密集档位本库实测 SM120",
+     "verified_models": "DeepSeek-V4.1-Flash；Qwen3-Next-80B",
+     "perf_and_pitfalls": "档位数从 8 档扩至 24 档时启动捕图耗时由 9.75 s 增至 25.60 s，图显存由 2.04 GB 增至 3.98 GB。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，b=5 +9.8%"
+     ],
+     "refnotes": [
+      "rn_dec_src_cg_bucket_align",
+      "rn_dec_dsv41f_t20_dense_cg",
+      "rn2_dec_qwen3_next_sglang_pcg"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_decode_batching_and_graph_bucket_densify",
+     "title": "加密实际高频并发档位、纯解码池切整图模式并将特殊有状态层收进静态图",
+     "track": "quick_cherry_pick",
+     "trigger": "稳态并发常落在稀疏档位中间，或时间线显示仍有算子掉在 CUDA Graph 之外逐个启动",
+     "expected_gain": "非对齐并发点解码吞吐提升 5%–50%",
+     "gain_estimate": {
+      "low_pct": 5,
+      "high_pct": 50,
+      "metric": "吞吐",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "decode",
+     "handoffs": [
+      "sizing"
+     ],
+     "evidence": [
+      "rn_dec_dsv41f_t20_dense_cg",
+      "rn_dec_vllm_cudagraph_modes",
+      "rn2_dec_qwen3_next_sglang_pcg"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "kernels",
+     "target": "kernels.mla_sparse.sparse_indexer_and_block_sparse",
+     "ask": "解除 scoring.py:566 仅限 SM90 走分页稀疏索引的架构限制",
+     "contract": "静态图单行填充开销 c_pad 降低 75% 以上"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "在大工作区模型上盲目按步长 +8 开出两百多个静态图档位",
+     "type": "CONFIG_TRAP",
+     "detail": "实测开启 +8 步长（共 259 档）会多占 4.86 GB 私有图显存，导致可用 KV 缓存缩水 17.2%，最终端到端吞吐反降 5%。",
+     "observed_in": [
+      "DeepSeek-V3.2@GB200(SM100)，TRT-LLM v1.3.0rc8"
+     ],
+     "evidence": [
+      "rn_dec_trtllm_cg_plus8_trap"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_dec_t20_cg_buckets",
+    "rn_dec_dsv41f_t20_dense_cg",
+    "rn_dec_trtllm_cg_plus64",
+    "rn_dec_trtllm_cg_plus8_trap",
+    "rn_dec_vllm_cudagraph_modes",
+    "rn_dec_trtllm_wideep_eplb",
+    "rn2_dec_batch_inv_cg_recovery",
+    "rn_dec_src_cg_bucket_align",
+    "rn_ka_src_sglang_scoring_sm90_paged",
+    "rn2_dec_qwen3_next_sglang_pcg",
+    "rn_srv_punica_sgmv",
+    "rn_srv_sglang_lora_backends"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_decode",
+   "topic": "decode.batching_and_graph",
+   "domain": "decode"
+  },
+  {
+   "id": "decode.batching_and_graph.idle_dp_dummy",
+   "kind": "established",
+   "title": "注意力数据并行下空闲秩重放占位图",
+   "summary": "在 Attention-DP 配合稀疏 MoE 的多卡锁步解码中，当个别 DP 秩暂时无真实请求（batch=0）时，改用隔离预留槽重放最小档位静态图并照常参与跨秩集合通信，防止空秩退回逐算子发射拖慢全组。",
+   "principles": [
+    "P03",
+    "P06"
+   ],
+   "idea": {
+    "problem": "在多秩共享专家层的锁步执行中，只要其中 1 个 Attention-DP 秩在某步恰好没有活跃请求（batch=0）并退回逐算子（eager）模式空跑，其余所有满载忙碌秩每层都必须在专家 All-to-All 同步点等待它发射完上百个小算子。",
+    "insight": "Attention-DP 配 MoE 每层都有跨秩集合通信屏障，整步耗时由最慢的那个秩决定；空闲秩虽然计算行数为 0，但一旦退出 CUDA Graph 改走逐算子执行，仍要完整支付数百次 Python 与驱动层的内核启动耗时，甚至比忙秩重放一整张静态图还慢。只要在预留的隔离虚拟槽位上让空秩同样重放最小档位（bs=1）的静态图并丢弃输出，就能把空秩耗时压回微秒级启动，且不会污染真实请求的 KV 缓存与状态槽。",
+    "how": [
+     "在引擎初始化阶段为主模型与投机草稿模型专门划出与真实请求隔离的占位 KV 页及虚拟请求状态槽。",
+     "每步调度前跨 DP 秩同步活跃请求状态：若全组至少有 1 个秩非空，则令所有 batch=0 的空闲秩绑定虚拟槽重放最小档位静态图，并在步末丢弃其输出。",
+     "跨秩统一对齐本步的前向执行模式（包括是否走双微批重叠或投机验证），将采样器随机数种子同步限制在本地 attn_tp_group 内，同时确保跨 DP 的专家通信原语允许 0 有效行秩正常参与握手。"
+    ],
+    "when_to_think": "启用 dp_size>1 配合 MoE 时，在请求排空尾段、突发流量间隙或刚开启投机解码后观察到静态图命中率下滑及单步耗时偶发数毫秒尖峰，应立即核查空秩路径。"
+   },
+   "physics": "全组步时 T_iter = max_r T_step,r + T_moe_ep；若空秩退回逐算子发射，每个含空秩步的全组额外损失约为 max(0, T_eager - T_cg)，且 DP 秩数越多、单秩并发越低时出现空秩的步数占比越高。",
+   "ceiling": "空闲 DP 秩的单步执行耗时严格不超过同组忙碌秩，消除因单秩空批引发的全组等待尖峰。",
+   "variants": [
+    {
+     "name": "投机路径占位",
+     "when": "Attention-DP 同时开启多词草稿投机解码",
+     "note": "部分引擎主线仅给常规自回归解码接了空秩占位图，开启投机后需同步为草稿头和验证图补齐隔离占位槽与最小档位重放。"
+    }
+   ],
+   "merged_from": [
+    "decode.graph_and_wave.idle_dp_dummy"
+   ],
+   "gain_sources": [
+    {
+     "source": "消除个别空闲 DP 秩退回逐算子发射对全组忙碌秩的同步阻塞",
+     "why": "空闲秩通过重放最小档位静态图快速通过每层通信点，其余忙碌秩不再每层停下等待空秩逐个发射算子。",
+     "typical": "公开资料无单列统一百分比，实测端到端节省等于『逐算子空跑与最小图重放的单步差值 × 存在空秩的步数占比』。",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，DEP16 + DFlash"
+     ],
+     "evidence": [
+      "rn2_sd_glm53f_idle_dp_graph"
+     ]
+    },
+    {
+     "source": "将采样器随机数同步收敛在本地注意力张量并行组内",
+     "why": "不同 Attention-DP 秩承载各自独立的请求批次，仅在共享同一批请求的 attn_tp_group 内同步种子即可，省去跨全局组的冗余广播阻塞。",
+     "typical": "消除各 DP 秩采样模式不一致时的跨组种子同步等待与死锁隐患。",
+     "evidence": [
+      "rn_dec_src_sampler_determ"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "开启投机解码后遇到单秩空闲直接退回逐算子验证",
+     "symptom": "常规解码静态图命中率接近 100%，但开启投机解码后在低并发或排空期频繁掉出静态图跑慢速验证。",
+     "cause": "部分投机工作流实现见到任意单秩 batch=0 就整组放弃静态图退回逐算子模式（如历史定制分支 dflash_worker_v2.py:2671，LEGACY_BRANCH）。",
+     "mitigation": "为投机草稿生成与多词验证路径补齐隔离占位槽，让空秩同样重放最小验证档位图。",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_sd_glm53f_idle_dp_graph"
+     ]
+    },
+    {
+     "issue": "采样器沿用全局 tp_group 同步随机数种子导致各 DP 秩互锁",
+     "symptom": "不同 DP 秩上混有贪心与随机采样请求，或出现空秩占位批时，尾部采样同步卡死。",
+     "cause": "错误地在横跨多个独立 DP 秩的全局 tp_group 上做采样状态集合同步。",
+     "mitigation": "将采样种子与参数同步严格切回本地 attn_tp_group（SGLang sampler.py:120-210 已按此实现）。",
+     "evidence": [
+      "rn_dec_src_sampler_determ"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TPOT",
+    "low_pct": 5,
+    "high_pct": 35,
+    "assumption": "dp_size>=4 且中低并发或排空尾段频繁出现个别空闲秩，按逐算子发射与静态图单步耗时差折算。",
+    "basis": "theory",
+    "evidence": [
+     "rn2_sd_glm53f_idle_dp_graph"
+    ]
+   },
+   "evidence_tier": "supported",
+   "preconditions": [
+    "采用 Attention-DP 配合共享 MoE 架构，且预留的虚拟占位槽与真实请求的 KV 页和状态槽严格物理隔离"
+   ],
+   "implementations": [
+    {
+     "name": "SGLang 空闲 DP 秩伪造批重放",
+     "where": "decode_cuda_graph_runner.py:1559,1735（SGLang 25c1c439）",
+     "verified_platforms_dtypes": "与架构无关；本库用于 SM120",
+     "verified_models": "DeepSeek-V4.1-Flash, GLM-5.3",
+     "perf_and_pitfalls": "常规自回归解码已支持空秩重放最小图并跨秩对齐 forward_mode，但部分投机解码分支仍需单独补齐占位逻辑。",
+     "status": "DOC_CLAIM",
+     "refnotes": [
+      "rn_dec_src_cg_bucket_align"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_decode_batching_and_graph_spec_idle_dp_unify",
+     "title": "将空闲 DP 秩最小占位图重放机制补齐到主线全部投机解码路径",
+     "track": "long_term",
+     "trigger": "Attention-DP 叠加投机解码时，在低并发或排空阶段出现静态图未命中与 TPOT 尖峰",
+     "expected_gain": "含空秩区间的等效 TPOT 预计降低 5%–35%",
+     "gain_estimate": {
+      "low_pct": 5,
+      "high_pct": 35,
+      "metric": "TPOT",
+      "basis": "theory"
+     },
+     "effort": "中",
+     "owner_role": "decode",
+     "handoffs": [
+      "specdec"
+     ],
+     "evidence": [
+      "rn2_sd_glm53f_idle_dp_graph"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "specdec",
+     "target": "specdec.verify_and_control.sharded_vocab_and_full_cudagraph_verify",
+     "ask": "支持 batch=0 空闲秩在草稿生成与目标模型多词验证阶段均进入最小档位静态图",
+     "contract": "投机接受率零损失且静态图覆盖率不随空秩下滑"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "SGLang c6f7be0e 在 attn_dp 下开启 DsparkSamplingAcceptGraph 导致接受率大幅下降",
+     "type": "VERSION_TRAP",
+     "detail": "该版本在 Attention-DP 模式下开启采样接受图存在状态索引缺陷，会导致 T=0.6 时平均接受长度从 3.28 跌至 1.16，修复前须显式关闭该接受图开关。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，DEP8"
+     ],
+     "evidence": [
+      "rn_sd_exp_factory_t15_sampling_graph_trap"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_dec_src_cg_bucket_align",
+    "rn2_sd_glm53f_idle_dp_graph",
+    "rn_dec_src_sampler_determ",
+    "rn_sd_exp_factory_t15_sampling_graph_trap"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_decode",
+   "topic": "decode.batching_and_graph",
+   "domain": "decode"
+  },
+  {
+   "id": "decode.batching_and_graph.single_graph_device_dispatch",
+   "kind": "proposal",
+   "title": "按波次少录图，用设备端有效行数让超界线程块提前退出",
+   "summary": "（设想方案）利用同一 SM 波次内各并发档位静态图拓扑相同、仅有效行数不同的特点，每个波次只录制 1 张主图并在图首写入本步真实有效行数，让超界线程块在核函数入口立即返回，省去多档图显存与填充开销。",
+   "principles": [
+    "P02",
+    "P05",
+    "P06"
+   ],
+   "idea": {
+    "problem": "为了减少档位间的填充行浪费，现有引擎往往要重复录制几十乃至两百多张结构同构的静态图，不仅占用数 GB 私有图显存、拖长服务启动捕图时间，非对齐并发点仍残留填充计算开销。",
+    "insight": "多档静态图总显存 M_cg = M_pool + |G|·m_priv 中随档位数线性增长的是每张图独立的私有元数据与工作区缓冲 m_priv，而处在同一个 SM 波次区间内的不同并发档位拥有一致的算子调用拓扑，区别仅在于有效行数 M_eff。只要把有效行数改成从固定设备内存地址读取，每个波次区间录制 1 张主图即可：图首用一个轻量修补核写入本步真实 M_eff，各算子内部编号超出 M_eff 的线程块在入口直接返回，既保留单次静态图重放的微秒级提交，又把重复图缓冲和填充访存压近于零。",
+    "how": [
+     "按全卡 SM 单波次容量边界将并发范围划分为 1–3 个波次区间，每个区间仅按其波次上限宽度录制 1 张主 CUDA Graph。",
+     "在主图入口放置一个轻量级设备修补核，每步重放时将当前真实有效行数 M_eff 原地写入 kv_indptr、稀疏索引范围与 MoE 令牌计数缓冲。",
+     "将分页注意力、稀疏索引器、MoE 路由分组及 RMSNorm 等主干内核改为读取该设备端有效行数，超界线程块直接提前退出；权重读取占主导的窄稠密投影则直接按当前波次宽度运行。"
+    ],
+    "when_to_think": "单实例启动捕图耗时超过 60 s 或多档静态图私有缓冲占用超过 2 GB/GPU，且主干注意力与 MoE 算子源码可控可改时，可评估该设想。"
+   },
+   "physics": "静态图显存降至 M_cg = M_pool + k*m_priv（k<=3，省下 (|G|-k)*m_priv）；单步耗时 T_step(M) = τ_replay + T_patch + T_wave(M) + (g_wave-M)*c_exit，其中超界线程块早退开销 c_exit 远小于实算填充行开销 c_pad。",
+   "ceiling": "全并发范围仅需录制 1–3 张静态图、冷启动捕图压缩至 5 s 以内，并释放绝大多数每档私有图缓冲。",
+   "variants": [
+    {
+     "name": "按需补录热点档位",
+     "when": "底层闭源或第三方主干算子暂不支持读取设备端动态行数",
+     "note": "在不改底层算子的前提下设定固定图显存预算，仅对线上实际高频命中的并发档位按需延迟录制并缓存静态图，避免启动时盲目录满几十个冷门档位。"
+    }
+   ],
+   "merged_from": [
+    "decode.graph_and_wave.single_graph_device_dispatch"
+   ],
+   "gain_sources": [
+    {
+     "source": "（理论推导）省去几十至上百个档位重复分配的私有图缓冲显存",
+     "why": "将需要常驻显存的静态图份数从 24–259 张压缩到 1–3 张波次主图。",
+     "typical": "按实测每档私有缓冲 0.121 GB 及 259 档多占 4.86 GB 折算，每张 GPU 预计可释放 1.5–4.5 GB 显存回补给 KV 缓存池。",
+     "evidence": [
+      "rn_dec_dsv41f_t20_dense_cg",
+      "rn_dec_trtllm_cg_plus8_trap"
+     ]
+    },
+    {
+     "source": "（理论推导）用超界线程块微秒级提前退出替代填充行的真实访存与计算",
+     "why": "编号超出真实有效行数的线程块在核函数入口立即退出，不再发起显存读取或占用计算单元。",
+     "typical": "非档位对齐并发点的单步耗时预计可降低 5%–12%（此前实测 b=5 填充到 8 时有 82% 的填充耗时花在无效行的稠密索引准备上）。",
+     "evidence": [
+      "rn_dec_dsv41f_t20_dense_cg"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "标准 cuBLASLt 等闭源矩阵乘句柄不支持从设备内存动态读取矩阵行数",
+     "symptom": "稠密线性投影层在图重放时仍固定按录图时的最大行数执行计算。",
+     "cause": "常规 BLAS 库在捕获 CUDA Graph 时已将 M 维大小固化在主机下发的描述符句柄内。",
+     "mitigation": "对行数敏感的投影或分组矩阵乘改用支持读取设备端有效行数掩码的 CUTLASS、DeepGEMM 或 Triton 内核。"
+    },
+    {
+     "issue": "整池只录单张最大图时在极小并发下仍存在跨多波派发空线程块的硬件开销",
+     "symptom": "用录制在 256 行的单张大图去跑 1 条请求时，仍比专属 bs=1 小图慢出数百微秒。",
+     "cause": "硬件网格调度器分批拉起并退休大量立即早退的空线程块仍需消耗每波固定的派发延迟。",
+     "mitigation": "不采用全范围单张超大图，而是按 SM 单波次容量边界分段录制 2–3 张波次主图。"
+    }
+   ],
+   "gain_estimate": {
+    "metric": "显存",
+    "low_pct": 5,
+    "high_pct": 17,
+    "assumption": "对比录制 24–259 个细密档位的常规静态图方案，按释放回 KV 池的单卡显存占比折算。",
+    "basis": "theory",
+    "evidence": [
+     "rn_dec_trtllm_cg_plus8_trap"
+    ]
+   },
+   "evidence_tier": "theory",
+   "preconditions": [
+    "注意力、稀疏索引与 MoE 等主干算子源码可控，支持改为从设备内存读取本步有效行数"
+   ],
+   "implementations": [],
+   "opt_points": [
+    {
+     "id": "op_decode_batching_and_graph_wave_master_graph",
+     "title": "为主干算子接入设备端有效行数早退逻辑，用 2–3 张波次主图替代密集分档捕图",
+     "track": "long_term",
+     "trigger": "单实例启动捕图超过 30 s，或多档静态图私有缓冲占用超过 1.5 GB/GPU",
+     "expected_gain": "释放图显存扩充 KV 池并消除填充计算，端到端吞吐预计提升 5%–15%",
+     "gain_estimate": {
+      "low_pct": 5,
+      "high_pct": 15,
+      "metric": "吞吐",
+      "basis": "theory"
+     },
+     "effort": "高",
+     "owner_role": "decode",
+     "handoffs": [
+      "kernels"
+     ],
+     "evidence": [
+      "rn_dec_dsv41f_t20_dense_cg"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "kernels",
+     "target": "kernels.mla_sparse.sparse_indexer_and_block_sparse",
+     "ask": "在稀疏索引器、分页注意力与 MoE 内核入口支持读取设备端有效行数并让超界线程块提前返回",
+     "contract": "超界线程块早退额外开销不超过 1 µs/核"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "开启 PDL 头尾重叠时下游内核提前启动可能读到上一步残留的旧行数",
+     "type": "ACCURACY_TRAP",
+     "detail": "若图首行数修补核与第一个消费该行数的算子之间开启了可编程依赖启动（PDL）提前拉起，下游线程块可能在修补写回完成前读到旧的 M_eff，需在修补写回后插入显式依赖栅栏同步。"
+    }
+   ],
+   "validation_plan": {
+    "minimal_experiment": "在单卡搭建『稀疏索引 + 分页 MLA + MoE』单层微基准，录制 1 张宽度 32 的波次主图并接入设备端行数早退，实测 M=3/5/7 时相对专属档位图的耗时偏差与显存占用。",
+    "success_criteria": "M=3/5/7 实测耗时与专属档位图差距不超过 2%，同时省去 80% 以上的填充开销与多档私有图显存。",
+    "kill_criteria": "若无法改造的闭源算子占总填充开销超过 50%，或每步图首修补与同步开销超过 0.15 ms，则放弃该方案。",
+    "effort": "中"
+   },
+   "risks": [
+    "开启 PDL 提前启动时若漏加依赖栅栏可能读到旧的有效行数",
+    "闭源矩阵乘内核无法插入早退分支，仍需按所在波次宽度算完"
+   ],
+   "refnotes": [
+    "rn_dec_dsv41f_t20_dense_cg",
+    "rn_dec_trtllm_cg_plus8_trap"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_decode",
+   "topic": "decode.batching_and_graph",
+   "domain": "decode"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "decode.batching_admission.token_growth_reservation",
+   "why": "价值低：无实现的设想"
+  },
+  {
+   "v2_method": "decode.batching_admission.hetero_verify_wave_budget",
+   "why": "重复：已含于 M=Σq_i；缩短草稿归 specdec"
+  },
+  {
+   "v2_method": "decode.graph_and_wave.demand_aware_lazylru_cg",
+   "why": "重复：并入少图设想的变体"
+  }
+ ],
+ "domain": "decode"
+}

@@ -1,0 +1,72 @@
+{
+ "summary": "由于知识库路由与现有条目不保证全面，通过“定期外部扫描扩展（扫描框架/论文→light 抓读→heavy 抽象→Core 审查）”与“实验内新知识实时回流（正向实测、负向证伪、版本守卫、按需补盲搜索、工具经验）”双闭环持续扩充并保鲜知识库。",
+ "scheduled_external_pipeline": [
+  {
+   "stage": "Stage 1：定期扫描与覆盖缺口定靶",
+   "cadence_and_owner": "按版本迭代增量扫描 + 覆盖矩阵盘点 + 新硬件/新架构发布即时触发；由维护端编排脚本生成待抓队列",
+   "inputs": "主流引擎（vLLM / SGLang / TRT-LLM / Dynamo / LMDeploy）Release 与高优 PR、底层库（FlashInfer / DeepGEMM / FlashMLA / CUTLASS / Triton / TileLang / Helion / AITER / DeepEP / Mooncake / NIXL / LMCache / NCCL / `kernel-hub`）变更、系统顶会与 arXiv 推理方向论文、NVIDIA/AMD 硬件白皮书、MLPerf/InferenceX 基准及性能排错工具文档。",
+   "actions": "对比上次扫描锁定的 commit SHA / 版本号 / HTTP ETag，结合 §6 覆盖清单（各量化组合 `wq×aq×kvq×qscale`、SM80–SM120 与 CDNA3/4 硬件、稠密/MoE/MLA/稀疏/线性混合/多模态模型、各类负载与 `tools` 工具域）定位空白象限或重大新方法。涉及新增专题或扩充画像词表时，先建 `draft` 提案（参考 PyTorch RFC 状态机 `rn2_meta_pytorch_rfc_lifecycle`）。",
+   "deliverable": "按领域分组的抓取任务单（含目标 URL/commit、精确章节或文件范围、拟填补的覆盖缺口）"
+  },
+  {
+   "stage": "Stage 2：`light` 定向抓读与外链拆细",
+   "cadence_and_owner": "按领域并行派发只读 `light` 子 Agent（`doc_summarizer`）",
+   "inputs": "Stage 1 任务单 + 目标专题现有 `refnote` 列表",
+   "actions": "严守 `light` 权限边界（只读整理，不改引擎代码、不连集群 `rn_meta_fs_light_guard`），按指定章节、`file:line` 或 PR diff 抓取一手事实，不存全文：① 将来源拆为 `refs/<ref_id>.json`（<=1KB）与多条原子 `refnote`（<=600B，含一句话摘要、<=3条<=200字原文短引用、带条件与单位的数字、适用版本与 `snippet_sha256`）；② 编写平实的候选差距说明（建议挂入哪个现有专题/方法或新建专题、解决什么问题、已知收益与限制、适用画像）。",
+   "deliverable": "候选 `refs/*.json` 引注包 + 结构化差距摘录底稿"
+  },
+  {
+   "stage": "Stage 3：`heavy` 跨源抽象、建模与设想推导",
+   "cadence_and_owner": "每专题独立派发 `heavy` 架构设计子 Agent（`evolver`）",
+   "inputs": "`light` 底稿 + 现有 L0/L1/L2 条目 + `presets.json` 12 个预设画像",
+   "actions": "拒绝把单篇 PR 或论文写成孤立流水账：① 跨框架抽出共同方法族与统一物理关系式，用平实语言写清 `idea`（本质省哪部分时间/字节/同步及何时想到它）、`gain_sources`、`common_issues` 与带前提的 `gain_estimate`；② 去模型名绑定，转为结构特征与 `wq/aq/kvq/qscale` 表达；③ 将新发现的框架未接线能力登记为 `VERSION_TRAP` + `long_term` 优化点，已就绪能力登记为 `quick_cherry_pick`；④ 基于新物理机制推导 1–2 个尚无现成实现的 `proposal` 设想方案（标 `theory`，补齐 `validation_plan` 与 `kill_criteria`）；⑤ 更新 L0 路由规则并在 12 个预设画像上试跑验证区分度，完成 `first_principles_check`（q1..q8）后运行 `rsi kb index` 与 `rsi kb lint`。",
+   "deliverable": "通过本地索引与静态门禁自检的知识增量 PR"
+  },
+  {
+   "stage": "Stage 4：`Core` 双层独立盲审与合入发布",
+   "cadence_and_owner": "`gatekeeper` 自动预审 + 零记忆 `blind_auditor`（`heavy`）+ `core_maintainer`",
+   "inputs": "Stage 3 提交的 `[KB][<domain>]` / `[Tools][<topic>]` / `[Proposal][<domain>]` PR",
+   "actions": "先过第 1 层确定性门禁（T18 契约、字节预算、词表、隐私、零死链、分支零落后 `rn2_meta_vllm_ci_freshness`），再由零记忆盲审员按 `core_review.checklist`（CR-01..CR-14）逐条核对原文短引用、算力/带宽口径、三分归因与新 Agent 检索可命中性（`rn2_meta_vllm_docs_test`），合规后 Squash Merge 合入 `main`。",
+   "deliverable": "已合入主干并更新 `kb_index.json` 的正式知识节点"
+  }
+ ],
+ "in_experiment_feedback_loops": [
+  {
+   "channel": "1. 正向实测突破回流（Verified Gain）",
+   "when_triggered": "S2 单点 `rsi bench` 达标并合流通过 `stats-gate`、客观真题精度门禁与独立 `auditor` 签章，或 S3/S4 正式端到端产出新验证记录",
+   "how_it_flows_back": "由 `card_drafter`（`light`）从原始 `REPORT.md`、`summary.json` 与 `audit_receipt.json` 提取脱敏 `refnote` 与 L3 实验记录草稿，交领域 `heavy` 核实物理机制后原地更新所属 L2 方法的 `implementations`（补齐实测平台与 `wq/aq/kvq/qscale`）、`observed_in`、`gain_sources` 与 `gain_estimate`；若该点源自既往 `proposal` 或 `long_term`，按证据将其状态晋升为 `prototype` 或 `verified`。"
+  },
+  {
+   "channel": "2. 负向证伪与失效边界回流（Falsified & Boundary Update）",
+   "when_triggered": "实验中某候选方案实测负收益、引发尾延迟劣化、触发精度退化或被屋脊线/排队算账证伪（`collect(FALSIFIED)` / `rsi shelve`）",
+   "how_it_flows_back": "严禁丢弃负向实验证据。定位物理或工程根因后，在原 L2 方法上原地补充 `common_issues`、`pitfalls`、物理模型交叉点（`crossovers`）及 L1 `method_compare.loses_when`，写清在何种硬件互联、批次大小或序列长度下不适用并附“（见于 …）”与原始报告 `refnote`，避免后续会话在相同条件下重复试错。"
+  },
+  {
+   "channel": "3. 框架版本守卫与未接线缺口回流（Version Trap -> Long-Term）",
+   "when_triggered": "S1 代码侦察或 S2 剖析发现当前引擎/底层库因源码 `assert`/`ValueError`、缺预编译核或参数未透传而退回慢实现",
+   "how_it_flows_back": "不写成“模型或硬件不支持”，而是在对应 L2 方法登记一条带精确框架版本与 `file:line` 锚点的 `VERSION_TRAP` 避雷项，同时在同一方法下新增或更新一条 `track: \"long_term\"` 优化点（注明触发该开发的毫秒占比条件、接线方案与止损标准），直接支撑跨轮 `long-dev` 立项。"
+  },
+  {
+   "channel": "4. 路由未覆盖时的按需全面搜索回流（On-Demand Gap Fill）",
+   "when_triggered": "S1/S2 运行 `rsi kb route` 触发“不保证全面”补盲条件：画像含知识库未覆盖的新硬件/新模型结构、推荐候选预期收益均偏低、或 S1 解剖最大耗时桶无对应候选方法",
+   "how_it_flows_back": "主会话当场启动即时调研：派 `light` 检索相关开源框架源码、最新 PR 与论文并拆出 `refnote`，再由 `heavy` 结合本 Case 解剖数据建立物理模型、筛选可移植方案或提出带最小验证计划的 `proposal`；无论本轮是否来得及全部实现，所获外部方法、源码锚点与设想方案均在 S4 结算时按提交规范沉淀入库，消除该画像盲区。"
+  },
+  {
+   "channel": "5. 工具实操经验与审计规则回流（Tools & Audit Flywheel）",
+   "when_triggered": "S1/S2/S3 使用 Nsight Systems/Compute、Kineto、NCCL/RDMA 测试或精度探针定位出隐蔽读数偏差、配置陷阱或新型算错模式",
+   "how_it_flows_back": "将最小可用命令、关键参数、读数误区（如 PDL 重叠重复计时、L2 未清缓存虚高、自然投机接受率掩盖复读）沉淀至 `tools.*` 对应方法；若属新型测量或合规漏洞，同步更新 `audit.*` 方法并在 `rsi kb lint` / 审计扫描器中补充可机检守卫（对标 kernel-hub `CONF-*` 条款绑定 `rn2_meta_khub_conformance`）。"
+  }
+ ],
+ "lifecycle_and_staleness_rules": [
+  {
+   "rule": "方案四态演进与证伪归档",
+   "state_machine": "`proposal`（理论设想+最小验证计划） -> `long_term`（立项开发） -> `prototype`（单卡/微测跑通） -> `verified`（高并发端到端与独立盲审通过）；若触发 `kill_criteria` 证伪则转为 `shelved_with_evidence`",
+   "governance": "每次状态跃迁必须提交对应阶段的客观证据并通过 Core 盲审（`rn2_meta_khub_govctl_rfc`）；证伪方案保留失败机理与适用边界在 `common_issues`/`pitfalls` 中供排雷参考，从正向路由优先生效集中降权；处于 `draft` 的扩展提案若长期无实质进展标为 `stalled`（`rn2_meta_pytorch_rfc_lifecycle`）。"
+  },
+  {
+   "rule": "外链锚点与版本守卫定期保鲜（TTL Re-check）",
+   "state_machine": "`fresh`（引擎与依赖版本一致） -> `stale`（超期或引擎主版本升级） -> `light` 定向重抓锚点 -> `updated`（原地演进）或 `yanked`（永久失效）",
+   "governance": "定时对 `stale` 的滚动文档与仓库锚点派 `light` 重验：若上游正文未变仅刷新 `verified_on`；若上游已合入支持并移除旧 `ValueError` 守卫，原地更新原 `VERSION_TRAP` 注明解除版本与 PR 号，并将配对优化点从 `long_term` 调整为升级或补丁 `quick_cherry_pick`；若外部链接永久失效且无归档，标记 `yanked=true` 退出常规路由。"
+  }
+ ]
+}

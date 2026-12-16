@@ -1,0 +1,1073 @@
+{
+ "id": "specdec.draft_and_memory",
+ "category": "specdec",
+ "owner_role": "specdec",
+ "title": "投机起草机制、草稿量化裁剪与草稿 KV 压缩",
+ "summary": "按单轮接受词数与起草、显存代价之比，选同图特征头、块并行、外挂或免权重检索草稿，再用低比特、热词表与定长环压缩草稿权重和草稿 KV。",
+ "principles": [
+  "P01",
+  "P02",
+  "P06",
+  "P10",
+  "P11"
+ ],
+ "core_idea": "建立起草阶段的时间开销与草稿状态显存模型：围绕草稿串行前向步数 K_serial、草稿权重与状态访存量、草稿 KV 占总显存池比例 η_draft 以及无权重检索命中率 r_skip，权衡起草精度（Ω）与起草成本（T_draft 及显存挤占）。",
+ "model": {
+  "objective": "在主模型拒绝采样保证输出无损的前提下，最小化每产出词综合耗时 (T_draft + T_verify)/Ω，并减少草稿状态对主 KV 显存池的挤占。",
+  "equations": [
+   "每词综合耗时与起草分解：T_tok = (T_draft + T_verify) / Ω；其中 T_draft = (1 - r_skip) · K_serial · (T_draft_w + B · L_buf · b_kv_d / BW_mem + t_launch) + T_match，块并行草稿将串行步数 K_serial 从 γ 压至 1，前缀后缀检索命中时跳过神经起草。",
+   "草稿状态池压缩与容量放大：记未压缩时草稿 KV 占总状态池比例为 η_draft，将草稿保留窗口或位宽压至原比例 ρ_mem 后，主模型可用并发状态池容量放大倍数为 G_pool = 1 / [1 - η_draft · (1 - ρ_mem)]。",
+   "有损压缩草稿的无损净收益判据：因最终输出由主模型分布无损校准，对草稿做低比特量化、滑窗截断或稀疏工作集只影响接受长度 Ω 而不破坏输出无损性；当省下的起草时间 ΔT_draft > (T_draft + T_verify) · |ΔΩ| / Ω（或扩容提升的并发收益超过 |ΔΩ|）时即为净赚。"
+  ],
+  "tradeoffs": [
+   "草稿模型容量 vs 起草延迟：增大草稿参数量或层数能提高单步接受概率，但草稿权重读取与核启动开销同步上升，超过临界点后多出的 T_draft 反而吃掉 Ω 增长的收益。",
+   "自回归链式草稿 vs 单步块并行草稿：单步并行预测多个位置把串行前向次数 K_serial 降为 1，大幅压低小批延迟，但远端位置缺少前序草稿词条件约束，需靠共享主干深层特征弥补接受率。",
+   "全长草稿 KV vs 定长滑窗或稀疏召回工作集：截断为定长环形滑窗或只抽取主模型高注意力页可释放长文显存并压低草稿访存，但当真实依赖跨度超出保留视野时接受长度 Ω 会下滑。"
+  ],
+  "breaks_when": [
+   "低重复度高温度自由生成场景下强开检索类起草，匹配命中率接近零而白付匹配与图分桶填充开销。",
+   "多模态输入占满单步耗时的场景下只优化文本起草，端到端收益被前端视觉编码占比严重稀释。"
+  ]
+ },
+ "physics": "每词综合耗时与起草分解：T_tok = (T_draft + T_verify) / Ω；其中 T_draft = (1 - r_skip) · K_serial · (T_draft_w + B · L_buf · b_kv_d / BW_mem + t_launch) + T_match，块并行草稿将串行步数 K_serial 从 γ 压至 1，前缀后缀检索命中时跳过神经起草。；草稿状态池压缩与容量放大：记未压缩时草稿 KV 占总状态池比例为 η_draft，将草稿保留窗口或位宽压至原比例 ρ_mem 后，主模型可用并发状态池容量放大倍数为 G_pool = 1 / [1 - η_draft · (1 - ρ_mem)]。；有损压缩草稿的无损净收益判据：因最终输出由主模型分布无损校准，对草稿做低比特量化、滑窗截断或稀疏工作集只影响接受长度 Ω 而不破坏输出无损性；当省下的起草时间 ΔT_draft > (T_draft + T_verify) · |ΔΩ| / Ω（或扩容提升的并发收益超过 |ΔΩ|）时即为净赚。",
+ "glossary": [
+  {
+   "term": "One-Model",
+   "plain": "草稿与主模型同进程、共用 CUDA Graph。"
+  },
+  {
+   "term": "MTP / EAGLE-3",
+   "plain": "复用主干特征的草稿头；MTP（源码 NEXTN）为预训练内置。"
+  },
+  {
+   "term": "DSA",
+   "plain": "动态稀疏注意力：索引器打分后只读 Top-k 键值页。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "有特征/块并行草稿且低中并发",
+   "num": {
+    "concurrency": "<=24",
+    "tpot_ms": "<=30"
+   },
+   "first_methods": [
+    "specdec.draft_and_memory.feature_and_block_parallel_drafters"
+   ]
+  },
+  {
+   "when": "无内置草稿头，低并发",
+   "requires_traits": [
+    "draft:none"
+   ],
+   "num": {
+    "concurrency": "<=16",
+    "tpot_ms": "<=35"
+   },
+   "first_methods": [
+    "specdec.draft_and_memory.standalone_parallel_and_mm_drafters"
+   ]
+  },
+  {
+   "when": "高重复子串或无显存余量",
+   "num": {
+    "osl_p50": ">=512",
+    "prefix_hit": ">=0.3"
+   },
+   "first_methods": [
+    "specdec.draft_and_memory.retrieval_lookahead_and_hybrid_draft"
+   ]
+  },
+  {
+   "when": "长文草稿 KV 占池",
+   "num": {
+    "isl_p50": ">=16384"
+   },
+   "first_methods": [
+    "specdec.draft_and_memory.draft_kv_ring_sparse_and_pp_relay"
+   ]
+  },
+  {
+   "when": "动态稀疏注意力超长文（含设想）",
+   "requires_traits": [
+    "attn:dsa"
+   ],
+   "num": {
+    "isl_p50": ">=32768"
+   },
+   "first_methods": [
+    "specdec.draft_and_memory.draft_kv_ring_sparse_and_pp_relay",
+    "specdec.draft_and_memory.dsa_zero_cost_landmark_ring"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "specdec.draft_and_memory.feature_and_block_parallel_drafters",
+   "kind": "established",
+   "title": "同进程主干特征自回归与单步块并行神经起草",
+   "summary": "在同进程单模型与同一静态图内复用主干隐藏特征做多步自回归起草，或通过单次前向块并行去噪与低秩马尔可夫头一次生成整块候选词。",
+   "principles": [
+    "P01",
+    "P06",
+    "P10"
+   ],
+   "merged_from": [
+    "specdec.methods.mtp_eagle3",
+    "specdec.methods.dspark",
+    "specdec.methods.dflash_block_diffusion"
+   ],
+   "variants": [
+    {
+     "name": "原生多词预测与多层特征头（MTP / EAGLE-3）",
+     "when": "模型自带 draft:mtp 或配有同词表 draft:eagle3 权重（步长 2–5）",
+     "note": "融合主干多层隐藏特征逐词自回归起草（串行步数 K_serial=gamma），各主流推理框架生态支持最完善。"
+    },
+    {
+     "name": "单步特征提取加低秩马尔可夫块起草（DSpark）",
+     "when": "内置 draft:dspark 权重且需严控 TPOT 尾延迟",
+     "note": "草稿主干单次前向（K_serial=1）并行提取整块特征，再由片上低秩马尔可夫头保留词间顺序依赖采样出块。"
+    },
+    {
+     "name": "条件块扩散并行去噪（DFlash / DSpine）",
+     "when": "配有 draft:dflash 块扩散权重，目标推测块宽 5–11 词",
+     "note": "通过单次前向（K_serial=1）并行去噪整块掩码槽位，起草耗时与推测块宽近似无关。"
+    }
+   ],
+   "idea": {
+    "problem": "中低并发解码每生成一个词都要重读一遍主模型全部权重；若采用跨进程双引擎起草会引入进程间同步等待，而逐词串行起草在大步长下又会累加多步内核启动延迟。",
+    "insight": "在权重带宽受限区，先用轻量草稿猜出 gamma 个候选词再交由主模型单步并行验证，可把原本 Omega 次主模型权重读取合并为 1 次。将草稿与主模型放进同进程同一张静态图（One-Model）能彻底消除跨进程等待，进一步采用单步块并行草稿（K_serial=1）还能把多步串行起草压成 1 次前向（仅 0.1–1.4 ms）。",
+    "how": [
+     "核对内置或配对草稿权重结构，确认块扩散草稿采用 1+K 还是 K 查询槽位布局。",
+     "开启同进程 One-Model 全链路静态图捕获，核查当前 GPU 架构下草稿算子分派路径与预热分配上界。",
+     "在目标并发下扫描推测步长（2–11），选取总验证行数 B·(gamma+1) 不跨过单波上限的最优档位。"
+    ],
+    "when_to_think": "模型已有原生或配对草稿头，且在线并发较低（concurrency<=24）或延迟门槛较紧（tpot_ms<=30）时；当并发升至 B>=24 逼近算力拐点 M_ridge 时净收益趋近 1.0x。"
+   },
+   "gain_sources": [
+    {
+     "source": "用一次批量验证合并多步主模型全量权重读取",
+     "why": "每成功接受 Omega 个输出词只需从显存读取 1 次主模型权重，直接按接受长度摊薄权重带宽开销。",
+     "typical": "吞吐 +20%–187%，TPOT -25%–53%（SM120 TP8 DSpark 291->508 tok/s）",
+     "evidence": [
+      "rn2_sd_sglang_llama31_8b_eagle3",
+      "rn2_sd_dsv41f_t05_t13_dspark_bringup",
+      "rn2_sd_glm53f_natural_3tier_acc"
+     ]
+    },
+    {
+     "source": "同图融合消除启动空隙并配合小批量紧凑注意力分块",
+     "why": "将起草与验证衔接算子录进同一静态图省去主机发射空隙，32x64 紧凑分块使单 SM 可并发驻留 2 个线程块。",
+     "typical": "c=16 TPOT -9%；B=1 草稿注意力 -72%",
+     "evidence": [
+      "rn2_sd_trtllm_eagle3_h200_b200",
+      "rn2_ka_exp_glm53_fa4_m32_draft"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "非 SM100 架构缺少默认草稿算子二进制或长上下文预热内存溢出",
+     "symptom": "在 SM120 卡上启动草稿专家层报缺 cubin 文件，或百万词上下文预热阶段额外多占 12 GiB 缓冲触发 OOM。",
+     "cause": "部分分支将草稿算子路由硬绑定在 SM100 专属核上，且预热阶段按模型最大上下文长度而非实际批次长度分配缓冲。",
+     "mitigation": "在非 SM100 架构上改派到通用 CUTLASS W4A8/FP8 内核，并将预热缓冲改为按实际运行批次长度上限分配。",
+     "evidence": [
+      "rn2_sd_dsv41f_t05_t13_dspark_bringup"
+     ]
+    },
+    {
+     "issue": "块扩散锚点采样布局配反或线上固化过大推测块宽",
+     "symptom": "服务不报错但实测自然接受长度跌近 1.0，或单池混部跑大块宽时 TTFT p99 恶化 29.8%。",
+     "cause": "sample_from_anchor 开关与草稿权重的 1+K / K 查询布局错配导致词位错移，而过宽块长在高并发下使验证行数越过算力拐点。",
+     "mitigation": "严格对照草稿训练配置核对锚点查询布局，并在真实稳态并发下扫描收敛推测步长。",
+     "evidence": [
+      "rn_sd_vllm_dflash_layouts_dspine",
+      "rn2_sd_dsv41f_t35_agentx_tpot_ttft"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 20,
+    "high_pct": 185,
+    "assumption": "低中并发带宽受限，接受长度 >=2.2，验证行未超拐点。",
+    "basis": "verified",
+    "evidence": [
+     "rn2_sd_sglang_llama31_8b_eagle3"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "SGLang / TRT-LLM / vLLM 投机工作器",
+     "where": "SGLang *_worker_v2.py；TRT-LLM Eagle/MTPDecodingConfig；vLLM method=eagle3|mtp|dflash",
+     "verified_platforms_dtypes": "SM90–SM120；bf16/fp8/mxfp4/nvfp4",
+     "verified_models": "GLM-5.3、DeepSeek-V3/V4、Llama-3/4、Qwen3",
+     "perf_and_pitfalls": "SGLang 25c1c439 快照中上下文并行（DCP）仅切分主模型 KV 而不切草稿 KV，DFLASH 限制 pp_size==1，且 INT8 马尔可夫起草核仅放行 SM90。",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn_dec_sglang_dcp_spec_pd",
+      "rn_sd_local_dspark_int8_markov_sm90_trap",
+      "rn_sd_trtllm_one_model_retirement",
+      "rn_sd_eagle3_token_pred_fusion",
+      "rn_sd_dspark_sglang_blog",
+      "rn_sd_dflash_block_diffusion"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_specdec_draft_and_memory_one_model_step_sweep",
+     "title": "开启同进程 One-Model 图捕获并按并发扫描最优步长",
+     "track": "quick_cherry_pick",
+     "trigger": "模型备有草稿头且延迟门槛 tpot_ms<=30",
+     "gain_estimate": {
+      "low_pct": 20,
+      "high_pct": 140,
+      "metric": "吞吐",
+      "basis": "verified"
+     },
+     "evidence": [
+      "rn2_sd_dsv41f_t37_block_sweep",
+      "rn2_sd_glm53_t08_mtp_acc"
+     ],
+     "effort": "低"
+    },
+    {
+     "id": "op_specdec_draft_and_memory_dcp_hybrid_and_compact_tile",
+     "title": "补齐 DCP 草稿 KV 切分、混合 DP+TP 接线与小批紧凑分块",
+     "track": "long_term",
+     "trigger": "开启 DCP 时草稿 KV 占满显存，或低并发批次 B<=8",
+     "gain_estimate": {
+      "low_pct": 15,
+      "high_pct": 50,
+      "metric": "吞吐",
+      "basis": "verified"
+     },
+     "evidence": [
+      "rn2_dec_sglang_hook_497_guard"
+     ],
+     "effort": "高"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "SGLang 25c1c439 对 INT8 马尔可夫核仅放行 SM90 且拦截混合 DP+TP",
+     "type": "VERSION_TRAP",
+     "detail": "原装 dspark_draft_sampler.py:154 仅允许 sm_90 架构，且 dspark_worker_v2.py:229 与钩子守卫拦截了 attn_tp>1 的混合 DP 配置。",
+     "evidence": [
+      "rn_sd_local_dspark_int8_markov_sm90_trap",
+      "rn2_dec_sglang_hook_497_guard"
+     ]
+    },
+    {
+     "title": "草稿敏感特征层在线低比特量化搭配不当诱发复读或接受率骤降",
+     "type": "ACCURACY_TRAP",
+     "detail": "草稿特征拼接层量化误差过大时会导致预测失真或局部复读，排查异常时可设 --speculative-draft-model-quantization unquant 保留高精度隔离验证。",
+     "evidence": [
+      "rn2_sd_glm53_t08_mtp_acc",
+      "rn2_sd_sglang_draft_quant_flag"
+     ]
+    }
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_specdec",
+   "topic": "specdec.draft_and_memory",
+   "domain": "specdec"
+  },
+  {
+   "id": "specdec.draft_and_memory.standalone_parallel_and_mm_drafters",
+   "kind": "established",
+   "title": "独立小模型、外挂并行头与跨模态对齐起草",
+   "summary": "针对无内置草稿头的模型外挂同词表轻量小模型、单步并行草稿头或零草稿 KV 适配器；多模态场景对齐辅助层与三维位置编码后直接复用文本草稿。",
+   "principles": [
+    "P01",
+    "P02",
+    "P06",
+    "P10"
+   ],
+   "merged_from": [
+    "specdec.methods.pard_uno_heads",
+    "specdec.methods.standalone_draft_model",
+    "specdec.methods.multimodal_specdec"
+   ],
+   "variants": [
+    {
+     "name": "同词表轻量独立小模型（Draft-Target）",
+     "when": "主模型无内置草稿头（draft:none），同族存在参数量占比 <=5% 的轻量模型",
+     "note": "免重训挂载逐词自回归起草（K_serial=gamma），占用独立草稿 KV；实测 1B 小草稿端到端常快于 8B 草稿。"
+    },
+    {
+     "name": "跨尺寸单步并行草稿与零 KV 适配器（PARD / UNO / Hydra）",
+     "when": "备有同词表并行草稿权重，或显存紧张无法分配独立草稿 KV",
+     "note": "单次前向（K_serial=1）生成多候选词；UNO 与 Hydra 不占独立草稿 KV，且带词间顺序依赖的 Hydra 接受率高于独立并行多头。"
+    },
+    {
+     "name": "多模态辅助层映射与纯文本草稿跨模态复用",
+     "when": "模型含多模态视觉塔（extra:vit）且解码阶段以文本生成为主",
+     "note": "显式对齐语言主干辅助隐藏层索引并保持三维旋转位置编码（M-RoPE）在解码期连续递增，免重训复用纯文本草稿。"
+    }
+   ],
+   "idea": {
+    "problem": "许多主模型并未内置原生草稿头；而多模态模型直接套用现成纯文本草稿时，常因视觉词展开打乱三维位置编码或被分块预填截断辅助层特征而遭遇静默全拒。",
+    "insight": "只要外挂草稿的单步权重访存控制在主干的 1%–5% 以内，无论是轻量同族小模型、单步并行草稿头还是零草稿 KV 适配器，都能把多次主干权重读取合并为单步批量验证。多模态模型在解码期本质上仍是纯文本生成，对准语言主干辅助层索引并维持三维 M-RoPE 坐标连续递增，即可零训练复用纯文本草稿头。",
+    "how": [
+     "核对分词器与词表完全一致，选用 0.5B–1.7B 最小同族 FP8 草稿或 PARD 权重，并为小草稿配置低张量并行度（如 TP1）。",
+     "主 KV 显存吃紧时改挂零草稿 KV 的 UNO 或 Hydra 头，约束总验证行数 B*Q_val<=M_ridge。",
+     "多模态服务配置 eagle_aux_hidden_state_layer_ids 对齐语言辅助层，上线前用真实图文请求核验自然接受长度 >=2.0。"
+    ],
+    "when_to_think": "模型无内置草稿头（draft:none）或含多模态视觉塔（extra:vit），且低并发解码受语言主干权重带宽限制时。"
+   },
+   "physics": "W_draft_shard/W_target<=3% 最优；多模态 S_e2e=1/[f_enc_pf+(1-f_enc_pf)*T_tok/T_nospec]。",
+   "gain_sources": [
+    {
+     "source": "用极小同族草稿或单步并行头大幅摊薄目标主干权重读取",
+     "why": "起草步仅读取相当于主干 1%–5% 的权重字节，UNO 与 Hydra 还省去了独立草稿 KV 访存与显存占用。",
+     "typical": "低并发单流最高 3.0x–3.67x（H200 FP8 70B+1B 达 3.55x）",
+     "evidence": [
+      "rn2_sd_trtllm_h200_fp8_draft_target",
+      "rn_sd_pard_target_independent",
+      "rn_sd_uno_discrete_diffusion"
+     ]
+    },
+    {
+     "source": "通过辅助层映射与三维 M-RoPE 保护打通多模态文本草稿复用",
+     "why": "消除图像视觉词展开后的层间特征偏移与三维坐标跳变，免重训恢复正常接受率。",
+     "typical": "接受长度 2.53–2.90，端到端 +30%–67%",
+     "evidence": [
+      "rn2_sd_trtllm_eagle3_h200_b200",
+      "rn2_sd_vllm_mm_qwen25vl_eagle3",
+      "rn2_sd_vllm_mm_llama4_eagle3_aux_layers"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "外挂独立草稿参数量过大或采用无顺序依赖的独立并行多头",
+     "symptom": "70B 主模型配 8B 草稿仅得 2.63x 提速，低于配 1B 草稿的 3.55x；或独立多头增加分支后步时拉长而接受率停滞。",
+     "cause": "过大草稿的多步串行权重访存与跨卡通信过重，而缺乏词间依赖的独立预测头容易组合出前后矛盾的无效分支。",
+     "mitigation": "独立草稿控制在 1.7B 以内并开 FP8，多头起草选用带顺序依赖的 Hydra 或单步并行的 PARD。",
+     "evidence": [
+      "rn2_sd_trtllm_h200_fp8_draft_target",
+      "rn_sd_hydra_sequential_heads"
+     ]
+    },
+    {
+     "issue": "多模态视觉词位置偏移或分块预填截断特征引发静默全拒",
+     "symptom": "服务进程不报错，但图文混合请求的实际接受长度跌至约 1.03，吞吐反输无投机基线。",
+     "cause": "视觉词展开打乱了草稿侧三维 M-RoPE 连续坐标，或多模态分块预填在块边界截断了喂给草稿的辅助层特征。",
+     "mitigation": "上线前实测图文请求自然接受率；在未修复分块截断的引擎版本上先关闭多模态分块预填。",
+     "evidence": [
+      "rn2_sd_sglang_vlm_eagle3_accept1_trap",
+      "rn2_sd_vllm_mm_llama4_chunked_prefill_trap"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 30,
+    "high_pct": 170,
+    "assumption": "bs=1..4 带宽受限，草稿参数比 <=5% 或多模态已对齐。",
+    "basis": "verified",
+    "evidence": [
+     "rn2_sd_trtllm_eagle3_h200_b200"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "TRT-LLM / vLLM / SGLang 小草稿、PARD 与 UNO",
+     "where": "TRT-LLM DraftTarget/PARDDecodingConfig；vLLM method=draft_model|pard；SGLang speculative_hook.py:457-611",
+     "verified_platforms_dtypes": "SM90/100/120；bf16/fp8/int4",
+     "verified_models": "Llama-3.3-70B+1B、Qwen3、Qwen2.5-VL、Llama-4",
+     "perf_and_pitfalls": "SGLang 25c1c439 快照中 STANDALONE 限制 attn_dp_size==1，UNO 限制单卡 TP=PP=1 与 SM90 FA3；长期可补齐 DP 复制与跨模态 M-RoPE 修复（预计提速 25%–65%）。",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn2_sd_vllm_draft_model_cli",
+      "rn2_sd_vllm_mm_crossmodal_draft_model",
+      "rn_sd_sglang_uno_constraints",
+      "rn2_sd_sglang_standalone_dp_limit"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_specdec_draft_and_memory_pair_min_fp8_or_mm_reuse",
+     "title": "外挂 <=1.7B FP8 同族小草稿、PARD 头或复用多模态文本草稿",
+     "track": "quick_cherry_pick",
+     "trigger": "模型无内置草稿头（draft:none）或含视觉塔（extra:vit），且并发 concurrency<=8",
+     "gain_estimate": {
+      "low_pct": 30,
+      "high_pct": 255,
+      "metric": "吞吐",
+      "basis": "verified"
+     },
+     "evidence": [
+      "rn2_sd_trtllm_h200_fp8_draft_target"
+     ],
+     "effort": "低"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "SGLang 的 STANDALONE 模式不支持 Attention-DP 且 UNO 仅限单卡 FA3",
+     "type": "VERSION_TRAP",
+     "detail": "原装 STANDALONE 模式拦截 attn_dp_size>1，且 speculative_hook.py:457-611 将 UNO 限制在单卡 TP=PP=1 与 SM90 FA3 后端。",
+     "evidence": [
+      "rn2_sd_sglang_standalone_dp_limit",
+      "rn_sd_sglang_uno_constraints"
+     ]
+    }
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_specdec",
+   "topic": "specdec.draft_and_memory",
+   "domain": "specdec"
+  },
+  {
+   "id": "specdec.draft_and_memory.retrieval_lookahead_and_hybrid_draft",
+   "kind": "established",
+   "title": "零显存后缀检索起草、检索-神经混合路由与思考段有界放宽",
+   "summary": "利用自适应后缀树零显存匹配高频重复片段起草；长思考或代码场景将其前置在神经草稿前免跑冗余前向，或在契约允许时对思考段有界放宽接受。",
+   "principles": [
+    "P01",
+    "P02",
+    "P10",
+    "P11"
+   ],
+   "merged_from": [
+    "specdec.methods.retrieval_suffix_ngram",
+    "specdec.methods.lookahead_jacobi",
+    "specdec.methods.reasoning_relaxed_and_hybrid"
+   ],
+   "variants": [
+    {
+     "name": "自适应后缀树与后缀自动机检索（SuffixDecoding / SAM）",
+     "when": "多轮 Agent、代码编辑、RAG 等高重复拷贝负载，或显存无余量挂载神经草稿时",
+     "note": "CPU 侧维护后缀索引，零权重与零草稿 KV 占用，无匹配时自动缩为 0 步不增加无效验证负担。"
+    },
+    {
+     "name": "检索-神经无损混合与思考段有界放宽（SAEnhancer）",
+     "when": "已挂载神经草稿服务长思考或代码任务；宽松接受仅限契约批准（acc_gate:relaxed）",
+     "note": "后缀连续匹配 >=4 词时直接送主模型验证并跳过神经草稿前向；获批宽松门禁时仅对中间思考段有界放宽接受。"
+    }
+   ],
+   "idea": {
+    "problem": "高并发或长上下文占满显存时无法挂载神经草稿模型；而纯神经草稿在长段代码拷贝与重复推导中受单步块宽限制，遇到近义过渡词微差还会整串被拒。",
+    "insight": "自适应后缀树无需任何模型权重和草稿 KV，可在微秒级匹配十余词的重复片段并在失配时自动缩回 0 步，全并发区间均不会因盲猜拖慢主验证；将其叠在神经草稿前，还能在高频拷贝段落直接省去草稿前向计算。对于长思考负载，仅在契约允许有损容差时对中间思考段有界放宽近义词阈值并在答案段恢复严格验证，可显著减少总验证步数。",
+    "how": [
+     "在代码、RAG 或多轮 Agent 场景开启自适应后缀检索替代定长 N-gram，Attention-DP 下对齐静态图定长填充档位。",
+     "长思考负载在神经草稿前叠加后缀增强（匹配阈值 >=4 词），高置信命中时直接跳过草稿模型前向。",
+     "严格精度门禁下全程保持逐词无损拒绝采样；仅在获批宽松门禁时配置解析器对 <think> 段开启小阈值放宽并核验千题精度。"
+    ],
+    "when_to_think": "请求含高频上下文拷贝、代码编辑、超长思考输出（osl_p50>=2000）或显存零余量时。"
+   },
+   "gain_sources": [
+    {
+     "source": "零显存自适应匹配长重复串且失配零验证负担",
+     "why": "拷贝段与重复公式一次可提交十余个候选词，无匹配片段自动退回 0 步而不消耗主模型验证算力。",
+     "typical": "高重复代码最高 5.3x；长思考 SAM 2.66x（单 EAGLE-3 1.93x）",
+     "evidence": [
+      "rn_sd_vllm_suffix_vs_ngram",
+      "rn_sd_suffix_decoding_paper",
+      "rn2_sd_iclr26_reasoning_sam_hybrid"
+     ]
+    },
+    {
+     "source": "检索前置分流直接省去拷贝段落的神经草稿前向耗时",
+     "why": "高匹配度拷贝段直接走零显存后缀树提交候选词，跳过 GPU 侧草稿模型前向计算。",
+     "typical": "长思考混合起草达 2.66x（纯 EAGLE-3 为 1.93x）",
+     "evidence": [
+      "rn2_sd_iclr26_reasoning_sam_hybrid"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "在严格精度门禁下误开思考段宽松接受导致严格匹配掉点",
+     "symptom": "数值灵活提取率几乎不变，但 GSM8K 等评测集的 strict-match 严格匹配率下降 3.26 个百分点。",
+     "cause": "即使放宽阈值极小（delta=0.01），中间思考轨迹的微变仍会改变模型末尾答案的排版格式。",
+     "mitigation": "在 acc_gate:strict 严格门禁下严禁开启宽松接受，仅采用完全无损的后缀检索加神经草稿混合路由。",
+     "evidence": [
+      "rn2_sd_sglang_relaxed_thinking_pr7702"
+     ]
+    },
+    {
+     "issue": "Attention-DP 模式下后缀检索被静态图枚举守卫拦截",
+     "symptom": "开启 Attention-DP 搭配 N-gram 或后缀检索起草时，启动触发枚举断言失败或被迫退回慢速逐算子执行。",
+     "cause": "部分引擎版本的静态图捕获分支未覆盖无权重检索起草的变长候选填充桶。",
+     "mitigation": "补齐 Attention-DP 下检索起草的定长填充静态图档位，并与神经草稿混合运行。",
+     "evidence": [
+      "rn2_sd_dsv41f_t37_ngram_guard",
+      "rn_sd_local_spec_algo_enum",
+      "rn2_sd_iclr26_reasoning_sam_hybrid"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 20,
+    "high_pct": 166,
+    "assumption": "负载含重复子串；高温低重复闲聊近 0%。",
+    "basis": "verified",
+    "evidence": [
+     "rn_sd_suffix_decoding_paper"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "vLLM / Arctic / TRT-LLM 后缀解码与宽松接受",
+     "where": "vLLM method=suffix（PR #25784）；TRT-LLM SADecodingConfig；SGLang --speculative-relaxed-thinking",
+     "verified_platforms_dtypes": "SM90–SM120；与主模型精度无关",
+     "verified_models": "稠密、MoE、推理模型",
+     "perf_and_pitfalls": "自适应后缀检索零额外显存占用且全并发区间优于定长 N-gram；思考段宽松接受属于有损近似，须经精度契约批准。",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn_sd_arctic_suffix_hybrid",
+      "rn2_sd_trtllm_sa_enhancer",
+      "rn2_sd_trtllm_r1_relaxed_acceptance"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_specdec_draft_and_memory_enable_suffix_or_sa_enhancer",
+     "title": "开启自适应 SuffixDecoding 或在神经草稿前叠加 SAEnhancer",
+     "track": "quick_cherry_pick",
+     "trigger": "高重复拷贝任务或长思考输出（osl_p50>=2000）",
+     "gain_estimate": {
+      "low_pct": 15,
+      "high_pct": 160,
+      "metric": "吞吐",
+      "basis": "verified"
+     },
+     "evidence": [
+      "rn_sd_vllm_suffix_vs_ngram"
+     ],
+     "effort": "低"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "严格精度门禁下误开启思考段宽松接受引发严格格式匹配超限掉点",
+     "type": "ACCURACY_TRAP",
+     "detail": "实测即便设置极小阈值 delta=0.01 仍会使 GSM8K strict-match 下降 3.26 个百分点，严格门禁下只能启用无损混合起草。",
+     "evidence": [
+      "rn2_sd_sglang_relaxed_thinking_pr7702"
+     ]
+    }
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_specdec",
+   "topic": "specdec.draft_and_memory",
+   "domain": "specdec"
+  },
+  {
+   "id": "specdec.draft_and_memory.draft_quant_vocab_trim_and_fp8_kv",
+   "kind": "established",
+   "title": "草稿权重量化、热词表裁剪与草稿 KV 压缩",
+   "summary": "保持主模型验证头精度，分别评估草稿权重量化、热词表裁剪和草稿 KV 量化。主池扩容按草稿实际释放的字节计算，共用页表与缓存管理器仍需为草稿各层分配 KV。",
+   "principles": [
+    "P01",
+    "P02",
+    "P10",
+    "P11"
+   ],
+   "merged_from": [
+    "specdec.methods.draft_quantization",
+    "specdec.draft_memory.shared_ctx_and_fp8_draft_kv"
+   ],
+   "variants": [
+    {
+     "name": "草稿线性层与打分头 FP8 / MXFP8 量化",
+     "when": "低张量并行度或独立小草稿使单卡草稿权重分片 W_draft_shard >= 0.8 GB",
+     "note": "16 位权重转 FP8 时，量化部分的数据字节减半。需计入缩放元数据和保留 BF16 的敏感层，主模型验证头保持原精度。"
+    },
+    {
+     "name": "草稿打分头高频子词表裁剪（FR-Spec）",
+     "when": "大词表（vocab>=100000）模型草稿打分头耗时重且非分离部署解码端",
+     "note": "草稿头只计算高频词，再映射回主词表。投影矩阵的读取字节近似按保留词表比例缩小，耗时还受内核和映射开销影响。"
+    },
+    {
+     "name": "草稿 KV 量化与融合反量化",
+     "when": "草稿 KV 占比较大，且草稿后端支持低精度读写和融合反量化",
+     "note": "核对草稿各层实际使用的 KV 类型。16 位转 FP8 可将数据字节减半，缩放因子和分页填充另计。仅共用页表不能推断 KV 数据去重。"
+    }
+   ],
+   "idea": {
+    "problem": "宽专家并行或大词表下每卡每步要读取数 GB 的 16-bit 草稿权重；而在保留全局前缀缓存树时，16-bit 草稿 KV 也会大量挤占主缓存池。",
+    "insight": "分别核算草稿权重读取时间、草稿 KV 驻留字节和每轮接受长度 Ω。主模型保持原精度，并用实际草稿分布做严格拒绝采样时可保持目标分布。量化或裁词仍可能降低 Ω，需复测精度和每输出词耗时。",
+    "how": [
+     "记录每卡草稿权重 W_draft_shard、草稿占总 KV 字节比例 η_draft 和每轮接受长度。分别测量各项改动，固定请求、并发、主模型与草稿图配置。",
+     "对大体积草稿开启块缩放 FP8，大词表配置 --speculative-token-map 裁剪热词表；主模型最终验证头保持原精度不压缩。",
+     "确认具备寄存器融合反量化核后再开启草稿 FP8 KV 并加载校准 kv_scale；单核微测前先读写大缓冲冲刷 L2 缓存。"
+    ],
+    "when_to_think": "草稿单步耗时 >=0.8 ms，或单池混部需保留全局前缀树共享同时压缩草稿 KV 显存占用时。"
+   },
+   "physics": "权重读取受带宽限制时 ΔT_w≈ΔW/BW_mem。固定 KV 预算和请求长度，η_draft 为原草稿占总 KV 字节的比例，ρ_mem 为改动后草稿独占字节与原草稿字节之比。主池词数倍率 G_pool=1/[1−η_draft·(1−ρ_mem)]。",
+   "gain_sources": [
+    {
+     "source": "量化草稿权重或裁剪低频词表，减少冷态权重读取",
+     "why": "量化缩小每个权重元素，裁词减少草稿投影矩阵的行数。两者都需单独验证对接受长度的影响。",
+     "typical": "旧分支 b=1 时，草稿 Block-FP8 与 DP 草稿图合用每步约省 2.0 ms。缺少固定草稿图后只改量化的吞吐对照。",
+     "evidence": [
+      "rn2_sd_glm53f_dflash_draft_fp8",
+      "rn2_sd_sglang_fr_spec_vocab"
+     ]
+    },
+    {
+     "source": "减小草稿每词 KV 字节，释放主池可用空间",
+     "why": "固定请求长度和 KV 预算，对照压缩前后草稿各层实际分配字节。只有省下的空间能重新分配给主池时，容量才会增加。",
+     "typical": "理论算例中 η_draft=25%，忽略缩放和分页开销，全长草稿 KV 从 16 位转 FP8 可使主池容量增加约 14.29%。仅合并管理和传输且字节数不变时，ρ_mem=1，容量不变。",
+     "evidence": [
+      "rn2_kv_trtllm_fp8_nvfp4_kv"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "用孤立内核的微测结果估计服务吞吐",
+     "symptom": "微测提速，但在服务负载下步时或吞吐变化很小。",
+     "cause": "微测和服务的缓存状态、批次、并发及关键路径可能不同，接受长度变化也会抵消单步节省。",
+     "mitigation": "区分冷、热缓存，记录草稿内核在关键路径的耗时。固定请求轨迹和并发做端到端对照。",
+     "evidence": [
+      "rn2_kc_reanchor_l2_micro_vs_e2e"
+     ]
+    },
+    {
+     "issue": "缺少寄存器融合反量化核、漏配缩放因子或触发平台守卫拦截",
+     "symptom": "开启 FP8 KV 后步时变慢；SM120 上开启草稿头 mxfp8 报错；多 DP 下上下文延迟物化被自动关闭。",
+     "cause": "整页反量化写回显存增加了往返流量，且 SGLang 25c1c439 将草稿头低比特路径绑定在特定 DSL 核上。",
+     "mitigation": "仅在具备寄存器融合反量化核的路径开启 FP8 KV 并配准 kv_scale；在 SM120 上将草稿头改派到通用 CUTLASS 核。",
+     "evidence": [
+      "rn2_kv_sgl_kv_dtype_and_scales",
+      "rn_sd_local_dspark_defer_kv_trap",
+      "rn_sd_local_dspark_lm_head_probe_trap"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "主 KV 池容量",
+    "low_pct": null,
+    "high_pct": null,
+    "assumption": "按草稿独占字节的实际变化估算，复核同一预算下可分配的主池词数。仅启用共享管理与传输时，缺少字节减少的证据就按 ρ_mem=1 估算。",
+    "basis": "supported",
+    "evidence": [
+     "rn2_kv_trtllm_fp8_nvfp4_kv"
+    ]
+   },
+   "evidence_tier": "supported",
+   "implementations": [
+    {
+     "name": "SGLang 草稿量化与热词表，TRT-LLM 草稿 KV 管理与传输",
+     "where": "SGLang --speculative-draft-model-quantization、--speculative-token-map。TRT-LLM 直接启动时在 P/D 两端设置 TRTLLM_DISAGG_SHARED_DRAFT_KV=1 或 auto。",
+     "verified_platforms_dtypes": "TRT-LLM 目标 KV 为 FP8 时，草稿 KV 默认仍为 BF16，除非草稿另行声明 draft_kv_dtype。",
+     "verified_models": "DFlash 和支持共用缓存管理器的独立 DSpark 草稿",
+     "perf_and_pitfalls": "SGLang 的 P-D 分离解码端不支持缩减草稿词表。TRT-LLM 在布局兼容时共用 KV 缓存管理器和页表，P/D 间将草稿页随目标页一起传输。草稿各层仍按自身精度分配 KV，不能据此假设数据去重。",
+     "status": "DOC_CLAIM",
+     "refnotes": [
+      "rn2_sd_sglang_draft_quant_flag",
+      "rn2_sd_sglang_fr_spec_vocab",
+      "rn2_sd_trtllm_dflash_shared_kv",
+      "rn2_kv_trtllm_fp8_nvfp4_kv"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_specdec_draft_and_memory_unsharded_fp8_hot_vocab_kv",
+     "title": "对大体积草稿开启 FP8 权重、高频热词表或融合草稿 FP8 KV",
+     "track": "quick_cherry_pick",
+     "trigger": "草稿权重读取占用较多步时，或草稿 KV 明显限制主池容量",
+     "gain_estimate": {
+      "low_pct": null,
+      "high_pct": null,
+      "metric": "吞吐",
+      "basis": "supported",
+      "assumption": "旧分支仅报告 b=1 下量化与 DP 草稿图的联合步时变化，单项吞吐待测。",
+      "evidence": [
+       "rn2_sd_glm53f_dflash_draft_fp8"
+      ]
+     },
+     "evidence": [
+      "rn2_sd_glm53f_dflash_draft_fp8"
+     ],
+     "effort": "低",
+     "expected_gain": "独立测量草稿耗时、接受长度与整机吞吐，同时核对主池可分配词数。"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "误将草稿权重量化或热词表裁剪套用到主模型最终验证词表头",
+     "type": "ACCURACY_TRAP",
+     "detail": "无损拒绝采样依赖目标分布和正确映射的草稿分布。若同时修改主模型验证头，需单独验证目标分布与真题精度。",
+     "evidence": [
+      "rn2_sd_sglang_draft_quant_flag",
+      "rn2_sd_glm53f_dflash_draft_fp8"
+     ]
+    }
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_specdec",
+   "topic": "specdec.draft_and_memory",
+   "domain": "specdec",
+   "ceiling": "纯假设下，若仅通过数据去重消除原草稿 KV 字节的比例 f，则 ρ_mem=1−f。η_draft=25% 时，f=1 的理论扩容上限约为 33.33%。不能因启用 TRTLLM_DISAGG_SHARED_DRAFT_KV 就取 f>0。",
+   "refnotes": [
+    "rn2_sd_sglang_draft_quant_flag",
+    "rn2_sd_sglang_fr_spec_vocab",
+    "rn2_sd_trtllm_dflash_shared_kv",
+    "rn2_kv_trtllm_fp8_nvfp4_kv",
+    "rn2_sd_glm53f_dflash_draft_fp8"
+   ]
+  },
+  {
+   "id": "specdec.draft_and_memory.draft_kv_ring_sparse_and_pp_relay",
+   "kind": "established",
+   "title": "长文草稿定长环、稀疏工作集与流水线尾窗中继",
+   "summary": "长上下文下将固定滑窗草稿压为定长环形 KV 缓冲，对全注意力草稿筛选句首与高分词工作集并重映射位置编码，流水线预填仅跨段中继尾窗隐藏态。",
+   "principles": [
+    "P01",
+    "P02",
+    "P10",
+    "P11"
+   ],
+   "merged_from": [
+    "specdec.draft_memory.sliding_window_kv_ring",
+    "specdec.draft_memory.sparse_working_set_kv",
+    "specdec.draft_memory.pp_tail_hidden_relay"
+   ],
+   "variants": [
+    {
+     "name": "固定滑窗草稿定长环形 KV 缓冲",
+     "when": "草稿各层均为固定滑窗注意力且输入较长（如 isl_p50>=16384）",
+     "note": "滑窗外注意力权重恒为零，按窗口长度取模循环覆写约 2K 词页槽，输出结果与接受长度完全不变。"
+    },
+    {
+     "name": "全注意力草稿稀疏工作集与位置重映射（MagicDec / FreeLong）",
+     "when": "全注意力草稿在 >=32K 长上下文下步时飙升或接受长度下跌超过 30%",
+     "note": "固定保留句首汇聚合 token、约 2K 高注意力得分词与近期尾窗，并将选中词位置连续重排进草稿有效视野 R。"
+    },
+    {
+     "name": "流水线末段草稿驻留与尾窗隐藏态中继",
+     "when": "PCIe 预填池开启 PP>=4 流水线并行挂载有界窗口草稿时",
+     "note": "前序流水段只传末尾 R_keep 行。原本需传 L 行且每行字节相同时，传输字节降幅为 max(0,1−R_keep/L)。"
+    }
+   ],
+   "idea": {
+    "problem": "16K–160K 长上下文下，若按全长分配 16-bit 标准草稿 KV（如主模型 6 KB/词而草稿 20 KB/词），草稿会占去总缓存池高达 77% 的显存并拖慢跨机传输；同时前文证据超出有效视野 R 时接受率会骤降。",
+    "insight": "把草稿保留词数从全长 L_ctx 截为定长窗口 B_buf（2K–4K 词），可使草稿显存容量与跨机传输字节同步缩小 L_ctx/B_buf 倍。由于主模型验证始终读取全长主 KV 缓存，输出分布保持严格无损；对全注意力草稿保留句首词与高分词并把位置重排进有效范围 R=min(L_train, W_win)，即可消除位置越界失准并恢复长文接受率。",
+    "how": [
+     "按页对齐分配定长环形缓冲 B_buf=align_page(W_win+1+Q_val)，将回绕写槽与只读全局前缀树物理隔离。",
+     "对全注意力草稿固定保留句首 4–16 个汇聚合 token与近期尾窗，筛选约 2K 词工作集并将草稿位置号重排进 R 以内。",
+     "在 PP>=4 流水线预填池中让前段仅跨段传递末尾 R_keep 行隐藏态。"
+    ],
+    "when_to_think": "输入中位长度 isl_p50>=16384 且草稿占总 KV 缓存超过 20%，或 >=32K 长文自然接受长度下跌超过 25% 时。"
+   },
+   "physics": "滑窗 B_buf>=W_win+1+Q_val 时 Delta_Omega=0；重映射后 Omega=(1-p_cov)*tau_out+p_cov*tau_in。",
+   "gain_sources": [
+    {
+     "source": "定长环形缓冲归还滑窗外显存并配合尾窗中继削减跨段传输",
+     "why": "每条长文请求的草稿缓存槽固定在约 2K 行常数，流水线前段无需再跨卡发送全长隐藏态。",
+     "typical": "DEP8 案例中单卡主池从 107.2 万词增至 445.3 万词，约为原来的 4.15 倍。另一个 PP4 改动只传末尾 2304 行。",
+     "evidence": [
+      "rn2_sd_glm53f_kv_ring",
+      "rn2_sd_glm53f_pp_relay"
+     ]
+    },
+    {
+     "source": "约 2K 稀疏工作集结合位置重映射压缩访存并恢复远距接受率",
+     "why": "省去草稿对数万低权重中段词的扫描，同时将远端高相关句子重排回草稿有效位置视野 R 内。",
+     "typical": "MagicDec 报告 8×H100 上 64K QA-1 和 100K CWE 的加速比分别为 2.27 和 2.51。FreeLong 报告 32K/128K RULER 接受率为原草稿的 1.8–2.6 倍。",
+     "evidence": [
+      "rn_sd_magicdec_kv_inflection",
+      "rn_sd_freelong_working_set"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "环形缓冲原地覆写污染共享前缀树，或稀疏筛选漏保句首词与位置重排",
+     "symptom": "多请求共享系统提示词后接受率紊乱，或 32K 长文筛出关键句后接受长度仍从 6.50 跌至 2.75。",
+     "cause": "回绕写改写了只读共享前缀页；或工作集漏掉了承载约 75% 注意力权重的第 0 号句首词，抑或保留了超 R 的大位置号。",
+     "mitigation": "将请求私有环形缓冲与只读前缀树隔离；稀疏工作集强制保留句首词并将草稿侧位置索引连续重排进 R 以内。",
+     "evidence": [
+      "rn_kv_sink_boundary_protection",
+      "rn_sd_proximity_law_effective_range"
+     ]
+    },
+    {
+     "issue": "引擎守卫仅放行特定压缩注意力加传输后端的环形缓冲并拦截 PP>1",
+     "symptom": "GQA 草稿仍按全长分配 KV；开启 PP>1 流水线并行挂载块扩散草稿时启动直接抛断言错误。",
+     "cause": "SGLang 原装 dflash_draft_ring.py:1-56 与 speculative_hook.py:331 仅接通了滑窗 MLA 配 mooncake 路径，未接通用页环与跨段中继。",
+     "mitigation": "滑窗 MLA 对准受支持的传输后端；GQA 草稿或 PP>1 预填场景移植通用定长页环与末段尾窗中继逻辑。",
+     "evidence": [
+      "rn_kv_unified_mem_limits",
+      "rn_sd_local_dflash_pp1_trap"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "主 KV 池容量",
+    "low_pct": null,
+    "high_pct": null,
+    "assumption": "全长改为定长环时 ρ_mem=min(1,B_buf/L_ctx)。DEP8 单次记录只适用于原配置，跨段传输量和接受率另计。",
+    "basis": "supported",
+    "evidence": [
+     "rn2_sd_glm53f_kv_ring"
+    ]
+   },
+   "evidence_tier": "supported",
+   "implementations": [
+    {
+     "name": "SGLang 滑窗 MLA 环，MagicDec / FreeLong 工作集",
+     "where": "SGLang dflash_draft_ring.py；arXiv:2408.11049、arXiv:2612.03576",
+     "verified_platforms_dtypes": "SM90–SM120；bf16/fp8/nvfp4",
+     "verified_models": "滑窗 MLA DFlash、DSpark、全注意力小草稿",
+     "perf_and_pitfalls": "SGLang 原装环形草稿缓存仅限滑窗 MLA 配 mooncake 后端，通用 GQA 页环与 PP4 尾窗中继位于历史优化分支。",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn_sd_local_dflash_kv_ring_formula",
+      "rn_sd_local_dspark_gamma_config",
+      "rn_sd_freelong_working_set"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_specdec_draft_and_memory_enable_mla_ring_and_ctx_prune",
+     "title": "启用滑窗 MLA 原生定长草稿环并与前缀树物理隔离",
+     "track": "quick_cherry_pick",
+     "trigger": "滑窗 MLA 草稿且输入中位长度 isl_p50>=16384",
+     "gain_estimate": {
+      "low_pct": null,
+      "high_pct": null,
+      "metric": "主 KV 池容量",
+      "basis": "supported",
+      "assumption": "先验证环形缓冲的支持条件，再按实际分配的草稿槽位复算可用词数。",
+      "evidence": [
+       "rn_sd_local_dflash_kv_ring_formula"
+      ]
+     },
+     "evidence": [
+      "rn_sd_local_dflash_kv_ring_formula"
+     ],
+     "effort": "低"
+    },
+    {
+     "id": "op_specdec_draft_and_memory_port_gqa_ring_ws_and_pp_relay",
+     "title": "移植通用 GQA 定长页环、PP>1 尾窗中继或稀疏工作集",
+     "track": "long_term",
+     "trigger": "GQA 草稿占总缓存池 >25%、PP>1 启动被拦或长文接受率下跌 >30%",
+     "gain_estimate": {
+      "low_pct": null,
+      "high_pct": null,
+      "metric": "吞吐",
+      "basis": "supported",
+      "assumption": "尾窗中继的传输行数和稀疏工作集的接受率均需用当前部署复测端到端吞吐。",
+      "evidence": [
+       "rn2_sd_glm53f_pp_relay",
+       "rn_sd_freelong_working_set"
+      ]
+     },
+     "evidence": [
+      "rn2_sd_glm53f_pp_relay",
+      "rn_sd_freelong_working_set"
+     ],
+     "effort": "高"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "低每词字节主模型搭配未截断的全长 16-bit GQA 草稿导致草稿占池达 77%",
+     "type": "PHYSICAL_WALL",
+     "detail": "主模型每词 6 KB、草稿每词 20 KB，二者均按全长分配时草稿占比为 20/(6+20)≈77%。并发上限还取决于实际可用的 KV 字节预算和上下文长度。",
+     "evidence": [
+      "rn2_sd_glm53f_kv_ring"
+     ]
+    },
+    {
+     "title": "误将草稿侧稀疏工作集驱逐策略直接套用到主模型 KV 缓存池",
+     "type": "ACCURACY_TRAP",
+     "detail": "草稿 KV 激进压到 2K 词仍无损靠的是主模型全长 KV 验证兜底，一旦丢弃主模型中段 KV 就会直接拉低长文评测准确率。",
+     "evidence": [
+      "rn_sd_freelong_working_set",
+      "rn_kv_sink_boundary_protection"
+     ]
+    }
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_specdec",
+   "topic": "specdec.draft_and_memory",
+   "domain": "specdec"
+  },
+  {
+   "id": "specdec.draft_and_memory.dsa_zero_cost_landmark_ring",
+   "kind": "proposal",
+   "title": "复用主模型稀疏索引维护双区定长草稿页环",
+   "summary": "复用动态稀疏注意力主模型现成产出的 Top-k 页索引，在定长草稿缓冲内维护远端锚点页加局部回绕环并重映射位置，零打分开销恢复长文接受率。",
+   "principles": [
+    "P02",
+    "P10",
+    "P11"
+   ],
+   "merged_from": [
+    "specdec.draft_memory.dsa_zero_cost_landmark_ring"
+   ],
+   "variants": [
+    {
+     "name": "预填末块静态钉选双区页环",
+     "when": "首版实现需兼容静态图零主机同步，且关键前文证据在预填末块已确定",
+     "note": "预填末块一次性写入 N_pin 个高分远端锚点页，解码期仅循环覆写后段 N_ring 个局部滑窗页。"
+    },
+    {
+     "name": "解码期按固定步数周期刷新锚点页",
+     "when": "长输出过程中注意力焦点发生跨段迁移，且保留了前文草稿页供换入",
+     "note": "按验证步产出的最新稀疏 Top-k 页号在设备端周期性更新草稿锚点页表。"
+    }
+   ],
+   "idea": {
+    "problem": "长上下文下纯滑窗环因看不见前文远距证据而大幅掉接受率；但现有稀疏工作集方案又需要额外跑注意力打分核或预先物化全长草稿 KV。",
+    "insight": "具备动态稀疏注意力（attn:dsa）的主模型在前向计算时已经产出了高权重 Top-k 历史页索引；直接复用这份索引将定长草稿页池拆成 N_pin 个远端锚点页加 N_ring 个局部回绕页，既不增加任何打分算力，又让草稿显存与跨机传输字节保持恒定。再将锚点页的草稿位置重排进有效范围 R 内即可避免位置越界失准，同时主模型仍读完整主 KV 保证输出严格无损。",
+    "how": [
+     "将每请求的定长草稿页池划分为前 N_pin 页锚点区与后 N_ring 页局部回绕区。",
+     "将锚点页（含句首汇聚页与末块主模型 Top-k 页）的草稿位置索引连续重映射到有效视野 R 以内。",
+     "预填-解码分离跨机传输时，仅发送 N_pin+N_ring 个定长有效页及页偏移表。"
+    ],
+    "when_to_think": "主模型含动态稀疏注意力（attn:dsa）、输入中位长度 isl_p50>=32768，且纯滑窗草稿的自然接受长度下跌超过 25% 时。"
+   },
+   "requires_traits": [
+    "attn:dsa"
+   ],
+   "physics": "B_buf=P_page*(N_pin+N_ring) 恒定（约 2176 词），筛选算力=0；接受长度 (1-p_cov)*tau_out+p_cov*tau_in。",
+   "gain_sources": [
+    {
+     "source": "（理论推导）零额外打分算力引入远端高分页恢复长文接受率",
+     "why": "直接复用主模型现成产出的稀疏 Top-k 页号补齐前文关键上下文，减少草稿远距盲猜。",
+     "typical": "暂无实测；预计吞吐 +15%–45%",
+     "evidence": [
+      "rn_sd_freelong_working_set",
+      "rn_sd_magicdec_kv_inflection"
+     ]
+    },
+    {
+     "source": "（理论推导）草稿显存容量与跨机传输字节维持小常数规模",
+     "why": "无论上下文扩展到多长，单请求草稿物理页总数始终恒定为 N_pin+N_ring。",
+     "typical": "暂无实测；128K 省 >96% 字节",
+     "evidence": [
+      "rn2_sd_glm53f_kv_ring"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "（潜在风险）纯滑窗训练的草稿头可能忽略拼接进来的远端锚点页",
+     "symptom": "拼入高分锚点页并完成位置重映射后，实测长文自然接受长度仍无明显提升。",
+     "cause": "草稿注意力核硬截断了滑窗左边界，或草稿权重在训练期未见过跨段拼接特征。",
+     "mitigation": "放开草稿注意力核的滑窗左边界限制，在改引擎页表前先跑单卡离线探针验证接受率增益。",
+     "evidence": [
+      "rn_sd_proximity_law_effective_range"
+     ]
+    },
+    {
+     "issue": "（潜在风险）分块预填跳过前序中间块草稿计算后无现成页可供动态换入",
+     "symptom": "解码中途注意力焦点转向被跳过的中间块时，缺少对应的草稿键值页。",
+     "cause": "分块预填为省算力跳过了前序中间块的草稿投影计算。",
+     "mitigation": "首版仅在预填末块按 Top-k 静态选定锚点并按需补算这 N_pin 页草稿键值。",
+     "evidence": [
+      "rn2_sd_glm53f_skip_mid_draft"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 15,
+    "high_pct": 45,
+    "assumption": "含 attn:dsa、isl_p50>=32768 且关键距离 >W_win 时理论提升。",
+    "basis": "theory",
+    "evidence": [
+     "rn_sd_freelong_working_set",
+     "rn2_sd_glm53f_kv_ring"
+    ]
+   },
+   "evidence_tier": "theory",
+   "opt_points": [
+    {
+     "id": "op_specdec_draft_and_memory_proto_dsa_landmark_ring",
+     "title": "单卡探针验证并实现复用主模型 Top-k 索引的双区定长草稿页环",
+     "track": "long_term",
+     "trigger": "主模型含 attn:dsa 且 >=32K 长文自然接受长度下跌 >=25%",
+     "gain_estimate": {
+      "low_pct": 15,
+      "high_pct": 45,
+      "metric": "吞吐",
+      "basis": "theory"
+     },
+     "evidence": [
+      "rn_sd_freelong_working_set"
+     ],
+     "effort": "高"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "直接保留远端锚点页的原始大位置号触发位置越界失准",
+     "type": "CONFIG_TRAP",
+     "detail": "超过草稿有效视野 R 的原始大位置号会让草稿旋转位置编码失真，导致接受率退回 1.0，必须重排映射到 R 以内。",
+     "evidence": [
+      "rn_sd_proximity_law_effective_range"
+     ]
+    }
+   ],
+   "validation_plan": {
+    "minimal_experiment": "单卡探针实验：取 128 条 64K–128K 样本，将预填末块主模型 Top-8 页（512 词）重映射位置后拼在 1536 词局部尾窗前喂给草稿，关闭 ignore_eos 对比纯 2048 词滑窗环。",
+    "success_criteria": "在 2048 词预算不变下远距自然接受长度提升 >=20%，端到端吞吐提升 >=12%，单步耗时增加 <=0.15 ms。",
+    "kill_criteria": "若自然接受长度提升不足 5%，或超 90% 关键证据本就在 2K 尾窗内使净收益不足 2%，则终止方案。",
+    "effort": "高"
+   },
+   "risks": [
+    "纯滑窗训练草稿头对跨段拼接页的响应可能偏弱",
+    "解码期动态换页若处理不当容易破坏 CUDA Graph 静态捕获"
+   ],
+   "group": "G_specdec",
+   "topic": "specdec.draft_and_memory",
+   "domain": "specdec"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "specdec.methods.confidence_gated_retrieval_neural_cascade",
+   "why": "与无损检索-神经混合重复，变长验证常慢于静态图。"
+  },
+  {
+   "v2_method": "specdec.methods.shared_backbone_early_exit_draft_quant_head",
+   "why": "需离线蒸馏，与小草稿、检索、热词表重叠。"
+  }
+ ],
+ "domain": "specdec"
+}

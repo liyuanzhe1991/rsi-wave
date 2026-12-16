@@ -1,0 +1,91 @@
+{
+ "categories": [
+  {
+   "id": "arch_and_sizing",
+   "title": "服务架构、流量选路与容量规划",
+   "plain": "决定集群采用混部还是阶段分离、配多少卡与怎样配比，并在网关层管好缓存亲和路由、过载准入、分词流式协议与弹性扩缩容。",
+   "topics": [
+    "sizing.workload_and_calibration",
+    "sizing.capacity_and_pd_planning",
+    "serving.architecture",
+    "serving.routing",
+    "serving.admission_and_slo",
+    "serving.frontend",
+    "serving.scaling_and_failover"
+   ]
+  },
+  {
+   "id": "parallelism_and_execution",
+   "title": "并行切分、批处理调度与步级执行",
+   "plain": "决定单实例内部怎样跨卡切分模型、怎样分块攒批和控制并发上限，通过静态图捕获、异步调度、持久化大核与无同步采样消除步内空隙。",
+   "topics": [
+    "prefill.parallelism",
+    "prefill.scheduling_and_execution",
+    "decode.parallelism",
+    "decode.batching_and_graph",
+    "decode.execution_paradigm",
+    "decode.sampling_and_constraints"
+   ]
+  },
+  {
+   "id": "compute_and_kernels",
+   "title": "GPU 算子、低比特量化与算子融合",
+   "plain": "优化线性层块缩放矩阵乘、稠密/潜变量/线性注意力核、混合专家核及算子融合与编译工具链，提高计算单元利用率并减少显存往返读写。",
+   "topics": [
+    "kernels.gemm_quant",
+    "kernels.moe",
+    "kernels.attention_dense",
+    "kernels.mla_sparse",
+    "kernels.linear_hybrid",
+    "kernels.fusion_and_memory",
+    "kernels.toolchain_and_agents"
+   ]
+  },
+  {
+   "id": "memory_and_kvcache",
+   "title": "KV 缓存复用、压缩与分级卸载",
+   "plain": "解决历史 KV 与递归状态占显存多、读取慢和重复预填的问题，涵盖前缀与知识块复用、混合状态池管理、低比特压缩驱逐及向主存和 NVMe 卸载。",
+   "topics": [
+    "kvcache.reuse_and_events",
+    "kvcache.hybrid_state",
+    "kvcache.compression_eviction",
+    "kvcache.tiering_offload"
+   ]
+  },
+  {
+   "id": "comm_and_overlap",
+   "title": "跨卡通信、稀疏传输与通算重叠",
+   "plain": "打通 NVLink/MNNVL/PCIe/RDMA 零拷贝底座，优化集合通信、专家并行稀疏派发合并与跨实例 KV 传输，并把通信与存储读写隐藏在计算后面。",
+   "topics": [
+    "comm.interconnect_runtime",
+    "comm.collectives",
+    "comm.moe_a2a",
+    "comm.kv_transfer",
+    "comm.compute_comm_overlap"
+   ]
+  },
+  {
+   "id": "specdec",
+   "title": "投机与多词并行解码",
+   "plain": "利用单波空闲算力以低开销草稿预测加单步批量验证替代逐词串行生成，通过动态步长控制与无损标定减少自回归解码总步数。",
+   "topics": [
+    "specdec.viability_and_calibration",
+    "specdec.draft_and_memory",
+    "specdec.verify_and_control"
+   ]
+  },
+  {
+   "id": "profiling_bench_and_audit",
+   "title": "性能剖析、基准压测与验收门禁",
+   "plain": "上机前核验硬件与互联健康，用时间线、单核计数器与屋脊线定位真实瓶颈，并以可复现压测、统计显著性、客观精度与全分母审计守住结论真实性。",
+   "topics": [
+    "e2e.deploy_and_benchmark",
+    "e2e.profiling_and_anatomy",
+    "audit.stats_and_accuracy_gates",
+    "audit.compliance_and_ceilings",
+    "tools.health_and_comm_probes",
+    "tools.profiling_bench_and_debug"
+   ]
+  }
+ ]
+}

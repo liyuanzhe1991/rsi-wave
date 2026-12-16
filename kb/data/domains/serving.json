@@ -1,0 +1,386 @@
+{
+ "id": "serving",
+ "title": "服务形态",
+ "owner_role": "serving",
+ "mission": "面向硬件算力与显存规格、机内机间互联、外部存储池、软件栈版本、模型结构（含权重×激活×KV 三维量化与多模态/LoRA 扩展）、任务负载与延迟约束，决策服务实例池化或阶段解耦形态，消除跨实例与跨 DP 秩前缀路由失配、跨阶段占槽排队停滞及前端协议栈 CPU 瓶颈，最大化满足首字延迟与每词延迟约束的单卡有效吞吐。注意：本领域路由规则仅覆盖目前已知的服务编排规律，不保证全面；当画像包含未覆盖特征（如新型加速器、新互联拓扑、异构混部池或新型状态结构），或主要耗时与异常指标不在候选方法解释范围内时，必须先做全面检索与第一性原理分析。",
+ "routing_rules": [
+  {
+   "when": "单节点",
+   "traits_all": [
+    "inter:none"
+   ],
+   "traits_any": [],
+   "numeric": "",
+   "then_topics": [
+    "serving.architecture"
+   ],
+   "first_methods": [
+    "serving.architecture.colocated_and_conditional_disagg"
+   ]
+  },
+  {
+   "when": "多机 IB/RoCE 或多节点 NVLink、紧 TPOT、长输入，评估分离前核实实际传输路径与带宽",
+   "traits_all": [],
+   "traits_any": [
+    "inter:ib",
+    "inter:roce",
+    "intra:mnnvl"
+   ],
+   "numeric": "nodes>=2 && tpot_ms<=25 && isl_p50>=8192",
+   "then_topics": [
+    "serving.architecture"
+   ],
+   "first_methods": [
+    "serving.architecture.pd_disagg_and_asymmetric_pools",
+    "serving.architecture.kv_aware_elastic_tri_pool"
+   ]
+  },
+  {
+   "when": "细粒度 MoE 或稀疏记忆表",
+   "traits_all": [
+    "moe:fine"
+   ],
+   "traits_any": [],
+   "numeric": "experts>=128",
+   "then_topics": [
+    "serving.architecture"
+   ],
+   "first_methods": [
+    "serving.architecture.sublayer_afd_and_host_sparse_disagg"
+   ]
+  },
+  {
+   "when": "视觉多模态",
+   "traits_all": [
+    "extra:vit"
+   ],
+   "traits_any": [],
+   "numeric": "",
+   "then_topics": [
+    "serving.architecture"
+   ],
+   "first_methods": [
+    "serving.architecture.multimodal_epd_disagg"
+   ]
+  },
+  {
+   "when": "多租户 LoRA",
+   "traits_all": [
+    "extra:lora"
+   ],
+   "traits_any": [],
+   "numeric": "",
+   "then_topics": [
+    "serving.architecture"
+   ],
+   "first_methods": [
+    "serving.architecture.multi_lora_serving"
+   ]
+  },
+  {
+   "when": "多实例或多 DP 秩前缀共享高",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "prefix_hit>=0.4 && lcp_tokens>=1024",
+   "then_topics": [
+    "serving.routing"
+   ],
+   "first_methods": [
+    "serving.routing.prefix_and_dp_watermark_routing",
+    "serving.routing.predicted_latency_and_slo_routing"
+   ]
+  },
+  {
+   "when": "长输出或紧双端 SLO 同构多副本",
+   "traits_all": [
+    "work:reasoning_long_out"
+   ],
+   "traits_any": [],
+   "numeric": "osl_p50>=2048",
+   "then_topics": [
+    "serving.routing"
+   ],
+   "first_methods": [
+    "serving.routing.predicted_latency_and_slo_routing",
+    "serving.routing.prefix_and_dp_watermark_routing"
+   ]
+  },
+  {
+   "when": "低前缀复用且长短输入双峰，或经 Envoy 网关",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "prefix_hit<=0.3 && isl_p99>=32768",
+   "then_topics": [
+    "serving.routing"
+   ],
+   "first_methods": [
+    "serving.routing.gateway_extproc_and_bucket_routing",
+    "serving.routing.predicted_latency_and_slo_routing"
+   ]
+  },
+  {
+   "when": "多机分离且每词 KV 字节大",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "nodes>=4 && kv_bytes_per_tok>=32768 && isl_p50>=8192",
+   "then_topics": [
+    "serving.routing"
+   ],
+   "first_methods": [
+    "serving.routing.prefix_and_dp_watermark_routing",
+    "serving.routing.pd_joint_cost_couple"
+   ]
+  },
+  {
+   "when": "P-D 分离高并发，解码槽被未完成预填占用",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "concurrency>=32",
+   "then_topics": [
+    "serving.admission_and_slo"
+   ],
+   "first_methods": [
+    "serving.admission_and_slo.pd_slot_reservation_and_quota",
+    "serving.admission_and_slo.token_credit_staged_reservation"
+   ]
+  },
+  {
+   "when": "开放流量有 TTFT 上限且会超容",
+   "traits_all": [
+    "arrival:open_qps"
+   ],
+   "traits_any": [],
+   "numeric": "ttft_p99_s<=30",
+   "then_topics": [
+    "serving.admission_and_slo"
+   ],
+   "first_methods": [
+    "serving.admission_and_slo.overload_and_watermark_admission"
+   ]
+  },
+  {
+   "when": "超长上下文冷突发或预热",
+   "traits_all": [
+    "work:longctx"
+   ],
+   "traits_any": [],
+   "numeric": "isl_p99>=131072",
+   "then_topics": [
+    "serving.admission_and_slo"
+   ],
+   "first_methods": [
+    "serving.admission_and_slo.overload_and_watermark_admission"
+   ]
+  },
+  {
+   "when": "多轮或多租户，冷长与热短请求混跑",
+   "traits_all": [
+    "work:agentic_multiturn"
+   ],
+   "traits_any": [],
+   "numeric": "prefix_hit>=0.6",
+   "then_topics": [
+    "serving.admission_and_slo"
+   ],
+   "first_methods": [
+    "serving.admission_and_slo.tenant_fair_queuing_and_priority"
+   ]
+  },
+  {
+   "when": "高 QPS、保逐词间隔或长文并发（不保证全面）",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "qps>=500 && isl_p50>=32768 && concurrency>=16",
+   "then_topics": [
+    "serving.frontend"
+   ],
+   "first_methods": [
+    "serving.frontend.api_scaleout_and_tokenization"
+   ]
+  },
+  {
+   "when": "高并发控 TTFT/TPOT 或传超长词序列",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "concurrency>=128 && isl_p99>=65536",
+   "then_topics": [
+    "serving.frontend"
+   ],
+   "first_methods": [
+    "serving.frontend.streaming_coalesce_and_grpc",
+    "serving.frontend.api_scaleout_and_tokenization"
+   ]
+  },
+  {
+   "when": "多轮闭环思考间隔、冷预填或潮汐多字节流",
+   "traits_all": [
+    "work:agentic_multiturn"
+   ],
+   "traits_any": [],
+   "numeric": "think_gap_s>=4 && isl_p99>=65536",
+   "then_topics": [
+    "serving.frontend"
+   ],
+   "first_methods": [
+    "serving.frontend.connection_keepalive",
+    "serving.frontend.adaptive_utf8_aware_coalescer"
+   ]
+  },
+  {
+   "when": "开环流量有峰谷；宽 EP 用弹性 EP，首字上限远小于冷启动用休眠（不保证全面）",
+   "traits_all": [
+    "arrival:open_qps"
+   ],
+   "traits_any": [],
+   "numeric": "",
+   "then_topics": [
+    "serving.scaling_and_failover"
+   ],
+   "first_methods": [
+    "serving.scaling_and_failover.kv_queue_model_autoscaling",
+    "serving.scaling_and_failover.cold_start_and_graceful_drain",
+    "serving.scaling_and_failover.sleep_standby_fast_wake"
+   ]
+  },
+  {
+   "when": "跨多个集群或地域（不保证全面）",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "nodes>=2",
+   "then_topics": [
+    "serving.scaling_and_failover"
+   ],
+   "first_methods": [
+    "serving.scaling_and_failover.multicluster_cache_rtt_routing",
+    "serving.scaling_and_failover.spot_failover_and_tidal_pooling"
+   ]
+  }
+ ],
+ "routing_disclaimer": "路由推荐按“已验证 → 有明确支持 → 理论推导 → 设想方案（需先做最小验证）”分层排序，仅反映当前知识库已收录机制，不保证全面；遇到未覆盖硬件/模型特征、候选预估收益均偏低或剖析瓶颈落于候选范围之外时，须启动全面搜索与独立物理建模。",
+ "north_star_metrics": [
+  "SLO 达标有效吞吐（Goodput，单位 tok/s/GPU）：同时满足首字延迟（TTFT）与每输出词延迟（TPOT）分位约束的有效输出吞吐，超时与报错请求全部计入分母",
+  "全局及跨 DP 秩前缀缓存路由命中率（%）与秩间在途负载极差：扣除共享系统提示词后的真实前缀复用比例，以及同一实例组内最忙与最闲 DP 秩的活跃请求差值",
+  "跨阶段握手等待耗时（ms）、解码槽位空转占满率（%）与显存不足撤回率（retract / bootstrap failure == 0%）：预填向解码移交请求的排队等待与异常中断比例",
+  "前端 HTTP/SSE/gRPC 与分词进程 CPU 利用率（%）及连接异常错误率（Broken pipe / 连接重置 / 502 / 504 错误率 == 0%）"
+ ],
+ "owns": [
+  "顶层服务部署形态决策（单池同构混部、预填-解码 P-D 物理分离、按有效未命中长度或负载触发的条件分离、空闲窗口动态 PD 角色切换、注意力-前馈网络 AFD 池解耦编排）",
+  "网关与控制器级请求路由（基于 ZMQ/NATS 缓存事件的全局前缀感知线性代价路由、在途挂起前缀追踪、多 DP 秩因果序号水位核销、在线延迟预测门控、请求长度分桶与会话粘连、标准化网关 ext_proc 选路）",
+  "准入控制、跨阶段槽位生命周期与容错隔离（early 与 prefill_complete 占槽时机选择、每秩活跃并发槽 CAP 与接收缓冲槽 extra_slots 显式划分、客户端断连取消信号透传、区分正常限流 429/503 与真故障的熔断器、过载早拒及冷突发三级超时设定）",
+  "前端协议栈与无状态进程编排（多进程或独立网关外置分词及分词器/对话模板 100% 一致性校验、预填至解码直传 token IDs、十万词级长序列入参快速反序列化、CPU 饱和时的 SSE 中间词合批与未饱和时的逐词直发、HTTP 连接池空闲回收期对齐与 SSE 注释帧保活）",
+  "多租户 Multi-LoRA 服务编排（共享底座异构合批调度、主机到显存异步重叠加载、安全排空驱逐与带版本化适配器名的路由缓存键隔离）及多模态编码器分离（EPD 独立视觉编码池、全局内容哈希 mm_hash 特征缓存与编码事件路由）"
+ ],
+ "not_owns": [
+  {
+   "what": "负载零卡时轨迹回放、单实例受控压测曲线标定、Little 定律并发核算、P:D 与 E:P:D 整数配比寻优及重尾离散事件排队仿真",
+   "handoff_to": "sizing"
+  },
+  {
+   "what": "单实例内部分块预填 token 步预算、最长前缀匹配（LPM）/高响应比（HRRN）队列内抢占排序及流水线并行（PP）/上下文并行（PCP）预填拓扑",
+   "handoff_to": "prefill"
+  },
+  {
+   "what": "解码阶段 TP/Wide-EP/Hybrid/DCP/Helix 并行拓扑选型、CUDA/HIP Graph 档位捕获、SM 单波次并发容量计算及图内采样与结构化语法掩码",
+   "handoff_to": "decode"
+  },
+  {
+   "what": "Mooncake Transfer Engine / NIXL / P2pNccl 底层 RDMA 或多节点 NVLink 字节传输、GPUDirect RDMA / IBGDA 内存注册对齐及异步页释放安全回调",
+   "handoff_to": "comm"
+  },
+  {
+   "what": "HiCache / LMCache / Mooncake Store 多级存储介质卸载、写回与预取门限、混合线性/滑窗状态检查点管理及底层 ZMQ 缓存事件去重编码",
+   "handoff_to": "kvcache"
+  },
+  {
+   "what": "Punica SGMV / Chunked SGMV 低秩适配器计算核、视觉编码器注意力核及 FP8/INT8/W4A16/W4A8/FP4 矩阵乘算子实现",
+   "handoff_to": "kernels"
+  },
+  {
+   "what": "投机解码草稿头选型、推测步长动态控制及关闭 ignore_eos 后的自然接受率标定",
+   "handoff_to": "specdec"
+  },
+  {
+   "what": "集群空卡与时钟/RDMA 体检、可复现增量容器部署、压测前全层清缓存预热规程及长稳计分窗时间分块监控",
+   "handoff_to": "e2e"
+  },
+  {
+   "what": "四臂对称 ABBA 统计显著性复算、千题成对客观精度与防复读门禁、全物理节点计入分母合规核查及“软件未接线 vs 硬件物理上限”独立盲审",
+   "handoff_to": "audit"
+  },
+  {
+   "what": "压测客户端（aiperf/genai-perf/bench）、Nsight/Kineto 性能剖析器及网络带宽探针（ib_write_bw/nccl-tests）的具体命令与读数防误用规程",
+   "handoff_to": "tools"
+  }
+ ],
+ "input_axes": [
+  {
+   "axis": "hardware",
+   "why": "单卡显存容量（如 32 GB GDDR7 对比 141–288 GB HBM3e）决定模型能否单卡或单机同池装下；算力与带宽比（如算力受限高带宽卡对比高算力旗舰卡）决定未命中预填重算代价与异构 P-D 分工收益；SM/CU 数决定解码每秩安全并发槽上限；宿主机 CPU 核数与 NUMA 拓扑决定外置分词与流式发包吞吐上限",
+   "routes_to": [
+    "serving.architecture",
+    "serving.admission_and_slo",
+    "serving.frontend"
+   ]
+  },
+  {
+   "axis": "network",
+   "why": "IB/RoCE 表示具备 RDMA 网络，能否直读显存还需核实 GPUDirect RDMA。使用多节点 NVLink 时应确认两池位于同一交换域。按解码池实际可复用的前缀、连接器跳过的字节量与实测有效带宽计算传输开销，再和混部干扰及配比空转对比。仅 TCP 或经主机中转时也需实测，不能套用直连收益。",
+   "routes_to": [
+    "serving.architecture",
+    "serving.admission_and_slo"
+   ]
+  },
+  {
+   "axis": "storage",
+   "signal": "store:{nvme,pfs,object,remote_dram} · host_dram_gb, host_mem_tbps, c2c_gbps, nvme_gbps, pfs_gbps",
+   "why": "大容量主机内存（含 Grace C2C 高速内存）或跨机远端 DRAM/NVMe 共享池放大全局唯一 KV 与多模态嵌入驻留空间，直接提高跨会话缓存感知路由与多 DP 秩亲和分发的命中上限",
+   "routes_to": [
+    "serving.routing",
+    "serving.architecture"
+   ]
+  },
+  {
+   "axis": "software",
+   "signal": "engine:{sglang,vllm,trtllm,lmdeploy,tgi} · engine_version, cuda_version, nccl_version",
+   "why": "延后占槽（prefill_complete）、运行时动态 PD 角色切换、请求级条件分离、多 DP 外部秩级负载均衡及默认缓冲槽分配均受具体引擎版本的参数守卫约束；看清软件版本才能区分当前未接线的版本限制与跨版本物理规律",
+   "routes_to": [
+    "serving.architecture",
+    "serving.routing",
+    "serving.admission_and_slo",
+    "serving.frontend"
+   ]
+  },
+  {
+   "axis": "model",
+   "signal": "attn:{mha,gqa,mla,dsa,swa,kda,gdn,mamba,hybrid_linear} · moe:{dense,fine,coarse} · wq:{bf16,fp16,fp8,int8,int4,fp6,nvfp4,mxfp4,mxfp8} · aq:{bf16,fp16,fp8,int8,mxfp8,nvfp4,mxfp4} · kvq:{bf16,fp8,int8,int4,nvfp4} · extra:{engram,vit,lora} · params_b, kv_bytes_per_tok, experts",
+   "why": "权重与激活量化（W8A8/W4A16/W4A8/W4A4）缩小权重体积从而解锁单卡或单节点混部；每词 KV 字节（稠密 GQA 对比压缩 MLA 及 KV 量化 kvq）决定跨机 P-D 传输流量；混合线性递归状态在部分引擎版本中限制延后占槽与角色切换；extra:lora 与 extra:vit 分别触发多租户适配器编排与多模态 EPD 池分离",
+   "routes_to": [
+    "serving.architecture",
+    "serving.routing",
+    "serving.admission_and_slo"
+   ]
+  },
+  {
+   "axis": "task",
+   "signal": "work:{agentic_multiturn,chat,rag,code,longctx,batch_offline} · arrival:{closed_loop,open_qps} · isl_p50, isl_p99, osl_p50, osl_p99, prefix_hit, lcp_tokens, concurrency, qps, think_gap_s",
+   "why": "长输入与长输出推理改变预填与解码资源占比；高前缀复用与多轮子任务派生依赖全局内容块哈希与挂起前缀追踪；离线批量无需跨网分离即可跑高吞吐；5 秒级轮间思考间隔易与服务端默认 HTTP Keep-Alive 超时产生断连竞态",
+   "routes_to": [
+    "serving.architecture",
+    "serving.routing",
+    "serving.admission_and_slo",
+    "serving.frontend"
+   ]
+  },
+  {
+   "axis": "sla",
+   "signal": "tpot_ms, ttft_p50_s, ttft_p99_s · acc_gate:{strict,relaxed}",
+   "why": "严格的 TPOT 门槛（如 <=15–20 ms）在长输入下使混部分块被迫缩得很小，推动采用 P-D 分离或条件分离；严格的 TTFT P99 要求消除慢预填占满解码槽、冷突发流式误超时及 UTF-8 不完整字节暂扣；严格精度门禁要求外置网关与引擎分词及模板完全一致",
+   "routes_to": [
+    "serving.architecture",
+    "serving.routing",
+    "serving.admission_and_slo",
+    "serving.frontend"
+   ]
+  }
+ ]
+}

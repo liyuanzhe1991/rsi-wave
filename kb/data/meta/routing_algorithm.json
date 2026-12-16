@@ -1,0 +1,78 @@
+{
+ "completeness_disclaimer": "重要声明：`rsi kb route` 的输出只是基于当前知识库已收录方法与规则生成的起点参考清单，不保证全面，也不代表最优方案一定在清单中。知识库只能匹配已录入的特征、软件版本与已知方案；未出现在路由结果中的方向不等于物理上行不通，排在前面的方法在新负载下也可能不如未收录方案。一旦命中 `deep_search_escalation.triggers` 中的任一条件，Agent 必须主动开展外部源码/文献搜索与第一性原理分析，不得局限于既有条目。",
+ "steps": [
+  "Step 0 · 升级动机：替代旧 `rsi/study_align.py:score_card_for_scenario` 因空前置条件、文本子串匹配与高底分导致的大量条目并列高分及前 3 条盲目截断问题（`rn_meta_sa_extract_regimes`, `rn_meta_sa_score_saturation`, `rn_meta_orch_p0_digest_cap`, `rn_meta_sa_conflict_pairs`, `rn_meta_suggest_dup`）。v2 改为“硬过滤 → 规则命中 → 四层证据分组 → 层内结合 S1 解剖毫秒占比按预估收益排序 → 覆盖预警与 4KB 截断”。",
+  "Step 1 · 全维画像归一化（Profile Normalization）：从 `case_spec.json`、`cluster_model_recon.json`、模型 `config.json` 与可选 S1 `anatomy_report.json` 生成 `profile = {traits, num, software, anatomy_buckets}`（参考 RFC-0005，`rn_meta_kh_rfc0005_sel`）。覆盖算力与指令（`arch:*`、`cap:*`、各精度 Dense 峰值）、显存（`mem:{hbm2e,hbm3,hbm3e,hbm4,gddr6,gddr7,lpddr5x}`、容量、带宽、L2）、机内与机间互联（`intra:*`、`inter:*`、`gdr:*`、`gin:*`、`nic_ratio:*`）、主机与 Grace C2C、存储、软件栈版本、模型结构、负载与 SLA，并将量化拆为 `wq:*`（权重）、`aq:*`（激活）、`kvq:*`（KV）与 `qscale:*`（缩放粒度）。",
+  "Step 2 · 硬前提过滤（Hard Eligibility Filter）：参考 RFC-0005 `C-ELIGIBILITY`（`rn_meta_kh_rfc0005_elig`），在计分前检查候选 L2 方法与 `op` 优化点的 `requires_traits`、单值维度互斥与历史分支标记；不满足硬前提的条目直接移入 `gated_out` 并列出缺失特征。",
+  "Step 3 · 领域路由规则命中（Rule Activation）：逐域评估 L0 的 `routing_rules`（只用 `traits_all`、`traits_any` 与 `numeric` 数值不等式，不含具体模型名），激活目标专题 `then_topics` 与首选方法 `first_methods`；尚未实测的运行期数值标 `unknown_numeric: true` 保留提示。",
+  "Step 4 · 按证据等级四层分组（Evidence Stratification）：存活且命中的候选严格分为四层依次展示，不同层之间不混合排序：`verified`（已验证）→ `supported`（有明确支持）→ `theory`（理论推导）→ `proposal`（设想方案，单列在最后并提示“需先做最小验证”）。",
+  "Step 5 · 层内按预估有效收益排序（Within-Tier Gain Ranking）：在同一层内部，结合方法 `gain_estimate` 与 S1 解剖的对应模块毫秒占比及可省比例，计算预估端到端有效收益，再加特征贴合度与实验账本修正，从高到低排序。",
+  "Step 6 · 快慢轨道互补、全面搜索预警与截断：保障高耗时专题同时保留短期可试项（`quick_cherry_pick`）与高上限长期项（`long_term` / `proposal`，`rn_meta_orch_anti_lazy`），评估 `deep_search_required` 预警标志，按字节数累计至 `<= 4096B` 截断。"
+ ],
+ "hard_filters": [
+  "必需特征包含（`requires_traits ⊆ profile.traits`）：条目声明的硬件能力、互联、模型结构与 `wq/aq/kvq/qscale` 特征须全部在 `profile.traits` 中；缺任一项即移入 `gated_out`。遵循开放世界原则：仅过滤显式声明的物理或结构硬前提，实现表中“尚未核实某平台”不作淘汰。",
+  "单值互斥维度冲突排除：对单值物理维度（`arch:*`、`mem:*`、`intra:*`、`moe:{dense,fine,coarse}`、`wq:*`、`aq:*`、`arrival:{closed_loop,open_qps}`）及明确结构互斥（如 `draft:none` 排除投机校验方法，不含线性注意力的模型排除线性状态专属方法），与画像相反则直接淘汰（`rn_meta_sa_conflict_pairs`）。",
+  "软件版本限制保留并提示接线（`VERSION_TRAP`）：当 `profile.software` 命中条目记录的特定框架/库版本限制（如默认禁用某并行或未接通内核），严禁当作硬件不支持而过滤掉，而是保留条目、附上 `version_trap_notice` 并露出对应 `long_term` 优化点。",
+  "历史私有分支与下架条目默认隔离：参考 RFC-0010（`rn_meta_kh_rfc0010_index`），`status == 'LEGACY_BRANCH'` 与 `yanked == true` 默认不进入常规推荐，仅传 `--include-legacy` 时作为移植参考返回。",
+  "角色与轨道过滤：传 `--role <r>` 时仅保留 `owner_role == r` 或 `handoffs.to_role == r` 的条目；传 `--track` 时仅保留目标轨道。"
+ ],
+ "evidence_tiers": [
+  {
+   "tier_order": 1,
+   "tier_id": "verified",
+   "label": "已验证（Verified）",
+   "criteria": "`kind == 'established'` 且 `evidence_tier == 'verified'`：在本库原始实验报告（`MEASURED_LOCAL`）或公开论文/官方基准（`MEASURED_EXTERNAL`）中有带条件与单位的实测数字。",
+   "display_rule": "排在第一层；同时展示 `observed_in` 与 `gain_estimate.assumption` 供核对负载前提。"
+  },
+  {
+   "tier_order": 2,
+   "tier_id": "supported",
+   "label": "有明确支持（Supported）",
+   "criteria": "`kind == 'established'` 且 `evidence_tier == 'supported'`：主流框架源码、底层算子库或官方文档已明确支持（`DOC_CLAIM` 或已核实入口），但缺当前同类场景的实测幅度。",
+   "display_rule": "排在第二层；建议用 3~5 分钟单实例微测快速验证收益。"
+  },
+  {
+   "tier_order": 3,
+   "tier_id": "theory",
+   "label": "理论推导（Theory）",
+   "criteria": "`kind == 'established'` 且 `evidence_tier == 'theory'`：业界已有方法定义或跨框架原型，但在目标硬件/量化组合上尚未接通，收益由物理公式推导。",
+   "display_rule": "排在第三层；多对应 `long_term` 接线或移植任务，对照解剖耗时空间决定立项。"
+  },
+  {
+   "tier_order": 4,
+   "tier_id": "proposal",
+   "label": "设想方案（Proposal · 需先做最小验证）",
+   "criteria": "`kind == 'proposal'`（`evidence_tier == 'theory'`）：由物理模型与瓶颈机制推导出的新方案，目前可能尚无任何实现。",
+   "display_rule": "单独作为第四层排在“理论推导”之后，强制标注 `must_validate_first: true`，提示必须先按 `validation_plan` 做最小验证并执行放弃条件。"
+  }
+ ],
+ "scoring": [
+  "层间严格按 `verified > supported > theory > proposal` 分层；同一层内按 `WithinTierScore = E_eff + M_match + T_ledger` 降序排列：",
+  "① 保守中位收益 `g_mid`：从 `gain_estimate` 取 `g_mid = 0.6 * low_pct + 0.4 * high_pct`；若为 `null`（暂无可靠估计），置 `g_mid = 2.0` 并标 `gain_unknown: true`。",
+  "② 结合 S1 解剖毫秒占比折算预估端到端有效收益 `E_eff`：有 `anatomy_report.json` 时，设对应模块耗时 `T_bucket_ms`、整步耗时 `T_step_ms`、模块物理下限 `T_floor_ms`，则耗时占比 `bucket_share = T_bucket_ms / T_step_ms`，可省上限比 `savable_ratio = max(0, T_bucket_ms - T_floor_ms) / max(T_bucket_ms, 1e-6)`。若 `metric` 为局部模块耗时，取 `E_eff = min(bucket_share * savable_ratio * 100, bucket_share * g_mid)`；若 `metric` 为端到端吞吐/TTFT/TPOT 或省显存扩并发，经瓶颈上限校验后取 `E_eff = g_mid * premise_factor`（前提全满足取 `1.0`，含待测数值取 `0.7`）。无解剖数据时取 `E_eff = 0.5 * g_mid` 并标 `anatomy_weighted: false`。",
+  "③ 规则与特征贴合分 `M_match ∈ [0, 12]`：命中 `first_methods` 加 `6`、属 `then_topics` 加 `3`；每个精确匹配的硬件/互联/模型/量化特征加 `1`（上限 `6`）。",
+  "④ 实验账本反馈修正 `T_ledger ∈ [-10, +5]`：聚合 `rsi/ledger_shards/*.json` 同特征历史结果（`rn_meta_sa_telemetry_delta`），实测有效最高 `+5`，同前提实测无效最多 `-10` 并附失效原因。"
+ ],
+ "tie_break": [
+  "1. 快慢轨道互补：同一高耗时专题在截断窗内若仅有 `quick_cherry_pick`，优先保留该专题 `E_eff >= 8%` 的第 1 名 `long_term`（反之亦然，`rn_meta_orch_anti_lazy`）。",
+  "2. S1 解剖中模块绝对可省毫秒数（`T_bucket_ms - T_floor_ms`）更大者优先。",
+  "3. `gain_estimate.low_pct` 保底收益更高者优先。",
+  "4. `requires_traits` 精确匹配数更多者优先，最后按序列化字节升序及 `id` ASCII 字典序兜底。"
+ ],
+ "deep_search_escalation": {
+  "principle": "路由结果不保证全面。遇到知识库未覆盖特征或预期收益不足时，必须立即启动外部全面搜索与第一性原理分析。",
+  "triggers": [
+   "1. 画像含未覆盖特征：`profile` 存在未注册特征，或关键特征组合（如特定 `arch × wq × aq × kvq × attn` 或互联）在库内命中的 `verified + supported` 方法少于 2 条。",
+   "2. 候选预估收益都低：所有通过硬过滤的 `verified` 与 `supported` 候选折算后最高端到端有效收益 `max(E_eff) < 5%`，或累计收益远不足以达成 SLA。",
+   "3. 主要耗时不在候选覆盖范围：S1 解剖中单步占比 `>= 15%` 的前三大模块（或距物理下限差距 `>= 15%` 的模块），无任何 `verified/supported` 候选针对该模块。",
+   "4. 出现新硬件、新量化或新模型结构：遇到新型加速器、新互联、新量化组合，或新注意力/混合线性/稀疏路由/草稿头/多模态结构，库内缺乏对应专门物理模型。"
+  ],
+  "workflow": [
+   "第 1 步 · 物理拆解定问题（`heavy`）：对照解剖的搬运字节、算力利用率与通信同步次数写出瓶颈下限公式，明确耗时根因并列出 2~4 个待查问题。",
+   "第 2 步 · 源码与外部文献抓读（`light` 只读）：派 `light`（禁改码/连集群，`rn_meta_fs_light_guard`）并行检索容器内引擎与底层库源码（FlashInfer/DeepGEMM/CUTLASS/AITER 未接通核）、开源框架（SGLang/vLLM/TRT-LLM/Dynamo/LMCache）PR 与文档及最新论文，按锚点生成 `ref + refnote` 草稿与 `<= 2KB` 摘要。",
+   "第 3 步 · 抽象建模与设想（`heavy`）：有可复用实现则立 `quick_cherry_pick` 或 `long_term`；无现成实现但物理上能省时间/字节/同步则建立 `proposal` 设想方案，写明公式、预估收益、`validation_plan`（0 卡估算或单卡微测）与 `kill_criteria`。",
+   "第 4 步 · 验证并按提交规范入库：实验后凭原始报告（`REPORT.md` / `summary.json`）在 S4 新增 `refnote`、更新或新建 L2 方法（跑通的 `proposal` 升为 `verified` 并补实现表与 `observed_in`，失败的记录失效前提），经 `rsi kb index` 与 `rsi kb lint --strict --check-privacy` 后提 PR 交 Core 审查合入。"
+  ]
+ },
+ "output": "返回 `<= 4096B`（4KB）确定性 JSON：`{completeness_notice, deep_search_required, deep_search_reasons:[], profile_sha256, anatomy_weighted, matched_rules:[...], tiers:{verified:[...], supported:[...], theory:[...], proposal:[...]}, gated_out:[{id, missing_traits, reason}], truncated_count, bytes_used}`；候选含 `{id, lvl, kind, evidence_tier, role, track, expected_net_gain_pct, gain_estimate, bucket_ms, sum, version_trap_notice, must_validate_first, path, sha256, handoffs}`。"
+}

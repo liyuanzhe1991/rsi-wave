@@ -1,0 +1,1202 @@
+{
+ "id": "kernels.attention_dense",
+ "category": "compute_and_kernels",
+ "owner_role": "kernels",
+ "title": "稠密、滑窗、多模态与低精度 KV 注意力核",
+ "summary": "面向多头、GQA、滑窗与视觉注意力的预填和分页解码核：利用在线 Softmax、异步流水与软件指数、同组头折叠、自适应 Split-KV、低精度 KV 与公共前缀级联，压减显存读写与算力等待。",
+ "principles": [
+  "P01",
+  "P02",
+  "P05",
+  "P06",
+  "P11"
+ ],
+ "core_idea": "建立稠密、滑窗与多模态注意力的访存复用、指数吞吐与分页分段账本：以单次读取 KV 复用的有效查询行数 M_eff 划分 Roofline 区间，围绕头分组比 H_q / G_kv、每元素字节 b_kv、滑窗宽 W、页长 P 与切分段数 s 五个旋钮，权衡 HBM 带宽、Tensor Core 与指数速率、SM 波次填充及量化误差。",
+ "model": {
+  "objective": "在单卡 HBM 可驻留并发历史 KV 状态且长文精度达标的前提下，最小化预填（TTFT）与分页解码（TPOT）每步注意力耗时。",
+  "equations": [
+   "KV 复用强度与拐点：记查询头数 H_q、独立 KV 头组数 G_kv、单请求查询词数 q_s、共享前缀请求数 B_share，每读 1 个 KV 词元复用的有效行数 M_eff = B_share · q_s · (H_q / G_kv)，算术强度约 2 · M_eff / b_kv，拐点 M_eff* = (b_kv / 2) · (P_TC / BW)。",
+   "算力区指数约束与窗口裁剪：M_eff >= M_eff* 时耗时受 Tensor Core 乘加与在线 Softmax 指数耗时 N_exp / R_exp 较大值限制；宽 W 窗口跳块将扫描比压至 min(1, W / L_kv)，一维累计偏移寻址消除补齐空算与平方级掩码读写。",
+   "分页碎片、分段与误差不变性：页长 P 将末页碎片限制在 (P - 1) 个 token 内；并发块数 B · G_kv < S_slot 时切 s 段补满 SM 但多付 LSE 合并耗时 T_merge；Key 减通道均值或 Q, K 同乘正交矩阵不改变注意力分布并压低量化步长。"
+  ],
+  "tradeoffs": [
+   "降低 KV 字节 b_kv vs 反量化与离群误差：压低 b_kv 等比减少读取字节并扩充并发；M_eff < M_eff* 区由核内寄存器反量化可被访存掩盖（核外反量化落盘则会倍增流量反慢），但 Key 离群通道与首尾锚点需靠细块缩放、减均值或高精度保护窗守住精度。",
+   "沿序列切段（增大 s）vs 单段免归约（s = 1）：B · G_kv < S_slot 时，增大 s 并行扫历史页省下的读取时间大于 T_merge 即提速；满波次（B · G_kv >= S_slot）继续切分只会白付部分结果写回与合并开销，固定 s = 1 更优。",
+   "公共前缀两级级联 vs 独立扫描或多级拆分：同 batch 内 B_share 条请求共享占比 α 的前缀时，前缀扫一次再按 base-2 LSE 合并后缀可将流量压至 (α / B_share + 1 - α) 倍；超过两级后，中间状态全局写读与启动间隙反超省下的读取。",
+   "页长 P 放大 vs 收窄：增大 P 缩减页表、提升 TMA 连续读取效率并对齐块缩放粒度，但末页内部碎片上限 (P - 1) 线性增大，短序列高并发下过大的 P 会挤压可接纳请求数。"
+  ],
+  "breaks_when": [
+   "同 batch 各请求历史长度 L_kv 重尾悬殊，同步步时由处理最长序列的最慢 CTA 决定，按批次平均长度估算偏乐观。",
+   "短文微测使 KV 驻留 L2，或跨层未冲刷 L2 标定前缀驻留收益，冷态微测无法直接外推至线上负载。",
+   "小 SRAM 或无专用累加内存使驻留槽位 S_slot 骤减，及预填与解码共置争抢 SM 波次与 L2 缓存。"
+  ]
+ },
+ "physics": "KV 复用强度与拐点：记查询头数 H_q、独立 KV 头组数 G_kv、单请求查询词数 q_s、共享前缀请求数 B_share，每读 1 个 KV 词元复用的有效行数 M_eff = B_share · q_s · (H_q / G_kv)，算术强度约 2 · M_eff / b_kv，拐点 M_eff* = (b_kv / 2) · (P_TC / BW)。；算力区指数约束与窗口裁剪：M_eff >= M_eff* 时耗时受 Tensor Core 乘加与在线 Softmax 指数耗时 N_exp / R_exp 较大值限制；宽 W 窗口跳块将扫描比压至 min(1, W / L_kv)，一维累计偏移寻址消除补齐空算与平方级掩码读写。；分页碎片、分段与误差不变性：页长 P 将末页碎片限制在 (P - 1) 个 token 内；并发块数 B · G_kv < S_slot 时切 s 段补满 SM 但多付 LSE 合并耗时 T_merge；Key 减通道均值或 Q, K 同乘正交矩阵不改变注意力分布并压低量化步长。",
+ "glossary": [
+  {
+   "term": "在线 Softmax / LSE",
+   "plain": "分块更新最大值与 base-2 指数和对数，免写 O(L^2) 矩阵并支持合并。"
+  },
+  {
+   "term": "M_eff",
+   "plain": "每读一键值词复用的查询行数 q_len*g*B_share，定带宽或算力瓶颈。"
+  },
+  {
+   "term": "TMA / WGMMA / tcgen05 / TMEM",
+   "plain": "Hopper 异步搬运与矩阵乘；Blackwell 张量核与 256KB 专用内存（SM120 无）。"
+  },
+  {
+   "term": "XQA / Split-KV",
+   "plain": "折叠同组头并融合反量化的解码核；低并发切段扫 KV。"
+  },
+  {
+   "term": "block_table / cu_seqlens",
+   "plain": "分页索引表，及变长拼接的一维偏移数组。"
+  },
+  {
+   "term": "非相干处理 / UE8M0",
+   "plain": "Q/K 乘正交矩阵均摊尖峰；UE8M0 为 32 元素指数缩放（0xFF 为 NaN）。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "中长或增量预填",
+   "requires_traits": [
+    "cap:tma"
+   ],
+   "num": {
+    "isl_p50": ">=4096"
+   },
+   "first_methods": [
+    "kernels.attention_dense.flash_async_fp8_and_ragged_prefill"
+   ]
+  },
+  {
+   "when": "GQA 解码卡带宽或低并发",
+   "requires_traits": [
+    "attn:gqa"
+   ],
+   "num": {
+    "tpot_ms": "<=50"
+   },
+   "first_methods": [
+    "kernels.attention_dense.paged_gqa_xqa_fp8_and_splitkv_decode"
+   ]
+  },
+  {
+   "when": "Blackwell 长文卡 8-bit 容量",
+   "requires_traits": [
+    "attn:gqa",
+    "cap:fp4_tc"
+   ],
+   "num": {
+    "isl_p50": ">=16384"
+   },
+   "first_methods": [
+    "kernels.attention_dense.kv4_gqa_dequant_and_nvfp4_decode"
+   ]
+  },
+  {
+   "when": "滑窗或多轮高前缀命中",
+   "requires_traits": [
+    "work:agentic_multiturn"
+   ],
+   "num": {
+    "prefix_hit": ">=0.5"
+   },
+   "first_methods": [
+    "kernels.attention_dense.cascade_and_pod_fusion",
+    "kernels.attention_dense.swa_sink_and_vit_varlen_kernels"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "kernels.attention_dense.flash_async_fp8_and_ragged_prefill",
+   "kind": "established",
+   "title": "异步流水、块缩放 FP8 与直读页表预填核",
+   "summary": "通过在线 Softmax、TMA 异步双组乒乓流水、多项式软件 exp2、块缩放平滑 FP8 核及直读分页表，消除中间矩阵往返、超越函数等待与历史页拼接拷贝。",
+   "principles": [
+    "P01",
+    "P02",
+    "P05",
+    "P06",
+    "P11"
+   ],
+   "idea": {
+    "problem": "预填注意力若沿用未做异步流水的旧核、直接做粗粒度量化，或在进核前先把离散历史页 gather 拼接成连续张量，会因 SFU 超越函数等待、离群值掉点与多余显存拷贝闲置大量张量核算力。",
+    "insight": "在线分块更新 Softmax 统计量可省去 O(L^2) 注意力矩阵显存往返；双消费组乒乓交错与多项式软件 exp2 能掩盖 SFU 指数延迟；对 Q/K 施加正交旋转或减去 Key 通道均值摊平尖峰即可安全启用 2 倍算力的 8-bit 张量核；核内直读分页表则免除历史页预拷贝。",
+    "how": [
+     "SM90 切换至 FA3 异步流水核，算力受限时评估开启正交块缩放 FP8 或平滑 INT8 注意力。",
+     "SM100/103 切换至 FA4 或 TRTLLM-Gen 核利用 TMEM 与软件 exp2；SM120 受限于 99KB 共享内存选用适配的 ue8m0_g32 块缩放核。",
+     "增量预填直连支持分页表的统一变长核（单步查询长 q_len=1 自动切解码核），并在初始化时将 UE8M0 缩放缓冲清零以防 0xFF 触发 NaN。"
+    ],
+    "when_to_think": "预填注意力占单步耗时超过 20% 且实测算力低于硬件峰值 60%，或在时间线中看到进注意力核前存在独立的历史 KV gather 拷贝核时。"
+   },
+   "variants": [
+    {
+     "name": "SM90 FA3",
+     "when": "arch:sm90",
+     "note": "采用异步 WGMMA 与双消费组乒乓流水掩盖 Softmax，支持正交旋转加块缩放 FP8（均方根误差降低约 2.6 倍）。"
+    },
+    {
+     "name": "SM100/103 FA4",
+     "when": "arch:sm100/103",
+     "note": "利用 TMEM 与多项式软件模拟 exp2 缓解超越函数瓶颈，并通过双 CTA 共享 SMEM 减少重复搬运。"
+    },
+    {
+     "name": "直读页表与块 8-bit",
+     "when": "前缀混批或 ue8m0_g32",
+     "note": "通过分页索引表直读历史 KV 页免去预拼接拷贝，在 SM120 上配合 ue8m0_g32 块缩放运行。"
+    }
+   ],
+   "merged_from": [
+    "kernels.attention_dense.flash_prefill_async",
+    "kernels.attention_dense.ragged_paged_prefill_unified",
+    "kernels.kv_quant_attention.fp8_int8_kv_and_incoherent"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "WGMMA:SFU=256..512:1，SM100 TC 翻 2.25x 而 SFU 不变；正交与减均值消离群；直读省 O(L_hist*d*b_kv) 搬运。",
+   "ceiling": "H100 FP16 740TF、FP8 ~1.2PF；B200 BF16 1613TF。",
+   "gain_sources": [
+    {
+     "source": "异步流水与软件 exp2",
+     "why": "掩盖 SFU 与地址计算",
+     "typical": "H100 上 FA3 相对 FA2 的核吞吐提高 50%–100%。FA4 在 B200 上相对 cuDNN 9.13 为 1.3 倍，相对 Triton 为 2.7 倍。",
+     "observed_in": [
+      "MHA/GQA@H100(SM90) / B200(SM100)"
+     ],
+     "evidence": [
+      "rn_ka_fa3_hopper_async",
+      "rn_ka_fa4_blackwell_asymmetry"
+     ]
+    },
+    {
+     "source": "块 8-bit 核与直读页表",
+     "why": "算力翻倍并省 gather",
+     "typical": "H100 FA3 FP8 核约 1.2 PFLOP/s。SageAttention 的算子吞吐约为 FA2 的 2.1 倍。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_ka_fa3_fp8_wgmma_pflops",
+      "rn_ka_sageattn_iclr25"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "停留在未流水化旧核或遇到 72 维头宽触发回退",
+     "symptom": "H100 FP16 预填实测仅约 350 TFLOPS，或头维为 72 时回退至慢速通用核",
+     "cause": "引擎默认未路由至 FA3/FA4 异步核，且部分 TRTLLM-Gen 预编译调度器拒绝 72 维头宽",
+     "mitigation": "显式配置 fa3/fa4 注意力后端，非标准头维改走 CuTe-DSL 或 FlashInfer 变体",
+     "observed_in": [
+      "Kimi-K3@Blackwell(SM100)"
+     ],
+     "evidence": [
+      "rn2_ka_fa3_fp16_async_pingpong",
+      "rn_ka_trtllm_gen_fmha_guard"
+     ]
+    },
+    {
+     "issue": "UE8M0 块缩放缓冲未清零导致输出 NaN",
+     "symptom": "包含未填满尾页的批次在注意力输出中偶发出现 NaN",
+     "cause": "UE8M0 纯指数编码中未初始化残留字节 0xFF 会被硬件解码为 NaN 并污染累加器",
+     "mitigation": "分配缩放池时统一清零为 0x00，并显式传入匹配的 kv_scale_format 参数",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_kv_src_int8_ckpt_mxfp8_ue8m0",
+      "rn_ka_src_fi_sparse_mla_sm120_families"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "注意力核吞吐",
+    "low_pct": 50,
+    "high_pct": 100,
+    "assumption": "H100 上 FA3 相对 FA2 的注意力核为 1.5–2.0 倍。端到端 TTFT 需单独测量。",
+    "basis": "verified",
+    "evidence": [
+     "rn_ka_fa3_hopper_async"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "16B 对齐，8-bit 过门禁"
+   ],
+   "implementations": [
+    {
+     "name": "FA3 / FA4 / TRTLLM-Gen / FlashInfer",
+     "where": "flash-attention, fmhaDispatcher & flashinfer",
+     "verified_platforms_dtypes": "SM90..SM120（bf16/fp8/int8/nvfp4, ue8m0_g32）",
+     "verified_models": "MHA / GQA / DeepSeek-V4.1-Flash",
+     "perf_and_pitfalls": "SM120 上稀疏 MLA 合流后的端到端吞吐为 83.34 tok/s/GPU，不能据此拆出预填核收益。注意头维限制与 UE8M0 清零。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn_ka_fa3_hopper_async",
+      "rn_ka_fa4_blackwell_asymmetry",
+      "rn2_ka_exp_dsv41_pbs256_mla"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_dense_fmha",
+     "title": "切 FA3/FA4/直读并清零 UE8M0",
+     "track": "quick_cherry_pick",
+     "trigger": "注意力 >20% 且算力 <60% 或有 gather",
+     "expected_gain": "H100 上 FA3 相对 FA2 的核吞吐提高 50%–100%。FA4 在 B200 上相对 cuDNN 9.13 为 1.3 倍，相对 Triton 为 2.7 倍。",
+     "gain_estimate": {
+      "low_pct": 50,
+      "high_pct": 100,
+      "metric": "注意力核吞吐",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "kernels",
+     "handoffs": [
+      "prefill.scheduling_and_execution"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn_ka_fa3_hopper_async",
+      "rn_ka_fa4_blackwell_asymmetry"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "kvcache",
+     "target": "kvcache.compression_eviction",
+     "ask": "清零 UE8M0",
+     "contract": "恒 0x00"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "TC/SFU 不对称及 UE8M0 NaN",
+     "type": "PHYSICAL_WALL",
+     "detail": "SM100 TC 翻 2.25x 需软件 exp2；UE8M0 0xFF 须清零。",
+     "observed_in": [],
+     "evidence": [
+      "rn_ka_fa4_soft_exp_cond_rescale",
+      "rn2_kv_src_int8_ckpt_mxfp8_ue8m0"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_ka_fa3_hopper_async",
+    "rn_ka_fa4_blackwell_asymmetry",
+    "rn2_ka_exp_dsv41_pbs256_mla"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.attention_dense",
+   "domain": "kernels"
+  },
+  {
+   "id": "kernels.attention_dense.paged_gqa_xqa_fp8_and_splitkv_decode",
+   "kind": "established",
+   "title": "GQA 头折叠、融合 FP8 KV 与 Split-KV 解码核",
+   "summary": "用分页管理消除预留碎片并按序列长度选配页长，将同组查询头折叠进紧凑分块，配合核内融合反量化 8-bit KV、TMEM 乒乓及自适应 Split-KV 跑满显存带宽。",
+   "principles": [
+    "P01",
+    "P02",
+    "P05",
+    "P06",
+    "P11"
+   ],
+   "idea": {
+    "problem": "解码单步查询行数少，连续预留 KV 会浪费显存限制并发；而低并发下 CTA 数量不足会闲置大量 SM，满波次下继续切分序列或走核外反量化又会白付归约与显存往返开销。",
+    "insight": "分页存储把内部碎片压到每序列末页以内；XQA 折叠同组查询头并在核内寄存器直接反量化 8-bit KV，使历史读取字节减半；低并发切段补满空闲 SM、满波次固定单段 s=1 省去归约；配合 TMEM 乒乓或紧凑 Tile 提升单 SM 驻留率。",
+    "how": [
+     "短上下文高并发选 page=16/32 压低末页碎片，长上下文选 page=64 并让大页算子对齐原生页长。",
+     "开启 XQA 核内融合 FP8/INT8 KV 路径，按校准值配置 kv_scale 或用 skip_layers 豁免少数敏感层。",
+     "对已铺满 SM 槽位的 CUDA Graph 并发档位固定 s=1；SM100 开启 TMEM 乒乓，SM120 小复用度选用 (32,64) 紧凑 Tile。"
+    ],
+    "when_to_think": "解码受 KV 容量或显存带宽限制（实测带宽利用率低于峰值 75%）、低并发长文 SM 占用率低，或在时间线中看到独立的反量化核与满并发 Combine 归约核时。"
+   },
+   "variants": [
+    {
+     "name": "XQA 融合 8-bit KV",
+     "when": "带宽/容量受限",
+     "note": "将共享同一 KV 头的查询头折叠进单块，并在寄存器内融合反量化 FP8/INT8 KV，免去核外反量化落盘。"
+    },
+    {
+     "name": "自适应 Split-KV",
+     "when": "低并发或捕图",
+     "note": "低并发未铺满 SM 时沿历史序列切段并行，并发越过驻留槽位上限 Slots 后固定 s=1 免去归约。"
+    },
+    {
+     "name": "TMEM 与紧凑 Tile",
+     "when": "SM100 或 SM120 M_eff<=32",
+     "note": "SM100 利用 TMEM 双组重叠 Softmax 与矩阵乘；SM120 在小复用度下改用 (32,64) 紧凑分块实现单 SM 双 CTA 驻留。"
+    }
+   ],
+   "merged_from": [
+    "kernels.attention_dense.gqa_paged_decode_tile",
+    "kernels.attention_dense.flash_decoding_splitkv",
+    "kernels.attention_dense.paged_attention_block_sizing",
+    "kernels.kv_quant_attention.fp8_int8_kv_fused_dequant_decode"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "末页浪费<=P-1 词；融合 8-bit 令 T_dec≈0.5*V_kv16/BW_mem（核外反量化落盘恶化至 2.5*V_kv16/BW_mem）；B*heads_kv>=Slots 时 s*=1。",
+   "ceiling": "分页浪费限于末页，论文报告占比低于 4%。H200 上 XQA FP8 核实测 0.255 ms，带宽利用率 88%。SM120 草稿核 B=24 时带宽利用率 90.6%。",
+   "gain_sources": [
+    {
+     "source": "分页与融合 8-bit KV",
+     "why": "碎片 <4% 扩并发，读取减半",
+     "typical": "XQA 外部基准单卡吞吐为基线的 2.40 倍。八卡总吞吐由 13232 升至 25300 tok/s，约为基线的 1.91 倍。",
+     "observed_in": [
+      "Llama-2-70B@H200(SM90)"
+     ],
+     "evidence": [
+      "rn2_ka_pa_memory_frag",
+      "rn_ka_trtllm_xqa_perf"
+     ]
+    },
+    {
+     "source": "Split-KV、TMEM 与紧凑 Tile",
+     "why": "铺满 SM、省归约并翻倍驻留",
+     "typical": "H100 上 Split-KV 对照平均加速 1.52 倍。B200 上 TMEM 方案在 d=64、GQA 16:1、128K 下带宽提高 16%。SM120 草稿核 B=1 时延迟从 237.5 降至 65.5 μs。",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_ka_fd_vs_fi_bench",
+      "rn_ka_fa4_decode_sp_pingpong",
+      "rn2_ka_exp_glm53_fa4_m32_draft"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "误走核外反量化路径或在满波次档位仍开启多段切分",
+     "symptom": "开启 FP8 KV 后解码反而变慢，或高并发满槽档位跑 2-split 比单段更慢",
+     "cause": "路由到不支持核内融合 FP8 的 cudnn 后端或缺少对应预编译 cubin；满槽时所有 SM 已饱和，切段只会白跑一次 Combine 归约核",
+     "mitigation": "显式指定 XQA 融合后端，并对 B*heads_kv >= Slots 的静态图档位固定设置 s=1",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_ka_fi_cudnn_decode_limits",
+      "rn2_ka_exp_glm53_fa4_m32_draft"
+     ]
+    },
+    {
+     "issue": "固定默认缩放因子 scale=1.0 引起掉点或页长过大浪费显存",
+     "symptom": "滑窗或宽动态范围模型开启无校准 FP8 KV 后准确率下降超 2%，或设 page=128 后短请求最大并发下降",
+     "cause": "未校准的单位缩放截断大数值查询与键；过大页长使每条短序列末页空置多达 P-1 个词元槽位",
+     "mitigation": "加载校准后的 kv_scale 或通过 skip_layers 跳过敏感层，短序列负载将页长调回 16 或 32",
+     "observed_in": [],
+     "evidence": [
+      "rn2_kv_vllm_fp8_schemes",
+      "rn2_ka_pa_block_size_frag"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": null,
+    "high_pct": 139.7,
+    "assumption": "TensorRT-LLM XQA 外部基准，单张 H200、Llama-70B、输入/输出 128/2048，同延迟预算下 1227 → 2941 tok/s/GPU。仅此测点，不能推算 TPOT 降幅。",
+    "basis": "verified",
+    "evidence": [
+     "rn_ka_trtllm_xqa_perf"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "16B 对齐且页长匹配核，捕图绑 workspace"
+   ],
+   "implementations": [
+    {
+     "name": "XQA / Split-KV / FA4 Decode",
+     "where": "TRT-LLM, flashinfer & LEGACY_BRANCH: fa4_sm120",
+     "verified_platforms_dtypes": "SM90..SM120（fp16/bf16/fp8/int8 KV；page 8..128）",
+     "verified_models": "MHA / GQA / 草稿",
+     "perf_and_pitfalls": "SM120 M32 仅在历史分支；禁传 disable_split_kv。",
+     "status": "LEGACY_BRANCH",
+     "observed_in": [
+      "Llama-2-70B@H200(SM90)",
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn_ka_trtllm_xqa_perf",
+      "rn2_ka_xqa_h200_fp8_perf",
+      "rn2_ka_exp_glm53_fa4_m32_draft"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_xqa_splitkv",
+     "title": "开融合 XQA FP8、skip_layers 并定图桶 s=1",
+     "track": "quick_cherry_pick",
+     "trigger": "16-bit 限并发、带宽 <75% 或现 Combine",
+     "expected_gain": "单张 H200 的 XQA 基准吞吐提高 139.7%（Llama-70B，输入/输出 128/2048）。Split-KV 与缩放设置的独立增益需另测。",
+     "gain_estimate": {
+      "low_pct": null,
+      "high_pct": 139.7,
+      "metric": "吞吐",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "kernels",
+     "handoffs": [
+      "decode.batching_and_graph"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn_ka_trtllm_xqa_perf"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "decode",
+     "target": "decode.batching_and_graph",
+     "ask": "跨 Slots 设 s=1",
+     "contract": "零 Combine"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "满波次 Split-KV 与定制门控",
+     "type": "PHYSICAL_WALL",
+     "detail": "B*heads_kv>=Slots 切分必增开销；cudnn 缺 FP8。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_ka_exp_glm53_fa4_m32_draft",
+      "rn2_ka_fi_cudnn_decode_limits"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_ka_pa_memory_frag",
+    "rn_ka_trtllm_xqa_perf",
+    "rn2_ka_xqa_h200_fp8_perf"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.attention_dense",
+   "domain": "kernels"
+  },
+  {
+   "id": "kernels.attention_dense.kv4_gqa_dequant_and_nvfp4_decode",
+   "kind": "established",
+   "title": "分离 K/V 的 4-bit 去偏解包与块缩放 NVFP4/MXFP4 核",
+   "summary": "分离 K/V 的模型可用低比特打包、分组缩放和首尾高精度保护减少 KV 占用。实际吞吐受解包开销、显存带宽和可用并发限制。",
+   "principles": [
+    "P01",
+    "P02",
+    "P06",
+    "P11"
+   ],
+   "idea": {
+    "problem": "超长上下文高并发下即使开启 FP8 KV 仍占用数十 GiB 显存，而直接对 Key 做逐词元 4-bit 量化会因固定离群通道撑大步长、把普通通道全部压成零而严重掉点。",
+    "insight": "解码受访存限制时，减少历史 KV 读取可能缩短步时。解包、缩放和高精度保护区都会降低实际收益。应固定模型、精度门槛与负载，对照 FP8 KV 测量用量、延迟与吞吐。",
+    "how": [
+     "SM100/103/120 开启块缩放 NVFP4/MXFP4 KV，搭配 4over6 缩放搜索与序列首尾窗口高精度保护，路由至 XQA 或 TRTLLM-Gen 核。",
+     "SM90 可校准时减去离线统计的 Key 通道均值并按 64 词页打包解包；免校准场景采用 Key 按通道、Value 按词元量化并保留近期残差窗 R。",
+     "上线前通过千题客观评测、长文子集、复读率及关闭 ignore_eos 的投机接受率盲审。"
+    ],
+    "when_to_think": "上下文长度 >=16k 的分离 K/V 模型开启 FP8 KV 后，显存容量、解码带宽或跨机 KV 传输仍为主要瓶颈时。"
+   },
+   "variants": [
+    {
+     "name": "块缩放 NVFP4/MXFP4",
+     "when": "cap:fp4_tc",
+     "note": "利用 Blackwell 原生块缩放格式配合 4over6 自适应缩放与首尾窗口高精度保护。"
+    },
+    {
+     "name": "离线 K 去偏解包",
+     "when": "SM90 可校准",
+     "note": "离线校准减去 Key 通道均值消除静态离群偏置，零残差缓冲且兼容前缀缓存树。"
+    },
+    {
+     "name": "免校准双轴（KIVI）",
+     "when": "SM90 免校准",
+     "note": "KIVI 的 2-bit 方案按通道量化 Key、按词元量化 Value，并保留短高精度残差窗。这里仅借鉴分组方式。"
+    }
+   ],
+   "merged_from": [
+    "kernels.kv_quant_attention.int4_asymmetric_kv_dequant_decode",
+    "kernels.kv_quant_attention.int4_fp4_gqa_kv_decode",
+    "kernels.kv_quant_attention.nvfp4_mxfp4_gqa_block_and_sink_guard"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "NVFP4 每 16 个元素用 8 字节数据和 1 字节缩放，平均 0.5625 字节/元素。需另计高精度保护区、页对齐和解包开销。",
+   "ceiling": "与每元素 1 字节的 FP8 相比，按上述布局估算，量化区存储减少 43.75%。整池占用、并发与吞吐需分别测量。",
+   "gain_sources": [
+    {
+     "source": "块缩放降低量化区存储量",
+     "why": "16 个元素合计 9 字节，FP8 数据为 16 字节",
+     "typical": "仅按数据和分组缩放估算，量化区节省 43.75%。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_kv_trtllm_fp8_nvfp4_kv",
+      "rn2_kv_trtllm_mixed_prec_kv"
+     ]
+    },
+    {
+     "source": "首尾窗口保留高精度",
+     "why": "降低敏感位置的量化误差，代价是增加存储",
+     "typical": "按首尾保护长度与上下文长度核算实际压缩比，按任务验证精度。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_kv_trtllm_mixed_prec_kv"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "对 Key 直接逐词元 4-bit 量化或缺少首尾锚点保护导致掉点",
+     "symptom": "长文检索与推理准确率下降。",
+     "cause": "Key 的跨词恒定离群通道与序列首部汇聚锚点占满仅有的 16 个编码档位",
+     "mitigation": "开启 4over6 块缩放加首尾高精度保护窗，或改用 Key 按通道分组及通道均值去偏方案",
+     "observed_in": [],
+     "evidence": [
+      "rn2_kv_paper_kivi_2bit",
+      "rn2_kv_trtllm_mixed_prec_kv"
+     ]
+    },
+    {
+     "issue": "目标后端缺少所需的 KV 格式或缩放表支持",
+     "symptom": "初始化报错，或时间线出现额外的格式转换核。",
+     "cause": "引擎的量化配置和实际选用的解码核支持范围不同。",
+     "mitigation": "核对运行时 KV 数据类型、校准检查点和解码核，实测是否需要额外解包。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_kv_trtllm_fp8_nvfp4_kv"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": null,
+    "high_pct": null,
+    "assumption": "QServe 测的是 W4A8KV4 整栈，KIVI 测的是 2-bit KV。仅将 FP8 KV 换成 4-bit 的同负载吞吐收益待测。",
+    "basis": "supported",
+    "evidence": [
+     "rn2_kv_trtllm_fp8_nvfp4_kv",
+     "rn2_kv_trtllm_mixed_prec_kv",
+     "rn2_kc_qserve_w4a8kv4",
+     "rn2_kv_paper_kivi_2bit"
+    ]
+   },
+   "evidence_tier": "supported",
+   "preconditions": [
+    "配离群抑制与首尾窗，过门禁"
+   ],
+   "implementations": [
+    {
+     "name": "TensorRT-LLM NVFP4 KV 与混合精度保护",
+     "where": "TensorRT-LLM PyTorch 后端及 KV Cache Manager V2",
+     "verified_platforms_dtypes": "文档给出 FP8 与 NVFP4 KV 配置，需核实目标平台和后端。",
+     "verified_models": "按模型与检查点核验",
+     "perf_and_pitfalls": "需核实离线校准、首尾保护区与实际 KV 存储格式。",
+     "status": "DOC_CLAIM",
+     "observed_in": [],
+     "refnotes": [
+      "rn2_kv_trtllm_fp8_nvfp4_kv",
+      "rn2_kv_trtllm_mixed_prec_kv"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_gqa_kv4",
+     "title": "评内置 NVFP4/TurboQuant 或移植 INT4 核",
+     "track": "quick_cherry_pick",
+     "trigger": "FP8 仍卡并发或传输",
+     "expected_gain": "按 NVFP4 每 16 个元素共享 1 字节缩放估算，量化区较 FP8 少 43.75% 存储，吞吐待测。",
+     "gain_estimate": {
+      "low_pct": null,
+      "high_pct": null,
+      "metric": "吞吐",
+      "basis": "supported"
+     },
+     "effort": "中",
+     "owner_role": "kernels",
+     "handoffs": [
+      "comm.kv_transfer"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn2_kv_trtllm_fp8_nvfp4_kv",
+      "rn2_kv_trtllm_mixed_prec_kv"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "comm",
+     "target": "comm.kv_transfer",
+     "ask": "直传 4-bit 页",
+     "contract": "同负载比较实际传输字节、传输耗时与端到端吞吐。"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "Value 归约轴与逐词 INT4 掉点",
+     "type": "PHYSICAL_WALL",
+     "detail": "沿通道缩放 Value 进全 FP4 BMM2 须转置重标定；Key 必去偏或加保护。",
+     "observed_in": [],
+     "evidence": [
+      "rn_ka_nvfp4_mla_2d_block_scale",
+      "rn2_kv_paper_kivi_2bit"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_kv_trtllm_fp8_nvfp4_kv",
+    "rn2_kv_paper_kivi_2bit",
+    "rn2_kv_trtllm_mixed_prec_kv",
+    "rn2_kc_qserve_w4a8kv4"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.attention_dense",
+   "domain": "kernels"
+  },
+  {
+   "id": "kernels.attention_dense.swa_sink_and_vit_varlen_kernels",
+   "kind": "established",
+   "title": "滑窗跳块、锚点融合与视觉非因果变长核",
+   "summary": "在内层循环直接跳过滑窗外历史块，将注意力锚点并入在线 Softmax 分母，并用一维累计偏移 cu_seqlens 驱动分块局部与视觉双向变长核，消除无效读写与二维掩码。",
+   "principles": [
+    "P01",
+    "P02",
+    "P05",
+    "P06"
+   ],
+   "idea": {
+    "problem": "局部滑窗、固定分块局部注意力、首词锚点与多分辨率视觉编码若采用批次补齐加显式二维掩码实现，仍会读取并计算掩码外的无效块，还会产生平方级掩码显存开销。",
+    "insight": "在注意力内层循环按窗口上下界直接裁剪块索引可省去窗外块的加载与乘加；用一维累计长度数组 cu_seqlens 界定序列或局部子段边界可彻底省去补齐与二维掩码；将锚点对数权重初始化进在线 Softmax 分母则免去物理拼接锚点页。",
+    "how": [
+     "局部滑窗模型若保留最近 W 个可见键，向闭区间语义的 FA 接口准确传入 window_size=(W-1, 0)。",
+     "多图变长视觉编码拼接为一维紧凑张量，在 CPU 端预计算 cu_seqlens 与整型 max_seqlen 传入（严禁在 GPU 张量上求 .max() 触发同步），并设 causal=False。",
+     "固定长度分块局部注意力直接改写 cu_seqlens 切分子段；滑窗叠加 FP8 KV 时路由至 XQA 核以避开不支持该组合的 cudnn 后端。"
+    ],
+    "when_to_think": "滑窗层耗时随总上下文长度线性上涨而非恒定、高清多图输入显存突增、时间线出现主机同步回读或开启滑窗加量化报错时。"
+   },
+   "variants": [
+    {
+     "name": "滚动滑窗跳块",
+     "when": "attn:swa, L_kv>>W",
+     "note": "按闭区间语义严格传入 W-1，避免差一错误多扫词元或与环形缓存回收错位。"
+    },
+    {
+     "name": "视觉非因果变长",
+     "when": "extra:vit",
+     "note": "拼接多图多分辨率序列后设 causal=False，免去补齐空算与平方级二维掩码。"
+    },
+    {
+     "name": "子段局部与锚点",
+     "when": "分块局部或 sinks",
+     "note": "将长序列按固定子段切入 cu_seqlens 实现零掩码块对角注意力，并将锚点并入在线 Softmax 分母。"
+    }
+   ],
+   "merged_from": [
+    "kernels.attention_dense.swa_and_vit_varlen",
+    "kernels.attention_dense.swa_window_tile_skip",
+    "kernels.attention_dense.vit_varlen_noncausal"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "η_mask=min(1,W/L_kv) 压至 O(W)；cu_seqlens 令 κ_pad=1 免 O(L^2) 掩码；锚点 m_0=s_sink。",
+   "ceiling": "L_kv>>W 时滑窗复杂度恒定 O(W)；变长 cu_seqlens 令 κ_pad=1 并省去 O(L^2) 掩码显存。",
+   "gain_sources": [
+    {
+     "source": "循环跳窗外与跨段块",
+     "why": "完全跳过窗外块的显存读取与矩阵乘加",
+     "typical": "滑窗解码有效 KV 读取量相对全注意力约为 min(1, W/L_kv)，未计块边界及锚点。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_ka_swa_tile_skip_api"
+     ]
+    },
+    {
+     "source": "cu_seqlens 省二维掩码",
+     "why": "免平方级掩码与拼页",
+     "typical": "消除补齐空算与 O(L^2) 掩码显存读写",
+     "observed_in": [],
+     "evidence": [
+      "rn2_ka_vit_varlen_noncausal"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "滑窗闭区间参数差一或把局部子段注意力当滚动滑窗调用",
+     "symptom": "每步比预期多看 1 个历史词元导致环形页覆盖错位，或固定子段局部注意力模型准确率下滑",
+     "cause": "FA 的 window_size=(w, 0) 包含当前词及左侧 w 个词共 w+1 个可见键；固定子段局部注意力在段边界处应当整段清零而非滑动",
+     "mitigation": "保留 W 个可见键时统一传 window_size=(W-1, 0)，固定分块局部注意力改为构造子段级 cu_seqlens 调用变长核",
+     "observed_in": [],
+     "evidence": [
+      "rn2_ka_swa_off_by_one_trap"
+     ]
+    },
+    {
+     "issue": "视觉注意力误开因果掩码、GPU 求最大长度触发同步或误入 cudnn 报错",
+     "symptom": "多模态图文理解掉点、捕获静态图失败出现 D2H 同步，或滑窗开 FP8 KV 时抛异常",
+     "cause": "视觉块需要双向全可见注意力；对 GPU 长度张量求最大值会触发设备到主机同步；cudnn 解码核不支持滑窗配 FP8 KV 与融合 RoPE",
+     "mitigation": "视觉层显式设 causal=False，由 CPU 端用纯整数计算传入 max_seqlen，并将滑窗 FP8 解码路由至 XQA 后端",
+     "observed_in": [],
+     "evidence": [
+      "rn2_ka_vit_varlen_noncausal",
+      "rn2_ka_fi_cudnn_decode_limits"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": null,
+    "high_pct": null,
+    "assumption": "文档仅说明滑窗跳块与视觉变长接口。单步耗时受窗口、补齐量和算子占比影响，需分场景实测。",
+    "basis": "supported",
+    "evidence": [
+     "rn2_ka_swa_tile_skip_api",
+     "rn2_ka_swa_off_by_one_trap",
+     "rn2_ka_vit_varlen_noncausal"
+    ]
+   },
+   "evidence_tier": "supported",
+   "preconditions": [
+    "可见键 W 与回收一致，视觉定 causal=False"
+   ],
+   "implementations": [
+    {
+     "name": "FA window_size / varlen & FlashInfer XQA / Sinks",
+     "where": "flash-attention & flashinfer.{xqa,decode}",
+     "verified_platforms_dtypes": "文档说明接口语义，目标平台及精度组合需核验",
+     "verified_models": "滑窗与视觉变长场景，未提供模型级单步实测",
+     "perf_and_pitfalls": "FA (w,0) 留 w+1 键；cudnn 缺 FP8 KV 与 RoPE。",
+     "status": "DOC_CLAIM",
+     "observed_in": [],
+     "refnotes": [
+      "rn2_ka_swa_tile_skip_api",
+      "rn2_ka_swa_off_by_one_trap",
+      "rn2_ka_vit_varlen_noncausal"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_swa_vit",
+     "title": "开滑窗跳块（W-1）、cu_seqlens 与视觉核",
+     "track": "quick_cherry_pick",
+     "trigger": "滑窗未恒定、现掩码/D2H 或 cudnn 报错",
+     "expected_gain": "滑窗跳过窗外块，视觉变长减少补齐与掩码开销。单步时间收益待测。",
+     "gain_estimate": {
+      "low_pct": null,
+      "high_pct": null,
+      "metric": "单步时间",
+      "basis": "supported"
+     },
+     "effort": "低",
+     "owner_role": "kernels",
+     "handoffs": [
+      "kvcache.hybrid_state"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn2_ka_swa_tile_skip_api",
+      "rn2_ka_swa_off_by_one_trap",
+      "rn2_ka_vit_varlen_noncausal"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "kvcache",
+     "target": "kvcache.hybrid_state",
+     "ask": "回收对齐 W",
+     "contract": "W-1 一致"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "差一、因果误设与 cudnn 门控",
+     "type": "ACCURACY_TRAP",
+     "detail": "传 (W,0) 多看 1 词；视觉禁开 causal；cudnn 缺 FP8 KV。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_ka_swa_off_by_one_trap",
+      "rn2_ka_vit_varlen_noncausal"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_ka_swa_tile_skip_api",
+    "rn2_ka_swa_off_by_one_trap",
+    "rn2_ka_vit_varlen_noncausal"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.attention_dense",
+   "domain": "kernels"
+  },
+  {
+   "id": "kernels.attention_dense.cascade_and_pod_fusion",
+   "kind": "established",
+   "title": "LSE 级联合并公共前缀与单核共置预填解码",
+   "summary": "利用 base-2 对数和指数（LSE）结合律将多请求共享的公共前缀合并为单次高复用矩阵乘，或在混部单核中共置预填与解码线程块，压减重复带宽读取与波次排空等待。",
+   "principles": [
+    "P01",
+    "P02",
+    "P05",
+    "P06"
+   ],
+   "idea": {
+    "problem": "同批多请求共享长系统提示词时，常规分页解码仍按请求各自重复读取同一份前缀 KV 页；而混部步内串行启动预填核与解码核又会产生波次排空等待拖慢 TPOT 尾延迟。",
+    "insight": "利用在线 Softmax 的 base-2 LSE 结合律，把同批共享前缀打包成一次高 M_eff 矩阵乘扫描，前缀部分的显存带宽消耗即降为原来的 1/B_share；POD 单核共置则在同一波次内协同调度预填 CTA 与解码 CTA，省去两核间的波次排空空隙。",
+    "how": [
+     "当同批共享数 B_share >= 4 且公共前缀占比 α >= 0.5 时，对同一分页池启用两级 Cascade（共享前缀一级 + 独有后缀一级）。",
+     "确保各级注意力子核统一输出 FP32 精度的 base-2 LSE 状态，再调用 merge_states 归并。",
+     "混部场景下评估接入 POD 共置核，在单核内并行处理单条分块预填与当前解码批次。"
+    ],
+    "when_to_think": "多轮或共享提示词场景 prefix_hit >= 0.5 且解码仍卡在显存带宽，或混部预填分块频繁拉高解码 TPOT p99 时。"
+   },
+   "variants": [
+    {
+     "name": "两级前缀级联",
+     "when": "prefix_hit>=0.5, B_share>=4",
+     "note": "同批多请求共享前缀只从显存读取一遍，再与各请求独有后缀通过 base-2 LSE 精确合并。"
+    },
+    {
+     "name": "预填解码共置",
+     "when": "混部同一步",
+     "note": "在单持久核内按 CTA 分工同时执行单条预填与批次解码，令算力密集与带宽密集任务互补。"
+    }
+   ],
+   "merged_from": [
+    "kernels.attention_dense.cascade_and_pod_fusion"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "lse_new=log2(2^{lse_1}+2^{lse_2})；KV 读取缩为 (α/B_share+1-α) 倍。",
+   "ceiling": "α=0.8,B_share=8 时流量降至 30%；超两级易反超。",
+   "gain_sources": [
+    {
+     "source": "前缀只读一次提算术强度",
+     "why": "多请求共享前缀合并为单次高复用矩阵乘",
+     "typical": "α>=0.7,B_share>=8 流量减 87.5%",
+     "observed_in": [],
+     "evidence": [
+      "rn_ka_fi_cascade_merge"
+     ]
+    },
+    {
+     "source": "单核共置省排空",
+     "why": "张量核与带宽互补",
+     "typical": "压低混部 TPOT p99",
+     "observed_in": [],
+     "evidence": [
+      "rn_ka_fi_pod_attention"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "级联树拆分超过两级导致中间读写开销反超",
+     "symptom": "配置三级及以上多叉前缀级联后，单步注意力总耗时反而高于两级或普通分页解码",
+     "cause": "每多拆一级都会增加一次全局显存写回中间输出与 LSE 状态、以及额外的合并核启动空隙",
+     "mitigation": "将级联深度严格限制在两级以内，并设置共享请求数与前缀长度的启用下限",
+     "observed_in": [],
+     "evidence": [
+      "rn2_ka_fi_cascade_level_overhead"
+     ]
+    },
+    {
+     "issue": "跨后端混用自然对数底 ln 与以 2 为底的 LSE 导致合并算错",
+     "symptom": "合并前缀与后缀状态后注意力输出数值明显偏离参考结果",
+     "cause": "FlashInfer 的 merge_states 接口按照 log2 底指数和公式合成权重，而部分自定义核输出自然对数底 ln",
+     "mitigation": "进入合并核前统一乘以常量 log2(e) 将自然对数 LSE 转换为 base-2 口径",
+     "observed_in": [],
+     "evidence": [
+      "rn_ka_khub_attention_contract"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TPOT",
+    "low_pct": 15,
+    "high_pct": 60,
+    "assumption": "同批 >=4 共享 >=4k 前缀（>=50%）且卡带宽",
+    "basis": "supported",
+    "evidence": [
+     "rn_ka_fi_cascade_merge"
+    ]
+   },
+   "evidence_tier": "supported",
+   "preconditions": [
+    "同分页池且统一 base-2 LSE"
+   ],
+   "implementations": [
+    {
+     "name": "FlashInfer Cascade & POD",
+     "where": "flashinfer.{cascade,pod}",
+     "verified_platforms_dtypes": "SM90..SM120（fp16/bf16；POD SM90）",
+     "verified_models": "MHA / GQA",
+     "perf_and_pitfalls": "限两级必传 base-2 LSE；POD 收单条预填。",
+     "status": "DOC_CLAIM",
+     "observed_in": [],
+     "refnotes": [
+      "rn_ka_fi_cascade_merge",
+      "rn_ka_fi_pod_attention"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_cascade_pod",
+     "title": "开两级 Cascade 或接 POD",
+     "track": "quick_cherry_pick",
+     "trigger": "prefix_hit>=0.5 同批 >=4 共享长前缀",
+     "expected_gain": "读取降至 1/B_share",
+     "gain_estimate": {
+      "low_pct": 15,
+      "high_pct": 60,
+      "metric": "TPOT",
+      "basis": "supported"
+     },
+     "effort": "中",
+     "owner_role": "kernels",
+     "handoffs": [
+      "kvcache.reuse_and_events"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn_ka_fi_cascade_merge"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "kvcache",
+     "target": "kvcache.reuse_and_events",
+     "ask": "导出页索引",
+     "contract": "同分页池"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "LSE 底混用或超两级",
+     "type": "ACCURACY_TRAP",
+     "detail": "混用 ln 与 log2 算错权重；超两级抵消收益。",
+     "observed_in": [],
+     "evidence": [
+      "rn_ka_khub_attention_contract"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_ka_fi_cascade_merge",
+    "rn_ka_fi_pod_attention"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.attention_dense",
+   "domain": "kernels"
+  },
+  {
+   "id": "kernels.attention_dense.l2_pinned_prefix_swa_split_decode",
+   "kind": "proposal",
+   "title": "单核公共前缀驻留 L2 与尾页原位合并解码",
+   "summary": "设想单持久核用驱逐提示分离公共前缀（驻留 L2）与尾块（流式绕过），由最后到达者经 L2 邮箱原位完成 LSE 合并。",
+   "principles": [
+    "P02",
+    "P05",
+    "P06"
+   ],
+   "idea": {
+    "problem": "在中等长度共享前缀加短后缀的解码场景中，标准两级 Cascade 每层需串行发射前缀核、后缀核与合并核共 3 个小核，核启动空隙与中间状态全局显存读写占比较高。",
+    "insight": "现代 GPU 拥有 50–128MB 大容量 L2 缓存，足以装下当前单层数千词的公共前缀 KV：在单个持久核内对公共前缀页施加 evict_last 提示使其留驻 L2，对各请求独有后缀页施加 evict_first 防止冲刷前缀，最后到达的 CTA 通过 L2 邮箱原子计数原位完成 LSE 合并，每层可省去 2 次核启动与全局显存往返。",
+    "how": [
+     "仅在当前层共享前缀 KV 字节不超过可用 L2 容量一半（<= 0.5 * l2_mb）且共享请求数 B_share >= 4 时激活该核。",
+     "核内前半部分任务块以 evict_last 策略读取共享前缀，后半部分以 evict_first 策略流式扫描独有后缀。",
+     "通过预分配的 L2 原子计数器协调，由同一请求最后完成的 CTA 直接从热 L2 读取局部状态合成最终输出并清零计数。"
+    ],
+    "when_to_think": "同批共享 2k–16k 中等长度前缀（单层体积 <= 0.5 * l2_mb），且两级 Cascade 的多核启动与合并开销占注意力耗时超过 20% 时。"
+   },
+   "variants": [
+    {
+     "name": "短后缀 L2 驻留",
+     "when": "前缀<=0.5*l2_mb, B_share>=4",
+     "note": "公共前缀块标记 evict_last 留驻 L2，独有后缀块标记 evict_first 流式绕过，由最后到达的 CTA 原位合并。"
+    },
+    {
+     "name": "混合滑窗尾窗",
+     "when": "含 attn:swa",
+     "note": "含局部滑窗的模型后缀扫描长度受窗口宽度封顶，更容易满足 L2 容量预算。"
+    }
+   ],
+   "merged_from": [
+    "kernels.attention_dense.l2_pinned_prefix_swa_split_decode"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "V_pre<=0.5*L2 时 3 核合 1 每层省 2*T_launch（60 层省 0.36–0.72ms/步）及全局读写。",
+   "ceiling": "60–80 层每步理论省 120–160 次空隙与往返。",
+   "gain_sources": [
+    {
+     "source": "理论：三核合一省启动与往返",
+     "why": "局部状态在 L2 消费",
+     "typical": "暂无实测（60 层省 0.35–0.70ms/步）",
+     "observed_in": [],
+     "evidence": [
+      "rn_ka_fi_cascade_merge"
+     ]
+    },
+    {
+     "source": "理论：驱逐提示护前缀命中",
+     "why": "防尾页挤出前缀",
+     "typical": "暂无实测（需 V_pre<=0.5*l2_mb）",
+     "observed_in": [],
+     "evidence": []
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "并发通信或辅助流同时争抢冲刷 L2 缓存",
+     "symptom": "开启双流通信重叠后 L2 前缀命中率显著回落，加速比缩水",
+     "cause": "并发流的大块数据搬运与注意力持久核共享同一片物理 L2，驱逐了留驻的前缀页",
+     "mitigation": "在单流非重叠解码段启用，并通过端到端捕获静态图的对称 ABBA 压测核验净收益",
+     "observed_in": [],
+     "evidence": []
+    },
+    {
+     "issue": "核内跨线程块自旋互等造成死锁挂起",
+     "symptom": "当总任务块数超过全卡可同时驻留的槽位数时，核函数挂死",
+     "cause": "已驻留 CTA 自旋等待尚未被硬件调度上卡的后继 CTA，违背独立前向进展条件",
+     "mitigation": "禁止跨 CTA 阻塞自旋，采用无阻塞原子递减的最后到达者（last-arriver）收尾模式",
+     "observed_in": [],
+     "evidence": []
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 10,
+    "high_pct": 25,
+    "assumption": "共享 2k–16k 前缀（<=0.5*l2_mb）对比两级 Cascade",
+    "basis": "theory",
+    "evidence": [
+     "rn_ka_fi_cascade_merge"
+    ]
+   },
+   "evidence_tier": "theory",
+   "preconditions": [
+    "单层前缀<=0.5*l2_mb，兼容 CUDA Graph"
+   ],
+   "implementations": [],
+   "validation_plan": {
+    "minimal_experiment": "核算 8k 前缀与 l2_mb，在 H100/B200/RTX PRO 6000D 测 B=16、8k+512（冲刷 L2），ncu 对比 Cascade。",
+    "success_criteria": "冲刷 L2 下快 >=15%，BF16 一致，整步净省 >=0.25ms。",
+    "kill_criteria": "L2 命中无改善或净收益 <2%。",
+    "effort": "高"
+   },
+   "risks": [
+    "跨层权重替换 L2，仅单层复用",
+    "后缀悬殊受最慢块限制"
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_proposal_l2_prefix",
+     "title": "验证单层 L2 前缀驻留与尾页融合核",
+     "track": "long_term",
+     "trigger": "级联开销 >20% 且前缀<=0.5*l2_mb",
+     "expected_gain": "省 2 次启动与写读",
+     "gain_estimate": {
+      "low_pct": 10,
+      "high_pct": 25,
+      "metric": "单步时间",
+      "basis": "theory"
+     },
+     "effort": "高",
+     "owner_role": "kernels",
+     "handoffs": [
+      "decode.batching_and_graph"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn_ka_fi_cascade_merge"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "decode",
+     "target": "decode.batching_and_graph",
+     "ask": "预分配邮箱并清零",
+     "contract": "兼容静态图"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "微测未冲刷 L2 虚增命中",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "迭代前必冲刷 L2 模拟跨层权重读取。",
+     "observed_in": [],
+     "evidence": []
+    }
+   ],
+   "refnotes": [
+    "rn_ka_fi_cascade_merge",
+    "rn2_ka_fi_cascade_level_overhead"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.attention_dense",
+   "domain": "kernels"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "kernels.attention_dense.rocm_aiter_ck_attention",
+   "why": "非NV"
+  },
+  {
+   "v2_method": "kernels.attention_dense.fa2_ampere_work_partition",
+   "why": "旧架构"
+  },
+  {
+   "v2_method": "kernels.attention_dense.online_fp8_qk_pv_mixed_tile",
+   "why": "限1设想"
+  },
+  {
+   "v2_method": "kernels.kv_quant_attention.fused_q_smooth_int4_gqa_paged_xqa",
+   "why": "超配额"
+  },
+  {
+   "v2_method": "kernels.kv_quant_attention.adaptive_meff_dual_path_kv4_kernel",
+   "why": "归mla_sparse"
+  }
+ ],
+ "domain": "kernels"
+}

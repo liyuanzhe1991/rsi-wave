@@ -1,0 +1,290 @@
+{
+ "id": "kvcache",
+ "title": "KV 缓存",
+ "owner_role": "kvcache",
+ "mission": "管理注意力 KV、稀疏索引、多模态特征与线性递归状态在显存（L1）、主机内存（L2）和外部共享存储（L3）中的容量规划、前缀与非前缀复用、低比特压缩驱逐及变动事件同步，用读取缓存替代重复预填并扩大单实例可用上下文容量（路由仅作排查起点，不保证全面）。",
+ "routing_rules": [
+  {
+   "when": "多轮、长提示、MLA 挂外部池或离线重复前缀",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "prefix_hit>=0.3 && isl_p50>=1024",
+   "then_topics": [
+    "kvcache.reuse_and_events"
+   ],
+   "first_methods": [
+    "kvcache.reuse_and_events.radix_tree_and_sharded_dedup",
+    "kvcache.reuse_and_events.cache_event_sync_and_flush_audit"
+   ]
+  },
+  {
+   "when": "多模态看图与图文检索开前缀缓存",
+   "traits_all": [
+    "extra:vit"
+   ],
+   "traits_any": [],
+   "numeric": "isl_p50>=1024",
+   "then_topics": [
+    "kvcache.reuse_and_events"
+   ],
+   "first_methods": [
+    "kvcache.reuse_and_events.mm_lora_namespace_hash_isolation",
+    "kvcache.reuse_and_events.radix_tree_and_sharded_dedup"
+   ]
+  },
+  {
+   "when": "多适配器共驻开前缀缓存与共享池",
+   "traits_all": [
+    "extra:lora"
+   ],
+   "traits_any": [],
+   "numeric": "prefix_hit>=0.2",
+   "then_topics": [
+    "kvcache.reuse_and_events"
+   ],
+   "first_methods": [
+    "kvcache.reuse_and_events.mm_lora_namespace_hash_isolation",
+    "kvcache.reuse_and_events.cache_event_sync_and_flush_audit"
+   ]
+  },
+  {
+   "when": "多文档重排检索或高并发共享长前缀扇出",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "isl_p50>=4096 && concurrency>=16",
+   "then_topics": [
+    "kvcache.reuse_and_events"
+   ],
+   "first_methods": [
+    "kvcache.reuse_and_events.cascade_prefix_and_nonprefix_blend",
+    "kvcache.reuse_and_events.inflight_leader_follower_coalescing"
+   ]
+  },
+  {
+   "when": "滑窗池先于全注意力池耗尽",
+   "traits_all": [
+    "attn:swa"
+   ],
+   "traits_any": [],
+   "numeric": "isl_p50>=8192 && prefix_hit>=0.3",
+   "then_topics": [
+    "kvcache.hybrid_state"
+   ],
+   "first_methods": [
+    "kvcache.hybrid_state.swa_tail_and_replay",
+    "kvcache.hybrid_state.unified_arena_and_aliased_pools"
+   ]
+  },
+  {
+   "when": "长上下文受 MLA/索引显存与跨机字节限制",
+   "traits_all": [
+    "attn:mla"
+   ],
+   "traits_any": [],
+   "numeric": "isl_p50>=16384",
+   "then_topics": [
+    "kvcache.hybrid_state"
+   ],
+   "first_methods": [
+    "kvcache.hybrid_state.unified_arena_and_aliased_pools"
+   ]
+  },
+  {
+   "when": "线性状态多轮/裁剪/分叉",
+   "traits_all": [
+    "attn:hybrid_linear"
+   ],
+   "traits_any": [],
+   "numeric": "isl_p50>=4096 && prefix_hit>=0.3",
+   "then_topics": [
+    "kvcache.hybrid_state"
+   ],
+   "first_methods": [
+    "kvcache.hybrid_state.recurrent_checkpoint_and_write_filter",
+    "kvcache.hybrid_state.unified_arena_and_aliased_pools"
+   ]
+  },
+  {
+   "when": "多类子池静态分池浪费或统一池受限",
+   "traits_all": [
+    "attn:hybrid_linear"
+   ],
+   "traits_any": [],
+   "numeric": "concurrency>=16",
+   "then_topics": [
+    "kvcache.hybrid_state"
+   ],
+   "first_methods": [
+    "kvcache.hybrid_state.unified_arena_and_aliased_pools",
+    "kvcache.hybrid_state.virtual_vmm_heterogeneous_pool"
+   ]
+  },
+  {
+   "when": "16-bit KV 限并发或解码带宽，须保全部词元",
+   "traits_all": [
+    "kvq:bf16",
+    "cap:fp8_tc"
+   ],
+   "traits_any": [],
+   "numeric": "kv_bytes_per_tok>=65536 && isl_p50>=16384",
+   "then_topics": [
+    "kvcache.compression_eviction"
+   ],
+   "first_methods": [
+    "kvcache.compression_eviction.online_fp8_fp4_int4_kv_quant"
+   ]
+  },
+  {
+   "when": "跨机走 TCP/慢网，或冷池与状态池先满",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "nic_gbps<=25 && prefix_hit>=0.5",
+   "then_topics": [
+    "kvcache.compression_eviction"
+   ],
+   "first_methods": [
+    "kvcache.compression_eviction.cold_tier_ckpt_and_codec"
+   ]
+  },
+  {
+   "when": "非原生稀疏 GQA/MHA 32K+ 注意力占优，或单轮放宽精度超限",
+   "traits_all": [
+    "work:longctx"
+   ],
+   "traits_any": [],
+   "numeric": "isl_p50>=32768",
+   "then_topics": [
+    "kvcache.compression_eviction"
+   ],
+   "first_methods": [
+    "kvcache.compression_eviction.page_selection_and_token_eviction"
+   ]
+  },
+  {
+   "when": "Grace 或本机 DRAM 充裕的多轮/长文负载，工作集超显存",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "host_dram_gb>=128 && prefix_hit>=0.4 && isl_p50>=2048",
+   "then_topics": [
+    "kvcache.tiering_offload"
+   ],
+   "first_methods": [
+    "kvcache.tiering_offload.host_dram_and_grace_c2c_offload",
+    "kvcache.tiering_offload.prefetch_write_and_bidirectional_overlap"
+   ]
+  },
+  {
+   "when": "多机分叉、TB 级挂 NVMe，或慢存长文读算耗时接近",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "prefix_hit>=0.3 && isl_p50>=4096",
+   "then_topics": [
+    "kvcache.tiering_offload"
+   ],
+   "first_methods": [
+    "kvcache.tiering_offload.nvme_gds_and_distributed_kv_pool",
+    "kvcache.tiering_offload.prefetch_write_and_bidirectional_overlap",
+    "kvcache.tiering_offload.layerwise_adaptive_compute_or_load"
+   ]
+  }
+ ],
+ "routing_disclaimer": "以下路由规则仅基于当前已知画像特征提供优先排查起点，按「已验证（verified）→ 有明确支持（supported）→ 理论推导（theory）→ 设想方案（proposal，需先做最小验证）」分层并在层内按预估收益排序，不保证覆盖全部潜在问题。若画像含未收录的新硬件/新注意力结构、命中候选预估收益均偏低，或单实例性能剖析显示主要耗时不在候选覆盖范围内，须结合引擎源码与一手文献做全面检索和第一性原理分析。",
+ "north_star_metrics": [
+  "有效缓存命中率 η_hit（0–1）与每请求实际需重算词数 L_miss（tokens/req）",
+  "各级存储池工作集占用率 U_tier = WS_tier / Cap_tier（KV 池、滑窗池与线性状态池分别计量，建议稳态 < 85% 以防集中淘汰）",
+  "读取缓存相对重新预填的时间收益比 T_recompute(L_hit) / T_load(L_hit) 与多轮续接首字延迟 TTFT p50/p99（s）",
+  "单实例有效唯一词容量 Cap_unique（tokens）与因提前驱逐造成的重复重算比例 lost_reuse（%）",
+  "缓存块变动事件发送速率（events/s）与主调度进程 CPU 序列化耗时占比（%）"
+ ],
+ "owns": [
+  "L1（显存）/ L2（主机内存或一致性直连内存）/ L3（分布式内存池、NVMe 或并行文件系统）容量预算、写回策略（write_through / write_back / buffer_only）与最小预取词数阈值标定",
+  "页对齐基数树与块哈希前缀索引、跨并行分片去重键（潜变量注意力单写者去重 vs 多查询注意力/状态空间分 rank 存储）、多模态内容哈希（mm_hash）与多租户 LoRA 确定性块哈希隔离、同批共享前缀级联复用策略",
+  "RAG 与多文档动态拼装下的非前缀知识块复用（跨块高偏差词选择性重算融合、前段计算与后段存储读取双向并发调度）",
+  "在线 KV 缓存与离线状态检查点的低比特存储压缩（FP8 E4M3/E5M2/FNUZ/MXFP8、INT8、INT4/2-bit、NVFP4、慢网比特流编码）以及动态关键页选择、跨层预算驱逐与首尾注意力汇聚位（Sink）保护",
+  "混合注意力与递归状态模型（全注意力 / 潜变量注意力 + 滑动窗口注意力 + 线性注意力/状态空间层）的统一内存池、状态代价驱逐、检查点粒度回收、L3 状态延迟过滤及滑窗尾池扩容/有界回放",
+  "引擎侧缓存块增删事件生成、写穿读回重复广播抑制、租户命名空间隔离，以及多级可驱逐缓存水位探针与全层缓存清空核验规范"
+ ],
+ "not_owns": [
+  {
+   "what": "RDMA / IBGDA / NIXL / Mooncake 传输引擎跨机字节搬运协议、页连续请求聚合、CUDA 虚拟内存或 peermem 注册对齐及双路 NUMA 网卡亲和绑定",
+   "handoff_to": "comm"
+  },
+  {
+   "what": "网关侧前缀缓存感知路由、多 DP 秩负载均衡、在途挂起前缀登记及预填-解码分离下的槽位预留时机（early vs prefill_complete）",
+   "handoff_to": "serving"
+  },
+  {
+   "what": "FP8 / INT8 / INT4 / NVFP4 KV 融合反量化注意力算子、多级前缀 LSE 合并算子、稀疏索引打分算子与线性注意力状态递推算子的内核实现",
+   "handoff_to": "kernels"
+  },
+  {
+   "what": "预填阶段分块预算与队列优先级调度（LPM / HRRN / SPF）以及跨层共享源层之后的滑窗层前向计算跳过编排",
+   "handoff_to": "prefill"
+  },
+  {
+   "what": "投机解码草稿头专用定长环形 KV 缓冲以及线性注意力投机多步验证的跨步延迟提交槽位",
+   "handoff_to": "specdec"
+  },
+  {
+   "what": "长窗口闭环负载的轮间思考时间反解、五项系统容量上限联立求解以及独立缓存存储节点计入物理 GPU 总分母的核对",
+   "handoff_to": "sizing"
+  }
+ ],
+ "input_axes": [
+  {
+   "axis": "storage",
+   "signal": "主机互联与内存形态 host:{numa1,numa2,grace_c2c}、host_dram_gb、host_mem_tbps、c2c_gbps，以及外部存储层 store:{remote_dram,nvme,pfs,object}、nvme_gbps、pfs_gbps",
+   "why": "决定 L2 是走高带宽一致性主存直访、PCIe 锁页内存包容镜像（需 L2 容量大于 1.15 倍 L1）还是瞬态双缓冲，并决定超出主存后走分布式内存池还是 GPUDirect Storage 直读写 NVMe/并行存储",
+   "routes_to": [
+    "kvcache.tiering_offload",
+    "kvcache.reuse_and_events"
+   ]
+  },
+  {
+   "axis": "model",
+   "signal": "注意力与异构模块特征 attn:{mha,gqa,mla,dsa,swa,kda,gdn,mamba,hybrid_linear}、moe:{dense,fine,coarse}、xlayer:{kv_share,indexer_share}、extra:{vit,lora,engram} 与数值 kv_bytes_per_tok、layers、heads_kv",
+   "why": "稠密 GQA 每词 KV 可达百 KB 级需优先控体积；MLA 跨注意力 TP 内容一致可单写去重；含 SWA 或线性递归状态层时多池联合命中受最先耗尽池限制，需统一池或专项尾池/检查点治理；多模态与多 LoRA 需哈希隔离与编码器缓存",
+   "routes_to": [
+    "kvcache.hybrid_state",
+    "kvcache.reuse_and_events",
+    "kvcache.compression_eviction",
+    "kvcache.tiering_offload"
+   ]
+  },
+  {
+   "axis": "hardware",
+   "routes_to": [
+    "kvcache.compression_eviction",
+    "kvcache.tiering_offload"
+   ]
+  },
+  {
+   "axis": "network",
+   "why": "高速 RDMA（IB/RoCE GDR）支撑跨机分布式 L3 共享池与对等主机内存拉取，但要求大页连续内存布局避免细碎请求；低速 TCP 或无 GDR 网络需启用比特流压缩或仅保留本机 L1/L2",
+   "routes_to": [
+    "kvcache.tiering_offload",
+    "kvcache.compression_eviction"
+   ]
+  },
+  {
+   "axis": "task",
+   "signal": "负载形态 work:{agentic_multiturn,rag,longctx,code,chat,batch_offline}、arrival:{closed_loop,open_qps} 与数值 isl_p50、osl_p50、prefix_hit、lcp_tokens、think_gap_s",
+   "why": "多轮长间隔交互易冲刷 L1，需多级卸载与变动事件路由协同；RAG 多文档重排需非前缀选择性重算；长输出推理需防生成期 KV 持续膨胀触发中途驱逐；单轮低前缀命中或短输入批处理应关闭 L2/L3 省去无效搬运",
+   "routes_to": [
+    "kvcache.tiering_offload",
+    "kvcache.reuse_and_events",
+    "kvcache.compression_eviction"
+   ]
+  },
+  {
+   "axis": "sla",
+   "signal": "延迟与精度约束 ttft_p50_s、ttft_p99_s、tpot_ms、acc_gate:{strict,relaxed}，以及引擎软件栈 engine:{sglang,vllm,trtllm,lmdeploy} 与底层库版本",
+   "why": "严苛 TTFT p99 要求消除滑窗尾块驱逐或线性状态缺失引发的数万词全量重算；strict 精度门禁要求低比特 KV 与稀疏驱逐必须配备校准缩放、首尾汇聚位保护并通过长文成对评测；引擎版本决定现成缓存特性开关",
+   "routes_to": [
+    "kvcache.hybrid_state",
+    "kvcache.compression_eviction",
+    "kvcache.reuse_and_events"
+   ]
+  }
+ ]
+}

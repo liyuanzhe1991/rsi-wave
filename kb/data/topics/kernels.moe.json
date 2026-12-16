@@ -1,0 +1,988 @@
+{
+ "id": "kernels.moe",
+ "category": "compute_and_kernels",
+ "owner_role": "kernels",
+ "title": "混合专家（MoE）计算核：门控路由、分组矩阵乘与持久化融合",
+ "summary": "围绕门控 Top-K 映射、重排与量化融合、按单专家词元数选配分组及混精核、以及跨卡持久化 MegaMoE 核，压减启动空隙、尾块空转与显存往返。",
+ "principles": [
+  "P01",
+  "P02",
+  "P05",
+  "P06",
+  "P11"
+ ],
+ "core_idea": "建立稀疏混合专家层的耗时与访存账本：拆解门控选优、token 重排量化、分组 GEMM、加权归并及宽 EP 收发五个环节，围绕单专家行数 m_e、分块高 T_M、位宽字节 (b_w, b_a) 与持久化通信融合四个旋钮，权衡权重带宽、补零空算、k 倍膨胀读写与同步开销。",
+ "model": {
+  "objective": "在单卡 HBM 装得下专家权重、k 倍重排缓冲与 KV 状态且精度达标的前提下，最小化每层路由、辅助访存、分组 GEMM 与跨卡收发耗时，从而压低 TPOT 并提升吞吐。",
+  "equations": [
+   "单专家 Roofline 与分组 GEMM：总 token 数 M 经 top-k 路由至 E 个专家时，单专家平均行数 m_e ≈ M · k / E；设本地非空专家数 E_act、重排总行数 M_loc、补零总行数 M_pad、隐藏维 H 与局部中间维 N_loc，则 T_gemm ≥ max((3 · E_act · H · N_loc · b_w + M_loc · (3H + 2N_loc) · b_a) / BW, 6 · M_pad · H · N_loc / P_TC)，拐点 m_ridge = (b_w / 2) · (P_TC / BW)。",
+   "离散分块补零填充率：分组 GEMM 按块高 T_M 对齐非空专家，M_pad = Σ_{m_e>0} ceil(m_e / T_M) · T_M，有效填充率 η_pad = M_loc / M_pad；当 m_e << T_M 时多付补零空算约 6 · (M_pad - M_loc) · H · N_loc / P_TC。",
+   "膨胀访存与持久化融合：分立重排、激活与归并产生随 M_loc 放大的多次 HBM 往返；内联收集并融合归并使膨胀张量留驻片上或 L2，宽 EP 对称内存持久化核边收发边算将耗时压向 max(T_gemm, T_wire) + T_pro，省去两次同步等待。"
+  ],
+  "tradeoffs": [
+   "增大块高 T_M vs 窄块或冷热分流：增大 T_M 可提高热门专家（m_e >= T_M）效率，但使仅几个 token 的长尾专家填充率骤降；省下的补零空算大于额外启动与分流开销时，同层分流大小块核或做块感知舍入更省时。",
+   "仅压权重（16-bit 激活）vs 同步量化激活：m_e <= m_ridge 时由读取权重字节主导，保持 16-bit 激活免去在线量化与截断误差；宽 EP 汇聚或长预填使 m_e 越过拐点且算力收益大于量化耗时，同步降激活位宽才省时。",
+   "融合路由、重排量化与归并归约 vs 分核串行：单核融合选优、内联收集、激活量化及归并加 AllReduce，省去多层启动间隙与膨胀缓冲落盘；但过度融合推高寄存器与 SRAM 占用，大批时若压低驻留度或触发寄存器溢出反而变慢。",
+   "对称内存持久化核 vs 分离式 All-to-All 加分组 GEMM：宽 EP 小 batch 解码时，单核内联收发与计算消除两次跨卡等待和重排往返；但常驻 CTA 占满 SM 且受隐藏维上界限制，双边同步核遇零 token 空闲卡未补占位行会死锁。"
+  ],
+  "breaks_when": [
+   "微基准用均匀随机路由测试，掩盖线上语料的重尾偏斜、空专家开销与尾块补零浪费，使选出的核在线上反慢。",
+   "跨卡负载失衡使同步步时由分到最多热门专家的最慢卡决定，均值公式低估跨卡等待。",
+   "单 CTA 共享内存较小装不下筛选排序缓冲，或高 TP 使局部维 N_loc 过窄，迫使更换核或摊不薄流水前导开销。"
+  ]
+ },
+ "physics": "单专家 Roofline 与分组 GEMM：总 token 数 M 经 top-k 路由至 E 个专家时，单专家平均行数 m_e ≈ M · k / E；设本地非空专家数 E_act、重排总行数 M_loc、补零总行数 M_pad、隐藏维 H 与局部中间维 N_loc，则 T_gemm ≥ max((3 · E_act · H · N_loc · b_w + M_loc · (3H + 2N_loc) · b_a) / BW, 6 · M_pad · H · N_loc / P_TC)，拐点 m_ridge = (b_w / 2) · (P_TC / BW)。；离散分块补零填充率：分组 GEMM 按块高 T_M 对齐非空专家，M_pad = Σ_{m_e>0} ceil(m_e / T_M) · T_M，有效填充率 η_pad = M_loc / M_pad；当 m_e << T_M 时多付补零空算约 6 · (M_pad - M_loc) · H · N_loc / P_TC。；膨胀访存与持久化融合：分立重排、激活与归并产生随 M_loc 放大的多次 HBM 往返；内联收集并融合归并使膨胀张量留驻片上或 L2，宽 EP 对称内存持久化核边收发边算将耗时压向 max(T_gemm, T_wire) + T_pro，省去两次同步等待。",
+ "glossary": [
+  {
+   "term": "Grouped GEMM",
+   "plain": "多专家变长矩阵乘单次启动核（预填 contiguous，解码 masked）。"
+  },
+  {
+   "term": "MegaMoE",
+   "plain": "经对称地址将分发、矩阵乘与归并融合在单持久化核执行的方案。"
+  },
+  {
+   "term": "EPLB",
+   "plain": "专家并行负载均衡，复制或重映射热门专家以均衡跨卡计算。"
+  },
+  {
+   "term": "LSA / GIN",
+   "plain": "NCCL 原语，LSA 直访邻卡显存，GIN 核内发起跨机 RDMA 读写。"
+  },
+  {
+   "term": "nosync / PDL",
+   "plain": "nosync 用轮次信号免屏障；PDL 在前驱尾声提前拉起后继核。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "细粒度 MoE（experts>=64）宽 EP 且具对称内存或 GIN，紧解码延迟",
+   "requires_traits": [
+    "moe:fine"
+   ],
+   "num": {
+    "experts": ">=64",
+    "tpot_ms": "<=25"
+   },
+   "first_methods": [
+    "kernels.moe.persistent_megamoe",
+    "kernels.moe.routing_topk_eplb",
+    "kernels.moe.grouped_and_mixed_precision_moe"
+   ]
+  },
+  {
+   "when": "Hopper/Blackwell 执行本地或分离式 EP 专家计算（含高 top-k 或长预填）",
+   "requires_traits": [],
+   "num": {
+    "experts": ">=8"
+   },
+   "first_methods": [
+    "kernels.moe.grouped_and_mixed_precision_moe",
+    "kernels.moe.permute_act_finalize_fusion",
+    "kernels.moe.routing_topk_eplb",
+    "kernels.moe.adaptive_tier_dispatch"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "kernels.moe.grouped_and_mixed_precision_moe",
+   "kind": "established",
+   "title": "本地专家分组矩阵乘与按词元数混精选配核",
+   "summary": "合并多专家变长矩阵乘并跳过空专家，按单专家词元数相对屋脊拐点选配块缩放同精度核或 4 比特权重混精核。",
+   "principles": [
+    "P01",
+    "P02",
+    "P05",
+    "P06",
+    "P11"
+   ],
+   "merged_from": [
+    "kernels.moe.grouped_gemm",
+    "kernels.moe.mixed_precision_moe"
+   ],
+   "variants": [
+    {
+     "name": "同精度块缩放核（contiguous / masked）",
+     "when": "fp8 或 nvfp4，宽维非极小批",
+     "note": "预填按连续排布段执行；静态图解码通过设备端掩码直接跳过零词元空专家。"
+    },
+    {
+     "name": "W4A16 与 W4A8 混精及窄维回退",
+     "when": "m_e<=m_ridge 用 W4A16，m_e>m_ridge 用 W4A8；窄维/M<=8 走 Triton",
+     "note": "单专家行数 m_e 较小时免去在线激活量化并节省权重读取带宽，m_e 较大时启用低比特张量核翻倍算力，局部窄维度回退窄块核避免补零浪费。"
+    }
+   ],
+   "idea": {
+    "problem": "稀疏路由分流后各专家分到的词元数悬殊且存在大量空专家，平均行数 m_avg 骤降；若固定单一精度或统一套用大块核，低并发下会白付激活量化与补零空算，高并发下又受 16-bit 算力限制。",
+    "insight": "用单次 Grouped GEMM 算完本地全部活跃专家并直接跳过空专家，消除多核启动与无效读取。按屋脊线拐点：m_e <= m_ridge 时选 W4A16 节省权重带宽并免去激活量化；越过拐点后切换至 FP8、W4A8 或 NVFP4 将张量核算力提升至 2–4 倍，靠细粒度块缩放与 FP32 累加保证精度。",
+    "how": [
+     "核算 m_avg 与 N_loc，对照 m_ridge 选核。",
+     "SM90 宽维 FP8 用 DeepGEMM，TP8 或 M<=8 回退 Triton；SM100/120 用 CUTLASS/TRTLLM-Gen/SonicMoE。",
+     "4 比特低 m_e 用 W4A16、高 m_e 开 W4A8，设 VLLM_STRICT_QUANT_SCHEME=1 并用偏斜语料微测。"
+    ],
+    "when_to_think": "专家矩阵乘占步时>=20%，或 4/8 比特专家在预填与解码瓶颈不同时。"
+   },
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "T_gemm>=max((E_act*W_e*b_w+M_loc*(3*H+2*N_loc)*b_a)/B_mem,6*M_pad*H*N_loc/P_tc)；m_ridge=(b_w4*P_16)/(2*B_mem)。",
+   "ceiling": "大批达张量核峰值 70%–85%（SM90 FP8 1550 TFLOPS）；小批受带宽与补零限制。",
+   "gain_sources": [
+    {
+     "source": "目前已知：原生块缩放张量核与空专家跳过",
+     "why": "提 2–4 倍算力并免空读",
+     "typical": "SM90 DeepGEMM 快 1.97x–2.63x；SM100 SonicMoE 快 25%",
+     "observed_in": [
+      "DeepSeek-V3@H100(SM90)，FP8 block128"
+     ],
+     "evidence": [
+      "rn2_kc_h100_deepgemm_vs_triton_moe"
+     ]
+    },
+    {
+     "source": "目前已知：4 比特权重按 m_e 切换 W4A16 与 W4A8",
+     "why": "低 m_e 省带宽，高 m_e 翻倍算力",
+     "typical": "低 m_e 免激活量化并省 50%–73% 权重读取；高 m_e 切 FP8/NVFP4 翻倍算力",
+     "observed_in": [],
+     "evidence": [
+      "rn2_kc_mxfp4_bf16_marlin_gptoss"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "目前已知：高 TP 导致局部维度过窄或极小批下大块核反而变慢",
+     "symptom": "TP=8 或本地总行数 M_loc <= 8 时大块分组核慢于 Triton 窄块核",
+     "cause": "每个分块有效填充行数过低，难以摊薄异步流水线的前导建立开销",
+     "mitigation": "按 (M_loc, N_loc) 实测拐点，在窄维或极小批档位自动回退至 Triton 窄块核",
+     "observed_in": [
+      "DeepSeek-V3@H100(SM90)，TP8 bs=128"
+     ],
+     "evidence": [
+      "rn2_kc_h100_deepgemm_tp_crossover"
+     ]
+    },
+    {
+     "issue": "目前已知：缺少对应 8 比特核静默退回 W*A16 或在低 m_e 区强开 W4A8",
+     "symptom": "大批预填未见提速，或低并发解码开启 W4A8 后步时反而变慢",
+     "cause": "缺少匹配算子时自动降级回 16 比特路径，而在低 m_e 带宽受限区强开 W4A8 只会白付激活量化开销",
+     "mitigation": "设 VLLM_STRICT_QUANT_SCHEME=1 拦截回退，并按线上真实 m_e 区间分档选配后端",
+     "observed_in": [],
+     "evidence": [
+      "rn2_kc_vllm_strict_quant_trap"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 15,
+    "high_pct": 62,
+    "assumption": "SM90/100/120 切匹配局部维与拐点的块缩放或混精核",
+    "basis": "verified",
+    "evidence": [
+     "rn2_kc_h100_deepgemm_vs_triton_moe",
+     "rn_kc_sonicmoe_perf"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "H/I 整除 128 且专家号互异",
+    "低比特激活过精度门禁"
+   ],
+   "implementations": [
+    {
+     "name": "DeepGEMM / FlashInfer CUTLASS / SonicMoE / vLLM 混精核",
+     "where": "DeepGEMM; flashinfer.fused_moe; Dao-AILab/sonic-moe; vllm",
+     "verified_platforms_dtypes": "arch:{sm90,sm100,sm103,sm120} (wq:{bf16,fp8,int4,mxfp4,nvfp4}×aq:{bf16,fp8,mxfp8,int8,nvfp4})",
+     "verified_models": "DeepSeek-V3/V4.1-Flash, GLM-5.3-Flash, gpt-oss, Qwen3-MoE",
+     "perf_and_pitfalls": "SM90 DeepGEMM 快 1.97x–2.63x，SM100 SonicMoE 快 25%；Machete/Humming/FI 支持 W4A16/W4A8 与 AOT。",
+     "status": "MEASURED_EXTERNAL",
+     "observed_in": [
+      "DeepSeek-V3@H100(SM90)，FP8 block128"
+     ],
+     "refnotes": [
+      "rn_kc_deepgemm_grouped_modes",
+      "rn2_kc_h100_deepgemm_vs_triton_moe",
+      "rn_kc_sonicmoe_perf",
+      "rn2_kc_mxfp4_mxfp8_cross_platform",
+      "rn2_kc_machete_hopper_wgmma"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_moe_group_bind",
+     "title": "按架构、局部维与拐点绑定分组及混精后端",
+     "track": "quick_cherry_pick",
+     "trigger": "默认慢路径、静默回退或 P/D m_e 居拐点两侧",
+     "expected_gain": "耗时降 15%–62%",
+     "gain_estimate": {
+      "low_pct": 15,
+      "high_pct": 62,
+      "metric": "单步时间",
+      "assumption": "默认核非最优",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "kernels",
+     "handoffs": [
+      "prefill",
+      "decode"
+     ],
+     "observed_in": [
+      "DeepSeek-V3@H100(SM90)"
+     ],
+     "evidence": [
+      "rn2_kc_h100_deepgemm_vs_triton_moe",
+      "rn2_kc_mxfp4_mxfp8_cross_platform"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "comm",
+     "target": "comm.moe_a2a",
+     "ask": "对齐接收布局与设备端计数",
+     "contract": "零拷贝直喂且兼容捕图"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "均匀随机路由微测掩盖偏斜补零与空专家开销",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "均匀随机激活全部专家，微测胜出核在线上偏斜语料反慢。",
+     "observed_in": [],
+     "evidence": [
+      "rn_kc_sonicmoe_token_rounding"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_kc_deepgemm_grouped_modes",
+    "rn2_kc_h100_deepgemm_vs_triton_moe",
+    "rn_kc_sonicmoe_perf",
+    "rn3_ka_khub_nvfp4_moe",
+    "rn2_kc_mxfp4_mxfp8_cross_platform"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.moe",
+   "domain": "kernels"
+  },
+  {
+   "id": "kernels.moe.persistent_megamoe",
+   "kind": "established",
+   "title": "跨卡通信与专家计算融合的持久化核（Persistent MegaMoE）",
+   "summary": "用单个对称内存持久化核或依赖核链把跨卡分发、专家矩阵乘和加权归并融合执行，重叠收发与计算并省去中间显存读写。",
+   "principles": [
+    "P01",
+    "P02",
+    "P05",
+    "P06",
+    "P11"
+   ],
+   "merged_from": [
+    "kernels.moe.persistent_megamoe"
+   ],
+   "variants": [
+    {
+     "name": "对称内存混合传输核（Cake LSA+GIN / SymmBuffer）",
+     "when": "EP>=4 中小批，具 LSA+GIN 或 NVSwitch/MNNVL",
+     "note": "固化分层传输表边收发边计算；双边同步核对零词元空闲卡须补 1 条零权重占位词元以防死锁。"
+    },
+    {
+     "name": "免屏障 nosync 与 PDL 核链（nosync / Cake v3 / sgl-nvidia-mega）",
+     "when": "SM120<=224 tok/rank 用 nosync；SM100/103+cap:pdl 用 v3",
+     "note": "利用轮次信号消除慢卡屏障互等与空卡死锁，配合全卡常驻 CTA 与 PDL 实现零主机介入流水。"
+    }
+   ],
+   "idea": {
+    "problem": "宽 EP 小批解码下，若分离式串行执行两次跨卡通信、词元重排与分组矩阵乘，核启动空隙与双边同步等待会占据主要步时。",
+    "insight": "让单个持久化核常驻 SM，通过对称内存地址直接边接收远端词元边计算 FC1、SwiGLU 与 FC2 并写回原位，省去中间缓冲落盘与多次核启动；配合免屏障 nosync 轮次信号将总耗时压向矩阵计算与线速传输中的较大值。",
+    "how": [
+     "由通信岗建对称内存窗口并验全对可达。",
+     "SM100/103 选 CuTeDSL/Cake v3/DeepGEMM/sgl-nvidia-mega；SM90..120 选 Cake，SM120 小批用 nosync。",
+     "固定 transport_table；同步核对空秩补 1 条零权重词元防死锁。"
+    ],
+    "when_to_think": "宽 EP（EP>=4）细粒度 MoE 剥离 PDL 后 A2A、重排与空隙占步时>=15% 时。"
+   },
+   "requires_traits": [
+    "moe:fine"
+   ],
+   "physics": "T_mega>=max(T_gemm,T_wire)+T_prologue，净省≈T_a2a_sync+2*M_loc*H*b_a/B_mem+k*T_launch。",
+   "ceiling": "下限为计算与线速传输较大值加前导；受慢卡互等与共享网卡争用限制。",
+   "gain_sources": [
+    {
+     "source": "目前已知：消除多次启动、重排往返与双边同步",
+     "why": "对称内存核到达即算免落盘",
+     "typical": "SM100 Cake v3 降延迟 6.2%–7.0%；40×SM120 定制分支达 707.85 tok/s/GPU",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，40卡 6×PP4+1×DEP16"
+     ],
+     "evidence": [
+      "rn3_ka_cake_megamoe_v3_pipeline"
+     ]
+    },
+    {
+     "source": "目前已知：免屏障 nosync 与分层传输表",
+     "why": "LSA+GIN 配轮次信号消慢卡互等",
+     "typical": "适配<=224 tok/rank 小批解码（FlashInfer >=0.7.6）",
+     "observed_in": [],
+     "evidence": [
+      "rn_kc_fi_mega_sm120_nosync"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "目前已知：双边同步核遇到 0 词元空闲卡时发生跨卡死锁",
+     "symptom": "宽 EP 解码运行中偶发全卡 GPU 利用率 100% 永久挂死",
+     "cause": "空闲 DP 秩因本地词元数为 0 跳过持久化核启动，其余卡在核内双边屏障处无限等待",
+     "mitigation": "为空闲秩注入 1 条零路由权重的占位词元，或切换至单边轮次信号的 nosync 核",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，DEP16"
+     ],
+     "evidence": [
+      "rn_kc_fi_mega_sm120_nosync"
+     ]
+    },
+    {
+     "issue": "目前已知：底层指令要求特定权重打包布局与隐藏维上界",
+     "symptom": "启动时触发形状断言失败或输出数值算错",
+     "cause": "DeepGEMM FP4 Mega 核要求 gran-16 交错打包与 UTCCP 转置，且 SM120 nosync 核限制隐藏维 H <= 7936",
+     "mitigation": "模型加载期完成权重与缩放的离线预重排，并在入口显式校验隐藏维与词元数上界",
+     "observed_in": [],
+     "evidence": [
+      "rn_kc_local_dg_mega_mma_types"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 6,
+    "high_pct": 50,
+    "assumption": "宽 EP 小批解码且通信+重排占步时>=15%，具对称内存或 LSA+GIN",
+    "basis": "verified",
+    "evidence": [
+     "rn3_ka_cake_megamoe_v3_pipeline"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "对称内存全对可达",
+    "满足维度上界且同步核配齐空秩占位"
+   ],
+   "implementations": [
+    {
+     "name": "FlashInfer moe_ep Mega & DeepGEMM SymmBuffer & sgl-nvidia-mega",
+     "where": "flashinfer.moe_ep; deep_gemm; sgl-nvidia-mega",
+     "verified_platforms_dtypes": "arch:{sm90,sm100,sm103,sm120} (nvfp4/mxfp4/fp8/mxfp8, nosync/v3/PDL)",
+     "verified_models": "DeepSeek-V4.1, GLM-5.3, Kimi-K3, Qwen3.5",
+     "perf_and_pitfalls": "SM100 v3 降延迟 6.2%–7.0%；DeepGEMM 需 gran-16 交错；宜固定传输表。",
+     "status": "MEASURED_EXTERNAL",
+     "observed_in": [],
+     "refnotes": [
+      "rn_kc_fi_mega_sm100_backends",
+      "rn_kc_fi_mega_sm120_nosync",
+      "rn_kc_deepgemm_mega_api",
+      "rn3_ka_cake_megamoe_v3_pipeline"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_moe_mega_on",
+     "title": "启用已集成 MegaMoE 并固定传输表",
+     "track": "quick_cherry_pick",
+     "trigger": "宽 EP 小批且库含 Mega 核",
+     "expected_gain": "延迟降 6%–30%",
+     "gain_estimate": {
+      "low_pct": 6,
+      "high_pct": 30,
+      "metric": "单步时间",
+      "assumption": "分发显著",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "kernels",
+     "handoffs": [
+      "comm"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn3_ka_cake_megamoe_v3_pipeline"
+     ]
+    },
+    {
+     "id": "op_kernels_moe_mega_bridge",
+     "title": "桥接 FlashInfer nosync / DeepGEMM MegaMoE",
+     "track": "long_term",
+     "trigger": "通信占步时>=15% 且未接线",
+     "expected_gain": "吞吐升 15%–50%",
+     "gain_estimate": {
+      "low_pct": 15,
+      "high_pct": 50,
+      "metric": "吞吐",
+      "assumption": "消跨网同步",
+      "basis": "supported"
+     },
+     "effort": "中",
+     "owner_role": "kernels",
+     "handoffs": [
+      "comm",
+      "decode"
+     ],
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": []
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "comm",
+     "target": "comm.interconnect_runtime",
+     "ask": "建对称内存并标定 LSA/GIN 表",
+     "contract": "无死锁句柄与零重传"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "误把定制分支变量当作原装开关",
+     "type": "VERSION_TRAP",
+     "detail": "SGLANG_SM120_FP4_MEGA_MOE 仅在定制分支（LEGACY_BRANCH）存在，原装须接 flashinfer.moe_ep。",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": []
+    }
+   ],
+   "refnotes": [
+    "rn_kc_fi_moe_ep_modes",
+    "rn_kc_fi_mega_sm120_nosync",
+    "rn_kc_deepgemm_mega_api"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.moe",
+   "domain": "kernels"
+  },
+  {
+   "id": "kernels.moe.permute_act_finalize_fusion",
+   "kind": "established",
+   "title": "词元重排、门控激活量化与归并后处理融合核",
+   "summary": "将输入收集重排、SwiGLU 加在线量化、以及加权归并连同 AllReduce 与残差 RMSNorm 融合，省去 top-k 膨胀缓冲显存往返。",
+   "principles": [
+    "P02",
+    "P06",
+    "P11"
+   ],
+   "merged_from": [
+    "kernels.moe.permute_act_finalize_fusion"
+   ],
+   "variants": [
+    {
+     "name": "Gather 内联与量化前移",
+     "when": "长预填/topk>=6 或 A2A 支持低精度",
+     "note": "在分组核入口按索引直接收集输入省去物化 [M_loc, H]，合并 SwiGLU 与在线量化，并在通信支持低精度时把量化前移至分发阶段。"
+    },
+    {
+     "name": "Finalize+AR+RMSNorm 链式融合",
+     "when": "含 TP 的 MoE 层尾紧跟归约与归一化",
+     "note": "配合 PDL 在单核内完成加权归并、跨卡 AllReduce 与残差 RMSNorm，省去 [b_rank, topk, H] 膨胀缓冲落盘。"
+    }
+   ],
+   "idea": {
+    "problem": "每个词元复制 top-k 份会使中间张量行数膨胀 top-k 倍；若将重排、激活量化与加权归并拆成独立小核，会造成多次显存往返、GB 级瞬时显存峰值与启动空隙。",
+    "insight": "词元重排、门控激活量化与层尾加权归并均为低算术强度的访存密集操作。依据存储层次与核融合边界原理，在矩阵乘入口内联 Gather、将 SwiGLU 与在线块量化合为一核，并借 PDL 用单核完成 Finalize、AllReduce 与 RMSNorm，可在保持 FP32 累加精度的同时每层省去 3–4 次膨胀张量显存读写。",
+    "how": [
+     "开启 silu_mul_token_quant 将门控激活与在线块缩放量化合为一核。",
+     "A2A 支持低精度时将量化前移至 Prepare。",
+     "TP 层尾开 Finalize+AR+RMSNorm 配 PDL；显存紧用 SonicMoE Gather。"
+    ],
+    "when_to_think": "topk>=6 或长预填下辅助核占 MoE 耗时>=15%，或归并达 GB 级显存峰值时。"
+   },
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "内联 Gather、融合 SwiGLU+Quant 与 Finalize+AR+RMSNorm 省去 [M_loc,H]、[M_loc,N_loc] 及 [b_rank,topk,H]（8K top-10 H=8192 达 1.25 GiB）冗余落盘，累计省约 (4*M_loc*H+2*M_loc*N_loc)*b_a 读写。",
+   "ceiling": "膨胀操作尽量留片上或 L2；受归约缓冲与通信格式约束。",
+   "gain_sources": [
+    {
+     "source": "目前已知：融合 Finalize + AllReduce + RMSNorm",
+     "why": "省 [b_rank,topk,H] 读写并借 PDL 拉起归约",
+     "typical": "8K 预填省 1.25 GiB 缓冲，吞吐提升 >10%",
+     "observed_in": [],
+     "evidence": [
+      "rn3_fu_lmsys_moe_finalize_ar_rms"
+     ]
+    },
+    {
+     "source": "目前已知：融合输入 Gather 与 SwiGLU 量化",
+     "why": "免物化膨胀输入并合单次访存",
+     "typical": "SonicMoE 降 45% 显存；silu_mul_token_quant 快 1.03x",
+     "observed_in": [],
+     "evidence": [
+      "rn3_fu_sonicmoe_io_gather_fusion"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "目前已知：过度融合撑爆寄存器压低大预填占用率",
+     "symptom": "大批预填开启大融合核后吞吐反低于拆核",
+     "cause": "单线程寄存器越过驻留台阶或触发本地显存溢出",
+     "mitigation": "用 ptxas -v 核验零溢出，大 M 退回分核经热 L2 衔接",
+     "observed_in": [],
+     "evidence": [
+      "rn3_fu_vllm_moe_act_quant_fusion"
+     ]
+    },
+    {
+     "issue": "目前已知：激活量化位置与 All-to-All 通信格式错配导致仍传 16 比特",
+     "symptom": "宽 EP 开启 FP8 专家计算但跨卡分发载荷仍按 BF16 传输",
+     "cause": "只有底层 All-to-All 协议支持携带低精度载荷与缩放因子时，才能把在线量化前移至 Prepare 分发阶段",
+     "mitigation": "对齐 PrepareAndFinalize 通信层与专家计算核的数据类型及缩放张量契约",
+     "observed_in": [],
+     "evidence": [
+      "rn3_fu_vllm_moe_all2all_quant_boundary"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 3,
+    "high_pct": 15,
+    "assumption": "高 top-k MoE 启用融合量化与 Finalize+AR+RMSNorm",
+    "basis": "verified",
+    "evidence": [
+     "rn3_fu_lmsys_moe_finalize_ar_rms",
+     "rn3_fu_vllm_moe_act_quant_fusion"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "层尾紧跟 TP AllReduce 与残差 RMSNorm",
+    "ptxas 核验零寄存器溢出"
+   ],
+   "implementations": [
+    {
+     "name": "FlashInfer allreduce_fusion & vLLM PrepareAndFinalize & SonicMoE",
+     "where": "flashinfer.comm.allreduce_fusion; vllm PR #71472; Dao-AILab/sonic-moe",
+     "verified_platforms_dtypes": "arch:{sm90,sm100,sm103,sm120}+cap:pdl (bf16/fp8/nvfp4)",
+     "verified_models": "高 top-k 细粒度 MoE",
+     "perf_and_pitfalls": "8K 预填省 1.25 GiB 提速 >10%；SonicMoE 降 45% 显存。",
+     "status": "MEASURED_EXTERNAL",
+     "observed_in": [],
+     "refnotes": [
+      "rn3_fu_fi_allreduce_fusion_patterns",
+      "rn3_fu_lmsys_moe_finalize_ar_rms",
+      "rn3_fu_sonicmoe_io_gather_fusion"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_moe_fin_ar_on",
+     "title": "开启融合激活量化、Gather 内联与 Finalize+AR+RMSNorm",
+     "track": "quick_cherry_pick",
+     "trigger": "辅助核占步时>=8% 或缓冲挤占 KV",
+     "expected_gain": "步时降 3%–12%",
+     "gain_estimate": {
+      "low_pct": 3,
+      "high_pct": 12,
+      "metric": "单步时间",
+      "assumption": "SM90+ 高 top-k MoE",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "kernels",
+     "handoffs": [
+      "comm"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn3_fu_lmsys_moe_finalize_ar_rms"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "comm",
+     "target": "comm.collectives",
+     "ask": "对齐对称内存与 Finalize",
+     "contract": "单核归并归约且过捕图"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "长预填高 top-k 未融合 Finalize 触发 GB 级溢出",
+     "type": "CONFIG_TRAP",
+     "detail": "8K top-10 单层 BF16 finalize 达 1.25 GiB，漏预留易 OOM。",
+     "observed_in": [],
+     "evidence": [
+      "rn3_fu_lmsys_moe_finalize_ar_rms"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn3_fu_lmsys_moe_finalize_ar_rms",
+    "rn3_fu_fi_allreduce_fusion_patterns",
+    "rn3_fu_vllm_moe_act_quant_fusion",
+    "rn3_fu_sonicmoe_io_gather_fusion"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.moe",
+   "domain": "kernels"
+  },
+  {
+   "id": "kernels.moe.routing_topk_eplb",
+   "kind": "established",
+   "title": "融合门控路由、Top-K 选择、负载均衡映射与块对齐舍入核",
+   "summary": "将门控归一化、Top-K 选优、静态图无效行掩码、EPLB 物理专家查表与块对齐舍入融合，减少小核启动间隙与尾块空算。",
+   "principles": [
+    "P05",
+    "P06",
+    "P11"
+   ],
+   "merged_from": [
+    "kernels.moe.routing_topk_eplb"
+   ],
+   "variants": [
+    {
+     "name": "筛选式与基数排序 Top-K（filtered / radix）",
+     "when": "SM90/100 用 filtered；SM120（99KB）或大专家用 radix",
+     "note": "在单核内完成门控归一化、行内专家去重、按 num_valid_rows 屏蔽静态图补齐行与 EPLB 物理专家查表。"
+    },
+    {
+     "name": "块感知词元舍入（Tile-Aware Rounding）",
+     "when": "M_pad/(B_tok*topk)>=1.25 补零重",
+     "note": "对路由分数接近的边缘词元微调分配以对齐 Tile_M 整数倍，启用后须通过客观题精度门禁。"
+    }
+   ],
+   "idea": {
+    "problem": "数十层细粒度 MoE 若将门控归一化、缓冲区清零与 EPLB 映射拆成独立小核会产生上百次启动空隙，仅多出几个边缘词元的专家还会迫使下游分组矩阵乘多算一整块 Tile_M。",
+    "insight": "门控路由处理的数据量仅 O(B_tok * E)，耗时主要由核启动开销支配。单核融合门控归一化、Top-K 选优、有效行掩码与物理专家查表可省去多层小核间隙；当尾块补零浪费较高时，用块感知词元舍入对齐 Tile_M并严格控制分配扰动误差。",
+    "how": [
+     "开融合门控 Top-K 核（moe_softmax_topk 或多路融合核），保行内互异。",
+     "SM120 大专家走 radix，直读 num_valid_rows 置无效哨兵与查表。",
+     "补零>25% 时评估块感知词元舍入并过精度门禁。"
+    ],
+    "when_to_think": "layers>=40、experts>=64 门控拆>=3 小核，或 M_pad 显著高于 B_tok*topk 时。"
+   },
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "融合省 L_moe*(k_r-1)*T_launch；块舍入省 (6*Delta_M_pad*H*N_loc)/P_tc。",
+   "ceiling": "小核融合上限为路由占比（2%–6%）；块舍入再降分组核耗时 10%–14%。",
+   "gain_sources": [
+    {
+     "source": "目前已知：融合门控、Top-K、掩码与 EPLB 查表",
+     "why": "消每层小核启动与虚拟行污染",
+     "typical": "细粒度 MoE 小批省 0.3–0.8 ms/步（2%–5%）",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8+EP8"
+     ],
+     "evidence": [
+      "rn2_kc_reanchor_mxfp8_autotune"
+     ]
+    },
+    {
+     "source": "目前已知：块感知词元舍入压低尾块补零",
+     "why": "对齐尾块减无效块数",
+     "typical": "SonicMoE 额外提速 1.16x（降耗 13.8%）",
+     "observed_in": [],
+     "evidence": [
+      "rn_kc_sonicmoe_token_rounding"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "目前已知：SM120 99KB 共享内存装不下 filtered top-k 核",
+     "symptom": "启动路由核时报 cudaErrorInvalidValue 错误",
+     "cause": "SM120 架构单线程块可用共享内存物理上限为 99KB，小于大专家数筛选核所需容量",
+     "mitigation": "切换至基于基数排序的 radix top-k 核（满足专家数整除 8 且不超过 2048）",
+     "observed_in": [],
+     "evidence": [
+      "rn_kc_khub_flashinfer_topk_smem"
+     ]
+    },
+    {
+     "issue": "目前已知：同一行选出重复专家号或未屏蔽补齐虚拟行导致访存越界",
+     "symptom": "批次超过 256 词元或开启 CUDA Graph 后出现越界报错与 NaN",
+     "cause": "下游分组矩阵乘依赖行内所选专家互不重复，且未屏蔽的补齐虚拟行会涌入同一专家撑爆工作区",
+     "mitigation": "在路由核内保证行内去重，并将行下标 >= num_valid_rows 的补齐行置为无效哨兵值",
+     "observed_in": [],
+     "evidence": [
+      "rn_kc_khub_moe_row_distinct"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 2,
+    "high_pct": 14,
+    "assumption": "融合小核省 2%–5%；叠加块舍入再降 MoE 核约 13.8%",
+    "basis": "verified",
+    "evidence": [
+     "rn_kc_sonicmoe_token_rounding",
+     "rn2_kc_reanchor_mxfp8_autotune"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "专家号满足 [0,E) 且行内互异",
+    "词元舍入过精度门禁"
+   ],
+   "implementations": [
+    {
+     "name": "FlashInfer moe_softmax_topk & SonicMoE Token Rounding",
+     "where": "flashinfer.moe; kernel-hub; Dao-AILab/sonic-moe",
+     "verified_platforms_dtypes": "arch:{sm90,sm100,sm120} (filtered/radix 及块舍入)",
+     "verified_models": "DeepSeek-V3/V4.1-Flash, Qwen3-MoE",
+     "perf_and_pitfalls": "保行内互异，SM120 自动走 radix；块舍入提速 1.16x。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8+EP8"
+     ],
+     "refnotes": [
+      "rn_kc_khub_flashinfer_topk_smem",
+      "rn2_kc_reanchor_mxfp8_autotune",
+      "rn_kc_sonicmoe_token_rounding"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_moe_topk_fuse",
+     "title": "融合门控、Top-K、有效行掩码与 EPLB",
+     "track": "quick_cherry_pick",
+     "trigger": "单步路由启动>=80 次",
+     "expected_gain": "步时降 2%–5%",
+     "gain_estimate": {
+      "low_pct": 2,
+      "high_pct": 5,
+      "metric": "单步时间",
+      "assumption": ">=40 层细粒度 MoE",
+      "basis": "verified"
+     },
+     "effort": "中",
+     "owner_role": "kernels",
+     "handoffs": [
+      "decode"
+     ],
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_kc_reanchor_mxfp8_autotune"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "decode",
+     "target": "decode.batching_and_graph",
+     "ask": "维护设备端 num_valid_rows",
+     "contract": "零主机同步"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "SM120 单块 99KB 共享内存物理上限限制 filtered top-k",
+     "type": "PHYSICAL_WALL",
+     "detail": "SM120 共享内存上限 99KB，大专家数须用 radix top-k（E%8==0,K<=2048）。",
+     "observed_in": [],
+     "evidence": [
+      "rn_kc_khub_flashinfer_topk_smem"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_kc_khub_moe_row_distinct",
+    "rn_kc_khub_flashinfer_topk_smem",
+    "rn_kc_sonicmoe_token_rounding",
+    "rn2_kc_reanchor_mxfp8_autotune"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.moe",
+   "domain": "kernels"
+  },
+  {
+   "id": "kernels.moe.adaptive_tier_dispatch",
+   "kind": "proposal",
+   "title": "按单专家实时词元数同层分流异构核（热门大块核 + 长尾窄块核）",
+   "summary": "设想在设备端按单专家实时词元数将同层热门专家与长尾稀疏专家分流至大块张量核与窄块免补齐核执行。",
+   "principles": [
+    "P01",
+    "P05",
+    "P06",
+    "P11"
+   ],
+   "merged_from": [
+    "kernels.moe.adaptive_tier_dispatch"
+   ],
+   "variants": [
+    {
+     "name": "同流 PDL 串接热/冷双核",
+     "when": "arch:{sm90,sm100,sm103,sm120}+cap:pdl",
+     "note": "大块 masked 分组核经 PDL 紧接窄块核同流执行，避免互抢 SM 波次且易于捕获静态图。"
+    },
+    {
+     "name": "双子流受限 CTA 并发",
+     "when": "热门未占满全卡 SM 波次",
+     "note": "限制窄块核的最大驻留 CTA 数量，防止并发时抢占大块核的主力波次。"
+    }
+   ],
+   "idea": {
+    "problem": "同一层内少数热门专家汇聚数十个词元，而过半活跃长尾专家仅分到 1–4 个词元；若统一用大块核会使长尾专家超过 90% 算力耗在补零空算，若统一改用窄块核又会折损热门专家的张量核吞吐。",
+    "insight": "路由前缀和完成后各专家词元数 m_e 已在设备显存中。依据分块对齐与屋脊线原理，按阈值 m_th（如 8 或 16）在设备端生成热/冷专家掩码：热门专家走大块张量核保持峰值算力，长尾稀疏专家走 Tile_M=8 窄块核免去补零浪费，只要省下的空算大于多一次核启动开销即可净提速。",
+    "how": [
+     "前缀和按 m_th 生成热专家与冷尾（1<=m_e<m_th）掩码。",
+     "热门走 masked 大块核，冷尾走共享排布的 Tile_M=8 窄块核并跳空专家。",
+     "经同流 PDL 或限 CTA 双流执行，Finalize 统一 FP32 归并并兼容捕图。"
+    ],
+    "when_to_think": "experts>=128 中高并发下同层热门 m_e>32 与过半冷尾 m_e<=4 并存、效率<屋脊线 60% 时。"
+   },
+   "requires_traits": [
+    "moe:fine"
+   ],
+   "physics": "省补齐行 Delta_M_pad=sum_{e in E_cold}(Tile_big-ceil(m_e/Tile_small)*Tile_small)，净省≈(6*Delta_M_pad*H*N_loc)/P_tc-T_split。",
+   "ceiling": "逼近热门算力上限与冷尾纯权重带宽下限；受额外启动与共享布局限制。",
+   "gain_sources": [
+    {
+     "source": "目前已知理论：消除长尾专家大块补零空算",
+     "why": "免 1–4 词元专家占整块 Tile_M=64/128",
+     "typical": "暂无可靠数字（待验证）",
+     "observed_in": [],
+     "evidence": [
+      "rn2_kc_sm100_cutlass_vs_triton_moe"
+     ]
+    },
+    {
+     "source": "目前已知理论：保留热门专家大块张量核吞吐",
+     "why": "维持高算术强度区效率",
+     "typical": "暂无可靠数字（单核优势 12%–60%）",
+     "observed_in": [],
+     "evidence": [
+      "rn2_kc_h100_deepgemm_vs_triton_moe"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "目前已知潜在问题：路由轻度偏斜时双核启动开销抵消收益",
+     "symptom": "各专家词元数 m_e 分布较均匀时双轨分流略慢于单核",
+     "cause": "省下的少量尾块补零空算小于多一次核启动与掩码分流代价",
+     "mitigation": "仅在长尾稀疏专家占比显著的并发档位启用，并对空分支做设备端早退",
+     "observed_in": [],
+     "evidence": []
+    },
+    {
+     "issue": "目前已知潜在问题：大小块两核归约累加顺序差异引起微小舍入差",
+     "symptom": "输出结果与单核基线非逐位一致",
+     "cause": "大块张量核与窄块核沿归约维 K 的分块累加顺序不同",
+     "mitigation": "两路核统一采用 FP32 累加并在 Finalize 阶段以 FP32 归并，通过客观题精度门禁验证",
+     "observed_in": [],
+     "evidence": []
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 8,
+    "high_pct": 22,
+    "assumption": "experts>=128、E_loc>=32 且过半活跃专家 m_e<=4 与 m_e>=32 热门并存",
+    "basis": "theory",
+    "evidence": [
+     "rn2_kc_sm100_cutlass_vs_triton_moe",
+     "rn2_kc_h100_deepgemm_tp_crossover"
+    ]
+   },
+   "evidence_tier": "theory",
+   "preconditions": [
+    "直方图证实同层热/冷并存",
+    "两路共享权重与缩放排布"
+   ],
+   "implementations": [],
+   "validation_plan": {
+    "minimal_experiment": "先离线统计线上真实流量回放的 m_e 直方图与可省补零行数 M_pad；再做单卡 CUDA Graph 捕获微测（m_e <= 8 走窄块 Triton 核、m_e > 8 走大块核，轮转 >2.5 倍 L2 缓冲清缓存）。",
+    "success_criteria": "偏斜回放下单层稳态耗时较最优单核净降>=10%，捕图正常且 64 题冒烟通过。",
+    "kill_criteria": "0 卡时可省 M_pad<15%，或单卡净省<3%，或需双存权重挤占显存则放弃。",
+    "effort": "高"
+   },
+   "risks": [
+    "双流未限窄块 CTA 扰动波次",
+    "交错打包 FP4 需窄块核适配同排布"
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_moe_tier_proto",
+     "title": "验证同层热/冷专家双轨异构核分流原型",
+     "track": "long_term",
+     "trigger": "MoE 占步时>=25% 且强偏斜致效率<60%",
+     "expected_gain": "单层降耗 8%–22%",
+     "gain_estimate": {
+      "low_pct": 8,
+      "high_pct": 22,
+      "metric": "单步时间",
+      "assumption": "共享排布且偏斜显著",
+      "basis": "theory"
+     },
+     "effort": "高",
+     "owner_role": "kernels",
+     "handoffs": [
+      "decode"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn2_kc_sm100_cutlass_vs_triton_moe"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "decode",
+     "target": "decode.batching_and_graph",
+     "ask": "核定 PDL/双流捕图与窄块 CTA 上限",
+     "contract": "零主机同步且不跳波次"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "两路核要求不同权重重排格式致显存翻倍",
+     "type": "CONFIG_TRAP",
+     "detail": "交错打包与线性布局冲突挤占 KV 显存，须共用排布。",
+     "observed_in": [],
+     "evidence": [
+      "rn_kc_local_dg_mega_mma_types"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_kc_sm100_cutlass_vs_triton_moe",
+    "rn2_kc_h100_deepgemm_tp_crossover",
+    "rn2_kc_h100_deepgemm_vs_triton_moe",
+    "rn_kc_local_dg_mega_mma_types"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.moe",
+   "domain": "kernels"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "kernels.moe.shared_routed_epilogue_fusion",
+   "why": "重复：与 MegaMoE 共享专家分支重合，仅留 1 个设想方案；并剔除保留方法内非 NV 与 Hopper 前内容"
+  }
+ ],
+ "domain": "kernels"
+}

@@ -1,0 +1,956 @@
+{
+ "id": "serving.frontend",
+ "category": "arch_and_sizing",
+ "owner_role": "serving",
+ "title": "网关协议栈、外置分词与流式连接管理",
+ "summary": "解耦多进程或编译型前端与外置分词，合并流式 SSE 帧并切换二进制 gRPC，对齐连接保活以消除单核排队、断连竞态与静默截断。",
+ "principles": [
+  "P03",
+  "P06",
+  "P07",
+  "P08"
+ ],
+ "core_idea": "建立宿主机接入层（HTTP 解析、分词、增量反分词、流式分帧写回与连接池管理）的单核 CPU 利用率与多级超时偏序账本：围绕前端与分词进程数、流式每帧合并步长 s、内部二进制协议以及各级连接保活阈值，消除事件循环排队滞后、空闲连接复用竞态与冷预填静默截断。",
+ "model": {
+  "objective": "在不改变 TTFT 与平均 TPOT 计时口径且保证分词与输出文本等价的前提下，将前端各进程利用率控制在排队急升拐点以下，并使断连竞态、冷预填误杀与静默截断归零。",
+  "equations": [
+   "单进程利用率与事件循环排队放大：接入、分词与反分词进程利用率分别为 U_api = [λ · (c_http + c_in · L_in) + (R_tok / s) · c_out] / N_api、U_tok = λ · α · c_tok · L_in / N_tok 与 U_detok = R_tok · c_detok / N_detok（λ 为到达率，R_tok 为整机输出速率，s 为每帧合并 token 数，α 为分词遍数）；任一进程 U 逼近 1 时，事件循环滞后按 1 / (1 - U) 放大并串入 TTFT 与 ITL。",
+   "流式帧合并守恒与超时偏序：首末生成 token 立即刷出、中间 token 按步长 s 合并写出时，总帧数降至 1 + ceil((L_out - 1) / s) 且 TTFT 与平均 TPOT 保持不变，内部改用二进制 gRPC 透传整数 token ID（α = 1）可省去重复分词与 JSON 转换；连接空闲超时按客户端、网关到服务端逐级递增并留出 RTT 裕度可消除复用断连竞态，流静默超时需大于最坏冷预填耗时且关闭超时流前补发带内错误帧。"
+  ],
+  "tradeoffs": [
+   "增大流式帧合并步长 s vs 逐 token 即时写出：输出序列化与写调用开销按 1/s 下降，显著减轻高并发流式事件循环负担；代价是中间帧变稀，跨 token 未闭合的多字节 UTF-8 字符最多多等 s · TPOT 才发出，契约要求每帧单 token 时只能固定 s = 1 靠扩充进程数分担负载。",
+   "扩充前端与分词进程数 vs 隔离算子发射核：增加 N_api、N_tok、N_detok 能线性摊薄高请求率与长输入下的单核利用率，但进程过多会与 GPU 调度及 kernel 发射线程争抢物理核，且引擎内多前端轮询会切碎跨进程缓存亲和。",
+   "外置单次分词透传 token ID vs 引擎内部分词：网关并发分词并透传整数序列将 α 减为 1 且支撑前缀哈希选路，但网关与引擎的词表、特殊控制符及对话模板需逐 token 对齐，否则静默破坏精度与缓存键。",
+   "放宽保活与流静默超时 vs 快速回收僵尸句柄：拉长保活与首包等待上限能消除多轮对话间隔断连与冷预填误杀，但占用更多文件描述符并延长真实卡死连接的驻留时间。"
+  ],
+  "breaks_when": [
+   "发压端使用单进程异步循环率先触及 CPU 上限，实测吞吐与延迟受客户端瓶颈钳制而非反映服务端能力。",
+   "链路中间存在不受控的七层代理，其内置读空闲上限短于最坏冷预填耗时，在网关与引擎配置之外提前掐断连接。",
+   "不同压测器对空数据帧或单帧多 token 计数口径不一，或底层发空串仍推进流式合并游标导致大步长推迟首包，使跨工具延迟不可比。"
+  ]
+ },
+ "physics": "单进程利用率与事件循环排队放大：接入、分词与反分词进程利用率分别为 U_api = [λ · (c_http + c_in · L_in) + (R_tok / s) · c_out] / N_api、U_tok = λ · α · c_tok · L_in / N_tok 与 U_detok = R_tok · c_detok / N_detok（λ 为到达率，R_tok 为整机输出速率，s 为每帧合并 token 数，α 为分词遍数）；任一进程 U 逼近 1 时，事件循环滞后按 1 / (1 - U) 放大并串入 TTFT 与 ITL。；流式帧合并守恒与超时偏序：首末生成 token 立即刷出、中间 token 按步长 s 合并写出时，总帧数降至 1 + ceil((L_out - 1) / s) 且 TTFT 与平均 TPOT 保持不变，内部改用二进制 gRPC 透传整数 token ID（α = 1）可省去重复分词与 JSON 转换；连接空闲超时按客户端、网关到服务端逐级递增并留出 RTT 裕度可消除复用断连竞态，流静默超时需大于最坏冷预填耗时且关闭超时流前补发带内错误帧。",
+ "glossary": [
+  {
+   "term": "SSE",
+   "plain": "HTTP 长连接单向流协议，按 `data: {...}` 分帧推送文本。"
+  },
+  {
+   "term": "GIL",
+   "plain": "CPython 全局解释器锁，单进程同时仅单线程执行字节码。"
+  },
+  {
+   "term": "ZMQ IPC",
+   "plain": "本地异步进程间消息队列，隔离前端接入与底层调度。"
+  },
+  {
+   "term": "Incremental Detokenization",
+   "plain": "增量反分词：遇未闭合多字节 UTF-8 暂扣等待后续字节。"
+  },
+  {
+   "term": "n_itls / E_term",
+   "plain": "除首包外中间帧间隔数（为 0 表示缺中间帧）；200 头后超时断连前写入的带内错误帧。"
+  },
+  {
+   "term": "EPP",
+   "plain": "K8s 推理选路扩展插件，外置分词并写入目标实例与秩请求头。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "高 QPS、保逐词间隔或长文并发（不保证全面）",
+   "requires_traits": [],
+   "num": {
+    "qps": ">=500",
+    "isl_p50": ">=32768",
+    "concurrency": ">=16"
+   },
+   "first_methods": [
+    "serving.frontend.api_scaleout_and_tokenization"
+   ]
+  },
+  {
+   "when": "高并发控 TTFT/TPOT 或传超长词序列",
+   "requires_traits": [],
+   "num": {
+    "concurrency": ">=128",
+    "isl_p99": ">=65536"
+   },
+   "first_methods": [
+    "serving.frontend.streaming_coalesce_and_grpc",
+    "serving.frontend.api_scaleout_and_tokenization"
+   ]
+  },
+  {
+   "when": "多轮闭环思考间隔、冷预填或潮汐多字节流",
+   "requires_traits": [
+    "work:agentic_multiturn"
+   ],
+   "num": {
+    "think_gap_s": ">=4",
+    "isl_p99": ">=65536"
+   },
+   "first_methods": [
+    "serving.frontend.connection_keepalive",
+    "serving.frontend.adaptive_utf8_aware_coalescer"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "serving.frontend.api_scaleout_and_tokenization",
+   "kind": "established",
+   "title": "扩展多进程或编译型前端、并发外置分词并跨阶段透传词元",
+   "summary": "通过异步消息队列将前端与 GPU 调度解耦，扩展多进程或编译型无锁接入与并发外置分词，配合跨阶段透传整数词元 ID 与 C 扩展批量校验长数组，在不放大流式逐词间隔的前提下消除宿主机单核排队瓶颈。",
+   "principles": [
+    "P03",
+    "P06",
+    "P07",
+    "P08"
+   ],
+   "idea": {
+    "problem": "在高请求率（>1,000 QPS）、高频流式输出（>3,500 chunks/s）或十万词级长上下文并发涌入时，单个 Python API 进程受 GIL 限制容易占满单核，串行分词、P-D 分离下的重复分词以及长整数列表的逐项类型校验会严重阻塞主线程事件循环，导致 GPU 等待输入而空转。",
+    "insight": "协议解析与分词处在 GPU 计算前后的串行关键路径上，任一前端或分词进程单核利用率超过 70% 就会触发事件循环排队急剧放大，进而限制整机吞吐。通过本地异步消息队列（ZMQ IPC）将协议接入、分词与底层调度拆到独立进程，水平扩展前端与分词进程数或切换至 Rust/C++ 无锁网关，可摊薄单核负载并阻断垃圾回收抖动向算子发射线程传导；在网关或预填侧只做一次分词并跨阶段透传整数 `prompt_token_ids`，可彻底省去解码端二次渲染与切分；对直传的超长 `input_ids` 数组改用 C 扩展连续转换，即可免去 Python 逐元素循环校验。",
+    "how": [
+     "开启前端、反分词与底层调度之间的异步 ZMQ 进程解耦（如 vLLM V1 `EngineCore` 或 SGLang 三进程架构）；需要保持 `stream_interval=1` 控制逐词间隔时，配置 `--api-server-count 4~8` 扩展多进程 API 或切换编译型无 GIL 前端，并用 `taskset`/`numactl` 将前端绑定在与 GPU 发射及通信线程隔离的物理核上。",
+     "长上下文场景开启引擎多进程分词（如 `--tokenizer-worker-num 8`），或在外部网关/渲染池（`sgl-router`、GAIE EPP、`llm-d` render 池）统一完成单次分词并通过请求头注入目标实例与 DP 秩；上线前用含特殊控制符与工具调用的样本逐词核对网关与引擎词表及对话模板输出 100% 一致。",
+     "P-D 分离部署时开启预填返回词元并向解码侧透传 `prompt_token_ids`（解码端可配 `--tokens-only` 跳过重复分词）；接口直接接收十万级 `input_ids` 数组时改用 C 扩展 `msgspec` 批量转换校验；模型目录名含小数点时向网关显式传入 `<dir>/tokenizer.json` 文件路径。"
+    ],
+    "when_to_think": "需要保持 `stream_interval=1` 严控逐词间隔，但 `top -H` 观察到单个 API 进程 CPU 接近 100%、流式帧率卡在 3,400–4,400 chunks/s 上下，或长文并发下分词与入参校验占高 CPU 而 GPU 利用率未饱和时。"
+   },
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "接入与分词核时按 min(N,N_free_cores) 均摊压低单进程利用率 U；P→D 透传词元使分词遍数 2→1；`msgspec` 批校验压 129k 词至 <1 ms。",
+   "ceiling": "利用宿主机空闲多核并行处理接入与分词且实现零二次分词；不计入 GPU 分母的独立网关不得执行模型算子或存储 KV 缓存。",
+   "variants": [
+    {
+     "name": "引擎内多进程水平扩展",
+     "when": "无外部前缀感知网关且需保持 `stream_interval=1` 低逐词间隔时",
+     "note": "直接配置 `--api-server-count 4~8` 与 `--tokenizer-worker-num 8` 水平扩充接入和分词进程，并与算子发射核做绑核隔离。"
+    },
+    {
+     "name": "外置网关一次分词、词元透传与 C 层数组校验",
+     "when": "多实例前缀缓存亲和路由、P-D 分离部署或接口直传十万词级 `input_ids` 时",
+     "note": "由 `sgl-router` 或 EPP 统一完成单次分词并注入目标实例与 DP 秩请求头，P-D 间配合 `--tokens-only` 直接复用词元 ID，超长整数数组用 `msgspec` 在 C 层一次性完成转换校验。"
+    }
+   ],
+   "merged_from": [
+    "serving.frontend.api_process_scaleout_decoupling",
+    "serving.frontend.tokenization_validation"
+   ],
+   "gain_sources": [
+    {
+     "source": "多进程或编译型前端配合并发分词消除单核排队（目前已知）",
+     "why": "将 HTTP 接入、SSE 写出与长文本分词均摊到多核或无锁工作线程，并与底层 GPU 调度线程彻底隔离。",
+     "typical": "解除单 Python 进程 3,400–4,400 chunks/s 的帧率瓶颈（单进程压测端在 1,000 QPS 下吞吐曾跌至多进程端的 1/7.2）；40 卡集群配合流式优化恢复 +48.7% 吞吐，双网关并发分词下多轮缓存命中率达 98.76%",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)",
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_ea_deploy_frontend_gil_bottleneck",
+      "rn_srv_local_t12_lpm_preempt_dual_router"
+     ]
+    },
+    {
+     "source": "跨阶段透传词元 ID 与 C 扩展批量校验省去重复扫描（目前已知）",
+     "why": "解码阶段不再重复执行模板渲染与字符串分词，C 层连续内存解析替代 Python 逐元素类型检查并释放 API 主线程。",
+     "typical": "解码端分词耗时归零；均值 129k（峰值 950k）长度的 `input_ids` 列表校验耗时从数十毫秒降至 1 ms 以内",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_srv_vllm_pd_reuse_ids",
+      "rn2_srv_reanchor_fastids_msgspec"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "引擎内置多进程轮询打散跨 DP 秩的前缀缓存亲和（目前已知）",
+     "symptom": "扩展内部 API 进程后，多轮对话或共享前缀请求的跨秩 KV 缓存命中率明显下降。",
+     "cause": "内置前端采用无状态轮询分发请求，缺乏跨 DP 秩的全局 KV 缓存前缀视图。",
+     "mitigation": "高前缀复用场景切换为外部负载均衡模式（如 `--data-parallel-external-lb`），由具备全局前缀索引的外置路由网关直连各 DP 秩端点。",
+     "observed_in": [],
+     "evidence": [
+      "rn_srv_vllm_dp_lb_modes"
+     ]
+    },
+    {
+     "issue": "前端进程过多且未绑核导致抢占 GPU 算子发射核（目前已知）",
+     "symptom": "扩充前端与分词工作进程后，解码步时抖动加剧、TPOT 尾延迟升高。",
+     "cause": "操作系统将繁忙的前端或分词进程调度漂移到负责算子发射与通信轮询的物理核上，引发上下文切换干扰。",
+     "mitigation": "将前端进程数控制在 `N_api <= max(2, floor(0.3 * cpu_cores))` 范围内，并通过 CPU 亲和性配置与 GPU 主线程隔离绑核。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_srv_triton_trtllm_modes"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 15,
+    "high_pct": 48.7,
+    "assumption": ">4k chunks/s、>1k QPS 或输入 >=32k 单核饱和（长文降 TTFT 5%–40%）；CPU <35% 近 0%",
+    "basis": "verified",
+    "evidence": [
+     "rn_ea_deploy_frontend_gil_bottleneck",
+     "rn2_srv_reanchor_fastids_msgspec"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "宿主机具备富余物理核用于前端与调度线程绑核隔离",
+    "外置分词与引擎词表及模板经样本逐词核验一致，且独立网关不执行模型算子或挂载 KV 池"
+   ],
+   "implementations": [
+    {
+     "name": "vLLM `--api-server-count` 与 SGLang 多进程分词",
+     "where": "vLLM `--api-server-count`；SGLang `--tokenizer-worker-num`",
+     "verified_platforms_dtypes": "Hopper/Blackwell/Grace",
+     "verified_models": "HF 词表模型",
+     "perf_and_pitfalls": "多进程扩展消除单核排队；高前缀复用的多 DP 场景宜切换外部负载均衡直连各秩",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn_srv_vllm_dp_lb_modes",
+      "rn_ea_deploy_frontend_gil_bottleneck"
+     ]
+    },
+    {
+     "name": "`sgl-router`/Dynamo、Triton、`--tokens-only` 与 EPP",
+     "where": "`adapter.rs:34-37`；EPP；vLLM `disagg_prefill`",
+     "verified_platforms_dtypes": "Hopper/Blackwell",
+     "verified_models": "OpenAI/KServe 模型",
+     "perf_and_pitfalls": "0.1.0 版遇含小数点模型目录须显式传 `tokenizer.json`；Dynamo v1.2.1 GAIE 模式暂不支持 LoRA",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn_srv_local_t12_lpm_preempt_dual_router",
+      "rn2_srv_reanchor_tokenizer_dot_path",
+      "rn_srv_vllm_pd_reuse_ids",
+      "rn2_srv_dynamo_gaie_token_router"
+     ]
+    },
+    {
+     "name": "C 扩展 `msgspec` 加速超长 `input_ids` 入参校验",
+     "where": "历史分支 `api_types.py`（`25c1c439` 无）",
+     "verified_platforms_dtypes": "Hopper/Blackwell",
+     "verified_models": "长 `input_ids` 模型",
+     "perf_and_pitfalls": "用 `msgspec` 将均值 129k 的整数列表校验压至 1 ms 以内；原装主干需从历史分支移植补丁",
+     "status": "LEGACY_BRANCH",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn2_srv_reanchor_fastids_msgspec"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_serving_frontend_scale_api_and_tokenizer",
+     "title": "开启多进程 API 与并发分词、隔离绑核并显式指定 `tokenizer.json`",
+     "track": "quick_cherry_pick",
+     "trigger": ">3.5k chunks/s、>500 QPS 或输入 >=32k 单核 >70%",
+     "expected_gain": "恢复 15%–48.7% 吞吐",
+     "gain_estimate": {
+      "low_pct": 15,
+      "high_pct": 48.7,
+      "metric": "吞吐",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "serving",
+     "handoffs": [
+      "e2e"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn_ea_deploy_frontend_gil_bottleneck"
+     ]
+    },
+    {
+     "id": "op_serving_frontend_gateway_and_fast_ids",
+     "title": "切换编译型外置分词网关、打通 P-D 词元透传并移植 `msgspec` 批量校验",
+     "track": "long_term",
+     "trigger": "P-D 重复分词或十万词 `input_ids` 占主线程 >20%",
+     "expected_gain": "零二次分词、校验 <1 ms",
+     "gain_estimate": {
+      "low_pct": 5,
+      "high_pct": 25,
+      "metric": "TTFT",
+      "basis": "verified"
+     },
+     "effort": "中",
+     "owner_role": "serving",
+     "handoffs": [
+      "audit"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn2_srv_reanchor_fastids_msgspec"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "auditor",
+     "target": "audit.compliance_and_ceilings.full_denominator_and_contract_audit",
+     "ask": "核验独立网关未承载模型算子或 KV 缓存、收发双端无单核 GIL 限流且外置分词逐词一致",
+     "contract": "物理 GPU 分母完整，抽样样本分词结果 100% 相等"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "`sgl-router 0.1.0` 将含小数点的模型目录名误判为文件扩展名",
+     "type": "VERSION_TRAP",
+     "detail": "`adapter.rs:34-37` 按路径中的点号提取后缀，遇到名称含小数点的模型目录会报不支持的文件类型退出，须显式传入 `.../tokenizer.json` 完整文件路径。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_srv_reanchor_tokenizer_dot_path"
+     ]
+    },
+    {
+     "title": "外置网关与引擎的词表或对话模板不一致引发静默掉点",
+     "type": "ACCURACY_TRAP",
+     "detail": "角色换行符、特殊控制词元或分词器版本存在细微差异时服务不会报错，但会导致评测精度静默下滑并使前缀哈希路由失配。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_srv_llmd_precise_kv_render"
+     ]
+    },
+    {
+     "title": "使用单进程 Python 压测客户端误把发压端瓶颈当成服务端上限",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "单进程异步 Python 压测脚本受限于客户端自身 GIL，在 1,000 QPS 下实测吞吐会跌至多进程压测端的 1/7.2，高并发压测须采用多进程客户端（如 `aiperf`）。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_ea_bench_client_gil_7x"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_ea_deploy_frontend_gil_bottleneck",
+    "rn2_ea_bench_client_gil_7x",
+    "rn_srv_vllm_dp_lb_modes",
+    "rn_srv_dynamo_v150_sse_keepalive",
+    "rn2_srv_sgl_router_grpc_drain",
+    "rn2_srv_triton_trtllm_modes",
+    "rn2_srv_dynamo_gaie_headers",
+    "rn_srv_local_t12_lpm_preempt_dual_router",
+    "rn_srv_vllm_pd_reuse_ids",
+    "rn2_srv_reanchor_fastids_msgspec",
+    "rn2_srv_reanchor_tokenizer_dot_path",
+    "rn2_srv_llmd_precise_kv_render",
+    "rn2_srv_dynamo_gaie_token_router"
+   ],
+   "group": "G_serving",
+   "topic": "serving.frontend",
+   "domain": "serving"
+  },
+  {
+   "id": "serving.frontend.streaming_coalesce_and_grpc",
+   "kind": "established",
+   "title": "合并中间 SSE 流式帧、切换内部二进制 gRPC 并补发卡死流错误帧",
+   "summary": "保持首末生成词立即刷出并将中间词按步长合并为单帧 SSE（减包逾 80% 且不改变 TTFT 与平均 TPOT），网关到引擎内部改走二进制 Protobuf/gRPC 直传词元 ID，并在流读静默超时断连前写入带内错误事件。",
+   "principles": [
+    "P03",
+    "P06",
+    "P07",
+    "P08"
+   ],
+   "idea": {
+    "problem": "整机每秒输出数万词元或跨进程传递十万词级 `input_ids` 时，逐词拼装 SSE 文本帧与反复编解码长 JSON 会迅速占满前端单核事件循环，把排队延迟拖慢数十秒；此外 SSE 流一旦发出 HTTP 200 响应头，后端中途卡死并直接断开连接会让下游客户端误判为正常生成结束。",
+    "insight": "请求级 TTFT 与平均 TPOT 仅由首个和末个生成词的到达时刻决定：只要首词和末词保持零等待立即刷出，将中间词每攒够 `s_stream` 个合并序列化并写出一次，就能在不改变真实 TTFT 与平均 TPOT 的前提下把中间组帧与网络写调用降为原来的 `1/s_stream`。与此同时，网关与引擎内部改用 HTTP/2 多路复用 gRPC 直接传输紧凑 `int32` 二进制词元序列，可省去海量整数与十进制文本之间的反复转换；对外 SSE 流在发出 200 头后若触发块间读静默超时，先向流内写入显式终止错误帧 `E_term` 再关闭连接，即可彻底消除无报错的半截静默截断。",
+    "how": [
+     "压测与线上运行时监控引擎 HTTP 主进程及反分词进程的单核 CPU 占用：单核利用率低于 50% 时保持 `stream_interval=1` 以获得最小逐词间隔；总输出超过 5,000 tok/s 且单核超过 70% 时，对自然语言流设置 `--stream-interval 8~20` 合并中间帧（确认首末词仍立即刷出）。",
+     "开启网关与推理引擎之间的原生 gRPC 长连接通道，在单条 HTTP/2 连接上多路复用并发流并直接传递紧凑二进制 `token_ids`，对外继续保留标准 HTTP/SSE 兼容入口（缩容退出时配合 `inflight_drain_secs` 平滑排空在途流）。",
+     "在网关层拆分后端建连超时（发出响应头前失败直接返回结构化 HTTP 502/504）与块间读静默超时 `tau_stream_idle`；已发出 HTTP 200 头的流触发读静默超时时，先写入带内错误帧 `E_term` 再关闭连接，并在客户端与评测脚本中强制校验顶层 `error` 事件与末尾 `finish_reason`。"
+    ],
+    "when_to_think": "GPU 实际解码步时很短但客户端观测到的 TTFT 随并发急剧飙升、引擎 HTTP 或反分词单核 CPU 超过 70%，或者高频传递十万词级 `input_ids` 导致协议解析占高 CPU、评测与多轮对话偶发收到无报错半截回复时。"
+   },
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "首末即发使 TPOT=(t_last-t_first)/(L_out-1) 守恒，N_chunks=1+ceil((L_out-1)/s_stream)，U_api 流项按 1/s_stream 降；Protobuf ~4*L_in 字节降 c_in/out；Δt>τ_stream_idle 写 E_term 令 P_silent_trunc=0。",
+   "ceiling": "高吞吐下可将前端单核 CPU 压回 45% 以下、内部协议序列化开销降至接近零，且中途断流 100% 携带显式错误信号；受限于具体版本实现，部分引擎尚未补齐多字节空包次步补发或 gRPC `.proto` 扩展字段。",
+   "variants": [
+    {
+     "name": "静态步长合并中间 SSE 帧",
+     "when": "整机输出超过 5,000 tok/s、前端单核 CPU 超过 70% 且考核口径为请求级 TTFT 与平均 TPOT 时",
+     "note": "设置 `--stream-interval 8~20` 可削减 79%–93% 的流式数据包与写调用开销；前端单核 CPU 低于 50% 的低负载场景保持步长为 1，避免引入多余等待。"
+    },
+    {
+     "name": "内部二进制 gRPC 通道与带内错误收口",
+     "when": "网关外置分词后高频下发超长 `token_ids`，或需严防长流中途卡死被误判为正常完成时",
+     "note": "网关到引擎改走原生 gRPC 配合 `inflight_drain_secs` 优雅排空；首包头前异常返回 502/504，200 头后读静默超时写入带内错误帧并由下游校验 `finish_reason`。"
+    }
+   ],
+   "merged_from": [
+    "serving.frontend.sse_streaming_coalesce",
+    "serving.frontend.grpc_and_stalled_stream_recovery"
+   ],
+   "gain_sources": [
+    {
+     "source": "按合并步长倒数削减中间 SSE 帧序列化与下游拆包次数（目前已知）",
+     "why": "省去每个生成词 80–200 us 的 Python 组帧与 GIL 竞争开销，让事件循环及时响应新请求首包，同时等比例减少网关与压测端的流解析回调。",
+     "typical": "40 卡高并发下配置 `--stream-interval 20` 后 SSE 包数减少 79%，单卡吞吐由 398.9 升至 593.1 tok/s/GPU（+48.7%），TTFT p90 由 55.1 s 降至 7.75 s",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_srv_reanchor_stream_interval_20",
+      "rn_ea_deploy_frontend_gil_bottleneck"
+     ]
+    },
+    {
+     "source": "二进制 Protobuf 传输省去长数组文本编解码并清零静默截断（目前已知）",
+     "why": "免去网关与引擎之间将十万级整数逐个转为十进制 JSON 文本的开销；卡死流补发带内错误帧可阻止残缺回复混入多轮历史或污染评测统计。",
+     "typical": "十万词级词元序列内部传输与解析降至毫秒级，中途卡死流的静默截断误判率 `P_silent_trunc` 降至 0%",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_srv_sgl_router_grpc_drain",
+      "rn2_srv_vllm_prodstack_502_504"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "不同压测工具对空数据帧与帧间隔的计时口径不一致（目前已知）",
+     "symptom": "同一服务用不同压测客户端测出的 TTFT 与 ITL 相差数倍，跨实验数字不可直接对比。",
+     "cause": "各工具对首包空 `choices` 帧是否算作首字到达、ITL 按每帧还是每词折算以及是否包含末尾 `[DONE]` 帧定义不同。",
+     "mitigation": "比对成绩前统一压测客户端的空内容过滤开关（如 `--allow-empty-content`）与服务端 `stream_options.include_usage` 词数统计口径。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_ea_bench_vllm_vs_sglang_incomp"
+     ]
+    },
+    {
+     "issue": "下游简陋 SSE 解析器忽略带内错误帧并将报错 JSON 拼入正文（目前已知）",
+     "symptom": "后端触发读静默超时后，客户端未抛出异常，反而把错误事件里的文本拼进模型输出末尾并当成成功请求。",
+     "cause": "解析逻辑只机械拼接 `data:` 行内容，未检查 `event: error`、顶层 `error` 字段以及流结束时的合法 `finish_reason`。",
+     "mitigation": "规范客户端与评测器流式解析逻辑：遇到顶层 `error` 事件立即判定请求失败，对缺少合法 `finish_reason` 的流一律按异常中断剔除。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_srv_vllm_prodstack_502_504"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 15,
+    "high_pct": 48.7,
+    "assumption": ">5k–20k tok/s 单核 >70% 成立；CPU <50% 近 0%（保步长 1，gRPC 与错误帧防静默截断）",
+    "basis": "verified",
+    "evidence": [
+     "rn2_srv_reanchor_stream_interval_20",
+     "rn_ea_deploy_frontend_gil_bottleneck"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "开启流式帧合并前确认前端单核已接近瓶颈，并在真实自然语言集核验 `n_itls > 0`",
+    "切换内部 gRPC 前核对 `.proto` 字段覆盖度，并确保客户端校验带内错误与 `finish_reason`"
+   ],
+   "implementations": [
+    {
+     "name": "SGLang `--stream-interval`",
+     "where": "`output_streamer.py:597-606` & `incremental_detokenize.py:52-68`",
+     "verified_platforms_dtypes": "Hopper/Blackwell",
+     "verified_models": "BPE/Tiktoken 模型",
+     "perf_and_pitfalls": "40 卡高并发下设为 20 恢复 +48.7% 吞吐并将 HTTP 单核 CPU 压至 44.7%；`25c1c439` 未做空包次步补发，低并发时应保持为 1",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn2_srv_reanchor_stream_interval_20",
+      "rn_ea_deploy_frontend_gil_bottleneck"
+     ]
+    },
+    {
+     "name": "`sgl-router` gRPC 与 vLLM Production-Stack 502/504",
+     "where": "`sgl-router/REFERENCE.md`；`production-stack` PR #1082, #1234",
+     "verified_platforms_dtypes": "Hopper/Blackwell",
+     "verified_models": "SGLang/vLLM 模型",
+     "perf_and_pitfalls": "支持 `inflight_drain_secs` 优雅排空在途流；建连 10s 与读静默 300s 超时分别返回结构化 502/504 并向卡死流写入带内终止事件",
+     "status": "DOC_CLAIM",
+     "observed_in": [],
+     "refnotes": [
+      "rn2_srv_sgl_router_grpc_drain",
+      "rn2_srv_vllm_prodstack_502_504",
+      "rn2_srv_vllm_prodstack_backend_timeouts"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_serving_frontend_stream_coalesce_and_grpc",
+     "title": "按前端单核 CPU 负载分段设置 `--stream-interval` 并启用内部 gRPC 与带内错误帧",
+     "track": "quick_cherry_pick",
+     "trigger": ">5k tok/s 单核 >70% 或防静默截断",
+     "expected_gain": "减包 79%–93%，恢复 15%–48.7% 吞吐",
+     "gain_estimate": {
+      "low_pct": 15,
+      "high_pct": 48.7,
+      "metric": "吞吐",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "serving",
+     "handoffs": [
+      "e2e"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn2_srv_reanchor_stream_interval_20"
+     ]
+    },
+    {
+     "id": "op_serving_frontend_utf8_holdback_and_pd_grpc",
+     "title": "补齐未闭合 UTF-8（`\\ufffd`）次步补发逻辑与 P-D 全链路二进制整型 gRPC",
+     "track": "long_term",
+     "trigger": "`stream_interval>=8` 多字节或百万词 P-D JSON 慢",
+     "expected_gain": "消整步等待，词传输 1–2 ms",
+     "gain_estimate": {
+      "low_pct": 3,
+      "high_pct": 20,
+      "metric": "TTFT",
+      "basis": "theory"
+     },
+     "effort": "中",
+     "owner_role": "serving",
+     "handoffs": [
+      "comm"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn2_srv_sgl_router_grpc_drain"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "e2e",
+     "target": "e2e.deploy_and_benchmark.workload_realism_and_client_calib",
+     "ask": "压测时同步采集前端单核 CPU 占用与 `n_itls == 0` 比例，并强制校验流末尾 `finish_reason`",
+     "contract": "异常中断或半截超时流零误计入有效吞吐"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "在缺少空包次步补发的版本上设大合并步长推迟首字，且不可用随机词流外推延迟",
+     "type": "VERSION_TRAP",
+     "detail": "SGLang `25c1c439` 的 `output_streamer.py:597-606` 在遇到未闭合 UTF-8 发出空串时仍推进合批游标，导致真实可见字符最多多等一整个步长；若用高频产生残缺字节的 `random-ids` 合成流测试偶数步长，首字延迟会被严重放大失真。",
+     "observed_in": [],
+     "evidence": [
+      "rn_ea_phys_aiperf_empty_content"
+     ]
+    },
+    {
+     "title": "压测漏传 `include_usage` 或仅凭 HTTP 200 状态码判定流式请求成功",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "未开启 `stream_options.include_usage` 时部分压测脚本会回退用请求预设最大长度充当输出词数，算错 TPOT；SSE 首包即固定返回 HTTP 200，不检查带内错误帧与 `finish_reason` 会把半截超时流误计入有效吞吐。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_ea_bench_sglang_oai_usage_trap",
+      "rn2_srv_vllm_prodstack_502_504"
+     ]
+    },
+    {
+     "title": "引擎新增扩展参数尚未同步进 `.proto` 定义，或 HTTP P-D 下调用有状态接口报错",
+     "type": "VERSION_TRAP",
+     "detail": "切换内部 gRPC 前须核对目标版本 `.proto` 是否覆盖所需的 P-D 握手与采样扩展字段；此外 SGLang `25c1c439` 的 HTTP P-D 分离模式不支持 `/v1/responses` 接口的 `store` 持久化与 `previous_response_id` 有状态参数。",
+     "observed_in": [],
+     "evidence": [
+      "rn_srv_sglang_responses_pd_limit"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_srv_reanchor_stream_interval_20",
+    "rn_ea_deploy_frontend_gil_bottleneck",
+    "rn_srv_sglang_responses_pd_limit",
+    "rn_ea_phys_aiperf_empty_content",
+    "rn2_ea_bench_vllm_vs_sglang_incomp",
+    "rn2_ea_bench_sglang_oai_usage_trap",
+    "rn2_srv_sgl_router_grpc_drain",
+    "rn2_srv_vllm_prodstack_502_504",
+    "rn2_srv_vllm_prodstack_backend_timeouts",
+    "rn2_srv_reanchor_fastids_msgspec",
+    "rn2_srv_reanchor_tokenizer_dot_path"
+   ],
+   "group": "G_serving",
+   "topic": "serving.frontend",
+   "domain": "serving"
+  },
+  {
+   "id": "serving.frontend.connection_keepalive",
+   "kind": "established",
+   "title": "对齐客户端-网关-引擎连接池超时偏序并开启长流空闲保活",
+   "summary": "对齐客户端、网关与引擎三段空闲超时偏序（使服务端保活大于客户端回收期，或网关用短上游池配关闭重发），并按最坏冷预填放宽流静默超时及周期发 SSE 注释保活帧，清零复用断连与长预填误杀。",
+   "principles": [
+    "P03",
+    "P07",
+    "P08"
+   ],
+   "idea": {
+    "problem": "在多轮对话闭环长窗压测或超长上下文冷预填场景下，若引擎默认的 5s 空闲连接保活短于客户端连接池默认的 300s 回收期，或网关默认的 180s 流静默超时短于首词产出前的冷预填耗时，就会频繁触发复用连接 `Broken pipe` 报错或半途误杀正常预填请求。",
+    "insight": "空闲连接复用断连的根源在于服务端主动发出的 `FIN` 挥手包与客户端复用的新请求在 `[τ_srv_ka - RTT, τ_srv_ka + RTT]` 往返时间窗内迎面相撞。只要强制满足“服务端空闲保活 > 客户端连接池空闲上限 + 网络往返裕度”（或由中间网关维护短于引擎保活的上游连接池并开启关闭连接自动重发），即可彻底消除挥手竞态窗口；而在首词尚未产出的漫长冷预填等待期内，按最坏冷预填耗时放宽流静默超时并周期性下发 SSE 空注释保活帧，即可持续重置沿途七层代理的读空闲计时器。",
+    "how": [
+     "核查压测端或业务 SDK 的连接池空闲回收上限（如 `aiperf` 默认 300s）：客户端直连引擎时将服务端保活显式设高（如 `SGLANG_TIMEOUT_KEEP_ALIVE=900`），或反过来将客户端连接池空闲上限调低至服务端保活以下（如 `4s`）。",
+     "流量经过路由网关代理时，确保网关对下游客户端的空闲保活大于客户端池上限（如 `>=330s`），同时网关对上游引擎采用更短的连接池空闲期（如 `3s < 引擎默认 5s`）并开启命中已关闭连接时的自动重发机制。",
+     "十万至百万词冷突发场景按不低于 `3 * T_cold_max` 同步上调网关的流静默超时、请求总超时与陈旧连接回收超时（如 `1800 / 1800 / 3600` 秒）；跨企业七层负载均衡时开启空闲流周期发送 SSE 注释保活帧（如 `DYN_HTTP_SSE_KEEP_ALIVE_INTERVAL_MS`），并将容器与宿主机 `ulimit -n` 调至 `65535` 以上。"
+    ],
+    "when_to_think": "多轮压测运行数分钟后在固定轮间思考间隔（如 5.0s 附近）偶发报出 `Broken pipe` / `ConnectionResetError`，或超长输入请求在固定秒数（如 180s 附近）被整齐中止而引擎日志无任何算子异常时。"
+   },
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "碰撞窗 [τ_srv_ka-RTT,τ_srv_ka+RTT]；τ_srv_ka>max(τ_cli_idle)+RTT+裕度（900s>300s）或 τ_up_idle<τ_srv_ka-裕度（3s<5s）使碰撞归零；τ_stream_idle>=3*T_cold_max。",
+   "ceiling": "在 3600s 以上的多轮长窗压测与百万词冷突发负载下，连接复用竞态报错与流超时误杀率均可降至 0%，额外 CPU 与带宽开销近似为零。",
+   "variants": [
+    {
+     "name": "直连保活偏序与网关短池重发对齐",
+     "when": "客户端直连推理引擎，或通过路由网关代理后端多实例池时",
+     "note": "直连场景设服务端保活为 `900s`（或调低客户端连接池至 `4s`）；经网关场景保持下游保活 `>=330s`，并将上游连接池空闲期设为 `3s` 配合关闭连接自动重发。"
+    },
+    {
+     "name": "长冷预填超时放宽与 SSE 注释帧心跳",
+     "when": "十万至百万词冷预填首词等待超过分钟级，或链路中间经过企业七层代理时",
+     "note": "将网关 `stream_idle_timeout_secs` 等三级超时同步放宽至 900–1800s 以上，并开启周期性发送 SSE 注释保活帧防止中间代理掐断空闲流。"
+    }
+   ],
+   "merged_from": [
+    "serving.frontend.connection_keepalive"
+   ],
+   "gain_sources": [
+    {
+     "source": "消除连接池超时倒挂引发的 FIN/RST 复用断连报错（目前已知）",
+     "why": "在客户端连接池回收空闲连接之前服务端不主动发 `FIN` 关闭，避免多轮对话思考间隔恰好落在边界时新请求撞上已关闭套接字而作废。",
+     "typical": "引擎保活从默认 5s 上调至 900s 后，3600s 正式长窗内 1,529 条请求（连接最长复用空闲达 299.1s）断连报错归 0",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_srv_local_t15_keepalive_race",
+      "rn_srv_sgl_router_retry_pool"
+     ]
+    },
+    {
+     "source": "防止超长上下文冷预填在吐出首词前被网关或七层代理误杀（目前已知）",
+     "why": "首词生成前流上无业务数据包，放宽流静默超时并定期发送 SSE 注释保活帧可持续刷新链路计时器，保住已完成大半计算的长预填请求。",
+     "typical": "将网关流静默超时从默认 180s 上调至 900/1800s 后，700k–1M 词级冷突发请求的半途中止错误率降至 0%",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_srv_reanchor_router_180s_idle",
+      "rn_srv_dynamo_v150_sse_keepalive"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "跨网段七层代理因内置读空闲上限过短提前切断首词前的长流（目前已知）",
+     "symptom": "网关与引擎超时均已调大，但跨网段客户端仍在请求发出 60–120s 后固定断连。",
+     "cause": "链路中间的企业负载均衡器配有较短的读空闲超时，而冷预填完成前流上没有任何字节流过。",
+     "mitigation": "开启前端空闲流周期发送 SSE 注释保活帧（如配置 `DYN_HTTP_SSE_KEEP_ALIVE_INTERVAL_MS`），在不影响业务解析的前提下定期刷新代理活跃时间。",
+     "observed_in": [],
+     "evidence": [
+      "rn_srv_dynamo_v150_sse_keepalive"
+     ]
+    },
+    {
+     "issue": "调长连接保活时间后高并发压测耗尽进程文件描述符（目前已知）",
+     "symptom": "长稳压测中途网关或引擎集中报出 `Too many open files` 并拒绝新建连接。",
+     "cause": "连接空闲驻留时间变长后并发持有的套接字数量增加，触及容器默认的 `nofile=1024` 软限制。",
+     "mitigation": "启动网关与引擎容器前显式将进程最大打开文件数调高至 `ulimit -n 65535` 或更高。",
+     "observed_in": [],
+     "evidence": [
+      "rn_ea_deploy_router_keepalive_330s"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": null,
+    "high_pct": null,
+    "assumption": "暂无可靠估计；池长于 5s 或冷预填超 180s 时清零断连与误杀",
+    "basis": "verified",
+    "evidence": [
+     "rn_srv_local_t15_keepalive_race",
+     "rn2_srv_reanchor_router_180s_idle"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "客户端、网关与引擎三段连接空闲及流静默超时满足严格偏序关系",
+    "长保活高并发环境下容器与宿主机已设置 `ulimit -n >= 65535`"
+   ],
+   "implementations": [
+    {
+     "name": "SGLang `SGLANG_TIMEOUT_KEEP_ALIVE`",
+     "where": "`environ.py:348`；`AIPERF_HTTP_KEEPALIVE_TIMEOUT`",
+     "verified_platforms_dtypes": "Hopper/Blackwell",
+     "verified_models": "全系列模型",
+     "perf_and_pitfalls": "设为 `900` 后在 3600s 多轮闭环压测（1,529 条请求）中实现 0 断连报错",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn_srv_local_t15_keepalive_race",
+      "rn_ea_deploy_keepalive_mismatch"
+     ]
+    },
+    {
+     "name": "`sgl-router` 短池/三级超时与 Dynamo 注释帧",
+     "where": "`proxy/mod.rs:146-196` & `types.rs:56-91`；`DYN_HTTP_SSE_KEEP_ALIVE_INTERVAL_MS`",
+     "verified_platforms_dtypes": "Hopper/Blackwell",
+     "verified_models": "OpenAI 流式通用",
+     "perf_and_pitfalls": "网关上游 3s 短连接池配关闭自动重发、下游保活 >=330s；长冷预填须调大默认 180s 流静默超时，跨七层代理可开启 SSE 注释保活帧",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn_srv_sgl_router_retry_pool",
+      "rn_ea_deploy_router_keepalive_330s",
+      "rn2_srv_reanchor_router_180s_idle",
+      "rn_srv_dynamo_v150_sse_keepalive"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_serving_frontend_keepalive_and_idle_guard",
+     "title": "固化 `SGLANG_TIMEOUT_KEEP_ALIVE=900` 与网关三级长流超时阈值",
+     "track": "quick_cherry_pick",
+     "trigger": "多轮长窗（池 >=5s）或十万词冷突发",
+     "expected_gain": "彻底清零 5s 复用断连报错与 180s 冷预填误杀",
+     "gain_estimate": {
+      "low_pct": null,
+      "high_pct": null,
+      "metric": "吞吐",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "serving",
+     "handoffs": [
+      "e2e"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn_srv_local_t15_keepalive_race"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "e2e",
+     "target": "e2e.deploy_and_benchmark.repro_deploy_so_guard_and_cleanup",
+     "ask": "将服务端连接保活、网关三级流超时与文件描述符上限纳入一键部署脚本和启动预检",
+     "contract": "正式压测窗口内连接断连与流超时误杀报错严格为 0"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "引擎默认 5s 保活早于客户端 300s 连接池发 FIN 触发 `Broken pipe`",
+     "type": "CONFIG_TRAP",
+     "detail": "SGLang `environ.py:348` 默认在连接空闲 5s 时主动发 `FIN` 关连接，无重发机制的客户端连接池（默认保持 300s）若恰好在 5.00s 附近复用该连接发送下一轮请求，就会撞上服务端 `RST` 报 `Broken pipe`。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_ea_deploy_keepalive_mismatch"
+     ]
+    },
+    {
+     "title": "`sgl-router 0.1.0` 默认 180s 流静默超时短于请求总超时，误杀长冷预填",
+     "type": "CONFIG_TRAP",
+     "detail": "`types.rs:56-84` 中默认 `stream_idle_timeout_secs=180` 短于 `request_timeout_secs=300`，十万至百万词冷预填若首词耗时超过 180s 会被网关在 `t ≈ 180.6s` 主动下发取消请求中止。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_srv_reanchor_router_180s_idle"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_srv_local_t15_keepalive_race",
+    "rn_srv_sgl_router_retry_pool",
+    "rn_srv_dynamo_v150_sse_keepalive",
+    "rn2_srv_reanchor_router_180s_idle",
+    "rn_ea_deploy_keepalive_mismatch",
+    "rn_ea_deploy_router_keepalive_330s"
+   ],
+   "group": "G_serving",
+   "topic": "serving.frontend",
+   "domain": "serving"
+  },
+  {
+   "id": "serving.frontend.adaptive_utf8_aware_coalescer",
+   "kind": "proposal",
+   "title": "按事件循环排队滞后与完整 UTF-8 边界动态调整流式合批步长",
+   "summary": "设想方案：根据前端异步事件循环的实时调度滞后动态伸缩流式合批步长，且仅在多字节 UTF-8 字符完整闭合后才推进发送游标，兼顾低负载逐词零等待与高峰自动合批降包。",
+   "principles": [
+    "P03",
+    "P06",
+    "P08"
+   ],
+   "idea": {
+    "problem": "固定不变的 `--stream-interval` 难以适应潮汐流量：并发低谷时大步长会平白增加字符刷新等待，流量波峰时偏小步长又可能不足以压住单核排队；此外当刷新步恰好撞上未闭合的多字节 UTF-8 序列时，现有逻辑会盲目发出空内容帧并推进游标，迫使可见字符多等一整轮合批步长。",
+    "insight": "流式合批的真正目标是把前端事件循环单圈排队滞后 `L_loop` 稳控在数毫秒以内，同时保证发出的每一帧都包含有效可见字符。以实时采样的 `L_loop` 作为反馈信号闭环调节动态步长 `s_dyn`，可在 CPU 空闲时自动退回步长 1 消除额外等待、繁忙时自动拉大合批窗口摊薄序列化开销；配合增量反分词的闭合状态守卫，仅在拼出完整字符后才真正写网络并推进合批游标，即可同时省掉无效空 SSE 包和跨词元多字节字符的整步长等待。",
+    "how": [
+     "在前端进程内每 50–100 ms 采样一次异步事件循环的调度滞后 `L_loop`（定时器实际唤醒时刻减去计划唤醒时刻），并做指数滑动平均平滑。",
+     "按 `s_dyn = clamp(ceil(L_loop / L_target), 1, s_max)`（如取 `L_target = 1.5 ms`、`s_max = 24`）实时更新合批步长，同时保持每个请求的首个和末个生成词零等待立即刷出。",
+     "让增量反分词器同步返回 `held_back_utf8` 未闭合标志：因残缺多字节暂扣而产出空串时跳过网络写出且不递增合批游标，待后续词元补齐完整字符后立即补发（设置连续暂扣不超过 4 个词元的兜底上限），并暴露动态步长与空帧拦截指标供监控核对。"
+    ],
+    "when_to_think": "线上或回放负载存在剧烈的潮汐并发起伏，且输出包含大量中文、表情符号等多字节 UTF-8 字符，单一静态步长难以同时兼顾低谷逐词响应体验与高峰单核 CPU 水位时。"
+   },
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "s_dyn=clamp(ceil(L_loop/L_target),1,s_max) 使波峰 U_api<=0.65、波谷回 1；无 `\\ufffd` 暂扣才进游标（<=4 词兜底），跨界等待压至 1–2 步。",
+   "ceiling": "波谷延迟追平固定步长 1、波峰单核 CPU 降幅追平静态大步长，且多字节跨界产生的空内容中间帧占比降至 0%。",
+   "variants": [
+    {
+     "name": "事件循环滞后闭环加 UTF-8 闭合双控",
+     "when": "请求并发呈大幅潮汐波动，需同时兼顾高峰整机吞吐与低谷逐词间隔 ITL 时",
+     "note": "用带迟滞带的指数平滑控制器动态调节 `s_dyn`，并叠加完整 UTF-8 字符闭合守卫后再推进发送游标。"
+    },
+    {
+     "name": "固定步长叠加 UTF-8 暂扣次步补发",
+     "when": "稳态高并发负载固定，仅需修复合批模式下多字节字符跨界空帧与额外等待时",
+     "note": "保留静态 `--stream-interval` 配置不变，仅改为在 UTF-8 字符闭合后才写出并推进游标（配 4 词元上限兜底）。"
+    }
+   ],
+   "merged_from": [
+    "serving.frontend.adaptive_utf8_aware_coalescer"
+   ],
+   "gain_sources": [
+    {
+     "source": "消除多字节字符跨词元边界时的无效空 SSE 帧与整步长等待（目前已知机制推导）",
+     "why": "遇到残缺多字节序列时不再空发数据包并盲目重置下一轮合批计数，字节一经闭合立即刷出。",
+     "typical": "理论推导：多字节字符跨界处的额外可见延迟由最多 `s_stream` 步缩短至 1–2 步解码耗时（暂无实测数字）",
+     "observed_in": [],
+     "evidence": []
+    },
+    {
+     "source": "随前端实时排队深度在逐词直发与批量合并之间自动切换（目前已知机制推导）",
+     "why": "流量低谷时步长退回 1 免除人为攒包停顿，流量波峰时自动拉大步长防止事件循环积压发散。",
+     "typical": "理论推导：波峰吞吐可对齐最优静态大步长（+15%–45%），波谷额外合批等待降至 0 ms（暂无实测数字）",
+     "observed_in": [],
+     "evidence": []
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "单次垃圾回收或超大请求解析尖峰引发动态步长频繁震荡（目前已知潜在问题）",
+     "symptom": "动态步长 `s_dyn` 在短时间内大幅跳变，导致客户端感受到的流式吐字推力忽快忽慢。",
+     "cause": "直接用未经滤波的单次瞬时事件循环滞后驱动步长更新，且入口大 JSON 解析与流式写出共用同一线程。",
+     "mitigation": "对滞后采样施加指数平滑与“快升慢降”迟滞带，并将大体积入参解析与流式写出进程解耦。",
+     "observed_in": [],
+     "evidence": []
+    },
+    {
+     "issue": "模型输出连续非法残缺字节时长期拼不出合法 UTF-8 字符（目前已知潜在问题）",
+     "symptom": "极端乱码或退化流下输出流长时间不刷出新数据帧。",
+     "cause": "反分词暂扣守卫无限制等待合法多字节闭合，缺少最大暂扣步数兜底。",
+     "mitigation": "设置连续暂扣词元上限（如累计不超过 4 个词元），超限后按标准替换符刷出并正常推进游标。",
+     "observed_in": [],
+     "evidence": []
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TTFT",
+    "low_pct": 10,
+    "high_pct": 35,
+    "assumption": "潮汐波峰 >10k tok/s 多字节流下较单一静态步长降排队与跨界尾 TTFT（理论推导，需先验证）",
+    "basis": "theory",
+    "evidence": []
+   },
+   "evidence_tier": "theory",
+   "preconditions": [
+    "增量反分词器向流式输出器透传 UTF-8 未闭合暂扣标志，并配置连续暂扣不超过 4 个词元的兜底刷出上限"
+   ],
+   "implementations": [],
+   "opt_points": [
+    {
+     "id": "op_serving_frontend_proto_adaptive_utf8_coalesce",
+     "title": "原型实现基于事件循环滞后反馈与 UTF-8 闭合守卫的自适应流式输出器",
+     "track": "long_term",
+     "trigger": "潮汐多字节流下设步长 1 在高峰占满单核 CPU、设静态 8–16 又显著拉高 ITL 与文本口径 TTFT p99",
+     "expected_gain": "将波峰前端单核利用率稳控在 65% 以下，同时消除多字节跨界空帧与整步等待",
+     "gain_estimate": {
+      "low_pct": 10,
+      "high_pct": 35,
+      "metric": "TTFT",
+      "basis": "theory"
+     },
+     "effort": "中",
+     "owner_role": "serving",
+     "handoffs": [
+      "e2e"
+     ],
+     "observed_in": [],
+     "evidence": []
+    }
+   ],
+   "validation_plan": {
+    "minimal_experiment": "0 卡宿主机微基准实验：用可控词元流发生器（按 500 → 30,000 tok/s 阶跃发流，混入中英多字节与双词残缺字节序列）驱动前端输出进程，对比固定 `s=1`、`s=16` 与自适应双控方案。",
+    "success_criteria": "30,000 tok/s 波峰下吞吐与单核 CPU 追平固定 `s=16`（差距 <=3%），500 tok/s 波谷下 ITL p99 追平 `s=1`，且多字节流 `n_itls == 0` 占比降至 0%。",
+    "kill_criteria": "若滞后采样与控制逻辑自身带来超过 5% 的额外 CPU 开销，或在真实自然语言流上较静态配置改善不足 2%，则放弃动态步长控制、仅保留 UTF-8 空包次步补发补丁。",
+    "effort": "中"
+   },
+   "risks": [
+    "若未将入口超大 JSON 解析从流式写出事件循环拆离，解析尖峰可能短暂推高在途流的动态步长",
+    "实现时若漏设最大连续暂扣词元上限，遇到连续非法字节流会推迟首包刷出"
+   ],
+   "handoffs": [
+    {
+     "to_role": "e2e",
+     "target": "e2e.deploy_and_benchmark.workload_realism_and_client_calib",
+     "ask": "在潮汐并发多字节回放压测中同步核对首个非空可见字符的 TTFT p99、ITL 分布与空帧计数",
+     "contract": "文本口径与首帧口径一致，中间流式空文本帧严格为零"
+    }
+   ],
+   "pitfalls": [],
+   "refnotes": [],
+   "group": "G_serving",
+   "topic": "serving.frontend",
+   "domain": "serving"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "serving.frontend.shm_ipc_zero_copy_token_frame",
+   "why": "价值低/重复：至多留 1 个设想；共享内存限同机，开多进程、流合批与 gRPC 后收益小。"
+  }
+ ],
+ "domain": "serving"
+}

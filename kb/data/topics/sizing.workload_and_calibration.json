@@ -1,0 +1,1023 @@
+{
+ "id": "sizing.workload_and_calibration",
+ "category": "arch_and_sizing",
+ "owner_role": "sizing",
+ "title": "负载轨迹回放与单实例压测标定",
+ "summary": "零卡时回放轨迹提取块对齐未命中缓存的输入 token 数、步数加权解码上下文与开闭环到达分布，并在热稳态单实例上标定预填吞吐、解码阶梯曲线、多秩偏斜与回代误差。",
+ "principles": [
+  "P01",
+  "P03",
+  "P05",
+  "P08",
+  "P09",
+  "P12"
+ ],
+ "core_idea": "建立从客户端请求轨迹到引擎真实负载的换算模型，以及热稳态单实例步时曲线的受控标定模型，用固定缩放系数为 1.0 的多档回代残差检验预测模型在上线配比前是否漏项。",
+ "model": {
+  "objective": "以有限的单实例测点卡时，准确提取块对齐后的真实未命中预填词数、按解码步加权的活跃上下文长度与热稳态步时参数，使多工作点无调参回代相对误差不超过 15%。",
+  "equations": [
+   "轨迹到引擎负载换算：按引擎缓存块粒度 B_blk 计算最长公共前缀命中后，单请求真实新增预填量为 L_miss,i = I_i - B_blk · floor(LCP_i / B_blk)；解码每步实际扫过的平均上下文 L_dec_ctx 为按各请求输出步数加权的均值，当输入与输出长度正相关或输出长度重尾时显著高于简单均值 E[I] + E[O]/2。",
+   "热稳态步时标定：预填步时拆解为基础固定开销加新增计算词斜率与命中缓存读取斜率；解码步时按所命中的静态图档位 b_pad = ceil_G(b_max) 建模，多 DP 锁步组内最忙秩并发 b_max 随秩数与路由偏斜高于均值 b_mean。",
+   "闭环与开环流量关系及零调参回代：在途并发守恒 C_eff = λ · E[W]，闭环压测下实际发送率随单请求耗时缩短而内生上涨；标定完成后固定缩放系数为 1.0 代回低、中、高至少三个实测并发点核验残差。"
+  ],
+  "tradeoffs": [
+   "全网格密集扫点 vs 按物理拐点稀疏采样：密集扫点插值误差小但消耗大量 GPU 卡时；紧贴 CUDA Graph 档位边界、SM 波次容量点与典型上下文长度采样可大幅省时，但跨未采样算子切换点内插会有偏差。",
+   "短窗口快速探针 vs 完整稳态计分窗口：短探针适合快速初筛，但在带长思考间隔的闭环车道或大容量多级缓存下会因首波启动散布与冷态未热透产生系统性偏倚。",
+   "随机无命中合成负载 vs 真实分词轨迹回放：随机合成 token（命中率为 0）便于跨硬件纯粹对标底层算力与带宽，但无法反映线上块级前缀命中率、长度相关性与淘汰行为。"
+  ],
+  "breaks_when": [
+   "单实例受控压测时客户端发压受单进程 GIL 限制或供流不足，导致服务端实际在跑 batch 低于目标档位而低估高并发步时。",
+   "测点未跑满热电平衡窗口就取数，忽略了高功耗 GPU 持续满载数秒至数十秒后的功耗墙降频。"
+  ]
+ },
+ "physics": "轨迹到引擎负载换算：按引擎缓存块粒度 B_blk 计算最长公共前缀命中后，单请求真实新增预填量为 L_miss,i = I_i - B_blk · floor(LCP_i / B_blk)；解码每步实际扫过的平均上下文 L_dec_ctx 为按各请求输出步数加权的均值，当输入与输出长度正相关或输出长度重尾时显著高于简单均值 E[I] + E[O]/2。；热稳态步时标定：预填步时拆解为基础固定开销加新增计算词斜率与命中缓存读取斜率；解码步时按所命中的静态图档位 b_pad = ceil_G(b_max) 建模，多 DP 锁步组内最忙秩并发 b_max 随秩数与路由偏斜高于均值 b_mean。；闭环与开环流量关系及零调参回代：在途并发守恒 C_eff = λ · E[W]，闭环压测下实际发送率随单请求耗时缩短而内生上涨；标定完成后固定缩放系数为 1.0 代回低、中、高至少三个实测并发点核验残差。",
+ "glossary": [
+  {
+   "term": "TTFT / TPOT / ITL",
+   "plain": "首词延迟、每输出词平均解码耗时与流式词间到达间隔。"
+  },
+  {
+   "term": "LCP / L_miss",
+   "plain": "按块对齐的最长公共前缀词数与扣除后需新算的输入词数。"
+  },
+  {
+   "term": "L_dec_ctx",
+   "plain": "按解码步数加权的活跃上下文长度，即解码实际读取的平均 KV 词数。"
+  },
+  {
+   "term": "Ca^2 / Cs^2",
+   "plain": "到达间隔与服务耗时方差除以均值平方，衡量突发与重尾程度。"
+  },
+  {
+   "term": "CUDA Graph",
+   "plain": "固定批次档位录制的静态核发射图，未命中档位向上补齐执行。"
+  },
+  {
+   "term": "DEP / EPD / FPM",
+   "plain": "注意力数据并行加专家并行；编码-预填-解码分离；前向步插值模型。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "闭环长文或多轮定容（不保证全面；末项为设想）",
+   "requires_traits": [
+    "arrival:closed_loop"
+   ],
+   "num": {
+    "prefix_hit": ">=0.5",
+    "isl_p50": ">=16384"
+   },
+   "first_methods": [
+    "sizing.workload_and_calibration.trace_replay_and_arrival_modeling",
+    "sizing.workload_and_calibration.controlled_pd_stress_calibration",
+    "sizing.workload_and_calibration.dp_skew_and_grid_interpolation",
+    "sizing.workload_and_calibration.backsub_error_gate",
+    "sizing.workload_and_calibration.capacity_aware_eviction_co_replay"
+   ]
+  },
+  {
+   "when": "在线开环或多模态定容（不保证全面）",
+   "requires_traits": [
+    "arrival:open_qps"
+   ],
+   "num": {
+    "ttft_p99_s": "<=5.0"
+   },
+   "first_methods": [
+    "sizing.workload_and_calibration.trace_replay_and_arrival_modeling",
+    "sizing.workload_and_calibration.controlled_pd_stress_calibration",
+    "sizing.workload_and_calibration.backsub_error_gate"
+   ]
+  },
+  {
+   "when": "细粒度 MoE 多卡同步标定（不保证全面）",
+   "requires_traits": [
+    "moe:fine"
+   ],
+   "num": {
+    "gpus_per_node": ">=4",
+    "tpot_ms": "<=50"
+   },
+   "first_methods": [
+    "sizing.workload_and_calibration.controlled_pd_stress_calibration",
+    "sizing.workload_and_calibration.dp_skew_and_grid_interpolation",
+    "sizing.workload_and_calibration.backsub_error_gate"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "sizing.workload_and_calibration.trace_replay_and_arrival_modeling",
+   "kind": "established",
+   "title": "客户端轨迹零卡时回放与开闭环到达建模",
+   "summary": "在 CPU 上零卡时回放请求轨迹，切分预热期与正式计分期以提取块对齐后的净未命中预填词数、视觉词数及按解码步数加权的活跃上下文长度，并分别建立开环突发排队与闭环占空比模型。",
+   "principles": [
+    "P08",
+    "P09",
+    "P12"
+   ],
+   "idea": {
+    "problem": "容量评估若直接套用静态平均输入输出长度、用闭环并发吞吐折算在线开环 QPS，或拿百秒级短探针线性外推数小时的闭环窗口，忽略块级前缀命中、输出步数权重与客户端空闲等待，会使预填算力、活跃上下文与在途并发估算偏离真实值数倍。",
+    "insight": "引擎的前缀缓存块匹配只取决于词元序列哈希是否相等，而服务端在途并发服从到达率与驻留时间的流量守恒定律，两者无需 GPU 即可在 CPU 上零卡时精确还原。只要把预热冷写量与计分期净未命中缓存的输入 token 数 L_miss 分开统计，按各请求输出步数加权计算解码活跃上下文 L_dec_ctx，并补齐开环到达间隔平方变异系数 Ca^2 或闭环单车道活跃占空比 η_lane，就能从源头消除输入规模与发压语义偏差。",
+    "how": [
+     "在 CPU 上按引擎缓存块粒度 B_blk 顺序回放明文分词轨迹，隔离统计预热冷写量 V_warmup 与计分期净未命中缓存的输入 token 数 L_miss，并按输出步数加权导出解码平均上下文 L_dec_ctx。",
+     "回放脱敏日志时将每个 hash_id 映射为定长整数词元块并注入根会话盐值防止跨会话误碰撞，发压时开启 --tokenize-prompt 直传词元 ID 且开启 ignore_eos 对齐输出长度；含多模态输入（extra:vit）时按视觉分块规则单独折算视觉词数 I_mm。",
+     "针对在线开环到达流量（arrival:open_qps），在不少于 300 秒的窗口内统计到达间隔均值与 Ca^2，按流量守恒 C_eff = λE[W] 配置网关在途并发上限隔离突发脉冲，再步进搜索满足延迟红线的最大达标 QPS。",
+     "针对含思考等待或请求启动宽幅散布的闭环压测（arrival:closed_loop），用完整计分窗口回放反解单车道往返周期与活跃占空比 η_lane 来折算所需车道数，严禁用百秒短探针外推长窗口表现。"
+    ],
+    "when_to_think": "在为多轮对话、检索增强生成（RAG）、多模态输入或脱敏哈希轨迹开展容量规划前，或发现短探针吞吐、闭环折算 QPS 与完整窗口及线上实测差距悬殊时使用。"
+   },
+   "physics": "L_miss,i=I_i-B_blk·floor(LCP(i,C_t)/B_blk)，L_dec_ctx=∑max(1,O_i-1)(I_i+0.5O_i)/∑max(1,O_i-1)；开环 C_eff=λE[W]<=C_gate；闭环 C_eff=α_act·η_lane·N_lanes。",
+   "variants": [
+    {
+     "name": "明文源码回放",
+     "when": "具备完整明文轨迹的多轮对话、长文档问答与离线批处理场景",
+     "note": "按引擎块粒度回放真实分词序列，将预热冷写量与计分期净未命中缓存的输入 token 数 L_miss 分离统计并导出加权上下文 L_dec_ctx。"
+    },
+    {
+     "name": "开环突发换算",
+     "when": "在线开环速率到达（arrival:open_qps），尤其到达间隔平方变异系数 Ca^2 > 1 的突发流量场景",
+     "note": "采用不少于 300 秒的真实开环到达序列步进搜索最大达标 QPS，并在网关侧配置并发上限将瞬时脉冲排队隔离在引擎之外。"
+    },
+    {
+     "name": "闭环长窗占空比",
+     "when": "包含客户端思考间隔，或请求启动时刻在长窗口内宽幅散布的闭环压测场景",
+     "note": "在 CPU 上跑完完整计分窗口轨迹，反解单条车道的真实往返周期与活跃占空比（实测常见为 0.20–0.26）以补足并发车道数。"
+    },
+    {
+     "name": "脱敏哈希与多模态",
+     "when": "仅提供块级脱敏哈希日志（hash_ids），或请求混有高分辨率多图视觉输入（extra:vit）时",
+     "note": "直传整数词元 ID 保持缓存块边界对齐，并将纯文本词数占比与多模态视觉词数 I_mm 拆开核算。"
+    }
+   ],
+   "merged_from": [
+    "sizing.demand_replay.client_trace_replay",
+    "sizing.demand_replay.open_vs_closed_conversion",
+    "sizing.demand_replay.closed_loop_duty_cycle",
+    "sizing.demand_replay.anonymized_trace_and_mm_synthesis"
+   ],
+   "gain_sources": [
+    {
+     "source": "补齐闭环车道占空比倍率并消除离线批处理乱序重算",
+     "why": "按真实活跃占空比放大客户端车道数可喂满服务端解码批次，而离线批处理按公共前缀字典序重排请求能省去重复预填。",
+     "typical": "在占空比 0.20–0.26 的闭环长窗口下可将单卡吞吐提升 25%–80%；共享前缀离线批处理经前缀排序后挽回 57% 的吞吐损失（单卡吞吐由 3.93 升至 9.21 tok/s）。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_sz_replay_062126_t02",
+      "rn_sz_fact_v3_anchor_val",
+      "rn2_sz_offline_prefix_sorting"
+     ]
+    },
+    {
+     "source": "修正解码上下文低估、多实例轮询命中率跌落与多图视觉词漏计",
+     "why": "提前算准加权上下文 L_dec_ctx、预热冷写体积与视觉词数，可避免高并发下 KV 缓存溢出重算与多图编码阻塞预填。",
+     "typical": "消除 27%–36% 的解码上下文低估，规避 8 路数据并行无亲和轮询使命中率跌至 32%–55% 的风险；多图负载启用编码独立拆池（EPD）后可将首词延迟降至原来的 1/8–1/6。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，DEP8"
+     ],
+     "evidence": [
+      "rn2_sz_replay_warmup_t02",
+      "rn2_sz_t01_dep8_without_prefix_routing",
+      "rn2_sz_sglang_epd_crossover"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "将预热冷写流量混入计分期统计，或用百秒级短探针估算长窗口闭环并发",
+     "symptom": "计分期净未命中缓存的输入 token 数 L_miss 被高估一倍以上；240 秒短探针测出的单车道有效并发比真实长窗口虚高 1.67–2.5 倍。",
+     "cause": "预热阶段集中发送约 1.12 倍并发规模的全冷预填请求，而短探针截断了长达 43.6k 秒的启动散布与客户端长思考间隔。",
+     "mitigation": "在回放账本中将预热冷写与正式计分期 L_miss 严格分离，闭环压测统一用完整计分窗口反解车道占空比。",
+     "evidence": [
+      "rn2_sz_replay_warmup_t02",
+      "rn2_sz_replay_062126_t02"
+     ]
+    },
+    {
+     "issue": "直接拿闭环吞吐折算开环 QPS，或回放合成词元流时经过二次分词且未屏蔽终止符",
+     "symptom": "线上开环流量刚推至闭环折算值的 70%–85% 时尾延迟便严重超标；合成回放实测的前缀缓存命中率明显偏低。",
+     "cause": "闭环恒定并发掩盖了开环高利用率下的 1/(1-ρ) 排队发散；词元转回文本再分词会破坏缓存块边界，未屏蔽终止符还会使请求提前结束。",
+     "mitigation": "开环负载统一使用不少于 300 秒的真实到达序列步进搜索达标 QPS；回放合成词元流时开启 --tokenize-prompt 与 ignore_eos。",
+     "evidence": [
+      "rn2_sz_open_vs_closed_loop_semantics",
+      "rn2_sz_ietf_open_loop_bursty",
+      "rn2_tl_bench_06"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 25,
+    "high_pct": 80,
+    "assumption": "低占空比闭环或共享前缀离线批对比短探针误配或乱序重算",
+    "basis": "verified",
+    "evidence": [
+     "rn2_sz_replay_062126_t02",
+     "rn_sz_fact_v3_anchor_val",
+     "rn2_sz_offline_prefix_sorting"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "Zero-GPU Replay、rsi 闭环求解器与 AIPerf Replay",
+     "where": "rsi/sizing_solver.py；AIPerf (--fixed-schedule)；--tokenize-prompt",
+     "verified_platforms_dtypes": "SM90/100/103/120 精度正交",
+     "perf_and_pitfalls": "零卡时导出 V_warmup、L_miss 与 L_dec_ctx，闭环吞吐预测误差控制在 4.3%–10%；回放合成词元流时必须开启 ignore_eos。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn_sz_solver_des_modes",
+      "rn2_sz_replay_062126_t02",
+      "rn2_tl_aiperf_01",
+      "rn2_tl_bench_06"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_sizing_zero_gpu_trace_and_duty",
+     "title": "定容前通过零卡时回放锁定 L_dec_ctx、预热冷写量与闭环占空比",
+     "track": "practice",
+     "trigger": "开展多轮长文或长窗口闭环配比前",
+     "gain_estimate": {
+      "low_pct": 25,
+      "high_pct": 80,
+      "metric": "吞吐",
+      "assumption": "低占空比闭环对比短探针误配",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "sizing",
+     "handoffs": [
+      "decode",
+      "serving"
+     ],
+     "evidence": [
+      "rn2_sz_replay_062126_t02",
+      "rn_sz_fact_v3_anchor_val"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "serving",
+     "target": "serving.routing.prefix_and_dp_watermark_routing",
+     "ask": "多路 DP 下实测命中率跌落时，开启前缀亲和与水位选路",
+     "contract": "交付理想单池与轮询分流下的 L_miss 差值"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "SGLang 25c1c439 原装多 DP 轮询路由缺少前缀亲和，大幅拉低多轮对话实测命中率",
+     "type": "CONFIG_TRAP",
+     "detail": "原装默认轮询会把同一会话的多轮请求随机打散到 8 个独立缓存池中重复预填，导致前缀命中率由单池预期的 96% 跌至 32%–55%，首词延迟 p99 恶化升至 64 秒。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_sz_t01_dep8_without_prefix_routing"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_sz_replay_y0_t02",
+    "rn_sz_fact_v3_weka_replay",
+    "rn2_sz_open_loop_goodput_cliff",
+    "rn2_sz_littles_law_conc_to_qps",
+    "rn2_sz_gateway_concurrency_cap_hybrid",
+    "rn2_sz_bursty_arrival_kingman_tail"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_sizing",
+   "topic": "sizing.workload_and_calibration",
+   "domain": "sizing"
+  },
+  {
+   "id": "sizing.workload_and_calibration.controlled_pd_stress_calibration",
+   "kind": "established",
+   "title": "热稳态单实例预填、解码与混部压测标定",
+   "summary": "在 GPU 热稳态频率、与线上同构的多级缓存配置以及解码批次饱满度不低于 0.95 的受控条件下，实测单实例饱和预填吞吐、离散解码步时阶梯与同池混部分块互扰表。",
+   "principles": [
+    "P01",
+    "P05",
+    "P08",
+    "P09",
+    "P12"
+   ],
+   "idea": {
+    "problem": "单实例微测若在冷卡瞬时高频下短跑取数、关闭线上必开的远端多级缓存、因供流不足让解码处于半载饥饿，或在无在途解码的空池中扫描混部分块，会导致测得吞吐比多机长稳态实测虚高 13%–56%。",
+    "insight": "可靠标定必须锁住与生产环境一致的热电稳态和缓存链路，如实记录算子切换拐点及静态图档位、SM 波次量化带来的步时阶梯。GPU 连续满载至少 3 秒进入功耗墙稳态后才能测准持续频率；解码压测只有在实际运行平均批次达到目标值 95% 以上（b_run_mean >= 0.95 b_target）时才能反映真实步时；单池混部必须在维持恒定在途解码并发的同时扫描预填分块，才能测准并发 KV 读取叠加算力争用的真实互扰增量 Δt_interf。",
+    "how": [
+     "开测前确认全卡显存归零，先执行不少于 3 秒的连续满载热身进入稳态频率，开启与线上一致的量化精度及多级缓存，并将服务端 keep-alive 设得大于客户端超时后归档完整日志。",
+     "无缓存硬件对标采用随机词元序列并叠加 80%–100% 长度均匀抖动跑标准三元组；标定饱和预填吞吐时使用超过单实例缓存池 2 倍以上的冷语料，确保单步净未命中缓存的输入 token 数 N_miss >= 16,384。",
+     "按目标加权上下文 L_dec_ctx 采集离散批次解码步时表，从引擎指标核验 b_run_mean >= 0.95 b_target，严禁向实测最大并发以外做域外外推。",
+     "针对单池混部场景，在维持恒定在途解码批次 b_D 不断流的前提下扫描分块大小 C_chunk = 512..8192，按 t_mix / α_req_p50 <= tpot_ms 确定最大安全分块预算。"
+    ],
+    "when_to_think": "在更换 GPU 型号、调整量化精度或升级引擎版本后开展多机配比前，需要整定单池混部分块预算时，或发现单实例微测吞吐高出多机实测 10% 以上时使用。"
+   },
+   "physics": "π_sus<=π_burst(>=3s)；TPS_P=1000N_miss/(t_P,0+c_comp·N_miss+Δt_store)；R_feed>=1000R_D·b_target·α_req_p50/(t_D,step·E[O]) 保 b_run_mean>=0.95b_target；混部 t_mix=t_D,step(b_D,L_ctx)+Δt_interf(C_chunk,b_D)<=α_req_p50·tpot_ms。",
+   "variants": [
+    {
+     "name": "同构热稳态 P/D 标定",
+     "when": "在预填与解码分离架构下，需要独立采集单实例预填与解码性能曲线时",
+     "note": "全程开启与线上同构的 L2/L3 多级缓存链路，在热稳态频率下校验解码批次饱满度达到 0.95 以上。"
+    },
+    {
+     "name": "合成三元组扫点",
+     "when": "缺少具体业务轨迹，需要跨不同 GPU 型号与量化精度横向对标基础算力带宽时",
+     "note": "使用前缀命中率为 0 的随机词元序列，并注入 80%–100% 序列长度均匀抖动以消除齐步完成的周期共振。"
+    },
+    {
+     "name": "混部互扰二维标定",
+     "when": "采用不拆池的单实例混部架构，需要联合整定分块预填预算与解码并发上限时",
+     "note": "保持后台在途解码批次 b_D 持续运行不断流，逐档扫描 (C_chunk, b_D) 二维网格实测混合步时。"
+    }
+   ],
+   "merged_from": [
+    "sizing.single_stress.controlled_p_d_curves",
+    "sizing.demand_replay.synthetic_triad_sweep",
+    "sizing.single_stress.colocated_chunk_interference_calib"
+   ],
+   "gain_sources": [
+    {
+     "source": "消除冷卡突发高频、漏开远端缓存、供流欠载与短保活断连造成的标定虚高",
+     "why": "真实暴露持续满载降频、远端 L3 缓存轮询损耗与饱满批次步时，防止按虚高单卡曲线少配实例或误选并行度。",
+     "typical": "消除开启远端缓存带来的 13% 吞吐偏差与冷卡突发频率造成的 16%–56% 高估，剔除伪优拓扑后挽回 10%–25% 的集群有效吞吐。",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)",
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_sz_glm53_l3_poll_13pct_drop",
+      "rn2_sz_t01_sustained_vs_burst_clock",
+      "rn_sz_glm53_t24_dp4tp4_eliminated"
+     ]
+    },
+    {
+     "source": "实测同池混部互扰表与低比特算子批次拐点以锁定安全分块预算",
+     "why": "不同低比特量化核受在线解量化与波次切换影响存在明显批次拐点，二维实测能准确卡住不触发解码延迟违约的最大预填分块。",
+     "typical": "单池混部在满足延迟约束下的达标吞吐提升 15%–40%，同时规避在大批次区间误用未充分优化的 W4A8 算子而慢近 2 倍的配置失误。",
+     "evidence": [
+      "rn2_sz_offline_chunk_budget_tuning",
+      "rn2_sz_vidur_prefill_decode_interference",
+      "rn2_sz_roofline_w4a16_small_batch_win",
+      "rn2_sz_w4a8_roofline_gap_liquidgemm"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "上游供流不足导致解码池长期半载运行，或用过短输入序列测试饱和预填吞吐",
+     "symptom": "引擎侧实际运行均值 b_run_mean < 0.95 b_target，测得的高并发步时偏低；短序列测出的预填 tok/s 明显偏慢。",
+     "cause": "长上下文下单个预填实例的词元产出喂不饱大解码批次，而短序列预填耗时主要受调度与内核启动固定开销主导。",
+     "mitigation": "当批次饱满度不足 0.95 时改用常驻热缓存前缀加速预填供流；标定饱和预填时保证单步净未命中缓存的输入 token 数 N_miss >= 16,384。",
+     "evidence": [
+      "rn_sz_fact_v3_pd_calib_saturation",
+      "rn_sz_infmax_concurrency_sweep"
+     ]
+    },
+    {
+     "issue": "在暂无通用解法码负载的空池中扫描混部分块，或因流式空帧与过短连接保活超时扭曲指标",
+     "symptom": "单测选出的混部分块上线即触发 TPOT 违约；开启空帧解析后首词延迟看似变短，长间隔轨迹中途频繁报 Broken pipe 断连。",
+     "cause": "空池扫分块漏算了在途解码并发读取历史 KV 缓存的带宽争用；客户端开启 --allow-empty-content 会把流式角色头空帧计为首词返回，而默认 5 秒 keep-alive 会在空闲期提前断连。",
+     "mitigation": "维持恒定在途解码批次 b_D 扫描混部分块；统一锁定流式空帧统计开关，并将服务端 keep-alive 超时设在 600 秒以上。",
+     "evidence": [
+      "rn2_sz_vidur_prefill_decode_interference",
+      "rn_sz_aiperf_allow_empty_content",
+      "rn2_sz_t01_keep_alive_error_budget"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 10,
+    "high_pct": 35,
+    "assumption": "固定卡数对比无远端缓存、突发时钟、欠载曲线或默认混部分块",
+    "basis": "verified",
+    "evidence": [
+     "rn2_sz_glm53_l3_poll_13pct_drop",
+     "rn_sz_glm53_t24_dp4tp4_eliminated",
+     "rn2_sz_offline_chunk_budget_tuning"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "AIConfigurator FPM、AIPerf 与 RSI 受控单压",
+     "where": "ai-dynamo/aiconfigurator；AIPerf v0.14.0；rsi/sizing_solver.py",
+     "verified_platforms_dtypes": "SM90/100/103/120 · wq:{bf16,fp8,int8,int4,nvfp4,mxfp4}×kvq:{bf16,fp8}",
+     "perf_and_pitfalls": "实测保留静态图档位阶跃且严禁外推；取数前核验 GPU 热稳态与批次饱满度 >= 0.95。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "gpt-oss-120b@B200(SM100)",
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn_sz_aic_fpm_no_extrap",
+      "rn_sz_infmax_workload_triad",
+      "rn2_sz_b200_dep_and_conc_scaling",
+      "rn_sz_aiperf_metrics_audit"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_sizing_homomorphic_pd_and_chunk",
+     "title": "在同构缓存热稳态与饱满度 >= 0.95 下标定 P/D 曲线，混部固定 b_D 扫描分块",
+     "track": "quick_cherry_pick",
+     "trigger": "首次测试拓扑曲线或设置同池混部分块时",
+     "gain_estimate": {
+      "low_pct": 10,
+      "high_pct": 35,
+      "metric": "吞吐",
+      "assumption": "对比突发读数或默认分块",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "sizing",
+     "handoffs": [
+      "prefill",
+      "decode"
+     ],
+     "evidence": [
+      "rn2_sz_glm53_l3_poll_13pct_drop",
+      "rn2_sz_offline_chunk_budget_tuning"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "prefill",
+     "target": "prefill.scheduling_and_execution.chunked_budget_and_pacing",
+     "ask": "依据饱和预填吞吐与最大安全分块设定预填预算",
+     "contract": "交付饱和 tok/s、混合步时表 t_mix 与显存余量"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "rsi/sizing_solver.py:96,214 对同池混部默认硬编码 12% 固定步时干扰且仅做单点校验",
+     "type": "VERSION_TRAP",
+     "detail": "该求解器仅在分离式最优批次单点检查 step_ms * 1.12 <= tpot_limit，既未随分块大小动态核算干扰，也不会自动降批退避，混部定容必须用二维实测表替换校准。",
+     "evidence": [
+      "rn_sz_solver_des_modes",
+      "rn2_sz_roofline_w4a16_small_batch_win"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_sz_dynamo_planner_fpm",
+    "rn2_sz_infx_v2_random_lower_bound",
+    "rn2_sz_hw_probe_roofline_sm120",
+    "rn2_sz_t01_tp8_context_decode_slope"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_sizing",
+   "topic": "sizing.workload_and_calibration",
+   "domain": "sizing"
+  },
+  {
+   "id": "sizing.workload_and_calibration.dp_skew_and_grid_interpolation",
+   "kind": "established",
+   "title": "多秩同步偏斜建模与多维稀疏锚点插值",
+   "summary": "针对共享每层专家通信的多 DP 同步实例，按整机总词数与平均批次、最忙秩批次双分量标定锁步耗时，并在静态图档位边界与典型长度冷热锚点构成的凸包内做分段插值。",
+   "principles": [
+    "P01",
+    "P03",
+    "P05",
+    "P08",
+    "P09"
+   ],
+   "idea": {
+    "problem": "在共享每层专家通信的多 DP 拓扑中，若把 K 个 DP 秩当成互不干扰的独立队列将单秩轻载吞吐直接乘以 K，会成倍高估整机容量；反之若对宽跨度上下文长度与前缀命中率做全网格穷举压测，单次标定又要耗费数小时卡时。",
+    "insight": "每层专家分派与合并的全交换通信构成全机同步屏障：预填步时取决于全机汇总词数，解码阶段共享专家项随平均每秩批次 b_mean 增长，而本地注意力与静态图补齐耗时由当步最忙秩批次 b_max 决定。同时，同一静态图档位内的算子耗时对上下文长度 L_ctx 与前缀命中长度 L_hit 呈分段线性关系，只需在图档边界与少量典型长度、冷热锚点采样，先向上对齐图档再做双线性插值，即可省去 70%–85% 的标定卡时。",
+    "how": [
+     "对跨 DP 共享专家并行的实例严禁按单秩吞吐独立相加，必须在多秩同时带载下按整机总未命中缓存的输入 token 数 N_miss 与总命中词数 N_hit 回归预填步时。",
+     "按平均批次与最忙秩批次 (b_mean, b_max) 双分量标定同步解码步时，并在常规工作区 [b_mean, E[b_max]] 内按步长 1 逐档加密捕获静态图档位。",
+     "选取上下文长度的 p50、p90、最大值与静态图档位边界作为稀疏锚点，并在代表性长历史命中长度 L_hit 下补测短增量预填以拆分新算斜率 c_comp 与 KV 读取斜率 c_kv。",
+     "容量求解查询任意并发批次时，先将其向上对齐到已录制的静态图档位 b_g = ceil_G(b)，再在已测锚点凸包内做双线性插值，超出凸包边界则强制补测。"
+    ],
+    "when_to_think": "当细粒度混合专家（MoE）模型采用 DEP8/16 或 DP×TP×EP 同步拓扑，或者面对长短混杂、高前缀复用负载且单压标定卡时预算不超过半小时的场景。"
+   },
+   "physics": "t_P=t_P,0+c_comp·∑N_miss,r+c_kv·∑N_hit,r；b_max≈b_mean+c_skew·√(2ln R_D)·√b_mean，b_g=ceil_G(b_max)，t_D=t_D,0(b_g)+β_shared·b_mean+(β_local+γ_kv·L_ctx)b_g。",
+   "variants": [
+    {
+     "name": "多 DP 双分量偏斜标定",
+     "when": "MoE 模型启用跨多个注意力 DP 秩共享专家并行（如 DEP8 或 DEP16）的锁步同步拓扑时",
+     "note": "拆分随全机平均批次增长的共享专家项与取决于最忙秩的注意力及图补齐项，并加密录制 [b_mean, E[b_max]] 区间内的静态图档位。"
+    },
+    {
+     "name": "上下文与冷热稀疏插值",
+     "when": "请求输入长度跨度大（isl_p99 / isl_p50 >= 2）或前缀缓存命中率较高（prefix_hit >= 0.5）时",
+     "note": "先将批次向上对齐静态图档位再做双线性插值，重点修正长历史缓存命中伴随短增量新词时的预填减速。"
+    }
+   ],
+   "merged_from": [
+    "sizing.single_stress.coupled_dp_step_law",
+    "sizing.single_stress.sparse_grid_interpolation"
+   ],
+   "gain_sources": [
+    {
+     "source": "消除多 DP 锁步偏斜漏计与静态图缺档台阶，修正高命中短增量预填吞吐高估",
+     "why": "显式计入最忙秩等待惩罚与读取长历史命中 KV 缓存的耗时 c_kv · L_hit，可避免少配预填卡或因缺少中间图档触发向上跳档减速。",
+     "typical": "修正 131k 词缓存命中加 2K 增量场景下较纯冷饱和低 47%（实测新算速率 9.5k 对比冷态 18.0k tok/s）的吞吐高估，并消除缺少 bs=9 图档引发的单步 +2.33 ms 跳档台阶。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)",
+      "GLM-5.3@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_sz_fact_v3_pd_calib_saturation",
+      "rn_sz_glm53_t32_cobham_heavytail",
+      "rn_sz_solver_no_extrap_skew"
+     ]
+    },
+    {
+     "source": "利用同一静态图档位内算子耗时的分段线性规律大幅压缩多维标定卡时",
+     "why": "在同一算子分块与静态图档位内部，注意力耗时对上下文长度、矩阵乘耗时对有效词数均呈线性，无需做全网格穷举。",
+     "typical": "将全网格压测耗时由 2–4 小时压缩至 15–30 分钟（节省 70%–85% 标定卡时），同时保持端到端延迟插值误差小于 9%。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_sz_dynamo_planner_fpm",
+      "rn2_sz_vidur_operator_sim",
+      "rn2_sz_t01_tp8_context_decode_slope"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "把共享每层专家通信的 K 个 DP 秩当成独立实例，直接将单秩轻载吞吐乘以 K",
+     "symptom": "8 个 DP 秩同时满载运行时测得的单秩吞吐比只压单个秩时下降 2.25 倍，导致多机容量预测严重偏乐观。",
+     "cause": "每层专家全交换通信形成全机同步屏障，所有秩必须共同分担整机总词数开销并等待当步最忙的秩执行完毕。",
+     "mitigation": "必须在全部 DP 秩同时带载的并发工况下，按整机总词数和 (b_mean, b_max) 双分量标定同步步时。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_sz_t01_mini_curve_tp8_vs_dep8",
+      "rn_sz_solver_no_extrap_skew"
+     ]
+    },
+    {
+     "issue": "跨越静态图未捕获档位做平滑插值，或拿纯冷饱和吞吐代替高命中长历史下的短增量吞吐",
+     "symptom": "在已捕获档位 b=8 与 b=16 之间线性插值会低估 b=9 的真实步时；前缀命中率超 90% 时实测新算 tok/s 只有冷态饱和值的一半。",
+     "cause": "未录制静态图的批次 b=9 会被向上补齐按 b=16 档位执行而呈阶梯跳变；长历史命中仍需消耗大量显存带宽读取历史 KV 缓存。",
+     "mitigation": "插值前先执行 ceil_G(b) 对齐静态图档位，并在代表性长历史命中长度 L_hit 下专门补测短增量 L_miss 锚点。",
+     "evidence": [
+      "rn_sz_aic_fpm_no_extrap",
+      "rn_sz_fact_v3_pd_calib_saturation"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 10,
+    "high_pct": 30,
+    "assumption": "多 DP 宽 EP 或长文高命中对比线性外推与稀疏图档；省 70%–85% 卡时",
+    "basis": "verified",
+    "evidence": [
+     "rn_sz_dynamo_planner_fpm",
+     "rn_sz_fact_v3_pd_calib_saturation",
+     "rn_sz_fact_v3_r2_128gpu_pareto"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "RSI 顺序统计量偏斜标定器 & Dynamo Planner FPM",
+     "where": "rsi/sizing_solver.py:100-120；Dynamo v1.7.1",
+     "verified_platforms_dtypes": "SM90/100/120 · wq:{bf16,fp8,nvfp4}×aq:{bf16,fp8,nvfp4,mxfp8}×kvq:{bf16,fp8}",
+     "perf_and_pitfalls": "叠加最忙秩偏斜惩罚，配合稀疏 FPM 表做三级回退匹配，端到端延迟误差小于 9%。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn_sz_solver_no_extrap_skew",
+      "rn_sz_fact_v3_r2_128gpu_pareto",
+      "rn_sz_dynamo_planner_fpm",
+      "rn_sz_aic_fpm_no_extrap"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_sizing_sparse_fpm_and_cg_fill",
+     "title": "采集 12–18 个冷热稀疏锚点并在 [b_mean, E[b_max]] 区间逐 1 补齐图档位",
+     "track": "quick_cherry_pick",
+     "trigger": "前缀命中率 >= 0.5 或同步多 DP 工作区图档位存在空隙时",
+     "gain_estimate": {
+      "low_pct": 10,
+      "high_pct": 25,
+      "metric": "吞吐",
+      "assumption": "长文高命中宽 EP 对比冷饱和与稀疏图档",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "sizing",
+     "handoffs": [
+      "decode",
+      "prefill"
+     ],
+     "evidence": [
+      "rn_sz_fact_v3_pd_calib_saturation",
+      "rn_sz_solver_no_extrap_skew"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "decode",
+     "target": "decode.batching_and_graph.cudagraph_buckets_and_special_models",
+     "ask": "在 [b_mean, E[b_max]] 工作区内逐 1 捕获 CUDA Graph 档位",
+     "contract": "提供平均批次 b_mean 与最忙秩并发上界 E[b_max]"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "将共享每层专家集合通信的多路 DP 秩误作互不阻塞的独立队列相加",
+     "type": "PHYSICAL_WALL",
+     "detail": "每层全交换集合通信构成全机同步屏障，单步耗时受整机总词数与最忙秩批次双重制约，不具备独立实例的线性吞吐可加性。",
+     "evidence": [
+      "rn2_sz_t01_mini_curve_tp8_vs_dep8",
+      "rn_sz_solver_no_extrap_skew"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_sz_t01_mini_curve_tp8_vs_dep8",
+    "rn_sz_fact_v3_r2_128gpu_pareto",
+    "rn_sz_solver_no_extrap_skew",
+    "rn_sz_dynamo_planner_fpm"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_sizing",
+   "topic": "sizing.workload_and_calibration",
+   "domain": "sizing"
+  },
+  {
+   "id": "sizing.workload_and_calibration.backsub_error_gate",
+   "kind": "established",
+   "title": "零自由参数多锚点单压回代自检门禁",
+   "summary": "在搜索多机配比前，将容量求解器的全部经验缩放系数固定为 1.0，并在开启投机解码时强制传入自然结束生成实测的请求级中位数接受长度，代回多档单压锚点校验相对误差不超过 15%。",
+   "principles": [
+    "P08",
+    "P12"
+   ],
+   "idea": {
+    "problem": "容量求解脚本容易漏算请求交接延迟、误把写穿缓存多层容量相加，或混用投机解码的词元平均接受长与请求中位数接受长；若不做单机自检就直接上多机压测，往往耗尽整轮卡时才暴露容量预测失准。",
+    "insight": "已完成热稳态采集的单实例压测本身就是输入输出真值已知的最小守恒系统。只要容量方程没有漏项且统计口径对齐，固定全部缩放乘数为 1.0 代回低、中、高各档单压测点，预测值就必然与实测吞吐吻合，仅需 1 秒纯 CPU 计算即可零卡时拦住建模漏项与投机超调。",
+    "how": [
+     "汇总当前拓扑下至少 3–7 个覆盖低、中、高不同并发档位的热稳态单压实测锚点，严禁剔除表现不佳的边界超差点。",
+     "固定求解器的 p_scale = 1.0 与 curve_scale = 1.0；当开启投机解码且词元平均接受长 α_tok_mean > 1.05 时，强制显式传入关闭 ignore_eos 自然结束生成实测的请求级中位数接受长度 accept_len_req_p50。",
+     "自动运行零参数回代校验，逐点核对预测吞吐与实测吞吐的相对误差 |R_pred(x_j; 1.0) - R_meas,j| / R_meas,j <= 15%。",
+     "任一锚点误差超过 15% 时立即阻断多机拓扑选点，定位并补齐模型漏项后重新验证全部锚点通过再放行。"
+    ],
+    "when_to_think": "每次完成单实例受控压测采集、接入或修改投机解码草稿参数，或者调整容量求解脚本公式之后、启动多机配比搜索之前执行。"
+   },
+   "physics": "p_scale≡1.0, curve_scale≡1.0，max_{j∈A}|R_pred(x_j;1)-R_meas,j|/R_meas,j<=0.15(|A|>=3)；α_tok_mean>1.05 时取 α_req_p50（t_D,step(b*)/α_req_p50<=tpot_ms）。",
+   "variants": [
+    {
+     "name": "常规多档零参数回代",
+     "when": "未启用投机解码（draft:none）的标准自回归预填、解码与混部容量建模场景",
+     "note": "同时代回低、中、高至少 3 档并发锚点，检验固定截距开销与随并发增长斜率之间是否存在正负误差抵消。"
+    },
+    {
+     "name": "投机中位数口径门禁",
+     "when": "启用多词预测或草稿模型投机解码（draft != none 且 α_tok_mean > 1.05）的场景",
+     "note": "强制传入关闭 ignore_eos 自然结束生成实测的请求级中位数接受长度 accept_len_req_p50，防止按乐观均值超配并发。"
+    }
+   ],
+   "merged_from": [
+    "sizing.single_stress.backsub_error_gate"
+   ],
+   "gain_sources": [
+    {
+     "source": "零卡时提前拦截容量模型漏项与次优并行拓扑，避免多机无效压测",
+     "why": "在单机锚点上提前暴露交接延迟漏计、多秩偏斜缺失或盲目扩充预填实例稀释单卡分母等问题。",
+     "typical": "5–7 个单压锚点以 8.46%–13.19% 回代误差通过门禁后，准确指导 40 卡方案击败 48 卡方案，多机实测偏差控制在 14.95% 以内。",
+     "observed_in": [
+      "GLM-5.3@RTX PRO 6000D(SM120)",
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_sz_glm53_t24_1p2d_vs_1p1d",
+      "rn_sz_glm53_t32_1p1d_beats_2p1d",
+      "rn_sz_fact_v3_reconcile_r1"
+     ]
+    },
+    {
+     "source": "阻断平坦步时曲线上因投机接受率乐观口径引发的并发超调",
+     "why": "超长输出的高接受率请求会拉高全局词元均值，强制采用请求级中位数接受长才能守住半数以上请求的延迟红线。",
+     "typical": "消除仅 5% 的接受长度高估（3.03 误取为 3.20）在平坦步时区被放大为 +50% 并发超调（单卡由 3.1 误推至 4.7 req/GPU）的违约事故。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_sz_solver_spec_anti_cheat",
+      "rn_sz_fact_v3_anchor_val"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "仅用单一满载点做回代校验，掩盖了固定截距与并发斜率的正负误差抵消",
+     "symptom": "单机满载点回代误差仅 2%，一旦切到半载并发或扩展至双机以上，预测误差便跳升至 25% 以上。",
+     "cause": "单点校验属于欠定方程，固定基础开销偏大与随并发增长斜率偏小恰好在该并发点相互抵消。",
+     "mitigation": "回代集合必须纳入覆盖低、中、高至少 3 个并发档位的锚点，且要求全部锚点相对误差均不超过 15%。",
+     "evidence": [
+      "rn_sz_glm53_t24_1p2d_vs_1p1d",
+      "rn_sz_fact_v3_reconcile_r1"
+     ]
+    },
+    {
+     "issue": "回代超差后手乘经验折扣系数强行凑数，或在开启 ignore_eos 条件下测试投机接受率",
+     "symptom": "乘系数后单机点看似对齐但一换总卡数即失准；上线恢复自然遇到终止符结束生成后解码 TPOT 全面超标。",
+     "cause": "全局常数无法反映波次阶跃等非线性瓶颈；开启 ignore_eos 跑到定长上限会诱发尾部复读，人为拉高草稿接受率。",
+     "mitigation": "硬性禁止非 1.0 的经验缩放系数，投机解码接受长度必须在关闭 ignore_eos 的自然结束分布下标定。",
+     "evidence": [
+      "rn_sz_solver_spec_anti_cheat",
+      "rn_sz_fact_v3_anchor_val"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": null,
+    "high_pct": null,
+    "assumption": "暂无可靠估计（零卡时防错门禁，约束多机预测偏差<=15%）",
+    "basis": "verified",
+    "evidence": [
+     "rn_sz_fact_v3_anchor_val",
+     "rn_sz_fact_v3_reconcile_r1"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "verify_single_stress_backsub.py & sizing_solver 门禁",
+     "where": "tools/domain_scripts/sizing/verify_single_stress_backsub.py:15-28 & rsi/sizing_solver.py:73-78",
+     "verified_platforms_dtypes": "SM90/100/103/120 全精度通用",
+     "perf_and_pitfalls": "单压锚点回代误差超过 15% 即返回 BLOCK_FIX_MODEL_FIRST；开启投机时强制校验 accept_len_req_p50。",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn_sz_solver_spec_anti_cheat",
+      "rn_sz_glm53_t24_1p2d_vs_1p1d",
+      "rn_sz_fact_v3_reconcile_r1"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_sizing_backsub_15pct_gate",
+     "title": "多机选点前对全量低中高并发锚点执行 <=15% 零参数回代与投机 p50 核验",
+     "track": "practice",
+     "trigger": "更新标定曲线、投机草稿参数或容量脚本选拓扑前",
+     "gain_estimate": {
+      "low_pct": null,
+      "high_pct": null,
+      "metric": "吞吐",
+      "assumption": "暂无可靠估计（零卡时防错门禁）",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "sizing",
+     "handoffs": [
+      "audit",
+      "specdec"
+     ],
+     "evidence": [
+      "rn_sz_solver_spec_anti_cheat",
+      "rn_sz_fact_v3_anchor_val"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "auditor",
+     "target": "audit.compliance_and_ceilings.zero_extrapolation_and_premise_recheck",
+     "ask": "独立复核单压锚点无删减、目标点零外推且缩放系数恒为 1.0",
+     "contract": "交付零参数回代校验输出与单压原始日志"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "挑点剔除高并发区或边界超差锚点，人为凑过 15% 回代门禁",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "删去超差点会掩盖 SM 波次跳变或缓存容量挤出重算的真实信号，多机流量一旦波动落入该区间就会立即触发延迟违约。",
+     "evidence": [
+      "rn_sz_fact_v3_reconcile_r1",
+      "rn_sz_solver_spec_anti_cheat"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_sz_solver_spec_anti_cheat",
+    "rn_sz_glm53_t24_1p2d_vs_1p1d",
+    "rn_sz_fact_v3_anchor_val",
+    "rn_sz_fact_v3_reconcile_r1"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_sizing",
+   "topic": "sizing.workload_and_calibration",
+   "domain": "sizing"
+  },
+  {
+   "id": "sizing.workload_and_calibration.capacity_aware_eviction_co_replay",
+   "kind": "proposal",
+   "title": "耦合有限缓存淘汰的零卡时轨迹回放",
+   "summary": "设想方案：在 CPU 零卡时回放中耦合带字节配额与异步写限速的多级影子前缀树及快速步时推演，提前预测受限缓存容量下的动态淘汰与未命中预填词数。",
+   "principles": [
+    "P08",
+    "P09"
+   ],
+   "idea": {
+    "problem": "常规静态离线回放默认假设缓存池无限大（M_cache = ∞），当长文工作集逼近显存与多级卸载池容量上限时，无法预知前缀块被频繁挤出淘汰所引发的未命中缓存的输入 token 数 L_miss 激增。",
+    "insight": "前缀块哈希匹配、在途请求加锁与最近最少使用（LRU）淘汰仅依赖请求的到达完结时序和字节配额，无需执行任何矩阵运算。只要在 CPU 侧维护按单词 KV 字节数 b_kv 与每并发定长状态 S_state 实时计价的影子前缀树，并用标定步时推进完结解锁，即可零卡时算清并发控制、多级卸载与低比特 KV 量化的“以存代算”边界。",
+    "how": [
+     "向 CPU 回放器输入各级缓存字节上限、写穿包含或写回排他策略、单词 KV 字节数 b_kv 以及混合架构的每请求定长状态开销 S_state。",
+     "请求在途执行期间对其引用的前缀块加锁并预扣定长状态槽，解码完结后解锁转为可淘汰态；写穿包含模式下将有效唯一总容量设为 max(M_L1, M_L2)。",
+     "缓存超额时按 LRU 顺序淘汰未加锁的叶子块并同步校核异步写盘带宽上限，实时统计动态命中率与被迫重算的词数。",
+     "用单压标定好的轻量级步时公式推进请求完结时钟，输出动态命中率曲线 h(N_lanes, M_cache, b_kv) 指导定容选型。"
+    ],
+    "when_to_think": "当全窗口唯一前缀总量超过可用缓存池有效容量的 80%，需要在零卡时条件下定量权衡控制并发、挂载存储卸载与开启低比特 KV 缓存量化时考虑。"
+   },
+   "physics": "U(t)=B_blk·|C_t|·b_kv+C_eff(t)·S_state<=M_cache（写穿 M_cache=max(M_L1,M_L2)，排他 M_L1+M_L2）；超限驱逐使 L_miss(C_t)>=L_miss(C_∞)。",
+   "variants": [
+    {
+     "name": "写穿包含式多级影子回放",
+     "when": "开启显存向主机内存或远端存储同步写穿（write-through）且活跃工作集超出单级容量时",
+     "note": "按包含镜像关系取单层最大唯一容量设定淘汰水位线，并同步校核突发冷写是否超出存储持续写带宽。"
+    },
+    {
+     "name": "混合状态与低比特 KV 联立",
+     "when": "模型带有滑窗或混合线性定长状态层，或需要横向比选不同 KV 缓存量化精度（kvq）时",
+     "note": "先从缓存预算中预扣 C_gate · S_state 定长状态槽，再折算压缩单词 KV 字节数减少的淘汰重算词数。"
+    }
+   ],
+   "merged_from": [
+    "sizing.demand_replay.capacity_aware_eviction_co_replay"
+   ],
+   "gain_sources": [
+    {
+     "source": "零卡时提前识别缓存容量挤出拐点，避免动态驱逐重算拖垮吞吐（理论）",
+     "why": "活跃工作集超容量时无限缓存回放会漏算数倍重算（混部实机曾见未命中量放大 2.65 倍），影子树可提前收紧并发以防止淘汰雪崩。",
+     "typical": "在唯一前缀规模达缓存容量 1.2–3.0 倍的场景下，相比无限缓存盲配预计可提升有效吞吐 10%–35%（理论推导）。",
+     "evidence": [
+      "rn2_sz_replay_warmup_t02",
+      "rn_sz_fact_v3_mono_fail_pareto"
+     ]
+    },
+    {
+     "source": "零卡时量化低比特 KV 压缩通过扩大等效缓存池削减净预填卡数的收益（理论）",
+     "why": "将单词 KV 字节数 b_kv 减半等效于缓存可容纳词数翻倍，可直接折算省下的重算未命中缓存的输入 token 数 ΔL_miss。",
+     "typical": "暂无可靠数字（属于零卡时缓存容量与 KV 量化精度选型推导）。",
+     "evidence": [
+      "rn_sz_fact_v3_weka_replay",
+      "rn_sz_fact_v3_mono_fail_pareto"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "在写穿包含（write-through）模式下误将 L1 显存与 L2 主机内存容量直接相加",
+     "symptom": "离线核算预测全程零驱逐，但实机压测进入计分期后发生大量前缀未命中与重复预填。",
+     "cause": "写穿模式下 L2 镜像复制 L1 中的缓存块而非排他存放，多级池的唯一不重复容量仅等于 max(M_L1, M_L2)。",
+     "mitigation": "区分包含式写穿与排他式淘汰写回策略，写穿模式一律取镜像层中的最大单层容量作为淘汰上限。",
+     "evidence": [
+      "rn2_sz_replay_warmup_t02",
+      "rn_sz_fact_v3_weka_replay"
+     ]
+    },
+    {
+     "issue": "回放时漏锁在途活跃请求引用的前缀块，或漏扣混合架构的定长状态显存",
+     "symptom": "模拟器误把尚在解码中的前缀块提前淘汰，或高估了可用于共享前缀树的剩余显存容量。",
+     "cause": "真实引擎在请求完结前严禁回收其引用的活跃块，且会按并发上限预先划走定长状态槽 S_state。",
+     "mitigation": "在影子树中维护在途请求引用锁，并在初始化缓存配额前先扣除 C_gate · S_state 定长状态开销。",
+     "evidence": [
+      "rn2_sz_replay_warmup_t02"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 10,
+    "high_pct": 35,
+    "assumption": "唯一前缀达缓存容量 1.2–3.0 倍的多轮长文对比无限缓存盲配（理论推导）",
+    "basis": "theory",
+    "evidence": [
+     "rn2_sz_replay_warmup_t02",
+     "rn_sz_fact_v3_mono_fail_pareto"
+    ]
+   },
+   "evidence_tier": "theory",
+   "implementations": [],
+   "validation_plan": {
+    "minimal_experiment": "在 CPU 回放脚本增写约 200 行带在途锁的 LRU 影子树与步时推演，零卡时回放历史 C=44/64 的 3600s 轨迹对账。",
+    "success_criteria": "3600s 轨迹 CPU 模拟<=60s，受限容量下命中率与 L_miss 误差<=10%。",
+    "kill_criteria": "校准后 L_miss 误差仍>25% 或模拟超 10 分钟则放弃。",
+    "effort": "中"
+   },
+   "risks": [
+    "满载动态改道产生跨副本重复缓存",
+    "定长状态槽回收时机随版本变化"
+   ],
+   "opt_points": [
+    {
+     "id": "op_sizing_eviction_shadow_proto",
+     "title": "开发耦合有限缓存影子树、定长状态账本与异步写限速的 CPU 回放原型",
+     "track": "long_term",
+     "trigger": "全窗口唯一前缀总量超过有效缓存容量 M_cache 的 80% 时",
+     "gain_estimate": {
+      "low_pct": 10,
+      "high_pct": 35,
+      "metric": "吞吐",
+      "assumption": "唯一前缀达缓存 1.2–3.0 倍对比无限缓存盲配",
+      "basis": "theory"
+     },
+     "effort": "中",
+     "owner_role": "sizing",
+     "handoffs": [
+      "kvcache"
+     ],
+     "evidence": [
+      "rn2_sz_replay_warmup_t02",
+      "rn_sz_fact_v3_weka_replay"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "kvcache",
+     "target": "kvcache.tiering_offload.prefetch_write_and_bidirectional_overlap",
+     "ask": "提供缓存块粒度 B_blk、各级包含关系与持续写盘带宽上限",
+     "contract": "交付多级缓存有效唯一容量公式与写带宽参数"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "漏算突发冷写流量超出存储写带宽上限所引发的异步队列丢块",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "当新产缓存块速率超过主机内存或远端存储的持续写带宽时，异步回写队列填满后会丢弃未落盘块导致后续失配重算，回放时必须加入写带宽限速校核。",
+     "evidence": [
+      "rn2_sz_replay_warmup_t02"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_sz_replay_warmup_t02",
+    "rn_sz_fact_v3_weka_replay",
+    "rn_sz_fact_v3_mono_fail_pareto"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_sizing",
+   "topic": "sizing.workload_and_calibration",
+   "domain": "sizing"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "sizing.demand_replay.importance_sampled_micro_window",
+   "why": "重复/价值低：与完整窗回放及受控单压重叠。"
+  },
+  {
+   "v2_method": "sizing.single_stress.synthetic_kv_preseed_decode_bench",
+   "why": "重复/价值低：常驻热缓存供流已解决单压饥饿。"
+  },
+  {
+   "v2_method": "sizing.single_stress.adaptive_active_cliff_probing",
+   "why": "重复/价值低：图档与波次边界可静态预知。"
+  }
+ ],
+ "domain": "sizing"
+}

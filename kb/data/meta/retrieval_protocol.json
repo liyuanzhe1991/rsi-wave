@@ -1,0 +1,73 @@
+[
+ {
+  "stage": "S0",
+  "who": "main_session（heavy 主会话编排者）",
+  "reads": [
+   "同步点 ① `rsi sync` 后执行 `rsi kb index --check` 校验 `kb_index.json` 与磁盘源文件 SHA-256 一致性（由索引动态发现包括新增 `tools` 域在内的全部 11 个领域，框架代码不写死领域名或条目数量，`rn_meta_b2_kb_decouple`）。",
+   "只读全部领域的 L0 入口 `domains/<d>/OVERVIEW.md`（或 `rsi kb find --lvl L0`），掌握各领域核心职责、北极星指标、单一归属边界与路由触发信号；S0 期间禁止连接集群，也不提前全量遍历 L2 `GUIDE.md` 正文（替代旧版 `run_domain_study` 全量扫盘做法，`rn_meta_sa_run_study`）。",
+   "将已读 L0 节点的 `id + sha256` 写入 `study_progress.json`。"
+  ],
+  "budget": "单个 L0 <= 3072B（3KB，11 域合计上限 <= 33KB）；框架常驻核心摘要包 `core_pack_max_bytes <= 12288B`（12KB），常驻规则总计 <= 28672B（28KB，`rn_meta_fs_budgets`）。"
+ },
+ {
+  "stage": "S1",
+  "who": "main_session（heavy）+ sizing（medium）+ profiler / general_helper（medium/light 通用测量助手；S1 只采集数据，不修改引擎源码）",
+  "reads": [
+   "执行硬件体检、通信测速或 20 步时间线剖析前，按需调用 `rsi kb show tools.<topic> --level summary` 查阅 `tools` 域对应工具的最小命令、参数与常见读数陷阱，确保基准与剖析口径准确。",
+   "汇总 `case_spec.json`、`cluster_model_recon.json`、模型 `config.json`、0 卡负载回放与单实例解剖 `anatomy_report.json`，按 v2 全维度规范（含各精度算力、HBM2e/3/3e/4/GDDR6/7/LPDDR5X 显存、机内/机间互联、Grace C2C、软件栈版本及 `wq/aq/kvq/qscale` 量化特征）生成 `cases/<id>/profile.json`。",
+   "运行 `rsi kb route --profile cases/<id>/profile.json --anatomy cases/<id>/anatomy_report.json --explain-gated`，获取按 `verified → supported → theory → proposal` 四层分组且在层内按预估端到端有效收益排序的候选列表，以及 `deep_search_required` 预警状态。",
+   "对排名前列的关键方法调用 `rsi kb show <id> --level summary` 阅读核心思路（`idea`）、物理公式、收益前提与已知常见问题，并核对 `engine_src/` 实际源码 `file:line`（区分特定版本限制 `VERSION_TRAP` 与硬件物理上限 `PHYSICAL_WALL`），落盘 `cases/<id>/knowledge_scout.json`（绑定 `id + sha256`，`rn_meta_fs_s1_scout`）。若 `deep_search_required == true`，立即进入 `S1/S2-deep-search` 阶段。"
+  ],
+  "budget": "`rsi kb route` <= 4096B（4KB）+ 按需 `kb show --level summary` 累计 <= 6KB；S1 常规知识检索总开销 <= 10KB。"
+ },
+ {
+  "stage": "S1/S2-deep-search（按需必做：全面搜索与第一性原理分析）",
+  "who": "main_session 或各域 Lead（heavy 负责物理拆解与方案建模）+ doc_summarizer（light 只读抓取源码锚点与外部资料）",
+  "reads": [
+   "触发条件（因路由结果不保证全面，满足任一即强制执行）：① 画像含未覆盖特征或关键特征组合在库内 `verified + supported` 候选少于 2 条；② 所有已验证/有支持候选的预估端到端收益均 `< 5%`；③ S1 解剖中单步占比 `>= 15%` 的前三大耗时模块（或距物理下限差距 `>= 15%` 的模块）无对应候选覆盖；④ 遇到新硬件架构、新量化格式或新模型结构。",
+   "`heavy` 先根据解剖测得的字节搬运量、计算利用率与通信同步次数写出瓶颈模块的物理下限关系式，拟定 2~4 个定向问题，派发 `light` 只读检索容器内底层库源码（FlashInfer、DeepGEMM、CUTLASS、AITER 等是否有未接通实现）、主流开源推理框架（SGLang、vLLM、TensorRT-LLM、Dynamo、LMCache）近期 PR / 文档以及相关论文（`rn_meta_fs_light_guard`）。",
+   "`light` 按精确锚点（`file:line` / PR 号 / 章节）生成候选 `ref + refnote` 草稿并返回 `<= 2KB` 结构化摘要；`heavy` 据此补充可移植的 `long_term` 方案，或推导新的 `proposal` 设想方案（写清物理公式、预估收益、`validation_plan` 最小实验与 `kill_criteria` 放弃条件），验证后在 S4 按提交规范入库。"
+  ],
+  "budget": "单锚点原始切片缓存 <= 6144B（6KB，落盘共享缓存不直接进入主会话）；`light` 返回 `heavy` 的单次检索提炼摘要 <= 2048B（2KB）。"
+ },
+ {
+  "stage": "S2-brainstorm",
+  "who": "每轮开局零记忆瓶颈分析子 Agent（heavy）+ main_session（heavy 主持集体定案）",
+  "reads": [
+   "读取本轮共享事实包（`anatomy_report.json` 前三大可节省耗时模块、`sizing_spec.json`、上轮正式压测归因、前提变化的 `shelved_hypotheses.json`、`long_dev/*/project.json`）及增量通知板 `round_plan/bulletin.jsonl`（`rn_meta_orch_anatomy_inject`）。",
+   "运行 `rsi kb route` 并按需调用 `rsi kb show <topic_id> --level summary` 查阅相关 L1 专题的统一物理模型与切换条件（`physics` 与 `method_compare`），结合解剖事实独立推导本轮主攻方向与跨角色配合方案（不将路由列表当作封闭答案）。",
+   "核销 `bulletin.jsonl` 新增或更新的知识条目，将已读 `id + sha256` 记入 `round_plan/knowledge_receipt_r{n}.json`（满足门禁 `S2-7`，`rn_meta_fs_s2_receipt`）。"
+  ],
+  "budget": "`rsi kb route` <= 4096B（4KB）+ 增量通知与候选 L1 专题物理模型摘要 <= 4096B（4KB）；Brainstorm 阶段知识上下文合计 <= 8KB。"
+ },
+ {
+  "stage": "S2-lead",
+  "who": "各域 Lead（heavy：serving/sizing/prefill/decode/comm/kernels/kvcache/specdec/e2e；同 Case 跨轮续用或读 `role_notes/<role>.md`）",
+  "reads": [
+   "先读 `round_plan/bulletin.jsonl` 中本角色相关的新增条目，再运行 `rsi kb route --profile ... --anatomy ... --role <role>` 与按需 `rsi kb find --role <role> --traits <active_traits> --limit 10`。",
+   "对拟选方法调用 `rsi kb show <method_id> --level summary` 核对核心思路（`idea`）、`gain_estimate` 前提、`common_issues` 及跨岗交接契约：对单步可节省空间 `>= 15%` 的主瓶颈，禁止因当前框架版本未接线（`VERSION_TRAP`）而跳过，必须安排 `long_term` 接线或对 `proposal` 设想方案先行派发 `validation_plan.minimal_experiment` 最小验证（`rn_meta_orch_anti_lazy`）。",
+   "架构编排岗在提案中声明 `handoffs:[{to_role, target, ask, contract}]`，底座岗（`comm/kernels/kvcache`）在交叉审阅轮据此查库响应（`rn_meta_b2_comm_handoff`），输出绑定可校验 `id + sha256` 的 `round_plan/proposals/<role>.json`。"
+  ],
+  "budget": "`rsi kb route/find` <= 4096B（4KB）+ 最多 4 个方法 `kb show --level summary`（<= 4.8KB）；单 Lead 每轮知识读取 <= 9KB。"
+ },
+ {
+  "stage": "S2-worker",
+  "who": "业务执行 Worker / clone_worker（medium，独占 `wt_<task_id>`）+ 按需协助的 doc_summarizer（light 只读抓锚点）",
+  "reads": [
+   "派单提示词仅内联 Lead 生成的结构化任务简报（含目标条目 `id + sha256`、核心思路、预估收益前提、最小验证/止损标准与关键避雷），不再整篇拼入 `OVERVIEW.md` 或盲目截取前 3 条摘要（`rn_meta_orch_full_overview`, `rn_meta_orch_p0_digest_cap`）。",
+   "进入隔离工作树后，仅对本任务绑定的 1~2 个方法执行 `rsi kb show <method_id> --level full --with-refnotes`，精读 L2 `GUIDE.md` 的具体步骤（`idea.how`）、实现表、已知常见问题与避雷，并按需读取 `tools` 域对应剖析/基准测试指南以核验实验结果。",
+   "仅当 `refnote` 的 `<= 3` 条短引用（`<= 600B`/条）不足以核实算子参数、API 或补丁细节时，执行 `rsi kb fetch <rn_id>`：优先读取本地 SHA-256 切片缓存；缓存未命中时交由 `light` 按精确 `anchor` 抓取该小节写入共享缓存（`rn_meta_pf_refnote_split`）。"
+  ],
+  "budget": "派单提示词硬上限 `dispatch_prompt_max_bytes <= 12288B`（12KB，其中知识与任务简报 <= 3.5KB，`rn_meta_fs_budgets`）；主动 `kb show --level full`（单 L2 <= 8KB + 关联 `refnote` <= 3KB）；按需 `kb fetch` 切片缓存 <= 6KB（`light` 摘要 <= 2KB）。"
+ },
+ {
+  "stage": "S4",
+  "who": "card_drafter（light 起草知识更新与 refnote）+ evolver / main_session（heavy 审核思路与物理归因）+ pr_shepherd（light 执行 `rsi pr-wait` 守候合入）",
+  "reads": [
+   "读取本轮独立 `auditor` 签发的 `audit_receipt.json`、`stats-gate` 统计收据、精度门禁对账及模块原始实验报告（`module_runs/<role>/<task>/REPORT.md`、`client_raw/summary.json`、`Perf_Report*.md`），坚持单一事实来源，不引用或转述旧版卡片库（`rn2_meta_khub_single_owner`）。",
+   "执行 `rsi kb find --topic <d.topic>` 与 `rsi kb show <method_id> --level full` 查重，按知识提交规范将新事实原地回流至对应 L2 方法（更新实现表、按 `<模型名>@<硬件>(<架构>)` 补充 `observed_in`、补充目前已知的 `gain_sources` 与 `common_issues`、将实测通过的 `proposal` 升级为 `verified`，或新增缺失方法/专题），并将原始实验报告与新外部资料拆成 `refs/<ref_id>.json` 中的 `refnote`。",
+   "在独立 `pr_worktrees/` 内运行 `rsi kb index` 重建索引，执行 `rsi kb lint --strict --check-privacy`（校验层级字节预算、平实用语与去模型绑定、归因合规、零悬空引用与零私密路径），通过后经 `rsi pr-sync` 提交增量 PR 交 Core 对照审查清单核验合入。"
+  ],
+  "budget": "查重 `kb find <= 4096B`（4KB）+ 目标方法 `kb show --level full`（<= 8KB）；写入产物须 100% 满足 `rsi kb lint` 预算约束（L0 <= 3KB、L1 <= 6KB、L2 <= 8KB、ref <= 1KB、refnote <= 600B、summary <= 120 字）。"
+ }
+]

@@ -1,0 +1,1000 @@
+{
+ "id": "serving.admission_and_slo",
+ "category": "arch_and_sizing",
+ "owner_role": "serving",
+ "title": "准入限流、跨阶段占槽与多租户分级调度",
+ "summary": "管住请求对解码槽、KV 与 GPU 时间的无效占用：何时申请解码槽、过载早拒与水位回填、断连超时跨阶段回收、多租户公平与优先级。",
+ "principles": [
+  "P08",
+  "P02",
+  "P03",
+  "P09",
+  "P04"
+ ],
+ "core_idea": "依据流量守恒（Little 定律）与显存预算，建立请求全生命周期对解码槽位、分页状态池与 GPU 计算时间的占用账本：围绕跨阶段申领解码槽时机、过载早拒与低水位回填、断连超时跨阶段回收以及多租户分级插队四个旋钮，清除无产出的资源空占与超时废算。",
+ "model": {
+  "objective": "在单请求 TTFT 与 TPOT 满足 SLA 上限且并行组内状态显存池不溢出的前提下，最大化按时完成并被客户端正常接收的有效吞吐。",
+  "equations": [
+   "解码槽持有守恒与组内状态容量：稳态占用的解码槽数 N_D = λ_eff · (τ_lock + T_xfer + T_D)，其中 λ_eff 为准入通过率，τ_lock 为预填完成前提前锁槽的空等时长，T_xfer 为跨池传输耗时，T_D 为解码耗时；并发槽加缓冲槽的状态总量受分页池显存约束，存在跨卡复制倍数 R_dup(s) = P_a / (min(P_a, G_s) · C_seq) 时组内总状态字节为 Σ_s (B_rec + L_ctx · b_s) · R_dup(s)。",
+   "过载稳态、断连浪费与分块插队：负载率 ρ = λ · E[S] < 1 时队列可在有限时间排空，ρ ≥ 1 时需靠准入控制令 λ_eff ≤ μ 才稳定；中途断连延迟 τ_reclaim 释放会空占 λ · p_abort · L_in · b_kv · τ_reclaim 显存，而在预填 chunk 边界允许高等级请求插队可将短请求被未命中缓存的超长请求阻塞的最坏等待从 L_cold / R_pf 降至 B_chunk / R_pf。"
+  ],
+  "tradeoffs": [
+   "推迟至预填完成或末块申领解码槽 vs 预填前提前申领：提前申领使慢预填请求在 τ_lock 内空占解码槽、压低实际解码 batch；推迟至预填完成可令 τ_lock 归零，但 KV 需在预填侧暂留且放弃前序 chunk 边算边传掩盖，折中在末个 chunk 申领可在极短锁槽窗口下保留大部分传输重叠。",
+   "过载早拒与低水位回填 vs 全量排队接纳：开放流量且契约允许返回背压状态码时，提前拒绝预计超时请求并仅在低水位回填低等级请求能保住在途 SLA 达标率；零丢单闭环压测下主动拒单直接计入错误率，若 ρ < 1 应放宽空闲超时等待冷预填自然排空。",
+   "分块插队与按词公平记账 vs 最长前缀聚类调度：按服务等级高频插队或按加权输入输出 token 轮转调度能消除长请求队头阻塞与大租户独占，但会打散同前缀请求的调度局部性、拉低缓存命中率；预填 chunk 切得过细也会折损算子效率。",
+   "缩短超时与快速熔断 vs 容忍冷突发抖动：压缩取消回收延迟 τ_reclaim 能及时释放死连接资源，但若把正常过载背压状态码误计入故障熔断，会缩减可用实例数并引发连锁过载。"
+  ],
+  "breaks_when": [
+   "多条大请求同时完成预填或投机验证拉宽解码步时，使跨池握手与传输耗时 T_xfer 偏离均值并击穿在途缓冲槽余量。",
+   "准入时仅知输入长度而不知真实生成长度，超长输出使运行期累积状态字节越过预扣额度并引发中途抢占重算。",
+   "多 DP 秩部署下整机准入门限漏乘并行秩数，或取消信号未能单步同步至预填与解码双端，造成低负载误拒请求或孤儿 KV 块泄漏。"
+  ]
+ },
+ "physics": "解码槽持有守恒与组内状态容量：稳态占用的解码槽数 N_D = λ_eff · (τ_lock + T_xfer + T_D)，其中 λ_eff 为准入通过率，τ_lock 为预填完成前提前锁槽的空等时长，T_xfer 为跨池传输耗时，T_D 为解码耗时；并发槽加缓冲槽的状态总量受分页池显存约束，存在跨卡复制倍数 R_dup(s) = P_a / (min(P_a, G_s) · C_seq) 时组内总状态字节为 Σ_s (B_rec + L_ctx · b_s) · R_dup(s)。；过载稳态、断连浪费与分块插队：负载率 ρ = λ · E[S] < 1 时队列可在有限时间排空，ρ ≥ 1 时需靠准入控制令 λ_eff ≤ μ 才稳定；中途断连延迟 τ_reclaim 释放会空占 λ · p_abort · L_in · b_kv · τ_reclaim 显存，而在预填 chunk 边界允许高等级请求插队可将短请求被未命中缓存的超长请求阻塞的最坏等待从 L_cold / R_pf 降至 B_chunk / R_pf。",
+ "glossary": [
+  {
+   "term": "early / prefill_complete",
+   "plain": "SGLang 解码槽申请策略：预填前申请或预填完成后申请。"
+  },
+  {
+   "term": "extra_slots（缓冲槽）",
+   "plain": "为在途传输请求预留的解码槽。"
+  },
+  {
+   "term": "早拒（early rejection）",
+   "plain": "预填前拒绝预计无法按时完成的请求。"
+  },
+  {
+   "term": "背压 / 熔断 / fail-open",
+   "plain": "队列满回 429/503 为背压；真故障连续达阈值暂停派发为熔断，全熔断时放行试探。"
+  },
+  {
+   "term": "VTC",
+   "plain": "按加权输入与输出词数累计租户服务量，优先调度累计最少者。"
+  },
+  {
+   "term": "LPM",
+   "plain": "同等级内优先调度与已缓存前缀重合最长的请求。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "P-D 分离高并发，解码槽被未完成预填占用",
+   "requires_traits": [],
+   "num": {
+    "concurrency": ">=32"
+   },
+   "first_methods": [
+    "serving.admission_and_slo.pd_slot_reservation_and_quota",
+    "serving.admission_and_slo.token_credit_staged_reservation"
+   ]
+  },
+  {
+   "when": "开放流量有 TTFT 上限且会超容",
+   "requires_traits": [
+    "arrival:open_qps"
+   ],
+   "num": {
+    "ttft_p99_s": "<=30"
+   },
+   "first_methods": [
+    "serving.admission_and_slo.overload_and_watermark_admission"
+   ]
+  },
+  {
+   "when": "超长上下文冷突发或预热",
+   "requires_traits": [
+    "work:longctx"
+   ],
+   "num": {
+    "isl_p99": ">=131072"
+   },
+   "first_methods": [
+    "serving.admission_and_slo.overload_and_watermark_admission"
+   ]
+  },
+  {
+   "when": "多轮或多租户，冷长与热短请求混跑",
+   "requires_traits": [
+    "work:agentic_multiturn"
+   ],
+   "num": {
+    "prefix_hit": ">=0.6"
+   },
+   "first_methods": [
+    "serving.admission_and_slo.tenant_fair_queuing_and_priority"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "serving.admission_and_slo.pd_slot_reservation_and_quota",
+   "kind": "established",
+   "title": "P-D 分离的解码槽申请时机与槽位配额",
+   "summary": "在 P-D 分离下将解码槽推迟至预填完成后再申请，或允许已就绪请求越过队头慢请求先行交接，并按显存容量与在途传输量显式配置缓冲槽和整机队列上限。",
+   "principles": [
+    "P08",
+    "P02",
+    "P03"
+   ],
+   "idea": {
+    "problem": "若在预填开始前就提前锁定解码槽（early 模式），慢速冷预填的排队与计算时长也会被算进持槽时间；同时引擎默认的解码缓冲槽配额要么过度挤占显存，要么在高并发下被置为 0。",
+    "insight": "根据流量守恒定律，稳态占用的解码槽数等于有效到达率乘以单请求持槽时间。提前锁槽会把漫长的预填排队与计算耗时计入持槽期，一旦几条超长冷预填占住槽位，其余早已算完的快请求也只能在门外干等；改为预填完成后再申请解码槽即可彻底砍掉这段空占（代价是解码侧偶发满槽时预填侧需短暂暂留 KV）。此外，交接缓冲槽只需覆盖跨网传输在途量 λ·T_xfer，其与运行并发槽之和必须严格受分页 KV 显存总容量约束。",
+    "how": [
+     "在支持的拓扑下将解码槽分配策略设为预填完成后申请（如 SGLang 开启 `--disaggregation-decode-allocation-policy prefill_complete`，vLLM 分离代理默认即为此模式）。",
+     "受引擎版本限制只能使用 early 提前锁槽时，启用非阻塞交接预分配让已算完预填的请求越过队头慢请求先行进入解码，并在正式发压前充分预热缓存。",
+     "按 `N_extra ≈ ceil(1.5 · λ_rank · T_xfer)` 显式设置解码缓冲槽，校验 `(CAP + N_extra) · L_ctx · b_kv ≤ 0.9 · M_KV`；开启多 Attention-DP 时将整机队列准入上限乘以 `dp_size`。"
+    ],
+    "when_to_think": "当监控发现解码实例实际运行 batch 远低于并发上限、但交接队列（`#bootstrap-req`）大量堆积，或单秩并发超过 32 后交接突然停滞时，应考虑采用该方法。"
+   },
+   "physics": "提前锁槽（early）空占时长 τ_lock = W_P + T_P；预填完成后申请（prefill_complete）令 τ_lock = 0；每秩所需交接缓冲槽下界为 N_extra ≥ λ_rank · (τ_lock + T_xfer)。",
+   "variants": [
+    {
+     "name": "预填完成后申请解码槽（prefill_complete）",
+     "when": "全注意力或稀疏注意力实例池，且底层 KV 传输连接器已支持延迟绑定时",
+     "note": "消除了预填期的解码槽空占，需配合解码满槽时的短退避乐观重试机制。"
+    },
+    {
+     "name": "提前锁槽加非阻塞交接预分配",
+     "when": "多卡 TP/PP 或含混合线性状态层、暂被引擎版本守卫拦截延迟申请时",
+     "note": "保留 early 锁槽，但在交接队列中允许已就绪的快请求绕过队头未完成的慢预填请求（本地实验分支验证）。"
+    }
+   ],
+   "merged_from": [
+    "serving.admission.slot_reservation_timing",
+    "serving.admission.slot_partition_extra"
+   ],
+   "gain_sources": [
+    {
+     "source": "消除慢速冷预填期间对解码槽的无效空占",
+     "why": "慢预填不再长期霸占解码槽位，其余短请求或缓存命中请求一旦完成预填即可立即拿槽解码。",
+     "typical": "慢预填占住 25–29/32 槽时全池 TTFT p50 恶化至 56.6 s，预热并解除队头占槽阻塞后恢复至 0.38 s，p90 首字延迟加速 2.32–2.50 倍",
+     "evidence": [
+      "rn2_srv_reanchor_early_slot_slow_p",
+      "rn_srv_local_t17_hol_prealloc"
+     ],
+     "observed_in": [
+      "GLM-5.3-Flash-NVFP4@RTX PRO 6000D(SM120)",
+      "GLM-5.3-NVFP4@RTX PRO 6000D(SM120)"
+     ]
+    },
+    {
+     "source": "按实际跨网在途量显式配置解码交接缓冲槽",
+     "why": "修正引擎默认配额失当（单秩并发 ≤ 32 时给 2 倍过度占显存，> 32 时直接给 0 导致交接饥饿）。",
+     "typical": "显式配置运行上限 26 加缓冲槽 9 后，解码单步耗时缩短 5.98 ms（叠加 CUDA Graph 波次对齐效应，本地实验记录）",
+     "evidence": [
+      "rn2_srv_reanchor_pd_slots_wave"
+     ],
+     "observed_in": [
+      "GLM-5.3-Flash-NVFP4@RTX PRO 6000D(SM120)"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "未预留分页 KV 显存安全余量导致峰值交接握手失败",
+     "symptom": "高并发下批量报出 `Decode handshake failed` 异常。",
+     "cause": "多条长上下文请求同时完成预填涌入解码池；开启投机解码还会拉长单步耗时，使握手响应从 42.5 ms 增至 73–99 ms。",
+     "mitigation": "在核算最大并发槽与缓冲槽时，至少保留 8%–10% 的分页 KV 显存安全余量。",
+     "evidence": [
+      "rn_srv_local_t17_hol_prealloc",
+      "rn2_srv_local_t36_dspark_pd_hol"
+     ]
+    },
+    {
+     "issue": "开启多 Attention-DP 时整机队列门限漏乘 dp_size",
+     "symptom": "集群整体负载很低时网关就开始提前返回过载拒绝。",
+     "cause": "网关准入门限按所有 DP 秩汇总计数，却直接填入了单个 DP 秩的队列上限。",
+     "mitigation": "将实例级最大在途队列配额显式乘以 `dp_size` 对齐整机总容量。",
+     "evidence": [
+      "rn_srv_vllm_dp_admission_scope"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TTFT",
+    "low_pct": 30,
+    "high_pct": 60,
+    "assumption": "存在长短请求混合或慢预填偏斜时的 TTFT p90 降幅；完全均匀的短输入负载下收益接近 0",
+    "basis": "verified",
+    "evidence": [
+     "rn_srv_local_t17_hol_prealloc"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "SGLang allocation-policy / extra-slots 参数",
+     "where": "pd_disaggregation_hook.py:47-55, 133-143, 209-251",
+     "verified_platforms_dtypes": "本地实测 SM120，wq:nvfp4",
+     "verified_models": "GLM-5.3-NVFP4、DeepSeek-V4.1-Flash-NVFP4",
+     "perf_and_pitfalls": "解码交接缓冲槽（extra-slots）必须按在途传输量显式传参，避免触发高并发默认归零陷阱。",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn_srv_sglang_extra_slots_hook",
+      "rn2_srv_reanchor_pd_slots_perworker32",
+      "rn_srv_local_t17_hol_prealloc"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_serving_admission_and_slo_late_slot_quota",
+     "title": "切换为预填完成后申请解码槽并显式配置缓冲槽配额",
+     "track": "quick_cherry_pick",
+     "trigger": "监控发现慢预填占满解码槽导致快请求排队等待",
+     "expected_gain": "消除槽位饥饿，使短请求与命中请求 TTFT 恢复至亚秒级",
+     "gain_estimate": {
+      "low_pct": 20,
+      "high_pct": 95,
+      "metric": "TTFT",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "evidence": [
+      "rn2_srv_reanchor_early_slot_slow_p"
+     ]
+    },
+    {
+     "id": "op_serving_admission_and_slo_multigpu_late_binding",
+     "title": "为多卡并行与混合线性注意力池打通预填完成后申请解码槽",
+     "track": "long_term",
+     "trigger": "开启 TP > 1、PP > 1 或混合线性层时被引擎静态守卫拦截延迟申槽",
+     "expected_gain": "预计整池达标吞吐提升 8%–24%",
+     "gain_estimate": {
+      "low_pct": 8,
+      "high_pct": 24,
+      "metric": "吞吐",
+      "basis": "supported"
+     },
+     "effort": "中",
+     "evidence": [
+      "rn_srv_local_t17_hol_prealloc"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "decode",
+     "target": "decode.batching_and_graph.wave_aligned_concurrency_cap",
+     "ask": "给出目标延迟与算子波次对齐下的单秩最佳解码并发上限 CAP",
+     "contract": "运行并发槽上限 CAP 不跨越底层算子波次陡增边界"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "误把 early 模式下慢预填占满解码槽当成硬件算力不足",
+     "type": "CONFIG_TRAP",
+     "detail": "运行 batch 很小却全池排队是跨阶段申槽时机配置不当造成的假性满载，并非 GPU 算力或网络带宽到达物理上限。",
+     "evidence": [
+      "rn2_srv_reanchor_early_slot_slow_p"
+     ]
+    },
+    {
+     "title": "SGLang 25c1c439 对延迟申槽的拓扑限制与默认缓冲槽归零陷阱",
+     "type": "VERSION_TRAP",
+     "detail": "pd_disaggregation_hook.py:209-251 仅允许 Mooncake 后端在 TP1/CP1/PP1 全注意力或稀疏注意力池启用 prefill_complete；同文件 133-143 行在单秩并发 > 32 时默认将缓冲槽置为 0。",
+     "evidence": [
+      "rn_srv_sglang_prefill_complete_guards",
+      "rn2_srv_reanchor_pd_slots_perworker32"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_srv_local_t36_dspark_pd_hol",
+    "rn2_srv_reanchor_early_slot_slow_p",
+    "rn2_srv_reanchor_pd_slots_perworker32",
+    "rn2_srv_reanchor_pd_slots_wave",
+    "rn_srv_local_t17_hol_prealloc",
+    "rn_srv_sglang_extra_slots_hook",
+    "rn_srv_sglang_prefill_complete_guards",
+    "rn_srv_vllm_dp_admission_scope"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_serving",
+   "topic": "serving.admission_and_slo",
+   "domain": "serving"
+  },
+  {
+   "id": "serving.admission_and_slo.overload_and_watermark_admission",
+   "kind": "established",
+   "title": "过载早拒、冷突发超时与分级水位准入",
+   "summary": "在负载率 ρ < 1 的有限突发下按最坏冷预填耗时放宽各级超时以防误杀；在 ρ ≥ 1 的持续过载下于首字生成前提前拒绝必违约请求，并仅在低 KV 水位时放行低优回填流量。",
+   "principles": [
+    "P08",
+    "P02"
+   ],
+   "idea": {
+    "problem": "长上下文冷突发在预填完成前因无流式字节输出被网关空闲超时误杀；持续过载时全盘接纳请求会导致整池排队无限膨胀、全员超时；离线批量请求占满 KV 池还会迫使高优在线请求触发显存撤回。",
+    "insight": "当平均负载率 ρ < 1 时，突发积压总能在有限时间内排空，最坏首字静默时间 T_cold_max 可预先算出，把流空闲与请求超时设在 3×T_cold_max 以上即可避免杀掉已算完大半的长预填；而当 ρ ≥ 1 时队列只会持续发散，在首字开始计算前拒绝预计必然超时的请求，可直接省下这部分无效预填算力。分级水位准入则通过为高优流量预留 `(U_crit − U_backfill)` 比例的 KV 空间，消除高峰期昂贵的显存撤回重算。",
+    "how": [
+     "在 ρ < 1 的预热或闭环压测场景，按 `T_cold_max = max(L_in_max/R_pf_rank + T_enc, skew·N_burst·L_in_avg/R_pf_cluster)` 将流空闲、请求总超时与陈旧连接超时按约 3:3:6 倍 `T_cold_max` 放宽，或开启周期性 SSE 注释保活帧。",
+     "在开放到达率（arrival:open_qps）且业务契约允许拒单的生产场景，当预测排队加预填耗时 `W_P + T_P > ttft_p99_s` 时直接在首字前返回 HTTP 429/503。",
+     "多等级混跑时，限制低优先级批量请求仅在分页 KV 占用率 `U_kv < U_backfill`（常取 0.70–0.80）时准入放行，并设置高低双阈值滞回防止频繁抖动。"
+    ],
+    "when_to_think": "当观测到长请求在固定秒数（如 180 s）成批报出 `SSE upstream idle timeout`、流量洪峰下全池 SLA 达标率断崖下跌，或混跑批量任务后在线高峰频繁触发显存撤回时，应考虑采用该方法。"
+   },
+   "physics": "有限突发（ρ < 1）不误杀条件：τ_idle ≥ 3·T_cold_max 且 τ_stale ≥ 2·τ_req ≥ 2·τ_idle；持续过载（ρ ≥ 1）稳态条件：入口早拒控制有效到达率 λ_eff ≤ μ，每秒省下 (λ − λ_eff)·T_P 的无效预填。",
+   "variants": [
+    {
+     "name": "按冷预填上限放宽超时与保活",
+     "when": "平均负载率 ρ < 1 的冷启动预热期或严禁丢单的闭环基准压测",
+     "note": "调大网关三级流超时阈值，或在预填等待期由网关向客户端定时发送 SSE 注释保活帧。"
+    },
+    {
+     "name": "预测延迟首字前早拒（Early Reject）",
+     "when": "开放流量（arrival:open_qps）持续超出集群产能且契约允许返回限流码时",
+     "note": "如 Mooncake 与 sgl-router 准入器，在消耗 GPU 预填算力前直接拦截必违约请求。"
+    },
+    {
+     "name": "分页 KV 双水位分级回填",
+     "when": "在线交互流量峰谷明显、利用低谷余量混跑离线批处理任务时",
+     "note": "如 GAIE 与 llm-d 水位过滤器，KV 占用越过回填线即暂停批量准入，把剩余空间留给在线突发。"
+    }
+   ],
+   "merged_from": [
+    "serving.admission.overload_timeout_guard",
+    "serving.priority_slo.watermark_tiered_admission"
+   ],
+   "gain_sources": [
+    {
+     "source": "彻底消除网关流空闲超时对超长冷预填的半途误杀",
+     "why": "保证耗时上百秒的百万 token 级冷预填顺利算完落盘，避免前功尽弃与客户端重试风暴。",
+     "typical": "百万上下文最坏冷预填约 198 s（大于默认 180 s 空闲超时），放宽为 1800/1800/3600 s 后超时误杀清零",
+     "evidence": [
+      "rn2_srv_reanchor_router_180s_idle"
+     ],
+     "observed_in": [
+      "DeepSeek-V4.1-Flash-NVFP4@RTX PRO 6000D(SM120)"
+     ]
+    },
+    {
+     "source": "持续过载下省去必违约预填并为高优流量保住 KV 安全垫",
+     "why": "首字前拒单防止 GPU 算力浪费在注定超时的请求上，低水位回填避免在线高峰触发昂贵的 KV 驱逐重算。",
+     "typical": "视过载倍数与在线/批量混跑比例而定，目前暂无跨场景统一百分比",
+     "evidence": [
+      "rn_srv_mooncake_early_reject",
+      "rn2_srv_llmd_slo_headroom_filter"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "网关默认流空闲超时短于总请求超时导致预填中途断流",
+     "symptom": "长上下文请求在约 180 s 处规律性断开，同时后端收到 `/abort_request` 取消指令。",
+     "cause": "sgl-router 0.1.0 默认 `stream_idle_timeout_secs` 为 180 s，小于 `request_timeout_secs` 的 300 s。",
+     "mitigation": "按最坏冷预填耗时 `3 × T_cold_max` 同步上调流空闲超时与请求总超时。",
+     "evidence": [
+      "rn2_srv_reanchor_router_180s_idle"
+     ]
+    },
+    {
+     "issue": "在闭环压测契约中误开启过载丢单导致违规扣分",
+     "symptom": "成功请求的平均延迟表面变好，但客户端统计的失败请求数显著上升。",
+     "cause": "标准闭环压测工具（如 AIPerf）会将全部 429/503 失败响应计入总请求分母或判为契约违约。",
+     "mitigation": "闭环固定并发压测期间严禁开启主动拒单，仅通过放宽超时与后端排队调度吸收突发。",
+     "evidence": [
+      "rn_sz_aiperf_goodput_frac"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 30,
+    "high_pct": 100,
+    "assumption": "按 SLA 达标有效吞吐（Goodput）计：开放流量持续超过 1.2 倍集群容量时相对无早拒的提升；负载低于容量时约为 0",
+    "basis": "supported",
+    "evidence": [
+     "rn_srv_mooncake_early_reject"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "sgl-router 三级超时与 reorg 分桶准入",
+     "where": "sgl-router/src/config/types.rs:56-91",
+     "verified_platforms_dtypes": "CPU 网关，本地 SM120 集群实测",
+     "verified_models": "DeepSeek-V4.1-Flash-NVFP4",
+     "perf_and_pitfalls": "分桶准入配置若未覆盖某段输入长度会返回 HTTP 400，所有候选节点均超出水位时返回 HTTP 503。",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn2_srv_reanchor_router_180s_idle",
+      "rn_srv_sgl_router_reorg_buckets"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_serving_admission_and_slo_cold_timeouts",
+     "title": "按 3 倍最坏冷预填耗时校准网关三级超时阈值",
+     "track": "quick_cherry_pick",
+     "trigger": "长上下文冷突发最坏预填耗时 T_cold_max 超过 120 s",
+     "expected_gain": "消除长请求首字生成前的空闲超时误杀",
+     "gain_estimate": {
+      "low_pct": null,
+      "high_pct": null,
+      "metric": "吞吐",
+      "basis": "verified",
+      "assumption": "可靠性护栏，无固定比例"
+     },
+     "effort": "低",
+     "evidence": [
+      "rn2_srv_reanchor_router_180s_idle"
+     ]
+    },
+    {
+     "id": "op_serving_admission_and_slo_early_reject_backfill",
+     "title": "上线开放流量预测早拒与 KV 双水位分级回填控制",
+     "track": "long_term",
+     "trigger": "开放 QPS 场景按 SLA 达标有效吞吐计分且存在流量洪峰或离在线混跑",
+     "expected_gain": "保障已接纳请求正常达标，消除过载期的连环雪崩超时",
+     "gain_estimate": {
+      "low_pct": 30,
+      "high_pct": 100,
+      "metric": "吞吐",
+      "basis": "supported"
+     },
+     "effort": "中",
+     "evidence": [
+      "rn_srv_mooncake_early_reject"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "auditor",
+     "target": "audit.compliance_and_ceilings.full_denominator_and_contract_audit",
+     "ask": "核验网关超时配置与限流开关符合当前压测或生产 SLA 契约",
+     "contract": "闭环压测契约下主动拒单数为 0"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "sgl-router 0.1.0 默认 180 s 流空闲超时静默掐断长冷预填",
+     "type": "VERSION_TRAP",
+     "detail": "源码 `types.rs:56-84` 默认将流空闲超时设为 180 s，长请求在首字产出前因流上无字节传输会被提前切断并向引擎发送取消。",
+     "evidence": [
+      "rn2_srv_reanchor_router_180s_idle"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_srv_llmd_slo_headroom_filter",
+    "rn2_srv_reanchor_router_180s_idle",
+    "rn_srv_mooncake_early_reject",
+    "rn_srv_sgl_router_reorg_buckets",
+    "rn_sz_aiperf_goodput_frac"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_serving",
+   "topic": "serving.admission_and_slo",
+   "domain": "serving"
+  },
+  {
+   "id": "serving.admission_and_slo.timeout_cancel_and_circuit_isolation",
+   "kind": "established",
+   "title": "断连取消跨阶段回收、分级超时与故障熔断",
+   "summary": "客户端断连或超时后在一个引擎步内将取消指令贯通传至预填与解码两端以回收算力和 KV 显存，按请求等级配置有界超时，并仅对真实连接与服务故障触发熔断。",
+   "principles": [
+    "P08",
+    "P02"
+   ],
+   "idea": {
+    "problem": "客户端断开或超时后，若取消信号未传到后端（尤其是非流式请求、首包返回前或 P-D 跨池交接前），GPU 会继续空跑废算并长期占住分页 KV；未设上限的读超时会挂死连接，而把 429/503 背压当成宕机熔断则会误摘健康实例。",
+    "insight": "已放弃请求多跑的每一步解码和未释放 KV 多占的每一秒，都会直接转化为正常请求的排队等待。将断连检测与取消下发延迟压到一个引擎步以内，可使无效计算占比 η 趋近于 0；在 P-D 分离下通过双端显式取消通知与待传队列到期回收缩短 τ_reclaim，即可杜绝孤儿 KV 泄漏。同时必须区分“节点过载背压（429/503）”与“实例真实故障”，过载应改派分流而非触发熔断摘除，否则存活池缩水会引发连环过载雪崩。",
+    "how": [
+     "在网关使用流销毁即发取消的守卫包装（如 `AbortOnDropStream`），并在非流式等待与首包响应头返回前并行轮询 `is_disconnected()`；P-D 分离下同步向预填与解码两端发送释放通知（如 vLLM `NIXL.send_notif`），并为待传 KV 队列配置超时自动回收。",
+     "按业务等级的最坏冷预填耗时设置分级空闲超时 `τ_idle,k ≥ 3 · T_cold,max,k`；严禁使用无界读超时 `ClientTimeout(total=None)`，将后端建连超时设为约 10 s。",
+     "故障重试严格限制在尚未向客户端发出首字节之前（防止输出文本重复拼接）；熔断器排除 HTTP 429/503 背压码与普通参数错误，且在全池熔断时自动退回 fail-open 保底放行。"
+    ],
+    "when_to_think": "当客户端退出压测后后端 GPU 利用率迟迟不降、预填池分页 KV 占用只升不降、偶发后端卡死导致请求永久挂起，或流量高峰后健康实例被成批熔断摘除时，应考虑采用该方法。"
+   },
+   "physics": "断连算力浪费率 η = p_abort · min(1, Δt_cancel / T_rem)；单条异常请求最大挂起时长上界 ≤ max(τ_conn, τ_idle)。",
+   "variants": [
+    {
+     "name": "单池全生命周期断连取消",
+     "when": "单池混部部署、无跨实例池 KV 交接时",
+     "note": "结合流对象析构守卫与首包响应头返回前的客户端连接状态并行轮询，一步内释放槽位。"
+    },
+    {
+     "name": "P-D 分离双端取消与孤儿 KV 到期回收",
+     "when": "预填-解码分离部署、存在跨网 KV 握手的场景",
+     "note": "断连时同步通知预填与解码两端释放状态；注意 SGLang 搭配 NIXL 时拉取前断连默认无超时回收，需补齐预填侧到期清页。"
+    }
+   ],
+   "merged_from": [
+    "serving.admission.cancellation_circuit_isolation",
+    "serving.priority_slo.deadline_timeout_abort_propagation"
+   ],
+   "gain_sources": [
+    {
+     "source": "客户端断连后秒级中止后端无效预填与解码",
+     "why": "不再为已经离开的客户端继续消耗 GPU 算力与解码并发槽位。",
+     "typical": "节省的 GPU 算力比例近似等于客户端中途取消率乘以取消时刻剩余输出长度占比",
+     "evidence": [
+      "rn2_srv_sglang_raii_abort"
+     ]
+    },
+    {
+     "source": "分离过载背压与真实故障，配合心跳探活防雪崩",
+     "why": "流量洪峰返回 429/503 时不误摘健康实例，真实宕机实例则通过短超时与心跳快速隔离。",
+     "typical": "网关熔断器常取连续 3 次真实故障触发、冷却 30 s，解码端每 5 s 心跳探活对端",
+     "evidence": [
+      "rn2_srv_sgl_router_cb_retries",
+      "rn2_srv_llmd_sglang_pd_cancel"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "非流式请求或首包发出前客户端断连漏检",
+     "symptom": "客户端早已断开非流式长请求，后端引擎仍在满载继续计算直至生成结束。",
+     "cause": "代理层只在写出流式 chunk 时检查套接字状态，等待首包响应头期间未监听对端关闭事件。",
+     "mitigation": "在等待上游返回首包响应头期间启动并行协程监听客户端 `is_disconnected()` 事件。",
+     "evidence": [
+      "rn2_srv_vllm_prodstack_cancel_nonstream"
+     ]
+    },
+    {
+     "issue": "上游客户端配置无界读超时导致死连接永久挂起",
+     "symptom": "后端个别进程卡死或网络半开闪断后，网关侧在途请求永久挂起不返回。",
+     "cause": "HTTP 客户端设置了 `ClientTimeout(total=None)`，底层缺少套接字读静默超时保护。",
+     "mitigation": "显式拆分配置约 10 s 建连超时与 300 s 量级的流式读静默超时。",
+     "evidence": [
+      "rn2_srv_vllm_prodstack_backend_timeouts"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": null,
+    "high_pct": null,
+    "assumption": "暂无统一公开百分比；可挽回的有效吞吐近似等于中途取消率乘以剩余未生成长度占比",
+    "basis": "supported",
+    "evidence": [
+     "rn2_srv_sglang_raii_abort"
+    ]
+   },
+   "evidence_tier": "supported",
+   "implementations": [
+    {
+     "name": "sgl-router `AbortOnDropStream`/熔断；production-stack；`NIXL.send_notif`",
+     "where": "SGLang PR #11399；production-stack PR #867/#1040；llm-d PD 指南",
+     "verified_platforms_dtypes": "CPU 侧，与 GPU 型号无关",
+     "verified_models": "SGLang / vLLM 后端模型",
+     "perf_and_pitfalls": "网关将 HTTP 429/503 仅归类为瞬时背压触发重选路，不计入实例故障熔断计数。",
+     "status": "DOC_CLAIM",
+     "refnotes": [
+      "rn2_srv_sgl_router_outcome_split",
+      "rn2_srv_llmd_sglang_pd_cancel"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_serving_admission_and_slo_abort_breaker_guard",
+     "title": "启用全阶段断连即刻取消并配置 429/503 不计入熔断",
+     "track": "quick_cherry_pick",
+     "trigger": "客户端断开后后端仍在空跑解码，或高峰期出现误熔断雪崩",
+     "expected_gain": "断连后秒级释放槽位与 KV 显存，消除高峰期健康节点误摘除",
+     "gain_estimate": {
+      "low_pct": null,
+      "high_pct": null,
+      "metric": "吞吐",
+      "basis": "supported",
+      "assumption": "按取消率 × 剩余输出占比"
+     },
+     "effort": "低",
+     "evidence": [
+      "rn2_srv_sglang_raii_abort"
+     ]
+    },
+    {
+     "id": "op_serving_admission_and_slo_pd_orphan_kv_reclaim",
+     "title": "为 P-D 分离补齐解码拉取前断连的预填侧孤儿 KV 到期回收",
+     "track": "long_term",
+     "trigger": "压测或生产中客户端首包前取消后，预填池 KV 显存水位只升不降",
+     "expected_gain": "预计挽回 5%–30% 被孤儿请求长期占用的预填 KV 显存",
+     "gain_estimate": {
+      "low_pct": 5,
+      "high_pct": 30,
+      "metric": "显存",
+      "basis": "theory",
+      "assumption": "首包前取消率 ≥ 5%"
+     },
+     "effort": "中",
+     "evidence": [
+      "rn2_srv_llmd_sglang_pd_cancel"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "comm",
+     "target": "comm.kv_transfer.zero_copy_rdma_mnnvl_and_nixl",
+     "ask": "下发取消指令释放分页 KV 前，确保先中止或等待在途 RDMA 传输完成",
+     "contract": "严禁远端网卡向已释放重用的物理显存页继续写入数据"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "SGLang 搭配 NIXL 在解码端拉取前断连会残留预填侧孤儿 KV",
+     "type": "VERSION_TRAP",
+     "detail": "据 llm-d 官方文档记录，若客户端在预填完成但解码端尚未发起 NIXL 拉取前断连，预填侧缺少自动超时回收机制，长期运行会耗尽 KV 池。",
+     "evidence": [
+      "rn2_srv_llmd_sglang_pd_cancel"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_srv_llmd_sglang_pd_cancel",
+    "rn2_srv_sgl_router_cb_retries",
+    "rn2_srv_sgl_router_outcome_split",
+    "rn2_srv_sglang_raii_abort",
+    "rn2_srv_vllm_prodstack_backend_timeouts",
+    "rn2_srv_vllm_prodstack_cancel_nonstream"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_serving",
+   "topic": "serving.admission_and_slo",
+   "domain": "serving"
+  },
+  {
+   "id": "serving.admission_and_slo.tenant_fair_queuing_and_priority",
+   "kind": "established",
+   "title": "多租户加权公平排队与优先级插队",
+   "summary": "按扣除缓存命中后的新增输入 token 与输出 token 加权累计租户消耗并优先调度低消耗租户；跨等级在预填分块边界插队，同一优先级内按最长前缀匹配重排。",
+   "principles": [
+    "P08",
+    "P09"
+   ],
+   "idea": {
+    "problem": "按请求条数或先来先服务排队时，长上下文大户与冷长请求会严重阻塞短请求租户；设静态硬配额会让空闲 GPU 白白闲置；而纯按静态优先级硬排又会打散同批共享前缀复用。",
+    "insight": "不同请求的真实算力消耗相差上百倍，多租户公平必须按实际资源消耗记账：预填只计未命中缓存的新增输入 token，解码计每步生成 token（即虚拟 token 计数器 VTC），只要队列非空就保持工作守恒放行，同时把持续积压租户间的服务量差距严格锁在 2 倍单请求最大开销以内。跨等级在预填 chunk 边界允许高优请求插队，可将短交互请求被十万 token 冷请求阻塞的最坏等待从整条 `L_cold / R_pf` 压缩到单个分块 `B_chunk / R_pf`（从数十秒降至亚秒级）；同一优先级内部再按最长前缀匹配（LPM）排序，保住缓存局部性。",
+    "how": [
+     "在网关入口注入租户身份与 `priority` 等级，跨副本汇总维护 VTC 虚拟时间账本；预填与解码权重比 `w_p : w_q` 按目标硬件每 token 实测耗时标定（论文默认 1:2），且必须扣除前缀缓存命中 token（否则 90% 命中率下账面消耗会虚高 10 倍）。",
+     "在推理引擎开启优先级与同级前缀匹配联合调度（如 SGLang `--enable-priority-scheduling --schedule-policy lpm`），对同优先级窗口内请求按前缀重合度重排。",
+     "开启分块预填作为跨等级无损插队边界；若启用显存撤回抢占，须同时配置最小优先级差门槛与低优等待时间老化晋升（aging）防饥饿。"
+    ],
+    "when_to_think": "当集群总流量未超产能但短请求租户仍排队数十秒、固定速率限流报出大量 429 而 GPU 利用率偏低，或多轮热续接请求被冷长请求拖慢时，应考虑采用该方法。"
+   },
+   "physics": "租户虚拟时间步进 V_u += (w_p · L_uncached + w_q · ΔL_out) / ω_u；引擎复合排序键为 (−priority, −L_cached, t_arr)；被撤回请求的恢复代价为 min(L / R_pf, 2 · L · b_kv / BW_offload)。",
+   "variants": [
+    {
+     "name": "虚拟 token 计数加权公平排队（VTC）",
+     "when": "多租户共享集群、存在高频长上下文或长输出大户挤压普通租户时",
+     "note": "空闲时允许大户借用全池算力，拥塞时按权重严格隔离；注意同一租户内部的超长冷请求仍会阻塞该租户自己的短请求。"
+    },
+    {
+     "name": "跨等级分块插队加同级最长前缀匹配（Priority + LPM）",
+     "when": "高优在线交互请求与低优离线批量任务混跑在同一实例池时",
+     "note": "SGLang PR #51229 起支持优先级与 LPM 共存（开启优先级后原单级有界重排窗口自动停用，需配等待老化防饥饿）。"
+    }
+   ],
+   "merged_from": [
+    "serving.priority_slo.vtc_fair_queuing",
+    "serving.priority_slo.priority_lpm_preemption"
+   ],
+   "gain_sources": [
+    {
+     "source": "预填分块边界插队彻底解除超长冷请求的队头阻塞",
+     "why": "高优或热续接请求无需等前序十万 token 冷请求全部算完，在当前 chunk 结束边界即可立即切入执行。",
+     "typical": "双副本实测多轮热续接 TTFT p50 从 32.29 s 降至 2.68 s，p99 从 32.53 s 降至 3.21 s（降低 90.14%）",
+     "evidence": [
+      "rn_srv_local_t12_lpm_preempt_dual_router"
+     ],
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，LPM 子块抢占"
+     ]
+    },
+    {
+     "source": "按真实未命中计算成本加权且保持工作守恒的多租户公平",
+     "why": "低谷期不设硬限流白白空转 GPU，高峰期按租户配额与实际算力消耗精确收敛服务比例。",
+     "typical": "理论证明积压租户间服务偏差具有 2 倍最大单请求开销紧上界（论文默认预填与解码计费权重比 1:2）",
+     "evidence": [
+      "rn2_srv_vtc_fair_queuing",
+      "rn2_srv_vtc_weights"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "照搬默认固定计费权重偏离目标硬件与模型的真实每 token 耗时",
+     "symptom": "按账面虚拟时间看似公平，但某类长输入或图文租户实际占用的 GPU 时间显著偏高。",
+     "cause": "稀疏注意力、低比特量化与多模态视觉编码都会大幅改变预填与解码的单位 token 耗时比。",
+     "mitigation": "上线前在目标硬件与量化配置下实测单 token 预填和解码斜率，重新标定 `w_p : w_q`。",
+     "evidence": [
+      "rn2_srv_vtc_weights"
+     ]
+    },
+    {
+     "issue": "纯静态优先级在高负载下导致低优先级请求长期饥饿超时",
+     "symptom": "高优流量持续不断时，低优批量请求一直排在队尾直至触发总超时失败。",
+     "cause": "静态排序键未纳入请求已等待时长，新到达的高优请求不断插到老请求前面。",
+     "mitigation": "引入随排队等待时间线性加分的优先级老化（aging）机制，或为低优等级保留最小保底并发。",
+     "evidence": [
+      "rn2_srv_sglang_lpm_with_priority"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TTFT",
+    "low_pct": 50,
+    "high_pct": 90,
+    "assumption": "超长冷请求与短增量热请求混跑时受保护等级请求的 TTFT p99 降幅；无排队轻负载下收益约为 0",
+    "basis": "verified",
+    "evidence": [
+     "rn_srv_local_t12_lpm_preempt_dual_router"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "SGLang 优先级调度 + lpm 与子块抢占",
+     "where": "SGLang PR #51229、#56827",
+     "verified_platforms_dtypes": "本地实测 SM120，wq:nvfp4",
+     "verified_models": "DeepSeek-V4.1-Flash-NVFP4",
+     "perf_and_pitfalls": "支持跨等级优先级与同级 LPM 联合排序，分块边界子块抢占已在本地多轮长上下文压测中验证。",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn2_srv_sglang_lpm_with_priority",
+      "rn_srv_local_t12_lpm_preempt_dual_router"
+     ]
+    },
+    {
+     "name": "VTC 公平调度器",
+     "where": "arXiv:2401.00588v2",
+     "verified_platforms_dtypes": "CPU 侧，与 GPU 型号无关",
+     "verified_models": "连续批处理模型",
+     "perf_and_pitfalls": "调度逻辑位于 CPU 控制面，与底层 GPU 代际无关；本知识库覆盖的 Hopper/Blackwell 集群暂无独立公开基准数字。",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn2_srv_vtc_fair_queuing"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_serving_admission_and_slo_enable_prio_lpm",
+     "title": "开启跨等级优先级调度、同级 LPM 排序与分块边界抢占",
+     "track": "quick_cherry_pick",
+     "trigger": "混跑负载下多轮热续接或高优短请求的 TTFT p99 飙升至数十秒",
+     "expected_gain": "受保护等级请求的 TTFT p99 降低 50%–90%",
+     "gain_estimate": {
+      "low_pct": 50,
+      "high_pct": 90,
+      "metric": "TTFT",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "evidence": [
+      "rn_srv_local_t12_lpm_preempt_dual_router"
+     ]
+    },
+    {
+     "id": "op_serving_admission_and_slo_vtc_ledger_aging",
+     "title": "在路由网关构建扣除缓存命中的 VTC 公平账本与等待老化机制",
+     "track": "long_term",
+     "trigger": "多租户混跑下受大户挤占的中小租户 TTFT p95 超过全池均值 2 倍以上",
+     "expected_gain": "受挤占租户排队延迟预计降低 20%–60%（理论推导）",
+     "gain_estimate": {
+      "low_pct": 20,
+      "high_pct": 60,
+      "metric": "TTFT",
+      "basis": "theory",
+      "assumption": "租户负载明显偏斜"
+     },
+     "effort": "中",
+     "evidence": [
+      "rn2_srv_vtc_fair_queuing"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "prefill",
+     "target": "prefill.scheduling_and_execution.lpm_preempt_and_fair_order",
+     "ask": "对齐引擎侧分块预填挂起边界与同优先级 LPM 重排窗口大小",
+     "contract": "高优插队挂起低优预填时，低优请求已算完的前序 chunk KV 不被驱逐丢弃"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "在 SGLang PR #56827 之前的版本误传 `--schedule-policy priority` 会直接报错退出",
+     "type": "VERSION_TRAP",
+     "detail": "早期版本未在 `--schedule-policy` 枚举中实现 `priority` 分支而抛出 ValueError，正确配法是传 `--enable-priority-scheduling` 并搭配 `--schedule-policy lpm`。",
+     "evidence": [
+      "rn2_srv_sglang_priority_flag_trap"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_srv_sglang_lpm_with_priority",
+    "rn2_srv_sglang_priority_flag_trap",
+    "rn2_srv_vtc_fair_queuing",
+    "rn2_srv_vtc_weights",
+    "rn_srv_local_t12_lpm_preempt_dual_router"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_serving",
+   "topic": "serving.admission_and_slo",
+   "domain": "serving"
+  },
+  {
+   "id": "serving.admission_and_slo.token_credit_staged_reservation",
+   "kind": "proposal",
+   "title": "KV 字节额度准入与末分块申请解码槽",
+   "summary": "设想方案：由网关按解码池剩余可用 KV 字节额度准入放行，预填阶段前序分块边算边异步推送 KV 而不占解码槽，直到最后 1–2 个分块才申请解码槽完成交接。",
+   "principles": [
+    "P08",
+    "P04",
+    "P02"
+   ],
+   "idea": {
+    "problem": "P-D 分离下若预填前提前锁槽（early）会被慢预填长期空占解码槽；而若等全部预填算完再申槽（prefill_complete），前序分块的 KV 传输又无法与预填计算重叠，长输入下整段传输耗时只能串行叠加上首字延迟。",
+    "insight": "解码运行槽位真正需要被占用的窗口，只包含最后一个预填分块、尾部 KV 传输与后续解码阶段；前 `K − 1` 个分块产出的 KV 完全可以在不持解码运行槽的前提下，利用独立网卡与 DMA 引擎边算边异步流式推往解码池暂存区，与 SM 上的预填计算并行重叠。同时由网关维护解码池全局剩余 KV 字节信用账本，在入口处提前拦住超出总显存承载力的请求，避免末块交接时发生显存溢出。跨池传输时间占预填计算时间的比值 `r_x = b_kv · R_pf / BW_eff` 越高该方案收益越大；当 `r_x < 5%` 时直接使用预填完成后申槽即可。",
+    "how": [
+     "网关实时维护解码池可用状态字节额度 `C_avail = 0.9 · M_KV_D − B_active − B_in_flight`，按请求预估占用预扣信用额度，额度不足时留在网关侧排队。",
+     "预填引擎每算完一个分块便估算剩余预填时间 `T_rem = L_rem / R_pf`；只要 `T_rem > T_handshake + T_chunk_xfer` 就暂不申领解码运行槽，仅将已算完分块的 KV 异步流式推向解码池。",
+     "当预填推进至最后 1–2 个分块时正式发起解码槽握手绑定，并将末尾分块 KV 直传到位无缝转入解码。"
+    ],
+    "when_to_think": "当采用多机 P-D 分离服务中位输入长度 `isl_p50 ≥ 32K` 的长上下文负载，且跨网 KV 传输耗时占预填总时间达 15% 以上时，可评估该设想方案。"
+   },
+   "physics": "稳态占用解码槽数降至 N_D = λ_eff · (T_last_chunk + T_xfer_tail + T_D)；一条切成 K 块的长请求可省去全部排队期与约 (K − 1)/K 预填期的无效占槽，同时将前 K − 1 块的跨网传输掩盖在预填计算之下。",
+   "variants": [],
+   "merged_from": [
+    "serving.admission.token_credit_staged_reservation"
+   ],
+   "gain_sources": [
+    {
+     "source": "相比提前锁槽去掉全部排队期与前 K−1 个分块的槽位空占（机制推导）",
+     "why": "超长冷预填在绝大多数计算时间内不持有解码运行槽，彻底释放解码池并发度。",
+     "typical": "理论推导预计可削减 70%–90% 的预填期无效持槽时长（待原型验证）",
+     "evidence": [
+      "rn_srv_local_t17_hol_prealloc"
+     ]
+    },
+    {
+     "source": "相比预填完成后申槽掩盖前序分块的跨网传输耗时（机制推导）",
+     "why": "前序分块边算边传实现通信与计算重叠，同时全局字节信用账本保证末块绑定时不因显存满而交接失败。",
+     "typical": "理论推导在大 KV 字节模型（如稠密注意力）64K+ 跨机分离下可降低 TTFT 10%–25%（待原型验证）",
+     "evidence": [
+      "rn_srv_sglang_prefill_complete_guards"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "并发波动引起剩余预填耗时 T_rem 估算抖动",
+     "symptom": "申槽时机过早退化为提前占槽，或申槽过晚导致末块算完后空等握手。",
+     "cause": "单请求有效预填吞吐率会随同批混入的其他请求分块数量动态波动。",
+     "mitigation": "采用偏保守的下界速率估算，或直接将申槽触发条件固定在剩余未算分块数 ≤ 1–2 块。",
+     "evidence": []
+    },
+    {
+     "issue": "长输出请求的实际生成长度超出入口预扣的字节信用额度",
+     "symptom": "大量长思考链请求持续解码，使解码池实际分页 KV 占用逼近物理红线。",
+     "cause": "网关准入时只能准确获知输入长度，输出长度仅能按分布分位数预估。",
+     "mitigation": "周期性用引擎真实上报的 `kv_usage` 校准网关信用账本，实际占用超过 88% 时立即暂停新发信用。",
+     "evidence": []
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TTFT",
+    "low_pct": 15,
+    "high_pct": 45,
+    "assumption": "理论推导：中位输入长度 isl_p50 ≥ 32K 且跨网传输占预填耗时 ≥ 15% 时，相对于 early 提前锁槽的 TTFT p90 降幅",
+    "basis": "theory",
+    "evidence": [
+     "rn_srv_sglang_prefill_complete"
+    ]
+   },
+   "evidence_tier": "theory",
+   "implementations": [],
+   "validation_plan": {
+    "minimal_experiment": "先用 0 卡时离散事件仿真器回放 2P+2D 混合轨迹（4K 短请求 + 128K 冷长请求），对比 early、prefill_complete 与末块申槽三种策略的无效占槽率及 TTFT p90；仿真达标后在 1P+1D 环境修改分块钩子实测 100 条请求。",
+    "success_criteria": "相对于 early 策略无效持槽时间降低 60% 以上、TTFT p90 降低 15% 以上，且末块交接握手失败率为 0。",
+    "kill_criteria": "目标模型下传输占比 r_x < 3%，或末块等待握手反而导致预填 GPU 空转率超过 5%。",
+    "effort": "低"
+   },
+   "risks": [
+    "若前序分块先落解码机主机内存再拷入显存，会额外争用解码侧 PCIe 带宽并可能干扰在途解码。",
+    "含递推线性状态层的混合模型需要引擎支持延迟到最后一个分块才分配并写入递归状态槽。"
+   ],
+   "opt_points": [
+    {
+     "id": "op_serving_admission_and_slo_last_chunk_credit_proto",
+     "title": "先完成 0 卡时轨迹仿真验证，再构建末分块申槽与字节信用准入原型",
+     "track": "long_term",
+     "trigger": "P-D 分离下串行跨网传输耗时占预填总时间超过 15%",
+     "expected_gain": "预计长上下文混合负载 TTFT p90 降低 15%–45%（理论推导）",
+     "gain_estimate": {
+      "low_pct": 15,
+      "high_pct": 45,
+      "metric": "TTFT",
+      "basis": "theory"
+     },
+     "effort": "低",
+     "evidence": [
+      "rn_srv_local_t17_hol_prealloc"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "comm",
+     "target": "comm.kv_transfer.layerwise_streaming_and_wire_compression",
+     "ask": "评估分块异步流式推送 KV 的有效网络带宽与 DMA 引擎干扰",
+     "contract": "前序分块后台写入不争抢在途解码关键路径的显存与 PCIe 带宽"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "未先核算传输时间占比 r_x 就盲目引入主机内存暂存中转",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "当模型每 token KV 字节很小时，预填完成后一次性 RDMA 直传显存仅需数十毫秒，若多绕一次主机内存 PCIe 拷贝反而更慢。",
+     "evidence": [
+      "rn_srv_sglang_prefill_complete"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_srv_local_t17_hol_prealloc",
+    "rn_srv_sglang_prefill_complete",
+    "rn_srv_sglang_prefill_complete_guards"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_serving",
+   "topic": "serving.admission_and_slo",
+   "domain": "serving"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "serving.admission.spec_wave_adaptive_cap",
+   "why": "重复：归 decode.batching_and_graph"
+  },
+  {
+   "v2_method": "serving.admission.request_cancellation_circuit_breaker",
+   "why": "重复：并入超时取消方法"
+  },
+  {
+   "v2_method": "serving.admission.normalized_gradient_concurrency_gate",
+   "why": "价值低：只留 1 个设想"
+  },
+  {
+   "v2_method": "serving.priority_slo.slack_edf_kv_demotion",
+   "why": "重复：判据并入公平与优先级方法"
+  },
+  {
+   "v2_method": "serving.priority_slo.pd_credit_token_cancel_lease",
+   "why": "重复：并入末分块设想与超时取消方法"
+  }
+ ],
+ "domain": "serving"
+}

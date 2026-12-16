@@ -1,0 +1,18 @@
+[project]
+name = "rsi-wave"
+version = "0.1.0"
+description = "Zero-hardcode Wave Microkernel for Full-Stack Inference Performance Optimization"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "ruff>=0.6"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100

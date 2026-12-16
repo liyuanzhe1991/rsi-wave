@@ -1,0 +1,910 @@
+{
+ "id": "kvcache.tiering_offload",
+ "category": "memory_and_kvcache",
+ "owner_role": "kvcache",
+ "title": "多级存储卸载（主机内存 / Grace C2C / NVMe / 共享缓存池）",
+ "summary": "将超显存前缀扩展至锁页主存、Grace NVLink-C2C 一致性内存、GPUDirect Storage 直通 NVMe 与跨机共享池，配合预取门限、逐层流式与双向并发隐藏换入延迟。",
+ "principles": [
+  "P02",
+  "P04",
+  "P07",
+  "P09"
+ ],
+ "core_idea": "建立多级存储卸载的唯一有效容量、换入耗时与计算传输重叠账本：围绕下级存储池容量 M_tier、跨卡单写共享去重、直通 DMA 跳数 h_hop 与聚块粒度 S_io、远端预取门限 L_th 以及前算后读会师比例 θ 五个旋钮，在显存热池、本机锁页或一致性主存、直通 NVMe 与跨机共享池间最小化淘汰重算与暴露换入延迟。",
+ "model": {
+  "objective": "在换入状态逐位等价、满足 TTFT/TPOT 延迟预算且全部存储节点计入物理卡分母的前提下，最小化工作集溢出引发的重复预填与未被掩盖的 I/O 等待时间，最大化每张卡的有效吞吐。",
+  "equations": [
+   "多级唯一容量与双写余量：状态跨卡复制倍数 R_dup(s) = P_a / (min(P_a, G_s) · C_seq)；将跨卡重复状态合并为单份写入共享内存段或全局池（副本数 k_rep = 1）时，容量 M_tier 可容纳唯一 token 数 M_tier / Σ_s b_s；包含式同步双写下显存热页同时占主存槽位，仅当 M_L2 > M_L1 时主存层才有承载溢出冷前缀的净余量。",
+   "换入耗时与卸载损益边界：换入 L_hit 个命中 token 耗时 T_load = α_io + h_hop · L_hit · b_kv / BW_tier(S_io)，点对点 DMA 把中转双跳压为单跳（h_hop = 1）并聚成大块 S_io 方能逼近线速；仅当 p_hit · (T_pf(L_hit) - T_load) > T_lookup + T_wb 时卸载优于重算，本轮新增低于门限 L_th 时跳过远端查询免低命中拆批。",
+   "异构流重叠、双向会师与冷读放大：独立拷贝引擎在排队窗掩盖远端预取，逐层流式换入仅暴露首层传输；慢速外存换入与重算同量级时，从头正向现算 θ · L_hit 并从末尾逆向加载 (1 - θ) · L_hit，耗时降为 max(T_pf(θ · L_hit), T_load((1 - θ) · L_hit)) + t_exp；解码直读占比 β_cold 的主存冷页会使访存放大 (1 - β_cold + β_cold · BW_mem / BW_tier) 倍。"
+  ],
+  "tradeoffs": [
+   "同步双写 vs 淘汰时回写：生成时同步双写让热页淘汰免等刷盘且持久保活块索引，但占等量下级槽位并翻倍写流量；淘汰时回写省带宽与槽位，但突发填满热池会触发同步刷写阻塞拉出秒级 TTFT 尖峰。",
+   "调低预取门限 L_th 与增大聚块 S_io：调低 L_th 能多捞中等长度命中，但多轮短增量查远端近零命中且把请求移出批队列伤吞吐；聚大块 S_io 可摊薄启动延迟 α_io，代价是分配与淘汰粒度变粗。",
+   "中心聚合共享池 vs 对等直拉侧车：跨节点聚合池提供全局大容量与异构分片复用，但需经两跳网络（h_hop = 2）；本机主存自管配路由提示单跳对等拉取省双写与中心锁，但依赖网关准确透传缓存位置提示。"
+  ],
+  "breaks_when": [
+   "主机未放开锁页配额（memlock）、跨 NUMA 访存、小页未聚合，或主机拷贝与跨卡通信争抢同一 PCIe 根链路，使实测有效带宽远低于硬件线速。",
+   "多并发争抢共享网卡或 NVMe 队列致带宽抖动使静态会师点失效，或混合模型中独立计量的线性递推状态池先于 KV 池淘汰导致有 KV 却无法续算。"
+  ]
+ },
+ "physics": "多级唯一容量与双写余量：状态跨卡复制倍数 R_dup(s) = P_a / (min(P_a, G_s) · C_seq)；将跨卡重复状态合并为单份写入共享内存段或全局池（副本数 k_rep = 1）时，容量 M_tier 可容纳唯一 token 数 M_tier / Σ_s b_s；包含式同步双写下显存热页同时占主存槽位，仅当 M_L2 > M_L1 时主存层才有承载溢出冷前缀的净余量。；换入耗时与卸载损益边界：换入 L_hit 个命中 token 耗时 T_load = α_io + h_hop · L_hit · b_kv / BW_tier(S_io)，点对点 DMA 把中转双跳压为单跳（h_hop = 1）并聚成大块 S_io 方能逼近线速；仅当 p_hit · (T_pf(L_hit) - T_load) > T_lookup + T_wb 时卸载优于重算，本轮新增低于门限 L_th 时跳过远端查询免低命中拆批。；异构流重叠、双向会师与冷读放大：独立拷贝引擎在排队窗掩盖远端预取，逐层流式换入仅暴露首层传输；慢速外存换入与重算同量级时，从头正向现算 θ · L_hit 并从末尾逆向加载 (1 - θ) · L_hit，耗时降为 max(T_pf(θ · L_hit), T_load((1 - θ) · L_hit)) + t_exp；解码直读占比 β_cold 的主存冷页会使访存放大 (1 - β_cold + β_cold · BW_mem / BW_tier) 倍。",
+ "glossary": [
+  {
+   "term": "L1 / L2 / L3",
+   "plain": "L1 显存热池，L2 本机主存（DDR5/LPDDR5X），L3 NVMe 或跨机池。"
+  },
+  {
+   "term": "write_through / write_back / buffer_only",
+   "plain": "write_through 生成双写（L1 占 L2 槽）；write_back 淘汰刷写；buffer_only 周转缓冲。"
+  },
+  {
+   "term": "NVLink-C2C / GDS",
+   "plain": "C2C 为 Grace-GPU 900 GB/s 一致性互联；GDS 经 cuFile/uGDS 让 NVMe 直访显存。"
+  },
+  {
+   "term": "KVCR / NIXL / router_hint",
+   "plain": "KVCR 凭 router_hint 经 NIXL 单跳拉邻机块并保活；page_first 同页多层连排。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "Grace 或本机 DRAM 充裕的多轮/长文负载，工作集超显存",
+   "requires_traits": [],
+   "num": {
+    "host_dram_gb": ">=128",
+    "prefix_hit": ">=0.4",
+    "isl_p50": ">=2048"
+   },
+   "first_methods": [
+    "kvcache.tiering_offload.host_dram_and_grace_c2c_offload",
+    "kvcache.tiering_offload.prefetch_write_and_bidirectional_overlap"
+   ]
+  },
+  {
+   "when": "多机分叉、TB 级挂 NVMe，或慢存长文读算耗时接近",
+   "requires_traits": [],
+   "num": {
+    "prefix_hit": ">=0.3",
+    "isl_p50": ">=4096"
+   },
+   "first_methods": [
+    "kvcache.tiering_offload.nvme_gds_and_distributed_kv_pool",
+    "kvcache.tiering_offload.prefetch_write_and_bidirectional_overlap",
+    "kvcache.tiering_offload.layerwise_adaptive_compute_or_load"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "kvcache.tiering_offload.host_dram_and_grace_c2c_offload",
+   "kind": "established",
+   "title": "本机主存卸载：PCIe 锁页内存、瞬态缓冲去重与 Grace NVLink-C2C 统一主存",
+   "summary": "利用锁页 DDR5 或 Grace C2C LPDDR5X 承接超显存历史 KV，留足同步双写余量、消除大 TP 冗余并隔离解码热页，以单跳换入替代整段重算。",
+   "principles": [
+    "P02",
+    "P04",
+    "P07",
+    "P09"
+   ],
+   "merged_from": [
+    "kvcache.tiering_offload.hicache_pyramid",
+    "kvcache.tiering_offload.grace_c2c_unified_offload"
+   ],
+   "variants": [
+    {
+     "name": "PCIe 同 NUMA 锁页写穿（write_through）",
+     "when": "常规双路/单路主机（host:numa1/numa2）且各 TP 卡 KV 互不相同",
+     "note": "同 NUMA 锁页 DMA 可达 50~56 GB/s；因 L1 热页同时占 L2 槽位，需配 L2 >= 2×L1 留足净溢出空间。"
+    },
+    {
+     "name": "buffer_only + 共享内存段单写去重",
+     "when": "TP>=8 且各卡 KV 逐位相同（attn:mla）导致主存按 TP 倍膨胀",
+     "note": "解除 L2 > L1 包含式占用，仅由单写者向单份共享段写入（k_rep=1），消除多卡重复占主存。"
+    },
+    {
+     "name": "Grace NVLink-C2C 一致性主存扩展",
+     "when": "搭载 host:grace_c2c 且总工作集超出单卡 HBM 容量",
+     "note": "经 900 GB/s C2C 直访 LPDDR5X（约为 PCIe Gen5 的 7 倍）承接停顿会话，活跃解码页迁回 HBM 保步时。"
+    }
+   ],
+   "idea": {
+    "problem": "单机显存热池装不下多轮思考间隔期间挂起的会话或超长上下文（即使在 4-bit 权重下仍由 KV 占大头）的活跃工作集，频繁淘汰迫使后续轮次整段重算。",
+    "insight": "利用充裕的本机主存保活停顿期历史前缀，单跳 DMA 换入耗时比重新做二次方预填快一个数量级。PCIe 机型通过绑定同侧 NUMA 锁页大页并让大 TP 复制型状态共写单份共享内存段，省去跨插槽带宽折损与 TP 倍冗余占用；Grace 机型借助 900 GB/s 一致性 NVLink-C2C 将换入提速约 7 倍并省去主机双缓冲拷贝；同时确保在途解码热页迁回 HBM，避免跨总线慢读拖慢解码步时。",
+    "how": [
+     "容器启动放开锁页内存上限（--ulimit memlock=-1:-1）；双路 CPU 节点将锁页缓冲绑在 GPU 同侧 NUMA，Grace 节点关闭自动 NUMA balancing 防小页迁移抖动。",
+     "PCIe 机型在 write_through 模式下配置主存池容量 L2 >= 2×L1；当 TP>=8 且各卡 KV 逐位一致（如 MLA）时切换为 buffer_only 并挂载跨进程共享内存段。",
+     "Grace 机型将停顿会话 KV 卸载至 LPDDR5X 主存；统一设置 page_size>=64 与 page_first 连续页布局，进入解码前将活跃页迁回 HBM 并配合网关缓存亲和路由。"
+    ],
+    "when_to_think": "prefix_hit>=0.4 的多轮或长上下文负载显存热池淘汰频繁，且节点具备 >=128 GB 空闲主存或搭载 Grace NVLink-C2C（host:grace_c2c）时。"
+   },
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "h_hop=1：PCIe Gen5 单向 50~56 GB/s，C2C 双向 900 GB/s；write_through 须 Cap_L2>=1.15*Cap_L1；共享段 k_rep=1；解码 β_cold->0。",
+   "ceiling": "大页连排达线速 80%+，驻留数千万词。",
+   "gain_sources": [
+    {
+     "source": "扩存活窗跨停顿，单跳换入替重算",
+     "why": "主存读取快于预填一个数量级，C2C 高 PCIe 7 倍",
+     "typical": "吞吐 3.8×~6.3×、TTFT p50 降 89%~93.8%；GH200 TTFT 快最高 2×",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)",
+      "Llama-3-70B@GH200(SM90)"
+     ],
+     "evidence": [
+      "rn2_kv_exp_glm53f_hicache_l2l3",
+      "rn2_kv_gh200_multiturn_2x_ttft"
+     ]
+    },
+    {
+     "source": "buffer_only 共享段消大 TP 冗余",
+     "why": "免每秩重存潜向量池，唯一容量扩近 TP 倍",
+     "typical": "TP8 1 TB 唯一词 2.86M->21.12M（7.4×），写 48 GiB/s 零 OOM",
+     "observed_in": [
+      "GLM-5.3@RTX PRO 6000D(SM120)，TP8"
+     ],
+     "evidence": [
+      "rn_kv_glm53_tp8_l2_dup_trap",
+      "rn_kv_glm53_21m_zero_drop"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "write_through 下主存配额 L2<=L1 导致零溢出余量，或独立递推状态池先满",
+     "symptom": "预取因 host_capacity 不足丢弃持续增长，或主存 KV 池远未满却频繁丢失多轮复用",
+     "cause": "包含式双写使 L1 热页占满等大 L2 槽位令冷容量归零；混合模型的百 MB 级递推状态池独立计量先一步淘汰",
+     "mitigation": "将 hicache_ratio 调至 >=2.0 或切换 buffer_only；混合模型单独监控并扩容 host_mamba_used_states",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_kv_hicache_wt_l2_starve",
+      "rn_kv_hicache_mamba_host_pool"
+     ]
+    },
+    {
+     "issue": "解码步直接跨总线读主存冷页、内核自动迁页抖动或容器未放开 memlock",
+     "symptom": "开启卸载后解码 TPOT 明显变慢、首步偶发百毫秒停顿，或清缓存/扩容时报 mlock errno 12",
+     "cause": "C2C 带宽仅约为 HBM3e 的 1/10（PCIe 更低），NUMA balancing 触发缺页中断，默认容器 memlock 仅 64 KB",
+     "mitigation": "恢复解码前先把活跃页迁回 HBM，关闭内核 NUMA balancing，容器显式设置 memlock=-1",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_kv_c2c_bandwidth_unified_mem",
+      "rn2_kv_exp_dsv41_flush_mlock_trap"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 100,
+    "high_pct": 530,
+    "assumption": "prefix_hit>=0.5 工作集超显存但入 DRAM/LPDDR5X（C2C 另降 30%~50% TTFT）",
+    "basis": "verified",
+    "evidence": [
+     "rn2_kv_exp_glm53f_hicache_l2l3",
+     "rn2_kv_gh200_multiturn_2x_ttft"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "memlock=-1 绑同侧 NUMA",
+    "page_size>=64+page_first，解码留显存"
+   ],
+   "implementations": [
+    {
+     "name": "SGLang HiCache & vLLM Offloading",
+     "where": "sglang unified_radix_cache.py:546; vLLM kv_offloading",
+     "verified_platforms_dtypes": "SM90–SM120 CUDA；wq:{bf16,fp8,int4,nvfp4,mxfp4}×kvq:{bf16,fp8}",
+     "verified_models": "DeepSeek-V4.1-Flash/V3/R1, GLM-5.3/Flash, Qwen3",
+     "perf_and_pitfalls": "吞吐 4.51×~6.3×；write_through 须 L2>L1，大 TP MLA 切 buffer_only",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "GLM-5.3@RTX PRO 6000D(SM120)，TP8"
+     ],
+     "refnotes": [
+      "rn_kv_hicache_wt_l2_starve",
+      "rn2_kv_exp_glm53f_hicache_l2l3",
+      "rn_kv_vllm_offload_specs"
+     ]
+    },
+    {
+     "name": "NVIDIA Grace NVLink-C2C Host KV",
+     "where": "TRT-LLM / vLLM / SGLang over C2C",
+     "verified_platforms_dtypes": "SM90(GH200)/SM100(GB200 NVL72)/SM103(GB300)+LPDDR5X；kvq:{bf16,fp8,nvfp4}",
+     "verified_models": "Llama-3-70B, DeepSeek-V3/R1",
+     "perf_and_pitfalls": "900 GB/s 撑 128K 40 GiB KV，较 PCIe 快最高 2× TTFT；解码留 HBM",
+     "status": "MEASURED_EXTERNAL",
+     "observed_in": [
+      "Llama-3-70B@GH200(SM90)",
+      "DeepSeek-V3@GB200 NVL72(SM100)"
+     ],
+     "refnotes": [
+      "rn2_kv_c2c_bandwidth_unified_mem",
+      "rn2_kv_gh200_multiturn_2x_ttft"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kvcache_tiering_l2_dedup",
+     "title": "开锁页 L2（>=2×L1），大 TP 切 buffer_only+共享段",
+     "track": "quick_cherry_pick",
+     "trigger": "prefix_hit>=0.5、L1<C_active 且 host_dram_gb>=128",
+     "expected_gain": "吞吐 3.8×~6.3×，TP8 唯一容量扩 7.4×",
+     "gain_estimate": {
+      "low_pct": 100,
+      "high_pct": 530,
+      "metric": "吞吐",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "kvcache",
+     "handoffs": [
+      "serving"
+     ],
+     "observed_in": [
+      "GLM-5.3@RTX PRO 6000D(SM120)，TP8"
+     ],
+     "evidence": [
+      "rn2_kv_exp_glm53f_hicache_l2l3",
+      "rn_kv_glm53_21m_zero_drop"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "serving",
+     "target": "serving.routing.prefix_and_dp_watermark_routing",
+     "ask": "开启缓存感知路由导回续接",
+     "contract": "阈值介于公共提示与续接长之间"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "TP8 默认每秩重复建 L2 池 OOM 或 4-bit 权重下直读主存",
+     "type": "CONFIG_TRAP",
+     "detail": "TP8 默认 8 进程各建全池（402 GiB/M 词）应切单池；4-bit 权重不缩 KV（128K GQA 占 40 GiB），直读主存拉高 TPOT。",
+     "observed_in": [
+      "GLM-5.3@RTX PRO 6000D(SM120)，TP8"
+     ],
+     "evidence": [
+      "rn_kv_glm53_tp8_l2_dup_trap",
+      "rn2_kv_gqa_int4_weights_kv_dominates"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_kv_hicache_wt_l2_starve",
+    "rn_kv_hicache_mamba_host_pool",
+    "rn_kv_vllm_offload_specs",
+    "rn_kv_glm53_tp8_l2_dup_trap",
+    "rn_kv_glm53_21m_zero_drop",
+    "rn2_kv_exp_glm53f_hicache_l2l3",
+    "rn2_kv_c2c_bandwidth_unified_mem",
+    "rn2_kv_gh200_multiturn_2x_ttft"
+   ],
+   "group": "G_kvcache",
+   "topic": "kvcache.tiering_offload",
+   "domain": "kvcache"
+  },
+  {
+   "id": "kvcache.tiering_offload.nvme_gds_and_distributed_kv_pool",
+   "kind": "established",
+   "title": "直通 NVMe 与跨节点共享缓存池（GPUDirect Storage / 分布式 L3 / P2P 侧车）",
+   "summary": "主存装不下 TB 级工作集或跨机分叉时，经 GPUDirect Storage 直通 NVMe、聚合计分节点分布式池或侧车单跳直拉，突破单机上限并共享全局前缀。",
+   "principles": [
+    "P02",
+    "P04",
+    "P07",
+    "P09"
+   ],
+   "merged_from": [
+    "kvcache.tiering_offload.distributed_kv_pool",
+    "kvcache.tiering_offload.nvme_gds_direct_slab",
+    "kvcache.tiering_offload.kvcr_peer_g2_sharing"
+   ],
+   "variants": [
+    {
+     "name": "跨节点分布式聚合池（Mooncake）",
+     "when": "nodes>=2 具备 IB/RoCE 高速网，存在高频跨机分叉或异构实例共池",
+     "note": "聚合计分节点闲置 DRAM/NVMe 为全局共享池（两跳网络 h_hop=2），配合 --enable-kv-cache-sharding 支持异构分片读取。"
+    },
+    {
+     "name": "对等直拉侧车（KVCR / P2P）",
+     "when": "nodes>=2 具备 IB/RoCE，偶发跨机改派或需跨引擎崩溃保活本地缓存",
+     "note": "本地 L2 归引擎自管免双写，跨机改派凭网关 router_hint 经 NIXL 单跳拉块，KVCR-Guard 主备侧车保活热块。"
+    },
+    {
+     "name": "GPUDirect Storage 直通本地 NVMe",
+     "when": "节点具备高速本地 NVMe 或直通并行文件系统（store:nvme / store:pfs），工作集达数 TB 超出主存",
+     "note": "显存与 NVMe 间单跳点对点 DMA（h_hop=1）免主机内存中转；SM100+ 还可叠加冷页 NVFP4 减半落盘量。"
+    }
+   ],
+   "idea": {
+    "problem": "单机主存互不连通且容量只有数百 GB，既装不下数 TB 规模的长文工作集，也无法在跨实例分叉或改派时复用邻机已算好的前缀；而传统内核文件落盘又需绕经主机内存拷贝，消耗双倍 PCIe 带宽与大量 CPU。",
+    "insight": "把计分分母内所有节点的闲置 DRAM/NVMe 聚合成分布式共享池或直挂本地多盘 NVMe，可将全局唯一容量扩展至十余 TB 从而消除冷淘汰重算。借助 GPUDirect Storage（cuFile / uGDS）与对等侧车单跳 RDMA 直拉（KVCR / P2P），将中转双跳压为单跳零拷贝 DMA（h_hop = 1）并配合 >=64 KiB 大块跑满链路带宽；DMA 全程绕过计算 SM，不会干扰同卡解码步时。",
+    "how": [
+     "严守物理卡分母完整红线，仅将已在计分分母内的 P/D 节点闲置 DRAM 与 NVMe 并入全局共享池（高水位设在 85%~90%），单份去重存储（k_rep=1）。",
+     "多机高频子代理分叉或异构并行共池时开启聚合池与 --enable-kv-cache-sharding；偶发跨机改派或需进程崩溃保活时选用引擎自管本地 L2 配合 KVCR / P2P 侧车并透传 router_hint。",
+     "本机主存不足且挂载多盘 NVMe 时启用 GDS 直通 L1 层（如 FSOffloadingSpec(fs_backend='gds') 或 --gds-l1-path），保持 GPU 与 NVMe 同处一棵 PCIe Switch、块大小 >=64 KiB 且 4 KiB 扇区对齐，RDMA 节点禁用 expandable_segments。"
+    ],
+    "when_to_think": "多节点跨机子代理分叉、异构并行实例共用缓存、数 TB 工作集超出主机内存，或从弃用 KVBM 迁移并需在引擎进程重启时保活本机百 GB 热缓存时。"
+   },
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "Cap_L3=sum_{Denom} min(FreeDRAM+CapNVMe,Quota)*0.90/k_rep（h_hop=2）；GDS 与 KVCR/P2P h_hop=1，S_io>=64 KiB。",
+   "ceiling": "400G RDMA 或多盘 NVMe 达 40~50+ GiB/s，冷拉 40K 快 3.87×，侧车重启保近 100% 热块。",
+   "gain_sources": [
+    {
+     "source": "聚合多机 DRAM/NVMe 统一异构键消重算",
+     "why": "容十余 TB 前缀，跨机 RDMA 直读不占解码 SM",
+     "typical": "H800 有效容量 +107%（真实轨迹 +59%~498%），冷拉 40K 快 3.87×，5 节点 16 TB 零淘汰",
+     "observed_in": [
+      "Kimi@H800(SM90)",
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，40-GPU"
+     ],
+     "evidence": [
+      "rn_kv_mooncake_fast25_gains",
+      "rn2_kv_exp_glm53f_store_5node"
+     ]
+    },
+    {
+     "source": "GDS 单跳落盘与 KVCR 单跳直拉保活",
+     "why": "省主存往返与中心锁，崩溃保留热块",
+     "typical": "零主存扩数 TB 盘池（冷页 NVFP4 省 50%~70% 字节），消重启冷算",
+     "observed_in": [],
+     "evidence": [
+      "rn2_kv_lmcache_gds_l1_backends",
+      "rn2_kv_trtllm_cold_page_nvfp4",
+      "rn2_kv_dynamo_kvcr_v020_release"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "误把经主机中转的二级插件层当作 GPU 直通 GDS，或在共享文件系统盘上强开 uGDS 失败",
+     "symptom": "开启 NVMe 卸载后主机内存带宽与锁页占用依然居高不下，或 uGDS 启动报错、重启后缓存归零",
+     "cause": "NIXL L2 后端在主机内存与磁盘间做二次中转（h_hop=2），仅 GDS L1 层直通显存；用户态 uGDS 要求独占未挂载裸盘且重启默认清空 slab",
+     "mitigation": "直通显存显式配置 --gds-l1-path，共享盘改用标准 cuFile 驱动，需跨重启持久化时挂载二级持久层",
+     "observed_in": [],
+     "evidence": [
+      "rn2_kv_lmcache_gds_l2_host_bounce",
+      "rn2_kv_lmcache_ugds_vs_cufile"
+     ]
+    },
+    {
+     "issue": "路由网关未开启分层缓存事件与 router_hint 透传导致对等侧车不触发",
+     "symptom": "部署 KVCR 侧车后，跨节点改派的同前缀请求仍然每次从头全量重算",
+     "cause": "对等侧车不扫全网广播，依赖网关根据分层缓存事件在请求头注入源节点位置提示",
+     "mitigation": "同步开启引擎分层缓存事件与缓存感知路由透传 router_hint，并对侧车传输限速防争抢通信网卡",
+     "observed_in": [],
+     "evidence": [
+      "rn2_kv_dynamo_kvcr_architecture"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 19,
+    "high_pct": 107,
+    "assumption": "多机具 IB/RoCE 或高速 NVMe/PFS，共享前缀高且超单机主存",
+    "basis": "verified",
+    "evidence": [
+     "rn_kv_mooncake_fast25_gains",
+     "rn2_kv_exp_glm53f_store_5node"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "节点 100% 属计分分母",
+    "具 RDMA 或 cuFile NVMe，禁 expandable_segments，4 KiB 对齐"
+   ],
+   "implementations": [
+    {
+     "name": "SGLang HiCache + Mooncake",
+     "where": "sglang mooncake_store.py:554",
+     "verified_platforms_dtypes": "SM90–SM120 CUDA+RoCE/IB+DRAM/NVMe；kvq:{bf16,fp8}",
+     "verified_models": "GLM-5.3/Flash, DeepSeek-V4.1-Flash/V3/R1, Kimi-K2",
+     "perf_and_pitfalls": "5 节点 16 TB 零淘汰；异构开 --enable-kv-cache-sharding",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，40-GPU"
+     ],
+     "refnotes": [
+      "rn_kv_hicache_unified_sharding",
+      "rn2_kv_exp_glm53f_store_5node"
+     ]
+    },
+    {
+     "name": "Dynamo KVCR v0.2.0 & LMCache P2P",
+     "where": "ai-dynamo/kvcr v0.2.0; LMCache v0.5.0+",
+     "verified_platforms_dtypes": "SM90–SM120 CUDA + NIXL (IB/RoCE/NVMe)；各 kvq",
+     "verified_models": "GQA 与 MLA",
+     "perf_and_pitfalls": "替弃用 KVBM；凭 router_hint/P2P 单跳拉块并由 KVCR-Guard 保活",
+     "status": "DOC_CLAIM",
+     "observed_in": [],
+     "refnotes": [
+      "rn_kv_dynamo_kvbm_deprecated",
+      "rn2_kv_dynamo_kvcr_v020_release",
+      "rn_kv_lmcache_p2p_mp"
+     ]
+    },
+    {
+     "name": "vLLM / LMCache GDS L1 & TRT-LLM Cold-Page",
+     "where": "vLLM FSOffloadingSpec(gds); lmcache/mp; TRT-LLM Cold-Page",
+     "verified_platforms_dtypes": "SM90–SM120 CUDA + cuFile/uGDS + NVMe（Cold-Page 验证于 SM100）；kvq:{bf16,fp8}",
+     "verified_models": "GQA、MoE、MLA 与混合模型",
+     "perf_and_pitfalls": "--gds-l1-path/cuFile 直通（uGDS 需裸盘）；冷页 NVFP4 不改在线核",
+     "status": "DOC_CLAIM",
+     "observed_in": [],
+     "refnotes": [
+      "rn_kv_vllm_offload_specs",
+      "rn2_kv_lmcache_gds_l1_backends",
+      "rn2_kv_trtllm_cold_page_nvfp4"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kvcache_tiering_pool_denom",
+     "title": "并入全分母节点 DRAM/NVMe，开异构分片或 GDS/KVCR",
+     "track": "quick_cherry_pick",
+     "trigger": "L3 近 85% 水位、主存受限具 NVMe，或受 KVBM 停顿影响",
+     "expected_gain": "扩至 16 TB+ 读回 +19%，省双倍拷贝与中心锁",
+     "gain_estimate": {
+      "low_pct": 10,
+      "high_pct": 25,
+      "metric": "吞吐",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "kvcache",
+     "handoffs": [
+      "audit"
+     ],
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，40-GPU"
+     ],
+     "evidence": [
+      "rn2_kv_exp_glm53f_store_5node",
+      "rn2_kv_lmcache_gds_l1_backends"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "auditor",
+     "target": "audit.compliance_and_ceilings.full_denominator_and_contract_audit",
+     "ask": "核验存储与侧车节点 100% 属计分节点",
+     "contract": "零分母外借用"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "peermem 开 expandable_segments 报 EFAULT 或误用弃用 KVBM",
+     "type": "CONFIG_TRAP",
+     "detail": "VMM 段无法被 peermem 钉页报 ret=-202；Dynamo v1.5.0 已弃用 KVBM 改用 KVCR v0.2.0。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_prefill_reanchor_trap_expandable_rdma",
+      "rn_kv_dynamo_kvbm_deprecated"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_kv_hicache_unified_sharding",
+    "rn_kv_mooncake_fast25_gains",
+    "rn2_kv_exp_glm53f_store_5node",
+    "rn2_prefill_reanchor_trap_expandable_rdma",
+    "rn2_kv_lmcache_gds_l1_backends",
+    "rn2_kv_trtllm_cold_page_nvfp4",
+    "rn_kv_dynamo_kvbm_deprecated",
+    "rn2_kv_dynamo_kvcr_v020_release"
+   ],
+   "group": "G_kvcache",
+   "topic": "kvcache.tiering_offload",
+   "domain": "kvcache"
+  },
+  {
+   "id": "kvcache.tiering_offload.prefetch_write_and_bidirectional_overlap",
+   "kind": "established",
+   "title": "预取阈值门控、逐层聚块流式重叠与前算后读双向调度",
+   "summary": "标定远端预取最小词数门限与同步双写策略过滤空查，用聚块 DMA、排队预取与单层逐层流式 H2D 隐藏传输，慢存长文下正向现算前段同时逆向加载尾段。",
+   "principles": [
+    "P02",
+    "P04",
+    "P07",
+    "P09"
+   ],
+   "merged_from": [
+    "kvcache.tiering_offload.prefetch_write_policy",
+    "kvcache.nonprefix_reuse.bidirectional_compute_load",
+    "comm.compute_comm_overlap.tiered_storage_io_overlap"
+   ],
+   "variants": [
+    {
+     "name": "远端查询门限与低命中关停",
+     "when": "多轮负载挂载远端 L3 池，或全局前缀命中率 prefix_hit<0.3",
+     "note": "将远端预取门限设在 P90(L_new_turn) 之上（如 8192）配 poll=0，流式重叠配 write_through；低命中负载直接关卸载。"
+    },
+    {
+     "name": "聚块 DMA 与逐层流式 H2D",
+     "when": "前缀命中本机 L2 主存或远端 L3 具备排队预取窗口",
+     "note": "聚合成 >=256-token 块跑满带宽；排队窗口藏 L3→L2，1 层显存缓冲把后 L-1 层 L2→L1 藏入计算，async_init 隐藏启动锁页。"
+    },
+    {
+     "name": "前算后读双向会师调度",
+     "when": "isl_p50>=16000 命中慢速 NVMe 或拥塞网络，且 0.2 <= T_load / T_recompute <= 5",
+     "note": "GPU 从位置 0 正向计算快块，I/O 从末尾 L 逆序加载慢块，双指针交汇即停并拼接页表。"
+    }
+   ],
+   "idea": {
+    "problem": "远端预取门限过低会让多轮短增量请求频繁触发近零命中的远端空查并拆散连续预填批；小页同步回读直接把传输延迟暴露在 TTFT 中；而在慢速外存长文场景下，纯读取闲置了 GPU 算力，纯重算又浪费了 I/O 带宽。",
+    "insight": "多轮对话新增尾部在远端池命中率近乎为零，抬高最小查询门限可消除空查等待并保住满批预填，全局低命中负载直接关停卸载可省去无效写回开销。将零碎页聚合成 >=256 token 连续块交由不占 SM 的 Copy Engine 传输可跑满总线线速，利用排队窗口预取 L3→L2 并用单层双缓冲逐层流式重叠 L2→L1，可将换入暴露压缩到仅剩第 0 层；慢速外存下因果注意力后 38.2% 的尾部 token 消耗约 61.8% 的计算量，前段正向现算与尾段逆向加载会师能让算力与带宽双路满载且输出逐位无损。",
+    "how": [
+     "在准备阶段统计多轮新增长度分位数 P90(L_new_turn)：若全局 prefix_hit<0.3 则关闭卸载；开启远端 L3 时将最小查询门限设至 >=8192、轮询次数 poll=0，并选用 write_through 免满池刷盘阻塞。",
+     "启用 >=256-token 聚块 DMA 与后台异步锁页初始化 async_init:true；排队期异步将命中块从 L3 预取至 L2，执行期用 1 层显存缓冲逐层流式重叠 L2→L1 换入。",
+     "慢速外存读算耗时接近时设正向计算指针 ptr_comp=0、逆向加载指针 ptr_io=L 双向推进并在交汇点截断；多臂 ABBA 对比间等待 >=30s 核验本地指标归零并同步清空外部 L3。"
+    ],
+    "when_to_think": "开启远端 L3 后预填吞吐反跌 >3%、回读阻塞拉高 TTFT、启动期数十 GB 锁页分配卡顿 >60s，或 >=16K 长文在慢速外存上换入耗时与重算耗时同量级时。"
+   },
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "L_rem<L_th 跳远端；S_c=0，T_queue>=T_load_L3 藏 L3，逐层仅露第 0 层；双向 T_full(x*) 与 T_io 交汇，等耗时 x*/L≈0.618，TTFT 降为 38.2%（2.62×）。",
+   "ceiling": "门限恢复满批吞吐；两级流水藏后 L-1 层与 60s+ 启动；双向平均降 TTFT 2.6×（T_io<0.1*T_comp 直读）。",
+   "gain_sources": [
+    {
+     "source": "调高 L3 门限消空查，低命中关无效卸载",
+     "why": "短增量不移出队列凑满批；省无效 D2H 与事件开销",
+     "typical": "预填吞吐 +14.9%（21.8k->25.0k tok/s），保 32K+ 分叉命中",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_kv_hicache_prefetch_policies",
+      "rn2_kv_exp_glm53f_l3_threshold"
+     ]
+    },
+    {
+     "source": "聚块、两级流式重叠与慢存双向会师",
+     "why": "消微包，排队藏 L3、逐层藏 L2；逆向专替尾段二次方计算",
+     "typical": "藏 60s+ 启动；慢存双向平均降 TTFT 2.6×（缩短 61.5%）",
+     "observed_in": [],
+     "evidence": [
+      "rn3_ov_hicache_layerwise_l2",
+      "rn3_ov_vllm_offload_async_init",
+      "rn_kv_cake_icml25_bidir"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "远端预取默认门限 256 引发高频空查拆批，或 write_back 满池触发同步刷写阻塞",
+     "symptom": "开启远端 L3 后预填吞吐下跌超过 10%，或流量突发填满显存时 TTFT p99 跳出数秒尖峰",
+     "cause": "每轮新增超过 256 token 就把请求移出预填队列做空查轮询；write_back 在满池淘汰时需同步等待脏页刷完才能发新页",
+     "mitigation": "将远端查询门限调至 >=8192 并设 poll=0，流式高吞吐场景改用 write_through 同步双写",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)",
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_kv_exp_glm53f_l3_threshold",
+      "rn2_prefill_reanchor_trap_wb_shtp1"
+     ]
+    },
+    {
+     "issue": "按单页碎块发 DMA、误用非锁页内存阻塞算子或读算同向争抢前段快块",
+     "symptom": "实测换入带宽不足硬件线速的 1/4、后台拷贝卡住 GPU 计算核，或边读边算省时极少",
+     "cause": "微包控制开销淹没传输，可分页内存使 cudaMemcpyAsync 退化同步阻塞；读算同从头往后推进会把二次方慢尾块留给 GPU 硬算",
+     "mitigation": "聚合 >=256-token 大块并配同 NUMA 锁页内存；双向调度从末尾逆序拉页，高速直连链路则直接纯读",
+     "observed_in": [],
+     "evidence": [
+      "rn3_ov_lmcache_chunked_dma",
+      "rn3_ov_overlap_pitfalls_sync",
+      "rn_kv_cake_icml25_bidir"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TTFT",
+    "low_pct": 20,
+    "high_pct": 62,
+    "assumption": "isl_p50>=2048~16000 命中 L2/L3 开聚块流式或慢存双向会师（调门限另恢复 +13%~15% 吞吐）",
+    "basis": "verified",
+    "evidence": [
+     "rn_kv_cake_icml25_bidir",
+     "rn2_kv_exp_glm53f_l3_threshold",
+     "rn3_ov_hicache_layerwise_l2"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "S1 标定 P90(L_new_turn) 与 T_load/T_recompute",
+    "同 NUMA 锁页，独立流配 Event"
+   ],
+   "implementations": [
+    {
+     "name": "SGLang HiCache, LMCache & vLLM async_init",
+     "where": "sglang unified_radix_cache.py:382; arXiv:2510.09665; vLLM PR #54578",
+     "verified_platforms_dtypes": "SM90–SM120 CUDA + DRAM/NVMe/RDMA；kvq:{bf16,fp8}",
+     "verified_models": "稠密、MoE、MLA 与混合模型",
+     "perf_and_pitfalls": "门限 8192+poll=0 恢复 +14.9% 吞吐；256-token 聚块+1 层流式；async_init 藏 60s+ 启动",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn_kv_hicache_prefetch_policies",
+      "rn2_kv_exp_glm53f_l3_threshold",
+      "rn3_ov_hicache_layerwise_l2",
+      "rn3_ov_vllm_offload_async_init"
+     ]
+    },
+    {
+     "name": "Cake Bidirectional Scheduler",
+     "where": "arXiv:2410.03065 (ICML'25)",
+     "verified_platforms_dtypes": "SM90–SM120 CUDA + NVMe/RDMA/TCP（未列出不代表不支持）；kvq:{bf16,fp16,fp8,int8}",
+     "verified_models": "因果注意力模型",
+     "perf_and_pitfalls": "前算后读平均降 TTFT 2.6× 且无损；需独立非阻塞流",
+     "status": "MEASURED_EXTERNAL",
+     "observed_in": [],
+     "refnotes": [
+      "rn_kv_cake_icml25_bidir"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kvcache_tiering_gate_stream",
+     "title": "调门限 8192+write_through，开聚块逐层 H2D（慢存接双向游标）",
+     "track": "quick_cherry_pick",
+     "trigger": "开 L3 预填跌 >3%、回读阻塞或慢存读算相当；prefix_hit<0.3 关卸载",
+     "expected_gain": "恢复 +13%~15% 吞吐，流式/双向降 20%~60% TTFT",
+     "gain_estimate": {
+      "low_pct": 20,
+      "high_pct": 60,
+      "metric": "TTFT",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "kvcache",
+     "handoffs": [
+      "e2e"
+     ],
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_kv_exp_glm53f_l3_threshold",
+      "rn3_ov_hicache_layerwise_l2",
+      "rn_kv_cake_icml25_bidir"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "e2e",
+     "target": "e2e.deploy_and_benchmark.preflight_prewarm_and_cache_flush",
+     "ask": "ABBA 间清 L1/L2/L3 并等 30s 核验归零",
+     "contract": "evictable、host_used 与 L3 命中归零"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "纯 PCIe 机型 Async-TP 与 H2D 争抢根链路，或压测漏清残留",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "跨卡 P2P DMA 与主机 H2D 共用 PCIe 根链路双双减速；token_usage 不含可驱逐页且 /flush_cache 不清 L3。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn3_ov_pytorch_symm_mem_alt_stream",
+      "rn_kv_dsv41_flush_verify_traps"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_kv_hicache_prefetch_policies",
+    "rn2_kv_exp_glm53f_l3_threshold",
+    "rn_kv_dsv41_flush_verify_traps",
+    "rn_kv_cake_icml25_bidir",
+    "rn3_ov_hicache_layerwise_l2",
+    "rn3_ov_lmcache_chunked_dma",
+    "rn3_ov_vllm_offload_async_init"
+   ],
+   "group": "G_kvcache",
+   "topic": "kvcache.tiering_offload",
+   "domain": "kvcache"
+  },
+  {
+   "id": "kvcache.tiering_offload.layerwise_adaptive_compute_or_load",
+   "kind": "proposal",
+   "title": "多并发分块预填下的逆向尾块优先换入与拥塞动态截断",
+   "summary": "连续分块预填中按紧迫度排 I/O 队列并从末端按大块逆序换入，随实时排队延迟动态调整现算与加载会师点，消除拥塞超时作废与尾块重算。",
+   "principles": [
+    "P03",
+    "P04",
+    "P07",
+    "P09"
+   ],
+   "merged_from": [
+    "kvcache.tiering_offload.layerwise_adaptive_compute_or_load"
+   ],
+   "variants": [
+    {
+     "name": "纯注意力大块动态会师",
+     "when": "模型仅含标准因果注意力或 MLA 层",
+     "note": "可在任意 1024~2048 token（>=256 KiB）页对齐块边界取消未发 I/O 并拼接页表。"
+    },
+    {
+     "name": "混合线性检查点对齐会师",
+     "when": "模型含线性递推状态层（Mamba / GDN / KDA）",
+     "note": "正向现算与逆向加载仅在存有完整递推状态快照的检查点块边界截断会师，保证后续递推连续。"
+    }
+   ],
+   "idea": {
+    "problem": "多并发长文请求同时从共享网卡或本地 NVMe 正向预取前缀时，一旦链路拥塞就会死等卡住调度；而现有正向超时截断策略在放弃后半段未完 I/O 后，反而迫使 GPU 去重算代价最高的二次方末尾慢块。",
+    "insight": "因果预填前段快、尾段呈二次方变慢，而外存读取恒速，且连续分块预填天然在每步产出全层中间激活。按请求紧迫度排 I/O 队列并从命中前缀末端按 >=256 KiB 大块逆序换入，链路拥塞时直接将请求选入预填批从位置 0 正向现算前段，在实时队列延迟与带宽决定的动态会师点 θ*(t) 处取消尚未发出的前段块读取，完整保留已传回的昂贵尾块且数值逐位无损。",
+    "how": [
+     "以 >=1024 token（>=256 KiB）为最小逆向传输单元，初始化正向计算指针 ptr_comp=0、逆向加载指针 ptr_io=L_hit，在线滑动测量 I/O 排队延迟 τ_q(t) 与有效带宽 BW_tier(t)。",
+     "按剩余 TTFT 预算宽裕度对 I/O 队列排序并从末端逆序拉取大块；当远端或磁盘队列拥塞时，不等 I/O 完成直接把请求编入连续分块预填批从头正向现算。",
+     "每完成一个预填块或收齐一个逆向块就检查 ptr_comp >= ptr_io，到达会师点 θ*(t) 立即取消未发出的前段 I/O 请求并拼接两段物理页表（含线性递推层时仅在完整状态检查点边界截断）。"
+    ],
+    "when_to_think": "多并发 32K+ 长文在共享 RDMA 网卡、跨路 PCIe 或本地 NVMe 拥塞抖动下，死等换入拉高 TTFT p99 而超时截断又频繁触发重算尾段时。"
+   },
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "T_comp(θ)=c_1*θ*L_hit+c_2*(θ*L_hit)^2 与 T_load(θ,t)=τ_q(t)+h_hop*(1-θ)*L_hit*kv_bytes_per_tok/BW_tier(t) 在 θ*(t) 会师，T_both<=min(T_recompute,T_load(0,t))；BW_tier->0 退化为 θ*->1。",
+   "ceiling": "读算同量级或拥塞时理论压 TTFT 至单路 40%~65%，消超时浪费。",
+   "gain_sources": [
+    {
+     "source": "分块批算力与抖动 I/O 双向会师（理论）",
+     "why": "稀缺带宽专替末端二次方慢块，早期快块顺带现算",
+     "typical": "暂无多并发实测（单请求双向平均降 TTFT 2.6×）",
+     "observed_in": [],
+     "evidence": [
+      "rn_kv_cake_icml25_bidir"
+     ]
+    },
+    {
+     "source": "拥塞平滑转现算免 timeout 作废（理论）",
+     "why": "已传尾块保留，仅现算填补未发头块",
+     "typical": "暂无可靠数字（需拥塞微测标定）",
+     "observed_in": [],
+     "evidence": [
+      "rn_kv_hicache_prefetch_policies"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "非严格前缀匹配或混入非确定性算子导致会师拼接边界数值失配",
+     "symptom": "现算前段与换入尾段拼接后，高敏感度数学与代码题准确率出现波动",
+     "cause": "逆向换入的后半段 KV 依赖同源精确前缀激活，算子非确定性或微差前缀会引入边界跳变",
+     "mitigation": "仅对严格链式块哈希命中的前缀启用动态会师，并通过满并发客观真题门禁校验",
+     "observed_in": [],
+     "evidence": [
+      "rn_kv_cake_icml25_bidir"
+     ]
+    },
+    {
+     "issue": "逆向切分粒度过细放大事件同步开销并拉低大包吞吐",
+     "symptom": "主调度线程 CPU 占用升高，实测换入带宽明显低于整段连续读取",
+     "cause": "按几十 token 的小页逆序拉取产生了高频门铃同步与碎片化 DMA 请求",
+     "mitigation": "将逆向调度与取消的最小单元固定为 >=1024 token（>=256 KiB）的连续块组",
+     "observed_in": [],
+     "evidence": [
+      "rn_kv_mooncake_fast25_gains"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TTFT",
+    "low_pct": 20,
+    "high_pct": 55,
+    "assumption": "isl_p50>=32768 且 0.5<=T_load/T_recompute<=2.0 或共享链路拥塞抖动时理论成立",
+    "basis": "theory",
+    "evidence": [
+     "rn_kv_cake_icml25_bidir",
+     "rn_kv_hicache_prefetch_policies"
+    ]
+   },
+   "evidence_tier": "theory",
+   "preconditions": [
+    "严格前缀块哈希命中",
+    "逆向块 >=256 KiB，递归层具块级检查点"
+   ],
+   "implementations": [],
+   "opt_points": [
+    {
+     "id": "op_kvcache_tiering_adaptive_bidir_fsm",
+     "title": "原型实现分块预填逆向换入与实时会师状态机",
+     "track": "long_term",
+     "trigger": "isl_p50>=32768 共享网卡/NVMe 抖动致 TTFT p99 超标",
+     "expected_gain": "理论预计拥塞下 TTFT p50/p99 降 20%~55%",
+     "gain_estimate": {
+      "low_pct": 20,
+      "high_pct": 55,
+      "metric": "TTFT",
+      "basis": "theory"
+     },
+     "effort": "高",
+     "owner_role": "kvcache",
+     "handoffs": [
+      "prefill"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn_kv_cake_icml25_bidir"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "prefill",
+     "target": "prefill.scheduling_and_execution.prefill_io_and_stage_overlap",
+     "ask": "连续分块批各请求达 θ*(t) 提前截断",
+     "contract": "异构会师混批零死锁"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "无中间检查点递归层跳算丢失历史",
+     "type": "ACCURACY_TRAP",
+     "detail": "Mamba/GDN/KDA 需连续递推，仅允许在完整状态检查点边界截断。",
+     "observed_in": [],
+     "evidence": [
+      "rn_kv_hicache_mamba_host_pool"
+     ]
+    }
+   ],
+   "validation_plan": {
+    "minimal_experiment": "先 0 卡时仿真 θ*(t)；再于 8 卡（SM90/SM100/SM120）对 64K 前缀注入 DMA/RDMA 拥塞，对比 wait_complete、timeout 与动态会师的 TTFT p99 及 NLL 差。",
+    "success_criteria": "拥塞 64K TTFT p99 降 >=20%，|ΔNLL|<0.005，真题 >=base×98%。",
+    "kill_criteria": "无拥塞预填退化 >2%，或目标负载 TTFT 降幅 <5% 时放弃。",
+    "effort": "中"
+   },
+   "risks": [
+    "同批异构会师增加调度复杂度",
+    "检查点稀疏限制粒度"
+   ],
+   "refnotes": [
+    "rn_kv_cake_icml25_bidir",
+    "rn_kv_hicache_prefetch_policies",
+    "rn_kv_hicache_mamba_host_pool",
+    "rn_kv_mooncake_fast25_gains"
+   ],
+   "group": "G_kvcache",
+   "topic": "kvcache.tiering_offload",
+   "domain": "kvcache"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "kvcache.tiering_offload.bandwidth_adaptive_tier_codec",
+   "why": "重复收敛：冷层压缩归口至 kvcache.compression_eviction.cold_tier_ckpt_and_codec，本专题仅留 1 个设想。"
+  }
+ ],
+ "domain": "kvcache"
+}

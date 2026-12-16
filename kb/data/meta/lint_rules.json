@@ -1,0 +1,13 @@
+{
+ "version": 3,
+ "jargon_pattern": "封条|破局|锁死|木桶|盲窗|连坐|反噬|拷打|相图|锁相|悬崖|毛刺|榨干|吞没|打满|硬墙|零和|甜点区|K块冷时|算访耗时|聚词|未命中词",
+ "impossible_pattern": "不可能|不可行|做不到|无法实现|无解",
+ "model_name_pattern": "DeepSeek|DSv4|DS-V4|GLM-?5|Kimi|Qwen|gpt-oss|Llama|Mixtral|MiniMax",
+ "atomic_model_ban_pattern": "DeepSeek|DSv4|DS-V4|GLM-?5|Kimi|Qwen|gpt-oss|Llama|Mixtral|MiniMax|\\bGQA\\b|\\bMQA\\b|\\bMLA\\b|\\bDSA\\b|Mamba|\\bGDN\\b|\\bKDA\\b|vLLM|SGLang|TRT-LLM|TensorRT|FlashInfer|FlashAttention|FlashMLA|DeepGEMM|DeepEP|CUTLASS|Triton|Mooncake|NIXL|LMCache|Dynamo",
+ "prescriptive_pattern": "优先|首选|必须|一律|总是",
+ "outdated_or_non_nv_pattern": "\\bROCm\\b|\\bCDNA[234]?\\b|\\bMI300[A-Z]*\\b|\\bMI350[A-Z]*\\b|\\bxGMI\\b|\\bTPU\\b|\\bGaudi\\b|\\bAscend\\b|Apple Silicon|\\bA100\\b|\\bA800\\b|\\bA40\\b|\\bV100\\b|\\bSM80\\b|\\bSM89\\b|\\bRTX\\s*4090\\b|\\bL40S?\\b|FlashAttention-?2|\\bFA2\\b|SmoothQuant|TC-FPx|\\bPunica\\b|\\bS-LoRA\\b|\\bMedusa\\b|SGLANG_X_",
+ "enforce_v3_atomic_model": true,
+ "enforce_effort_tiers": true,
+ "enforce_no_bare_principle_ids": true,
+ "enforce_hopper_plus_nvidia": false
+}

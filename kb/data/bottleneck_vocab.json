@@ -1,0 +1,1177 @@
+{
+ "tags": [
+  {
+   "tag": "decode_gemm",
+   "plain": "解码线性层（读权重受限）",
+   "synonyms": [
+    "decode",
+    "decode_gemm",
+    "moe_or_mlp_gemm",
+    "moe_or_mlp",
+    "mlp",
+    "dense_mlp",
+    "gemm",
+    "linear",
+    "qkv_proj",
+    "o_proj",
+    "gate_up_proj",
+    "down_proj",
+    "cublas",
+    "nvjet",
+    "cutlass",
+    "marlin",
+    "weight_only",
+    "w4a16",
+    "读权重"
+   ],
+   "indicators": [
+    "anatomy：moe_or_mlp_gemm（或 gemm、mlp）桶 squeezeable_ms 居前，measured_ms 明显高于 sol_floor_ms（活跃权重字节 ÷ 实测带宽）",
+    "decode_mini_curve 从小批到中批步时涨得很少：每步行数低于拐点，时间花在读权重上（Q3.1）",
+    "headroom_multiplier（≈ 距带宽下限倍数）>1.3 说明离下限还远；带宽达标率 η <0.6 先查空隙、回退核与闲置 SM，≥0.85 只能减字节或让一次读取服务更多行（Q3.1、Q2.7）"
+   ],
+   "roles": [
+    "kernels",
+    "decode"
+   ]
+  },
+  {
+   "tag": "prefill_gemm",
+   "plain": "预填线性层（算力受限）",
+   "synonyms": [
+    "prefill",
+    "prefill_gemm",
+    "extend",
+    "gemm",
+    "linear",
+    "fp8_gemm",
+    "block_scale",
+    "deep_gemm",
+    "cublas",
+    "nvjet",
+    "cutlass",
+    "w8a8",
+    "w4a8",
+    "nvfp4_gemm",
+    "mxfp8_gemm",
+    "compute_bound",
+    "算力受限"
+   ],
+   "indicators": [
+    "anatomy：prefill_mini_curve 随并发很快走平，预填时间线中线性层核占大头",
+    "每步进线性层的词数 M 与拐点 M_ridge 之比 >2 为算力区，压权重字节无效；<0.5 按 decode_gemm 处理（Q3.2）",
+    "张量核达标率 η_TC <0.6 先修核：cuobjdump --dump-sass 查 WGMMA（SM90）、tcgen05（SM100/103）或块缩放 mma（SM120）（Q3.2）"
+   ],
+   "roles": [
+    "kernels",
+    "prefill"
+   ]
+  },
+  {
+   "tag": "moe_expert_gemm",
+   "plain": "MoE 专家计算",
+   "synonyms": [
+    "moe",
+    "moe_gemm",
+    "moe_or_mlp_gemm",
+    "moe_or_mlp",
+    "decode_moe",
+    "experts",
+    "expert",
+    "grouped_gemm",
+    "m_grouped",
+    "fused_moe",
+    "cutlass_moe",
+    "moe_align",
+    "moe_gate",
+    "topk_softmax",
+    "grouped_topk",
+    "router",
+    "shared_expert",
+    "专家"
+   ],
+   "indicators": [
+    "anatomy：moe、moe_gemm 或 moe_or_mlp_gemm 桶占比最高，且 config.json 专家数多（如 ≥64）",
+    "单专家词数 m_avg = B_tok·topk/E（每卡 b_rank·topk/E_loc）：≤ m_ridge 在等读权重（宽 EP 摊薄、仅权重量化），远大于在等算力（Q3.3、Q2.2）",
+    "补零率 pad ≥0.25，或门控、重排、量化、归并等辅助核占 MoE 层 ≥15%（nsys 去重，Q3.3）"
+   ],
+   "roles": [
+    "kernels",
+    "decode",
+    "prefill"
+   ]
+  },
+  {
+   "tag": "moe_dispatch_combine",
+   "plain": "MoE 派发与合并（All-to-All）",
+   "synonyms": [
+    "dispatch",
+    "combine",
+    "a2a",
+    "all2all",
+    "all_to_all",
+    "alltoall",
+    "deepep",
+    "deep_ep",
+    "low_latency_dispatch",
+    "nvshmem",
+    "mooncake_ep",
+    "ep_comm",
+    "moe_comm",
+    "comm_and_rank_skew",
+    "comm_and_skew",
+    "comm",
+    "派发",
+    "合并"
+   ],
+   "indicators": [
+    "anatomy：comm 或 comm_and_rank_skew 桶占比高且开了专家并行；nsys 按层算派发+合并未被掩盖的部分 f_a2a，>15% 值得做，>25% 优先（Q5.3）",
+    "解码中每个 MoE 层的设备到主机同步次数 >0 即断图（Q5.3）",
+    "各卡接收词数 max/mean（s_skew）≥1.3 时先按 rank_skew 处理（Q5.3）"
+   ],
+   "roles": [
+    "comm",
+    "decode",
+    "prefill",
+    "kernels"
+   ]
+  },
+  {
+   "tag": "attention_decode",
+   "plain": "解码注意力（读 KV）",
+   "synonyms": [
+    "decode",
+    "attention",
+    "attn",
+    "attention_and_indexer",
+    "decode_attention",
+    "batch_decode",
+    "paged_attention",
+    "flashinfer",
+    "flash_attn",
+    "fmha",
+    "flashmla",
+    "flash_mla",
+    "xqa",
+    "cutlass_mla",
+    "mla",
+    "split_kv",
+    "merge_state",
+    "kv_read",
+    "注意力"
+   ],
+   "indicators": [
+    "anatomy：attention 或 attention_and_indexer 桶 measured_ms 随上下文变长近似线性上涨；该桶 sol_floor_ms 按 active_kv_bytes_per_step_gb 算",
+    "KV 字节占必读字节 f_kv >0.5 先压 KV（Q3.1）；KV 读取占步时 >0.4 即受 KV 带宽限制（Q4.2）",
+    "ncu 读网格：SM 填充率 Fill <1（低并发长文线程块少于 SM）时切段并行读（Split-KV）（Q3.1）"
+   ],
+   "roles": [
+    "kernels",
+    "decode",
+    "kvcache"
+   ]
+  },
+  {
+   "tag": "attention_prefill",
+   "plain": "预填注意力（长输入）",
+   "synonyms": [
+    "prefill",
+    "attention",
+    "attn",
+    "attention_and_indexer",
+    "prefill_attention",
+    "extend_attention",
+    "batch_prefill",
+    "ragged",
+    "varlen",
+    "flash_attn",
+    "fmha",
+    "ring_attention",
+    "context_parallel",
+    "long_context",
+    "长输入"
+   ],
+   "indicators": [
+    "anatomy（预填）：输入 ≥4K 时注意力占预填 ≥30%，TTFT 随输入超线性上涨（Q3.2）",
+    "冷请求首字比 r_ttft（最小并行度下无排队预填时间 ÷ TTFT p99 目标）>1：单靠调度无法达标，要沿序列切分（Q2.3）",
+    "开上下文并行后 nsys 看环传是否被注意力盖住：S_loc/S* <1 必然暴露（Q5.5）"
+   ],
+   "roles": [
+    "kernels",
+    "prefill",
+    "comm"
+   ]
+  },
+  {
+   "tag": "sparse_indexer",
+   "plain": "稀疏注意力打分选词",
+   "synonyms": [
+    "indexer",
+    "attention_and_indexer",
+    "lightning_indexer",
+    "mqa_logits",
+    "paged_mqa_logits",
+    "topk_select",
+    "sparse_topk",
+    "dsa",
+    "nsa",
+    "sparse_attention",
+    "sparse_mla",
+    "block_sparse",
+    "选词"
+   ],
+   "indicators": [
+    "anatomy：attention_and_indexer 桶里打分 + Top-k 选词核占步时 f_idx >10%（nsys 去重，Q3.7）",
+    "分数缓冲 2·rows·L·b_logit 超过临时缓冲上限：长预填被切碎或报溢出（Q3.7）"
+   ],
+   "roles": [
+    "kernels"
+   ]
+  },
+  {
+   "tag": "linear_state",
+   "plain": "线性注意力/状态空间层的递推状态",
+   "synonyms": [
+    "linear_attention",
+    "linear_attn",
+    "mamba",
+    "ssm",
+    "gdn",
+    "gated_delta",
+    "chunk_gated_delta_rule",
+    "kda",
+    "fused_recurrent",
+    "causal_conv1d",
+    "selective_state_update",
+    "recurrent_state",
+    "state_rollback",
+    "hybrid_state",
+    "递推状态"
+   ],
+   "indicators": [
+    "anatomy：线性注意力或状态空间层核占预填 >15%，或解码每层 ≥3 个小核；线性核网格 Fill <1（Q3.7）",
+    "混合模型子池偏斜 >20%（如 hicache_host_mamba_used_states），或日志出现有 KV 但缺递归状态的未命中（Q4.3）",
+    "开投机后状态读写 T_state ≥2 ms/步，或线性层验证占整步 >15%（Q6.7）"
+   ],
+   "roles": [
+    "kernels",
+    "kvcache",
+    "specdec"
+   ]
+  },
+  {
+   "tag": "small_kernels",
+   "plain": "小核与访存链",
+   "synonyms": [
+    "specdec_and_elementwise",
+    "other_elementwise",
+    "elementwise",
+    "other",
+    "misc",
+    "norm",
+    "rmsnorm",
+    "layernorm",
+    "rope",
+    "rotary",
+    "silu_and_mul",
+    "act_and_mul",
+    "per_token_group_quant",
+    "quant",
+    "copy",
+    "residual",
+    "fusion",
+    "小核"
+   ],
+   "indicators": [
+    "anatomy：specdec_and_elementwise 或 other 桶扣掉起草验证（obs 的 other_elementwise_ms）后仍大：小核合计 ≥5% 步时且带宽不到峰值 75%（Q3.4）",
+    "访存链可省时间 ≥2% 步时才做，≥5% 优先；融合后查寄存器 >255/线程或 spill >0（ptxas -v，Q3.4）",
+    "AllReduce 后紧跟残差、RMSNorm、量化小核（Q5.2）；MoE 辅助核占 MoE 层 ≥15%（Q3.3）"
+   ],
+   "roles": [
+    "kernels",
+    "decode",
+    "comm"
+   ]
+  },
+  {
+   "tag": "kernel_fallback",
+   "plain": "回退慢核（软件没接上）",
+   "synonyms": [
+    "fallback",
+    "triton",
+    "eager_fallback",
+    "torch_native",
+    "unwired",
+    "roofline_gap",
+    "slow_kernel",
+    "low_efficiency",
+    "spill",
+    "sass",
+    "回退"
+   ],
+   "indicators": [
+    "anatomy：GEMM 或注意力桶 measured_ms/sol_floor_ms 很大时逐核查；单核实测比下限慢 4 倍以上（η_roof <0.25）先查分发分支，多半是软件没接上，不是硬件做不到（Q7.3）",
+    "cuobjdump --dump-sass 缺 WGMMA/tcgen05/块缩放 mma，或有 STL/LDL 寄存器溢出；时间线出现 Triton 等回退核（Q7.3、Q3.2）",
+    "SM100/SM120 热点核达标率 <40%，或报架构断言、退回 16-bit 反量化（Q3.6、Q7.3）"
+   ],
+   "roles": [
+    "kernels",
+    "e2e",
+    "audit"
+   ]
+  },
+  {
+   "tag": "wave_padding",
+   "plain": "波次台阶、补零与冗余计算",
+   "synonyms": [
+    "wave",
+    "tail_wave",
+    "wave_quantization",
+    "padding",
+    "pad",
+    "graph_bucket",
+    "cuda_graph_bs",
+    "bucket_padding",
+    "tile_quantization",
+    "occupancy",
+    "redundant",
+    "step_jump",
+    "尾波",
+    "补零",
+    "台阶"
+   ],
+   "indicators": [
+    "anatomy：decode_mini_curve 在相邻批大小间突然跳升：线程块数刚越过 k_res·N_SM 的整数倍（Q2.6、Q7.2）",
+    "单波占用 w 刚越过整数时受波次限制的核多耗 ceil(w)/w−1；图档位填充比 ≥12.5% 值得消除（Q2.6）；投机时每卡并发 B 超过单波容量 ⌊k_res·N_SM/(γ+1)⌋ 即多跑一整轮（Q6.1）",
+    "核的 M 维大于批内真实词数（冗余计算比，Q2.5）；MoE 补零率 pad ≥0.25（Q3.3）"
+   ],
+   "roles": [
+    "decode",
+    "kernels",
+    "specdec",
+    "prefill"
+   ]
+  },
+  {
+   "tag": "host_launch_gap",
+   "plain": "主机发射空泡（含同步与首次编译）",
+   "synonyms": [
+    "host_launch_and_sync_gap",
+    "host_launch_gap",
+    "launch_gap",
+    "launch",
+    "gap",
+    "bubble",
+    "idle",
+    "cpu_overhead",
+    "host_sync",
+    "d2h_sync",
+    "item_sync",
+    "cuda_graph",
+    "eager",
+    "jit",
+    "compile",
+    "graph_capture",
+    "prewarm",
+    "空隙",
+    "空泡"
+   ],
+   "indicators": [
+    "anatomy：host_launch_and_sync_gap 桶 squeezeable_ms 大；nsys 步间空白 >0.3 ms 或 GPU 空闲 f_idle >5%（Q2.7）",
+    "核间空隙 f_gap ≥0.3（Q3.4）；解码中有 .item() 等设备到主机同步打断静态图（Q2.7、Q5.3）",
+    "冷启动后按档位发金丝雀请求：首次编译或捕图尖峰 >1 s 即需预热（Q2.5，经验值）；CUDA Graph 捕获失败会退回逐核发射（Q3.6）"
+   ],
+   "roles": [
+    "decode",
+    "prefill",
+    "kernels",
+    "specdec"
+   ]
+  },
+  {
+   "tag": "sampling_tail",
+   "plain": "采样与词表头",
+   "synonyms": [
+    "sampling",
+    "sampler",
+    "logits",
+    "lm_head",
+    "vocab",
+    "logits_processor",
+    "top_k_top_p",
+    "argmax",
+    "penalty",
+    "logprobs",
+    "grammar",
+    "xgrammar",
+    "token_bitmask",
+    "structured_output",
+    "vocab_gather",
+    "采样"
+   ],
+   "indicators": [
+    "anatomy：nsys 统计末层之后的核（词表投影、logits 收集、采样、掩码等待）：采样 >0.1 ms/步说明仍用排序法，收集 >0.5 ms/步（Q2.7，后者为经验值）",
+    "TP≥4、词表 ≥100K 时整表 logits AllGather ≥0.5 ms/步，或占步时 ≥10%（Q6.6）",
+    "开 JSON Schema/正则约束后 TPOT 明显变高，或新 Schema 首字 >1 s（Q2.7）"
+   ],
+   "roles": [
+    "decode",
+    "specdec",
+    "comm"
+   ]
+  },
+  {
+   "tag": "tp_collective",
+   "plain": "张量并行集合通信（AllReduce/AllGather）",
+   "synonyms": [
+    "allreduce",
+    "all_reduce",
+    "allgather",
+    "all_gather",
+    "reduce_scatter",
+    "reducescatter",
+    "nccl",
+    "custom_allreduce",
+    "cross_device_reduce",
+    "oneshot",
+    "twoshot",
+    "tp_comm",
+    "collective",
+    "comm",
+    "comm_and_rank_skew",
+    "comm_and_skew",
+    "全归约"
+   ],
+   "indicators": [
+    "anatomy：comm 或 allreduce 桶占比高；nsys 按流扣除已被计算掩盖的部分，f_comm ≥15% 值得做，≥25% 优先（Q5.2）",
+    "包长与分界载荷之比 <1 是延迟问题，>1 是带宽问题（α 取 nccl-tests ≤64 KB 的 time，带宽取 ≥8 MB 的 busbw，Q5.2）",
+    "加大 TP 后每卡扩展效率 E <1 且差距超过 2σ：加切分不如做副本（Q2.1）"
+   ],
+   "roles": [
+    "comm",
+    "decode",
+    "prefill"
+   ]
+  },
+  {
+   "tag": "rank_skew",
+   "plain": "等最慢卡（负载不均）",
+   "synonyms": [
+    "rank_skew",
+    "skew",
+    "comm_and_rank_skew",
+    "comm_and_skew",
+    "imbalance",
+    "dp_imbalance",
+    "token_imbalance",
+    "load_imbalance",
+    "straggler",
+    "slowest_rank",
+    "hot_expert",
+    "eplb",
+    "barrier_wait",
+    "sync_wait",
+    "偏斜",
+    "最慢卡"
+   ],
+   "indicators": [
+    "anatomy：comm_and_rank_skew 桶要拆开：全部 Rank 落盘，用同原语最短耗时估纯传输，差值即等慢卡；等待远大于传输即慢卡主导（Q7.2）",
+    "DP 秩间偏斜 b_max/b_mean >1.1（sglang:dp_attention_token_imbalance_ratio，Q1.1）；专家负载 s_skew ≥1.3（Q5.3）",
+    "长短混跑时各卡每步读 KV 量 max/mean >1.5（Q2.3）；开前缀亲和后少数副本排队很长、其余空闲（Q1.5）"
+   ],
+   "roles": [
+    "decode",
+    "comm",
+    "prefill",
+    "serving",
+    "sizing"
+   ]
+  },
+  {
+   "tag": "link_bandwidth",
+   "plain": "互联带宽与路径（链路慢、不达标或走慢路径）",
+   "synonyms": [
+    "link",
+    "interconnect",
+    "bandwidth",
+    "busbw",
+    "nvlink",
+    "nvswitch",
+    "mnnvl",
+    "pcie",
+    "rdma",
+    "infiniband",
+    "roce",
+    "gdr",
+    "gdrdma",
+    "net_socket",
+    "numa",
+    "p2p",
+    "topology",
+    "nic",
+    "带宽"
+   ],
+   "indicators": [
+    "anatomy：通信桶耗时远超按期望带宽算的时间；带宽效率 η <0.8 要查，≈0.5 多为跨插槽或绕行 CPU，<0.2 多为经主存中转或走 TCP（Q5.1）",
+    "NCCL_DEBUG=INFO 出现 NET/Socket、没有 GDRDMA，或 NVSwitch 机器 GPU 间走 SHM；nvidia-smi topo -m 中卡与网卡为 SYS（Q5.1）",
+    "逐口 ib_write_bw --use_cuda：400G 口明显低于约 45–48 GB/s 即慢口或未走 GPUDirect RDMA（Q7.1）；纯 PCIe 或跨机时切分度越大步时越长（Q2.1）"
+   ],
+   "roles": [
+    "comm",
+    "tools",
+    "e2e"
+   ]
+  },
+  {
+   "tag": "comm_overlap",
+   "plain": "通算重叠失效（通信露在关键路径）",
+   "synonyms": [
+    "overlap",
+    "exposed_comm",
+    "tbo",
+    "dbo",
+    "sbo",
+    "two_batch_overlap",
+    "micro_batch",
+    "microbatch",
+    "ring_attention",
+    "cp_ring",
+    "pp_recv",
+    "pipeline_bubble",
+    "layerwise",
+    "copy_engine",
+    "重叠"
+   ],
+   "indicators": [
+    "anatomy：开重叠后通信或传输仍露在步时里；同形状分别独跑计算与通信再测重叠，省下比例 e <0.5 要查，e ≤0 应关闭（Q5.6）",
+    "同一计算核重叠时变宽：放慢率 c >0.1 有争用，c≈1/k 多半多跑了一波（Q5.6）",
+    "未遮盖读写占比 >15%（Q2.5，经验值）；环传掩盖余量 S_loc/S* <1（Q5.5）；主机到显存拷贝与计算串行（Q4.4）"
+   ],
+   "roles": [
+    "comm",
+    "prefill",
+    "decode",
+    "kvcache"
+   ]
+  },
+  {
+   "tag": "kv_capacity",
+   "plain": "KV 显存容量不足",
+   "synonyms": [
+    "kvcache",
+    "kv_capacity",
+    "kv_pool",
+    "kv_usage",
+    "token_usage",
+    "kv_full",
+    "preempt",
+    "preemption",
+    "retract",
+    "num_preemptions",
+    "max_running",
+    "kv_oom",
+    "抢占",
+    "显存不足"
+   ],
+   "indicators": [
+    "单步 anatomy 看不出；按 config.json 每词 KV 字节与启动日志 KV 池词数算可容纳并发 C_max，< 目标并发即受容量限制（Q4.2）",
+    "抢占或撤回持续 >0（vllm:num_preemptions_total、SGLang 日志 retract），KV 池占用长期 >90%、运行批低于上限（Q4.2、Q2.6）",
+    "大 TP 下 KV 重复倍数 R_dup ≥2（Q2.2）；单条 KV 占比 f_kv >1 放不下（Q2.3）；草稿 KV 占比 ≥20% 且 isl_p50 ≥16384（Q6.5）"
+   ],
+   "roles": [
+    "kvcache",
+    "decode",
+    "prefill",
+    "specdec"
+   ]
+  },
+  {
+   "tag": "prefix_cache",
+   "plain": "前缀缓存命中低（含分级卸载）",
+   "synonyms": [
+    "kvcache",
+    "prefix_cache",
+    "cache_hit",
+    "hit_rate",
+    "cached_tokens",
+    "radix",
+    "radix_cache",
+    "recompute",
+    "evict",
+    "hicache",
+    "offload",
+    "host_kv",
+    "lmcache",
+    "h2d",
+    "load_back",
+    "nvme",
+    "gds",
+    "命中率"
+   ],
+   "indicators": [
+    "单步 anatomy 看不出；TTFT 随累计上下文而非本轮新增词数增长，线上命中率比 CPU 离线回放低 >0.2（sglang:cache_hit_rate、vllm:prefix_cache_hits/prefix_cache_queries，Q4.1、Q1.5）",
+    "重算放大比 >1.3；同一轨迹在 N 个副本上比 1 个副本命中低 >10 个百分点（Q4.1）",
+    "开卸载后读算比 >0.5 收益有限，有效带宽占比 <50% 多为小块、未锁页或跨 NUMA，层级水位 ≥0.85 开始频繁淘汰（Q4.4）"
+   ],
+   "roles": [
+    "kvcache",
+    "serving",
+    "sizing"
+   ]
+  },
+  {
+   "tag": "kv_transfer",
+   "plain": "P/D 分离的 KV 传输",
+   "synonyms": [
+    "kv_transfer",
+    "disagg",
+    "pd_disagg",
+    "nixl",
+    "mooncake",
+    "transfer_engine",
+    "bootstrap",
+    "kv_send",
+    "kv_recv",
+    "kv_transfer_speed",
+    "rdma_write",
+    "kv传输"
+   ],
+   "indicators": [
+    "单步 anatomy 看不出；1P1D 记握手、传输起止与预填完成时间戳：传输占比 r_xfer >15% 优先，<5% 先查预填排队（Q5.4）",
+    "实测与期望传输时间之比 >2：路径或切片有问题；对照 sglang:kv_transfer_speed_gb_s 与 ib_write_bw 线速（Q5.4、Q1.3）",
+    "网卡利用率 >0.8，或拆分点链路负载率 >0.5：传输在排队（Q5.4、Q1.3）"
+   ],
+   "roles": [
+    "comm",
+    "serving"
+   ]
+  },
+  {
+   "tag": "pd_interference",
+   "plain": "混部时预填挤占解码",
+   "synonyms": [
+    "interference",
+    "mixed_batch",
+    "colocated",
+    "chunked_prefill",
+    "prefill_stall",
+    "decode_stall",
+    "itl",
+    "itl_spike",
+    "tpot_spike",
+    "prefill_decode_mix",
+    "vision_encoder",
+    "encoder",
+    "混部",
+    "卡顿"
+   ],
+   "indicators": [
+    "单步 anatomy 看不出；混部预填占比 ρ_pf ≥0.1 且 T_dec/(1−ρ_pf) 逼近 TPOT 上限（Prefill/Decode batch 日志累计时长或 nsys，Q1.3）",
+    "开关混部对比：单步停顿 > ITL 目标 − T_dec(b) 即违约；调小分块只削峰值，不降平均 TPOT（Q2.4）",
+    "已分离时两池配比空闲率 >1/n_min：配比错了（Q1.3）"
+   ],
+   "roles": [
+    "serving",
+    "prefill",
+    "decode",
+    "sizing"
+   ]
+  },
+  {
+   "tag": "queueing_tail",
+   "plain": "排队与首词尾延迟",
+   "synonyms": [
+    "queue",
+    "queueing",
+    "queue_time",
+    "waiting",
+    "num_queue_reqs",
+    "num_requests_waiting",
+    "ttft",
+    "ttft_p99",
+    "tail_latency",
+    "p99",
+    "slo",
+    "goodput",
+    "serving",
+    "排队",
+    "尾延迟"
+   ],
+   "indicators": [
+    "单步 anatomy 正常而 TTFT p99 是中位数的数倍：p99 请求排队占首词 >50%（vllm:request_queue_time_seconds、sglang:queue_time_seconds，Q1.4、Q2.4）",
+    "服务时间离散度 C_s² >2 排队明显放大（回放每请求未命中词数，Q1.4）；负载比 ρ 持续 ≥1 排队线性增长（Q1.7）",
+    "含错单达标率 f_good 低于契约达标率：该并发点不可用（Q1.2）"
+   ],
+   "roles": [
+    "serving",
+    "prefill",
+    "sizing"
+   ]
+  },
+  {
+   "tag": "frontend",
+   "plain": "前端与连接",
+   "synonyms": [
+    "frontend",
+    "api_server",
+    "tokenizer",
+    "detokenizer",
+    "tokenization",
+    "http",
+    "sse",
+    "streaming",
+    "uvicorn",
+    "gil",
+    "client",
+    "keep_alive",
+    "broken_pipe",
+    "前端",
+    "分词"
+   ],
+   "indicators": [
+    "单步 anatomy 很短但首词变慢：py-spy top 看 API 或反分词进程单核占用 >0.7（单核约 1k QPS 或 3.4k–4.4k 块/s 饱和，Q1.6）",
+    "超时顺序余量 ≤0 有断连风险：核对客户端池上限、SGLANG_TIMEOUT_KEEP_ALIVE 与网关各级超时（Q1.6）",
+    "压测客户端 CPU >70% 或发压饱和度 eta_feed <0.95：先修压测端（Q7.4）"
+   ],
+   "roles": [
+    "serving",
+    "e2e"
+   ]
+  },
+  {
+   "tag": "capacity_scaling",
+   "plain": "容量预测与扩缩容",
+   "synonyms": [
+    "capacity",
+    "sizing",
+    "prediction_error",
+    "backsub",
+    "extrapolation",
+    "autoscale",
+    "autoscaling",
+    "scale_out",
+    "replicas",
+    "overload",
+    "cold_start",
+    "429",
+    "503",
+    "pd_ratio",
+    "tco",
+    "serving",
+    "容量",
+    "扩容"
+   ],
+   "indicators": [
+    "anatomy 只覆盖单实例单步：≥3 个单压点回代误差 >15% 说明容量模型漏项，不能据此配多机（Q1.1）；长窗预测残差 >5% 按四项拆分核对（Q7.4）",
+    "负载比 ρ 持续 ≥1（入口 QPS 对照 num_requests_waiting/num_queue_reqs）；运行利用率超过允许上限 η_max 时扩容爬升期必然违约（Q1.7）",
+    "峰值吞吐比价与契约交互速率比价排序相反：选型错了（Q1.2）"
+   ],
+   "roles": [
+    "sizing",
+    "serving",
+    "e2e"
+   ]
+  },
+  {
+   "tag": "spec_accept",
+   "plain": "投机接受长度（偏低、虚高或失效）",
+   "synonyms": [
+    "accept_length",
+    "accept_len",
+    "acceptance",
+    "accept_rate",
+    "spec_accept",
+    "tau",
+    "draft_quality",
+    "specdec",
+    "spec_decode",
+    "接受长度",
+    "接受率"
+   ],
+   "indicators": [
+    "单步 anatomy 看不出；关 ignore_eos、开 include_usage 读服务端验证步数：词均接受长度明显高于请求中位数时不能用均值定并发（Q6.2）",
+    "同语料双温复测：T>0 的接受长度跌近 1.0 即故障；首位接受率 α_1≈0 是草稿输入错位（Q6.3）",
+    "按证据距离分桶：超出草稿视野的桶接受长度降 >25%–30%（Q6.5）；zlib 新增复读超门槛时接受长度虚高（Q7.7、Q6.2）"
+   ],
+   "roles": [
+    "specdec",
+    "sizing",
+    "audit"
+   ]
+  },
+  {
+   "tag": "spec_overhead",
+   "plain": "投机每步开销（起草、验证、回滚）",
+   "synonyms": [
+    "specdec_and_elementwise",
+    "draft_verify",
+    "draft",
+    "drafter",
+    "verify",
+    "verification",
+    "eagle",
+    "mtp",
+    "nextn",
+    "tree_verify",
+    "rollback",
+    "spec_overhead",
+    "spec_step",
+    "起草",
+    "验证"
+   ],
+   "indicators": [
+    "anatomy：specdec_and_elementwise 桶中的起草与验证段（obs 的 draft_verify_ms）；起草占比 f_draft >20% 值得优化（Q6.4）",
+    "每个并发点测 γ=0 与 γ>0：净加速 S_dec ≤1.03 且无紧延迟要求即关（Q6.1）",
+    "与接受词数无关的固定开销：词表收集 ≥10% 步时或核间空隙 >30%（Q6.6）；状态读写 ≥2 ms/步（Q6.7）"
+   ],
+   "roles": [
+    "specdec",
+    "decode",
+    "kernels"
+   ]
+  },
+  {
+   "tag": "numerics",
+   "plain": "低精度与数值正确性",
+   "synonyms": [
+    "accuracy",
+    "accuracy_drop",
+    "precision_loss",
+    "numerics",
+    "nan",
+    "nan_inf",
+    "quant_error",
+    "repetition",
+    "repeat",
+    "zlib",
+    "nondeterminism",
+    "garbled",
+    "illegal_memory_access",
+    "mcnemar",
+    "掉点",
+    "复读"
+   ],
+   "indicators": [
+    "单步 anatomy 看不出；冻结基线逐题成对：主集 <0.98、长文净少对 > max(2 题, 3%)、新增复读 > max(3 题, 0.3%) 或总占比 ≥1%，任一即不通过（Q3.5、Q4.5、Q7.7）",
+    "作答解码词 <2 的样本没经过解码核，作废；register_forward_hook 逐层找第一个出现非有限值的层（Q7.7、Q3.5）",
+    "温度为 0 同题随并发不同：先锁定两组同批大小再比较（Q3.5、Q7.7）"
+   ],
+   "roles": [
+    "kernels",
+    "kvcache",
+    "audit"
+   ]
+  },
+  {
+   "tag": "measurement_validity",
+   "plain": "测量噪声与压测口径",
+   "synonyms": [
+    "noise",
+    "measurement_noise",
+    "variance",
+    "jitter",
+    "drift",
+    "abba",
+    "ab_test",
+    "node_variance",
+    "clock_throttle",
+    "xid",
+    "bench_mismatch",
+    "warmup",
+    "cache_flush",
+    "ignore_eos",
+    "feed_rate",
+    "denominator",
+    "噪声",
+    "口径"
+   ],
+   "indicators": [
+    "比较 anatomy 或端到端数字前先核：ABBA 保守净收益 g−d ≥0.5% 且 raw_diff/σ_diff >2 才算真收益；单点同机 g ≥ max(3%, 0.3×预期)（Q7.5）",
+    "节点间同负载吞吐极差 >2% 要排查；满载后 SM 时钟下降、显存非 0 MiB 或 dmesg 有 Xid（Q7.1）",
+    "发压饱和度 <0.95、清场后带新盐请求 cached_tokens >0、开着 ignore_eos、或漏计参与节点：结果作废（Q7.4、Q4.6、Q7.6）"
+   ],
+   "roles": [
+    "e2e",
+    "audit",
+    "tools",
+    "sizing"
+   ]
+  },
+  {
+   "tag": "profile_attribution",
+   "plain": "剖析归因失真",
+   "synonyms": [
+    "accounted_coverage",
+    "coverage",
+    "pdl",
+    "double_count",
+    "raw_dur",
+    "exclusive_time",
+    "timeline",
+    "kineto",
+    "rank0_only",
+    "microbench",
+    "l2_resident",
+    "observer_effect",
+    "profiler_overhead",
+    "归因"
+   ],
+   "indicators": [
+    "anatomy：accounted_coverage_pct 明显 >100（核耗时重复计入）或 <70（S1 门禁下限）；按同一条流去重后 Σ 独占耗时与不开剖析的步长差须 ≤2%（Q7.2，timeline_clean_pdl.py）",
+    "单算子微测快很多、端到端只快 1%–2%：按关键路径独占耗时算收益上限，<1.5% 不值得投入（Q3.6、Q7.2）",
+    "开、关观测各跑一次，比值 α <0.98 即观测改变了时序（Q7.8）；微测带宽高于显存标称说明命中 L2（Q7.3）"
+   ],
+   "roles": [
+    "e2e",
+    "tools",
+    "kernels"
+   ]
+  },
+  {
+   "tag": "stall_hang",
+   "plain": "偶发停顿与通信挂住",
+   "synonyms": [
+    "stall",
+    "hang",
+    "freeze",
+    "stuck",
+    "collective_timeout",
+    "nccl_timeout",
+    "watchdog",
+    "flight_recorder",
+    "deadlock",
+    "停顿",
+    "挂住"
+   ],
+   "indicators": [
+    "单步 anatomy 不复现；1 Hz 读在途请求数与输出词数，输出停滞 ≥τ 记一次（2 s ≤ τ < 看门狗超时，τ ≥2 倍最大单块预填耗时，Q7.8）",
+    "TORCH_NCCL_DUMP_ON_TIMEOUT=1 导出 FlightRecorder：通信序号最小的 Rank 是源头，不是最先报错的 Rank（Q7.8）",
+    "py-spy dump --gil 找持有 GIL 的进程（Q7.8）"
+   ],
+   "roles": [
+    "tools",
+    "e2e"
+   ]
+  }
+ ],
+ "problem_tags": {
+  "Q1.1": [
+   "capacity_scaling",
+   "measurement_validity",
+   "rank_skew",
+   "prefix_cache"
+  ],
+  "Q1.2": [
+   "capacity_scaling",
+   "queueing_tail",
+   "spec_accept"
+  ],
+  "Q1.3": [
+   "pd_interference",
+   "kv_transfer",
+   "capacity_scaling",
+   "moe_expert_gemm"
+  ],
+  "Q1.4": [
+   "queueing_tail",
+   "capacity_scaling"
+  ],
+  "Q1.5": [
+   "prefix_cache",
+   "rank_skew",
+   "queueing_tail",
+   "kv_transfer"
+  ],
+  "Q1.6": [
+   "frontend"
+  ],
+  "Q1.7": [
+   "capacity_scaling",
+   "queueing_tail"
+  ],
+  "Q2.1": [
+   "tp_collective",
+   "rank_skew",
+   "link_bandwidth"
+  ],
+  "Q2.2": [
+   "moe_dispatch_combine",
+   "moe_expert_gemm",
+   "kv_capacity",
+   "rank_skew"
+  ],
+  "Q2.3": [
+   "attention_prefill",
+   "kv_capacity",
+   "rank_skew",
+   "attention_decode"
+  ],
+  "Q2.4": [
+   "queueing_tail",
+   "pd_interference"
+  ],
+  "Q2.5": [
+   "wave_padding",
+   "host_launch_gap",
+   "comm_overlap",
+   "prefill_gemm"
+  ],
+  "Q2.6": [
+   "wave_padding",
+   "kv_capacity",
+   "host_launch_gap"
+  ],
+  "Q2.7": [
+   "host_launch_gap",
+   "sampling_tail",
+   "small_kernels",
+   "decode_gemm"
+  ],
+  "Q3.1": [
+   "decode_gemm",
+   "attention_decode"
+  ],
+  "Q3.2": [
+   "prefill_gemm",
+   "attention_prefill",
+   "kernel_fallback"
+  ],
+  "Q3.3": [
+   "moe_expert_gemm",
+   "small_kernels",
+   "wave_padding",
+   "moe_dispatch_combine"
+  ],
+  "Q3.4": [
+   "small_kernels",
+   "host_launch_gap"
+  ],
+  "Q3.5": [
+   "numerics"
+  ],
+  "Q3.6": [
+   "kernel_fallback",
+   "profile_attribution",
+   "host_launch_gap"
+  ],
+  "Q3.7": [
+   "sparse_indexer",
+   "linear_state"
+  ],
+  "Q4.1": [
+   "prefix_cache"
+  ],
+  "Q4.2": [
+   "kv_capacity",
+   "attention_decode"
+  ],
+  "Q4.3": [
+   "prefix_cache",
+   "linear_state",
+   "kv_capacity"
+  ],
+  "Q4.4": [
+   "prefix_cache",
+   "kv_capacity",
+   "comm_overlap",
+   "link_bandwidth"
+  ],
+  "Q4.5": [
+   "numerics",
+   "prefix_cache"
+  ],
+  "Q4.6": [
+   "measurement_validity",
+   "prefix_cache"
+  ],
+  "Q5.1": [
+   "link_bandwidth"
+  ],
+  "Q5.2": [
+   "tp_collective",
+   "small_kernels",
+   "sampling_tail"
+  ],
+  "Q5.3": [
+   "moe_dispatch_combine",
+   "rank_skew",
+   "host_launch_gap"
+  ],
+  "Q5.4": [
+   "kv_transfer",
+   "link_bandwidth",
+   "comm_overlap"
+  ],
+  "Q5.5": [
+   "comm_overlap",
+   "attention_prefill",
+   "attention_decode"
+  ],
+  "Q5.6": [
+   "comm_overlap",
+   "wave_padding"
+  ],
+  "Q6.1": [
+   "spec_overhead",
+   "wave_padding"
+  ],
+  "Q6.2": [
+   "spec_accept",
+   "measurement_validity",
+   "capacity_scaling"
+  ],
+  "Q6.3": [
+   "spec_accept"
+  ],
+  "Q6.4": [
+   "spec_overhead",
+   "host_launch_gap"
+  ],
+  "Q6.5": [
+   "spec_accept",
+   "kv_capacity",
+   "attention_decode"
+  ],
+  "Q6.6": [
+   "spec_overhead",
+   "sampling_tail",
+   "host_launch_gap"
+  ],
+  "Q6.7": [
+   "linear_state",
+   "spec_overhead"
+  ],
+  "Q7.1": [
+   "measurement_validity",
+   "link_bandwidth"
+  ],
+  "Q7.2": [
+   "profile_attribution",
+   "rank_skew",
+   "wave_padding"
+  ],
+  "Q7.3": [
+   "kernel_fallback",
+   "profile_attribution"
+  ],
+  "Q7.4": [
+   "measurement_validity",
+   "frontend",
+   "capacity_scaling"
+  ],
+  "Q7.5": [
+   "measurement_validity"
+  ],
+  "Q7.6": [
+   "measurement_validity",
+   "capacity_scaling"
+  ],
+  "Q7.7": [
+   "numerics",
+   "spec_accept"
+  ],
+  "Q7.8": [
+   "stall_hang",
+   "profile_attribution"
+  ]
+ }
+}

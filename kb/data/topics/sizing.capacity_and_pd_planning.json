@@ -1,0 +1,1201 @@
+{
+ "id": "sizing.capacity_and_pd_planning",
+ "category": "arch_and_sizing",
+ "owner_role": "sizing",
+ "title": "容量上限核算、阶段配比与重尾排队规划",
+ "summary": "基于算术强度、字节预算、串联短板与重尾排队原理，算单步下界与五项上限，在等交互速率下求解配比、重尾尾延迟与全窗对账。",
+ "principles": [
+  "P01",
+  "P02",
+  "P03",
+  "P07",
+  "P08",
+  "P12"
+ ],
+ "core_idea": "建立全链路容量与配卡规划模型：将系统稳态吞吐表示为前端、预填、跨池 KV 传输、解码与外存缓存五道环节产能的最慢环节下界（最小值），在 SLA 与显存硬约束下求解同池混部或分池隔离的实例配比与单实例并发工作点。",
+ "model": {
+  "objective": "在满足 TTFT/TPOT 分位延迟、含错单达标率与客观精度门禁的前提下，最大化计入全部参战物理 GPU 分母后的每卡有效达标吞吐（或在目标交互速率 1/TPOT 下最小化单位 token 成本）。",
+  "equations": [
+   "单步下界与显存槽位：单步耗时下界 t_floor(b) = max((W_act + b · B_tok)/BW_sust, F(b)/P_sust)，算力拐点批大小 b_ridge = (b_w/2) · P_sust / BW_sust；无抢占最大并发槽位 b_mem = floor((M_pool - M_w) / B_tok)，其中 B_tok 包含随上下文增长的 KV 字节与定长递推/滑窗状态字节。",
+   "全链路五环节上限与配比守恒：系统稳态请求率 RPS_sys = min(R_P, R_D, R_KV_net, R_FE, R_cache)；支撑到达率 λ 所需的预填实例数 n_P ≥ λ · E[L_miss] / (ρ_max · R_P)，解码实例数 n_D ≥ λ · E[O] · TPOT_sla / b_max，跨池网卡上限 R_KV_net 由有效网卡带宽除以每请求未命中状态传输字节决定。",
+   "同池混部 vs 分池隔离：同池混部时预填占空比 ρ_P 会将平均解码步时放大为 T_dec(b)/(1 - ρ_P)，从而压缩满足 TPOT 上限的最大允许并发 b；分池隔离令解码池 ρ_P = 0 并消除预填峰值激活挤占，但每条请求需多付一次跨网状态传输并在解码侧预留覆盖在途传输窗口的缓冲槽。"
+  ],
+  "tradeoffs": [
+   "提高解码并发 b vs 单请求交互速度：在显存上限内增大 b 可摊薄权重读取、提升每卡总吞吐，但过了平台区后步时随 KV 读取和波次阶跃上升、拉慢 TPOT，因此不同配置需在同一契约 TPOT 包络内插值比较。",
+   "同池混部 vs 预填-解码分离（及注意力-专家分离）：分离部署消除了混部干扰并允许各阶段按各自算术强度独立选配并行方式，但受跨池网卡带宽约束且存在小规模卡池下的整数配比取整余量损耗。",
+   "给单一阶段加卡 vs 全链路瓶颈转移：向非最慢环节扩容只会增大物理卡总分母而零提速；过度增配预填卡虽能压低 TTFT 排队，却会把更多并发请求同时推入解码池导致 TPOT 超标。"
+  ],
+  "breaks_when": [
+   "超出单实例实测最大并发向外线性外推，跨过未采样的 SM 波次阶跃点或 CUDA Graph 跳档边界导致延迟跳升。",
+   "拿闭环固定并发或离线吞吐乘固定经验折扣去估算线上开环突发流量（高 C_a²/C_s²）下的尾延迟容量。"
+  ]
+ },
+ "physics": "单步下界与显存槽位：单步耗时下界 t_floor(b) = max((W_act + b · B_tok)/BW_sust, F(b)/P_sust)，算力拐点批大小 b_ridge = (b_w/2) · P_sust / BW_sust；无抢占最大并发槽位 b_mem = floor((M_pool - M_w) / B_tok)，其中 B_tok 包含随上下文增长的 KV 字节与定长递推/滑窗状态字节。；全链路五环节上限与配比守恒：系统稳态请求率 RPS_sys = min(R_P, R_D, R_KV_net, R_FE, R_cache)；支撑到达率 λ 所需的预填实例数 n_P ≥ λ · E[L_miss] / (ρ_max · R_P)，解码实例数 n_D ≥ λ · E[O] · TPOT_sla / b_max，跨池网卡上限 R_KV_net 由有效网卡带宽除以每请求未命中状态传输字节决定。；同池混部 vs 分池隔离：同池混部时预填占空比 ρ_P 会将平均解码步时放大为 T_dec(b)/(1 - ρ_P)，从而压缩满足 TPOT 上限的最大允许并发 b；分池隔离令解码池 ρ_P = 0 并消除预填峰值激活挤占，但每条请求需多付一次跨网状态传输并在解码侧预留覆盖在途传输窗口的缓冲槽。",
+ "glossary": [
+  {
+   "term": "Goodput",
+   "plain": "满足延迟与精度且未报错的有效词速率，分母含报错单。"
+  },
+  {
+   "term": "Iso-interactivity",
+   "plain": "固定单用户每秒词数（1/TPOT）内插对比吞吐与成本。"
+  },
+  {
+   "term": "P/D 与 E:P:D",
+   "plain": "编码、预填与解码拆到独立池经网络传状态。"
+  },
+  {
+   "term": "AFD",
+   "plain": "注意力与专家前馈拆池，微批乒乓掩盖通信。"
+  },
+  {
+   "term": "C_s^2 / C_a^2",
+   "plain": "服务或到达方差除以均值平方，衡量重尾程度。"
+  },
+  {
+   "term": "mfs",
+   "plain": "权重、定长状态与缓存的显存占比，余量给激活与图。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "紧词间延迟且总卡数>=8（不保证全面）",
+   "num": {
+    "tpot_ms_max": 40,
+    "gpus_per_node_min": 8
+   },
+   "first_methods": [
+    "sizing.capacity_and_pd_planning.five_ceilings_and_kv_capacity",
+    "sizing.capacity_and_pd_planning.goodput_pareto_and_tco",
+    "sizing.capacity_and_pd_planning.pd_and_multistage_ratio_allocation"
+   ]
+  },
+  {
+   "when": "高复用或突发严卡首词延迟（不保证全面）",
+   "num": {
+    "prefix_hit_min": 0.7,
+    "ttft_p99_s_max": 15
+   },
+   "first_methods": [
+    "sizing.capacity_and_pd_planning.heavytail_des_queueing",
+    "sizing.capacity_and_pd_planning.config_search_and_reconciliation"
+   ]
+  },
+  {
+   "when": "离线跑批最短完工（不保证全面）",
+   "requires_traits": [
+    "work:batch_offline"
+   ],
+   "first_methods": [
+    "sizing.capacity_and_pd_planning.config_search_and_reconciliation",
+    "sizing.capacity_and_pd_planning.five_ceilings_and_kv_capacity"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "sizing.capacity_and_pd_planning.five_ceilings_and_kv_capacity",
+   "kind": "established",
+   "title": "持续态屋脊线下界、显存预算与五项上限核算",
+   "summary": "按持续算力与带宽核算单步下界，扣清权重、跨卡复制 KV、定长状态与驻留 LoRA 算出并发槽位，并联立五项串联产能锁定真实瓶颈。",
+   "principles": [
+    "P01",
+    "P02",
+    "P03",
+    "P07"
+   ],
+   "idea": {
+    "problem": "部署前若凭直觉猜瓶颈或套纯底座公式，常会白改利用率不足 10% 的网卡，或漏算定长状态、驻留适配器与同步镜像导致后半程显存耗尽重算。",
+    "insight": "单实例由持续算力与带宽决定拐点 b_ridge 和单步下界 t_floor，扣除权重、含复制倍数 R_dup 的 KV、定长状态 S_state 与驻留 LoRA 得到无抢占槽位 b_mem；全系统稳态吞吐受前端、预填、网卡、解码与缓存唯一容量五项最小值制约，算清字节与速率账才能直击短板。",
+    "how": [
+     "实测不少于 3 秒的持续算力 π_sus 与带宽 β_sus，算出拐点 b_ridge、KV 追平权重长度 L_kv* 与单步下界 t_floor。",
+     "拆解每请求显存：计入含跨卡复制倍数 R_dup 的 KV、定长状态 S_state、驻留 LoRA 及语法快进倍数 α_ff。",
+     "联立预填 R_P、解码 R_D、网卡 R_KV_net、前端 R_FE 与缓存 R_cache（write_through 下唯一容量仅取 C_L2）锁定短板。"
+    ],
+    "when_to_think": "在新卡与量化初筛、规划分离式网卡与多级缓存，或负载含混合线性状态、多 LoRA 适配器与结构化输出约束时使用。"
+   },
+   "physics": "t_floor(b)=max([W_act+b(L_ctx·b_kv·R_dup/TP+S_state)]/β_sus,F(b)/π_sus)；b_mem=floor((mfs·M_VRAM-M_w-S_lora·M_lora)/(L_ctx·b_kv·R_dup/TP+S_state))；RPS_sys=min(R_P,R_D,R_KV_net,R_FE,R_cache)。",
+   "variants": [
+    {
+     "name": "持续态 Roofline 初筛",
+     "when": "跨 Hopper/Blackwell 对比不同量化位宽时",
+     "note": "小批压权重位宽省带宽，越过 b_ridge 用低比特 Tensor Core，须代入持续满载实测值。"
+    },
+    {
+     "name": "KV 复制与定长状态账",
+     "when": "分组查询注意力、滑窗或 >= 8K 长上下文时",
+     "note": "计入滑窗封顶与头复制倍数 R_dup，KV 主导时将 KV 缓存切为 FP8 或 NVFP4。"
+    },
+    {
+     "name": "五项上限与包含式 L2",
+     "when": "分离式核查网卡，或挂载主机内存、C2C 二级缓存时",
+     "note": "write_through 双写下显存数据同步占二级缓存，需设 ratio >= 2 防先满丢弃。"
+    },
+    {
+     "name": "多 LoRA 与语法折算",
+     "when": "服务多 LoRA 适配器或带 JSON/文法约束时",
+     "note": "前缀缓存乘活跃适配器倍数；开启异步掩码并实测确定性快进倍数 α_ff。"
+    }
+   ],
+   "merged_from": [
+    "sizing.capacity_models.five_ceilings_bottleneck",
+    "sizing.capacity_models.roofline_dtype_hardware_estimation",
+    "kvcache.compression_eviction.dense_gqa_capacity_planning",
+    "sizing.capacity_models.adapter_and_grammar_overhead_budget",
+    "sizing.slo_planning.adapter_and_grammar_overhead_budgeting"
+   ],
+   "gain_sources": [
+    {
+     "source": "定位五项串联短板，修正包含式二级缓存配额与 KV 位宽",
+     "why": "避免白改宽裕网卡，消除二级缓存配小引发的丢弃，并在 KV 受限时将每 token 状态字节减半。",
+     "typical": "修正预算可恢复 10%–40% 吞吐；将 16-bit KV 切为 FP8 KV（320→160 KiB/tok）可使并发翻倍。",
+     "observed_in": [
+      "GLM-5.3@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_sz_glm53_t32_five_ceilings_audit",
+      "rn_kv_hicache_wt_l2_starve",
+      "rn2_kv_gqa_llama70b_bf16_vs_fp8"
+     ]
+    },
+    {
+     "source": "把 LoRA 驻留槽位与异步语法掩码、确定性快进纳入预算",
+     "why": "省去 PCIe 冷换入与主线程串行阻塞，利用 JSON 确定性片段单步快进生成多个 token。",
+     "typical": "启用 llguidance 快进与异步掩码后，结构化输出解码 TPOT 提速 1.24x–1.44x。",
+     "evidence": [
+      "rn_srv_slora_unified_paging",
+      "rn_dec_xgrammar_pda_speedup",
+      "rn2_dec_sglang_llguidance_ff"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "误用规格书突发频率估算，或漏算低比特反量化开销",
+     "symptom": "理论上限高估 16%–56%，或部分 W4A8 算子在批大小 >= 128 时反慢近一倍。",
+     "cause": "满载数秒后会触发功耗限频，且静态字节公式未计入反量化解包指令耗时。",
+     "mitigation": "用不少于 3 秒的持续满载实测值初筛，敲定方案前在目标批次跑单实例压测核验。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_sz_hw_probe_roofline_sm120",
+      "rn2_sz_t01_sustained_vs_burst_clock",
+      "rn2_sz_w4a8_roofline_gap_liquidgemm"
+     ]
+    },
+    {
+     "issue": "漏扣定长状态、静态图缓冲、跨卡头复制或多 LoRA 前缀分裂",
+     "symptom": "录制静态图时显存溢出（OOM），TP 超键值头数后槽位不涨，或多 LoRA 下命中率骤降。",
+     "cause": "定长状态与静态图占显存，TP 超键值头数触发头复制，且前缀块哈希含适配器名导致缓存分裂。",
+     "mitigation": "显式扣减 S_state、静态图 M_CG 与驻留 M_lora，按跨卡复制倍数 R_dup 和单副本适配器数折算容量。",
+     "evidence": [
+      "rn2_sz_t01_engram_host_dram_budget",
+      "rn2_kv_gqa_dense_kv_formula",
+      "rn2_kv_vllm_lora_name_cross_instance"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 10,
+    "high_pct": 45,
+    "assumption": "预填-解码分离、多级缓存、长上下文或结构化输出场景下修正容量预算",
+    "basis": "verified",
+    "evidence": [
+     "rn_sz_glm53_t32_five_ceilings_audit",
+     "rn_kv_hicache_wt_l2_starve"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "rsi/sizing_solver.py；HiCache / llguidance",
+     "where": "rsi/sizing_solver.py:148-181；--grammar-backend xgrammar/llguidance",
+     "verified_platforms_dtypes": "SM90/100/120 及 C2C · wq:{bf16,fp8,w4a16,nvfp4}×kvq:{bf16,fp8}",
+     "perf_and_pitfalls": "输出五项串联产能上限与持续态单步下界；使用 write_through 策略时二级缓存倍率 ratio 需设为 2 及以上。",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn_sz_glm53_t32_five_ceilings_audit",
+      "rn2_sz_roofline_ridge_h100_b200",
+      "rn2_sz_rtx5090_single_gpu_cap",
+      "rn_kv_hicache_mamba_host_pool"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_sizing_cap_wt_l2_and_fp8_kv",
+     "title": "调高 write_through 二级缓存倍率，并将受限 16-bit KV 切为 FP8",
+     "track": "quick_cherry_pick",
+     "trigger": "二级缓存不超过显存池 1.2 倍，或 KV 容量限制解码并发时",
+     "gain_estimate": {
+      "low_pct": 20,
+      "high_pct": 90,
+      "metric": "吞吐",
+      "assumption": "二级缓存配小或受限于 16-bit KV 容量时",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "sizing",
+     "handoffs": [
+      "kvcache"
+     ],
+     "evidence": [
+      "rn_kv_hicache_wt_l2_starve",
+      "rn2_kv_gqa_llama70b_bf16_vs_fp8"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "kvcache",
+     "target": "kvcache.tiering_offload.host_dram_and_grace_c2c_offload",
+     "ask": "核对多级缓存写入策略与主机内存池配额",
+     "contract": "全程零 OOM 且二级缓存不早于显存驱逐热块"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "用短序列步时外推超长上下文，或让语法快进强切非规范 token",
+     "type": "ACCURACY_TRAP",
+     "detail": "131k 长上下文下 KV 带宽主导使步时斜率陡增；快进强切非规范 token 会破坏后续采样概率分布。",
+     "evidence": [
+      "rn2_sz_t01_tp8_context_decode_slope",
+      "rn2_dec_ff_noncanonical_trap"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_sz_t01_anatomy_sol_headroom",
+    "rn2_sz_roofline_compulsory_bytes"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_sizing",
+   "topic": "sizing.capacity_and_pd_planning",
+   "domain": "sizing"
+  },
+  {
+   "id": "sizing.capacity_and_pd_planning.goodput_pareto_and_tco",
+   "kind": "established",
+   "title": "含错单双阶段有效吞吐、等交互速率包络与每百万词成本选点",
+   "summary": "把错单纳入达标率分母守住延迟门槛，在单卡吞吐对交互速率（1/TPOT）包络线上内插选定并行切分与双口径投机并发，并换算等交互速率下的每百万词综合成本比价。",
+   "principles": [
+    "P01",
+    "P03",
+    "P08"
+   ],
+   "idea": {
+    "problem": "只统计成功请求延迟会让超时丢单制造虚假达标；而放大批次提吞吐又会拉慢步时，凭经验挑切分或只看峰值吞吐比价极易导致线上违约或账单超支。",
+    "insight": "真实容量是守住 TTFT/TPOT 双线且把错单计入分母的达标吞吐。在『单卡吞吐—1/TPOT』平面做相邻实测点内插，结合多秩偏斜与投机双口径接受率锁并发，再除小时全成本折算 $/M tokens，即可选出同延迟最高产拓扑与最省钱机型。",
+    "how": [
+     "对齐前后端 HTTP keep-alive 保活超时，按 f_good = N_good / (N_completed + N_error) 核验含错单的有效达标率。",
+     "构建单卡吞吐对 1/TPOT 的非支配包络线，在目标 1/TPOT_limit 处仅对相邻实测点内插选优，严禁越界外推。",
+     "投机解码关闭 ignore_eos，分别实测请求中位数 α_p50（算延迟）与词均值 α_tok_mean（算吞吐），再折算每百万 token 成本。"
+    ],
+    "when_to_think": "在制定并发验收门禁、锁定紧 TPOT（15–40 ms）工作点，或跨代际 GPU 与全互联机柜评估真实单位 token 成本时使用。"
+   },
+   "physics": "f_good=N_good/(N_completed+N_error)>=τ_SLO；v_user(b)=α_p50/t_step(b_skew)>=1/τ_TPOT，T_gpu=(d_D·b·α_tok_mean)/(G_D·t_step(b_skew))；Cost_M=c_gpu_hr/(T_gpu·0.0036)。",
+   "variants": [
+    {
+     "name": "含错单分母达标门禁",
+     "when": "并发或开环扫点，尤其偶发断连超时时",
+     "note": "将报错与超时单留在分母中，防止丢弃慢请求美化成功样本延迟。"
+    },
+    {
+     "name": "双口径投机紧延迟选点",
+     "when": "紧 TPOT 下联合选定并行切分与投机并发时",
+     "note": "用请求中位数 α_p50 保守下界验算延迟，并裁掉超过并发上限的静态图档位。"
+    },
+    {
+     "name": "等交互速率每百万词比价",
+     "when": "跨代际 GPU 或不同互联形态采购选型时",
+     "note": "锁定同一交互速率先内插吞吐，再除以含整机、网络与供电的小时全成本。"
+    }
+   ],
+   "merged_from": [
+    "sizing.capacity_models.goodput_and_slo_gates",
+    "sizing.capacity_models.pareto_interactivity_frontier",
+    "sizing.capacity_models.tco_cost_per_million_tokens"
+   ],
+   "gain_sources": [
+    {
+     "source": "沿等交互切线淘汰次优拓扑，并裁除超限静态图档位回补 KV 池",
+     "why": "同延迟下选出更优权重分摊切分，并将用不到的大批次静态图显存回收给 KV 池。",
+     "typical": "淘汰超线的 DP4×TP4 改 DP2×TP8 后单卡产出提升 29.7%，KV 池由 895k 扩至 947k token。",
+     "observed_in": [
+      "GLM-5.3@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_sz_glm53_t24_dp4tp4_eliminated",
+      "rn_sz_glm53_t24_kv_tail_budget",
+      "rn_sz_infx_iso_interactivity"
+     ]
+    },
+    {
+     "source": "修复保活断连错单，并按等交互速率每美元产出选配跨代硬件",
+     "why": "消除空闲断连假错单，量化全互联与原生四比特算力对高交互单价的摊薄。",
+     "typical": "约 75 tok/s/user 下大稀疏模型成本由 H200 约 $1.56/M 降至 GB200 NVL72 约 $0.10/M。",
+     "observed_in": [
+      "DeepSeek-R1@GB200 NVL72(SM100)",
+      "gpt-oss-120b@B200(SM100)"
+     ],
+     "evidence": [
+      "rn2_sz_gb200_vs_h200_tco_r1",
+      "rn2_sz_b200_vs_h100_tco_120b",
+      "rn2_sz_t01_keep_alive_error_budget"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "误用词均值接受长校验 TPOT，或在平坦步时区放大误差",
+     "symptom": "公式预测中位数达标，上机压测却有过半请求 TPOT 超线。",
+     "cause": "长易猜请求拉高 α_tok_mean > α_p50，平坦区 5% 误差会被放大为 25%–50% 并发超调。",
+     "mitigation": "强制用请求中位数 α_p50 核算延迟门槛，用词均值 α_tok_mean 核算总吞吐。",
+     "evidence": [
+      "rn_sz_solver_spec_anti_cheat",
+      "rn2_sd_dual_acceptance_script"
+     ]
+    },
+    {
+     "issue": "服务端 keep-alive 短于连接池，或成本核算漏记网络与电费",
+     "symptom": "复用连接报 Broken pipe；或多机宽 EP 因高速交换网与功耗导致账单超支。",
+     "cause": "5 秒默认保活短于客户端 300 秒连接池；大集群网络与含 PUE 电费占比高。",
+     "mitigation": "将服务端 keep-alive 设为 600 秒，并在小时成本中计入整机、网络与供电。",
+     "evidence": [
+      "rn2_sz_t01_keep_alive_error_budget",
+      "rn2_sz_infmax_tco_segments"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 10,
+    "high_pct": 35,
+    "assumption": "多种切分可选且处于紧 TPOT（15–40 ms）约束下相对于经验选点",
+    "basis": "verified",
+    "evidence": [
+     "rn_sz_glm53_t24_dp4tp4_eliminated",
+     "rn_sz_infx_pareto_frontier"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "AIPerf、rsi/sizing_solver.py 与 InferenceX",
+     "where": "aiperf (--goodput)；rsi/sizing_solver.py:69-137；InferenceX v2",
+     "verified_platforms_dtypes": "SM90/100/120 · wq:{bf16,fp8,nvfp4,mxfp4}×kvq:{bf16,fp8}",
+     "perf_and_pitfalls": "达标率计入错单，投机选点强制采用 α_p50 并扣除偏斜；算成本须先内插吞吐再取倒数。",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn_sz_aiperf_goodput_frac",
+      "rn_sz_solver_spec_anti_cheat",
+      "rn_sz_solver_no_extrap_skew",
+      "rn2_sz_infmax_tco_formula"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_sizing_cap_iso_pareto_tco",
+     "title": "开启含错单门禁，沿 1/TPOT 切线内插选定并行切分并核算每百万词成本",
+     "track": "practice",
+     "trigger": "多种并行拓扑、投机档位或跨代 GPU 在紧 TPOT 下选型时",
+     "gain_estimate": {
+      "low_pct": 10,
+      "high_pct": 35,
+      "metric": "吞吐",
+      "assumption": "相对于凭经验选拓扑或只看峰值吞吐",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "sizing",
+     "handoffs": [
+      "decode",
+      "specdec"
+     ],
+     "evidence": [
+      "rn_sz_glm53_t24_dp4tp4_eliminated",
+      "rn_sz_infx_iso_interactivity"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "specdec",
+     "target": "specdec.viability_and_calibration.natural_eos_and_recalibration_gate",
+     "ask": "关闭 ignore_eos 实测自然终止双口径投机接受长度",
+     "contract": "交付请求中位数 α_p50 与词均值 α_tok_mean"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "越出实测并发外推交互速率，或直接对成本曲线做样条插值",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "倒数成本直接样条插值极易产生负振荡；必须在已测并发边界内先插值吞吐再反算成本。",
+     "evidence": [
+      "rn_sz_infx_iso_interactivity",
+      "rn_sz_infx_pareto_tco_spline"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_sz_mlperf_llama_slas",
+    "rn2_sz_infx_v2_random_lower_bound"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_sizing",
+   "topic": "sizing.capacity_and_pd_planning",
+   "domain": "sizing"
+  },
+  {
+   "id": "sizing.capacity_and_pd_planning.pd_and_multistage_ratio_allocation",
+   "kind": "established",
+   "title": "混部与分离交叉判据及多阶段整数配比（P:D / 异构 / E:P:D / A:F）",
+   "summary": "按阶段算术强度差异、共享缓存驱逐倍率与跨池网络约束，裁定同池混部与多池分离边界，在总卡数上限内枚举整数实例配比并预留解码侧突发缓冲槽位。",
+   "principles": [
+    "P01",
+    "P02",
+    "P03",
+    "P07",
+    "P08"
+   ],
+   "idea": {
+    "problem": "各阶段对算力与带宽诉求相反：同池混部会放大解码步时并争抢显存驱逐缓存；盲目拆池或在解码受限时多配预填卡，又会撞上网络瓶颈或扩大物理卡分母稀释产出。",
+    "insight": "拆分为独立池可令解码池预填占空比归零，消除停顿放大与共享缓存驱逐重算。在串联守恒与跨网带宽、微秒延迟约束下，枚举不超过 G_max 的整数实例比（少开冗余预填卡免扩分母与挤压解码），合并路由池并预留 3σ 突发缓冲槽，即可让各池产能同步释放。",
+    "how": [
+     "实测混部占空比 ρ_P、驱逐倍率 γ_evict 与有效网卡带宽，裁定单池混部、条件式分离或静态多池分离。",
+     "枚举同构或异构整数配比，允许少开冗余卡免扩分母，挂入统一路由池并显式传入 3σ 缓冲槽 extra_slots。",
+     "多图负载拆出 TP_E <= 4 独立编码池并旁路纯文本；细粒度稀疏模型开 AFD 前先核验 2L 跳单跳 p99 微秒预算。"
+    ],
+    "when_to_think": "可用卡数够拆 >= 2 个实例且受紧 TPOT（<= 30 ms）约束、含异构 Hopper/Blackwell 卡池、多图编码或细粒度 MoE 单专家批次极低时。"
+   },
+   "physics": "混部 T_dec(b_colo)/(1-rho_P)<=τ_TPOT，Y_mono=E[O]/[G_M(E[L_miss]γ_evict/R_P+E[O]/R_D(b_colo))]；分离 Goodput_gpu=min(min_k[n_k·R_k/w_k],R_xfer)·E[O]/∑_k(n_k·G_k)；s_extra=ceil((λ·TTFT_nom+3√(λ·TTFT_nom))/(n_D·d_D))；AFD 需 L·m·max(T_A,T_F,T_hop)<=τ_TPOT。",
+   "variants": [
+    {
+     "name": "混部与分离交叉裁定",
+     "when": "可用卡数 >= 2 实例决定顶层部署形态时",
+     "note": "慢网保持混部；高速 RDMA 紧延迟拆双池；支持缓存事件时让短增量单就地旁路。"
+    },
+    {
+     "name": "整数枚举与 3σ 缓冲槽",
+     "when": "多机分离定节点比、预防解码入口排队时",
+     "note": "少开冗余预填卡免扩分母，合并路由池并显式配置 3σ extra_slots。"
+    },
+    {
+     "name": "跨代异构最大流分工",
+     "when": "混合不同规格 Hopper 与 Blackwell 机型时",
+     "note": "算力卡跑预填、高带宽卡跑解码，加入跨机架带宽约束并对齐 KV 精度。"
+    },
+    {
+     "name": "多模态 E:P:D 三池旁路",
+     "when": "带视觉塔（extra:vit）且多图并发互扰明显时",
+     "note": "限制 TP_E <= 4 防通信反超，纯文本旁路直通，扩编码池时同步复核解码并发。"
+    },
+    {
+     "name": "细粒度 MoE 层内 AFD 门禁",
+     "when": "moe:fine 单专家批极低且具超低延迟 RDMA 时",
+     "note": "每词往返 2L 次，须核验小包多对多单跳 p99 <= 272 µs 再求节点配比。"
+    }
+   ],
+   "merged_from": [
+    "sizing.pd_ratio_queueing.colocated_vs_disagg_crossover",
+    "sizing.pd_ratio_queueing.pd_ratio_allocation",
+    "sizing.pd_ratio_queueing.heterogeneous_cluster_sizing",
+    "sizing.pd_ratio_queueing.multimodal_epd_ratio",
+    "sizing.pd_ratio_queueing.afd_sublayer_ratio_sizing"
+   ],
+   "gain_sources": [
+    {
+     "source": "消除混部步时放大与缓存驱逐，枚举整数比避开扩卡稀释",
+     "why": "解码不穿插预填也不冲刷热缓存，同时少开闲置预填卡避免扩大分母和挤压解码并发。",
+     "typical": "128 卡消除 2.65 倍驱逐达 112.2 tok/s/GPU；40 卡 1P2D +29.7%，避开 48 卡 2P1D -11.8% 倒退。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)",
+      "GLM-5.3@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_sz_fact_v3_mono_fail_pareto",
+      "rn_sz_fact_v3_r2_128gpu_pareto",
+      "rn_sz_glm53_t24_1p2d_vs_1p1d",
+      "rn_sz_glm53_t32_1p1d_beats_2p1d"
+     ]
+    },
+    {
+     "source": "多模态 E:P:D 独立旁路与层内 AFD 跨实例汇聚专家批次",
+     "why": "视觉塔免占主干大模型卡，AFD 汇聚多路注意力 token 助专家矩阵乘越过拐点。",
+     "typical": "H20 多图 E:P:D 降 TTFT 6–8 倍；H800 上 AFD 吞吐最高提升 90%（4,039 tok/s/GPU）。",
+     "observed_in": [
+      "Qwen3-VL-235B-A22B@H20(SM90)",
+      "Step-3@H800(SM90)"
+     ],
+     "evidence": [
+      "rn2_sz_sglang_epd_crossover",
+      "rn2_dec_afd_step3_throughput",
+      "rn_srv_megascale_infer_afd",
+      "rn2_sz_hexgen2_asymmetric_tp_pp"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "套固定混部干扰常数，或漏传 extra_slots 被引擎静默置零",
+     "symptom": "误判混部达标；或分离下高并发卡在解码入口排队拉爆 TTFT。",
+     "cause": "混部放大随 ρ_P 动态变化；SGLang 25c1c439 并发 > 32 未传参时会把缓冲槽置 0。",
+     "mitigation": "代入实测曲线与 ρ_P，启动参数显式传入 3σ extra_slots 及对应图档位。",
+     "evidence": [
+      "rn_sz_solver_des_modes",
+      "rn_srv_sglang_extra_slots_hook"
+     ]
+    },
+    {
+     "issue": "扩视觉编码池漏核解码批次抬升，或拿带宽公式误算 AFD",
+     "symptom": "扩 2E1P 后解码 TPOT 超线；慢网开 AFD 每步严重超时。",
+     "cause": "扩编码池会推高解码池并发；AFD 往返 2L 次受小包多对多 p99 尾延迟支配。",
+     "mitigation": "扩编码池时同步重算解码上限；AFD 单跳 p99 > 272 µs 时保留常规宽 EP。",
+     "evidence": [
+      "rn2_sz_epd_scaling_ratio_rule",
+      "rn2_dec_afd_stepmesh_272us"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 25,
+    "high_pct": 140,
+    "assumption": ">= 3 实例、高速 RDMA 且紧 TPOT（<= 25 ms）或长上下文多图场景相对于混部",
+    "basis": "verified",
+    "evidence": [
+     "rn_sz_fact_v3_r2_128gpu_pareto",
+     "rn_sz_glm53_t24_1p2d_vs_1p1d",
+     "rn2_dec_afd_step3_throughput"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "rsi/sizing_solver.py；Dynamo、HexGen-2、SGLang EPD 与 StepMesh",
+     "where": "rsi/sizing_solver.py:100-296；Dynamo v1.7.1；StepMesh",
+     "verified_platforms_dtypes": "SM90/100/120 + IB/RoCE · wq:{fp16,bf16,fp8,nvfp4}×kvq:{fp16,bf16,fp8}",
+     "perf_and_pitfalls": "枚举 <= G_max 整数比并输出 3σ 缓冲槽；编码池限 TP_E <= 4；AFD 单层往返 <= 272 µs。",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn_sz_solver_des_modes",
+      "rn_srv_dynamo_cond_disagg",
+      "rn2_sz_sglang_epd_crossover",
+      "rn2_dec_afd_stepmesh_272us"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_sizing_cap_mono_pd_enum",
+     "title": "实测裁定混部与分离，枚举最优整数配比并显式配置 3σ 缓冲槽",
+     "track": "practice",
+     "trigger": ">= 2 实例敲定服务形态与各池节点配比时",
+     "gain_estimate": {
+      "low_pct": 12,
+      "high_pct": 90,
+      "metric": "吞吐",
+      "assumption": "紧 TPOT 延迟约束或长上下文多节点集群",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "sizing",
+     "handoffs": [
+      "serving",
+      "prefill"
+     ],
+     "evidence": [
+      "rn_sz_fact_v3_r2_128gpu_pareto",
+      "rn_srv_sglang_extra_slots_hook"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "serving",
+     "target": "serving.architecture.pd_disagg_and_asymmetric_pools",
+     "ask": "按整数配比拉起多阶段池并挂入单一共享路由池",
+     "contract": "交付计入全部物理 GPU 分母的达标吞吐"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "解码受限时单边加预填卡触发分母稀释与闭环并发挤压",
+     "type": "PHYSICAL_WALL",
+     "detail": "ρ_P = 46% 解码满载时，40 卡 1P1D 扩至 48 卡 2P1D 会扩大 20% 分母并把并发挤向解码池，单卡产出反降 11.8%。",
+     "evidence": [
+      "rn_sz_glm53_t32_1p1d_beats_2p1d"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_sz_l40s_pcie_sizing_limit",
+    "rn_srv_step3_afd"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_sizing",
+   "topic": "sizing.capacity_and_pd_planning",
+   "domain": "sizing"
+  },
+  {
+   "id": "sizing.capacity_and_pd_planning.heavytail_des_queueing",
+   "kind": "established",
+   "title": "重尾负载优先级解析队列与逐请求离散事件排队仿真",
+   "summary": "针对高前缀复用下冷长请求与热短续接混合或突发引起的高方差重尾过程，结合短未命中优先老化公式与逐请求离散事件仿真（DES），预测多档 TTFT 分位数并反解并发。",
+   "principles": [
+    "P03",
+    "P07",
+    "P08"
+   ],
+   "idea": {
+    "problem": "高复用下少量几十万词冷请求与大量几千词热续接混跑；若套平均未命中数和固定 85%–90% 经验利用率，线上 TTFT p90/p99 会成倍超标。",
+    "insight": "队列等待正比于 (C_a^2 + C_s^2)/2。冷热双峰令 C_s^2 高达 3–22，FCFS 下单条冷长请求就会堵死整队热续接单。配合短未命中优先加等待老化或分块抢占，再用计入移交延迟与反压的逐请求 DES 回放真实轨迹，无需凑数即可算准尾延迟与安全并发。",
+    "how": [
+     "在 CPU 上回放业务轨迹提取净未命中长度与到达间隔分布，算出 C_s^2 与 C_a^2，并明确区分开环定速到达与闭环固定并发。",
+     "先用多通道 G/G/m 或 Cobham 优先级解析式初筛利用率，再跑逐请求 DES 复现前缀亲和路由、等待老化与跨池移交，读出四档 TTFT 分位数反解并发。",
+     "若冷长单拖垮热请求 TTFT p99，立即联动预填池开启等待老化或分块边界抢占，并确认多 DP 副本前已绑定前缀亲和路由。"
+    ],
+    "when_to_think": "当前缀命中率 >= 70% 但夹杂全量冷启动、请求簇状突发，或预填平均利用率仅 60%–75% 却频发 TTFT p90/p99 超标时使用。"
+   },
+   "physics": "m_P=n_P·d_P，ρ_P=λ·E[S_P]/m_P<1 时 E[W_{q,P}]≈[ρ_P^(√(2(m_P+1))-1)/(m_P(1-ρ_P))]·[(C_a^2+C_s^2)/2]·E[S_P]；Cobham 短单仅等残余 E[R]=(1+C_s^2)/2·E[S_P] 与同档单。",
+   "variants": [
+    {
+     "name": "多通道 G/G/m 初筛",
+     "when": "保持默认 FCFS、评估重尾方差放大趋势时",
+     "note": "仅看平均等待随利用率的放大倍数；当 C_s^2 >= 3 且卡严分位时须转入 DES。"
+    },
+    {
+     "name": "Cobham 优先级老化解析",
+     "when": "预填按未命中长度排序并配防饿死老化时",
+     "note": "基于工作量守恒拆分在途分块残余耗时与同级等待，快速评估短热单收益。"
+    },
+    {
+     "name": "真实轨迹耦合 DES",
+     "when": "严卡多档 TTFT 分位、开环突发或有满槽反压时",
+     "note": "逐请求复现亲和选路、冷热交替与跨池阻塞，精确输出各分位延迟。"
+    }
+   ],
+   "merged_from": [
+    "sizing.pd_ratio_queueing.heavytail_des_queueing"
+   ],
+   "gain_sources": [
+    {
+     "source": "识别冷热重尾方差放大，联动短单优先或分块抢占消除队头阻塞",
+     "why": "总计算量不变的前提下重排服务次序，避免几千词的热续接请求排在冷长单后空等。",
+     "typical": "热请求 TTFT p90/p99 降低 70%–90%（开启抢占后实测 p99 由 32.53 s 降至 3.21 s）。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)",
+      "GLM-5.3@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_pf_exp_dsv41_lpm_preempt_t12",
+      "rn_sz_glm53_t32_cobham_heavytail"
+     ]
+    },
+    {
+     "source": "按真实分布与开闭环语义反解并发，避免盲目留余量或线上违约",
+     "why": "逐请求事件回放可还原簇状到达与多通道复用效应，克服均值公式低估尾延迟的缺陷。",
+     "typical": "长窗口稳态吞吐预测误差收敛在 1%–9%（3600 s 正式实测对账误差仅 +4.3%）。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_sz_fact_v3_anchor_val",
+      "rn2_sz_vidur_operator_sim",
+      "rn2_sz_llmservingsim2_hetero_disagg"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "对重尾负载硬套固定安全利用率，或拿闭环并发外推开环 QPS",
+     "symptom": "平均利用率仅 80% 或闭环压测正常，一接线上开环突发即大面积 TTFT 超时。",
+     "cause": "C_s^2 = 10–22 会将排队等待放大逾 10 倍；而闭环在变慢时自动少发新单掩盖了过载。",
+     "mitigation": "将真实分布喂入 DES 反推安全利用率；在线 API 采用 open_loop_qps 配合网关上限仿真。",
+     "evidence": [
+      "rn_sz_glm53_t32_cobham_heavytail",
+      "rn2_sz_bursty_arrival_kingman_tail",
+      "rn2_sz_open_loop_goodput_cliff"
+     ]
+    },
+    {
+     "issue": "多 DP 副本前缺前缀亲和路由，算账时却代入单实例高命中率",
+     "symptom": "扩成 8 路 Attention-DP 后命中率跌至 32%–55%，TTFT p99 突破 60 s。",
+     "cause": "普通轮询把同一多轮会话随机打散到 8 棵独立缓存树上，热续接全部退化为冷重算。",
+     "mitigation": "建模前先绑定网关前缀亲和路由；若未绑定，须按打散后的真实低命中率重算预填卡数。",
+     "evidence": [
+      "rn2_sz_t01_dep8_without_prefix_routing"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TTFT",
+    "low_pct": 30,
+    "high_pct": 85,
+    "assumption": "前缀命中率 > 70% 且 C_s^2 >= 3 联动优先级或抢占对比 FCFS 均值规划",
+    "basis": "verified",
+    "evidence": [
+     "rn_pf_exp_dsv41_lpm_preempt_t12",
+     "rn_sz_glm53_t32_cobham_heavytail"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "rsi/sizing_solver.py DES；Vidur / LLMServingSim 2.0",
+     "where": "rsi/sizing_solver.py:299-374；arXiv:2602.23036",
+     "verified_platforms_dtypes": "SM90/100/120 · wq:{fp16,bf16,fp8,nvfp4}",
+     "perf_and_pitfalls": "输出 p50/p75/p90/p99 四档 TTFT；C_s^2 = 22 下锁定单实例并发 c = 24 对账误差 +4.3%，跨配置误差 < 9%。",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn_sz_solver_des_modes",
+      "rn_sz_fact_v3_anchor_val",
+      "rn2_sz_llmservingsim2_hetero_disagg"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_sizing_cap_cobham_des_ttft",
+     "title": "按实测 C_s^2 跑队列回放仿真反解并发上限，替代固定利用率常数",
+     "track": "practice",
+     "trigger": "prefix_hit > 0.70 且合同严卡 TTFT p90/p99 分位延迟时",
+     "gain_estimate": {
+      "low_pct": 30,
+      "high_pct": 85,
+      "metric": "TTFT",
+      "assumption": "冷热双峰重尾负载对比 FCFS 均值容量规划",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "sizing",
+     "handoffs": [
+      "prefill",
+      "serving"
+     ],
+     "evidence": [
+      "rn_sz_glm53_t32_cobham_heavytail",
+      "rn_pf_exp_dsv41_lpm_preempt_t12"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "prefill",
+     "target": "prefill.scheduling_and_execution.lpm_preempt_and_fair_order",
+     "ask": "开启按未命中长度优先排序及等待老化或分块边界抢占",
+     "contract": "在重尾流量下交付达标的分档 TTFT 分位延迟"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "忽略方差放大项硬套 90% 经验安全利用率",
+     "type": "PHYSICAL_WALL",
+     "detail": "多通道等待正比于 [ρ/(1-ρ)]·(C_a^2+C_s^2)/2，当 C_s^2 = 10–22 时排队等待超过定长泊松假设的 10 倍以上。",
+     "evidence": [
+      "rn2_sz_bursty_arrival_kingman_tail"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_pf_exp_dsv41_lpm_preempt_t12",
+    "rn_sz_glm53_t32_cobham_heavytail"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_sizing",
+   "topic": "sizing.capacity_and_pd_planning",
+   "domain": "sizing"
+  },
+  {
+   "id": "sizing.capacity_and_pd_planning.config_search_and_reconciliation",
+   "kind": "established",
+   "title": "分级配置搜索、离线批吞吐规划与零缩放系数全窗对账",
+   "summary": "先利用同构层复用与算子原语在 CPU 上快速筛除次优并行切分，再跑真机单实例压测按预填与解码角色反向设定显存占比（mfs）并裁静态图档位；离线批开启前缀排序与大分块，压测锁定恒 1.0 系数计入尾单排空全窗对账。",
+   "principles": [
+    "P01",
+    "P02",
+    "P03",
+    "P08",
+    "P12"
+   ],
+   "idea": {
+    "problem": "上千种并行、量化、分块与静态图组合全靠真机遍历极慢；离线批照搬在线乱序小分块会因反复驱逐丢过半吞吐；预测失准时乘经验系数凑数更会在扩规模时违约。",
+    "insight": "借助同构 Transformer 层耗时复用与算子原语拆解，可在 CPU 上零卡时筛掉逾 90% 次优并行组合，只取前 3–5 组跑真机单实例压测，并按角色反向配置 mfs——预填降 mfs 防峰值激活溢出，解码裁超限静态图档位并升 mfs 扩 KV 池；离线批预先按前缀排序配大分块免驱逐；正式压测固定缩放系数 θ_scale ≡ 1.0 并计入尾单排空做零自由参数对账。",
+    "how": [
+     "先用算子原语性能库或迭代模拟器在 CPU 上筛出前 3–5 组候选，再跑真机单实例压测（要求回代误差 <= 15%），预填调低 mfs 防激活 OOM、解码裁除超限图档并调高 mfs 扩 KV 池。",
+     "离线批处理（work:batch_offline）预先按共享前缀字典序排序并哈希绑副本，将单步预填分块调至 8192 token 以上，守住 92% KV 水位零抢占。",
+     "正式长窗压测前冻结计入尾单排空的全窗预测并锁 θ_scale ≡ 1.0；若跑后偏差 > 15%，修补漏算物理项并在至少 2 个历史锚点上零参数复现。"
+    ],
+    "when_to_think": "在新卡新模型搜索并行与显存静态图参数、跑离线大批量推理任务，以及每次正式压测前后的容量登记与复盘对账时使用。"
+   },
+   "physics": "M_w+S_lora·M_lora+M_state+M_KV<=mfs·M_VRAM 且 M_act+M_CG<=(1-mfs)·M_VRAM；离线 T_makespan≈(∑L_pre+∑L_suf)/(G_tot·R_P)+(N·E[O])/(G_tot·R_D(b_safe))；Y_window=Y_steady·T_send/(T_send+E[T_drain])，θ_scale≡1.0。",
+   "variants": [
+    {
+     "name": "原语初筛与反向显存联调",
+     "when": "快速敲定并行切分、mfs 与静态图档位时",
+     "note": "CPU 原语筛前 3 组接真机单压；预填降 mfs 防溢出，解码裁超限图档并升 mfs 扩 KV 池。"
+    },
+    {
+     "name": "单机采样与层复用仿真",
+     "when": "缺百卡配额或跨并行、分块超过 30 种组合时",
+     "note": "微测拟合预测器并复用同构层耗时，候选投产前须过真机单压回代 <= 15% 校验。"
+    },
+    {
+     "name": "离线批前缀聚簇排序",
+     "when": "无单请求实时延迟门槛的离线批（work:batch_offline）",
+     "note": "开启前缀排序配 > 8192 大分块集中复用缓存（无共享前缀则跳过排序仅放大分块）。"
+    },
+    {
+     "name": "θ_scale=1.0 含排空对账",
+     "when": "正式长窗压测前冻结预期及跑后复盘扩卡时",
+     "note": "全窗分母计入停发后尾单排空与预热残留，严禁反推非 1.0 的经验折扣常数。"
+    }
+   ],
+   "merged_from": [
+    "sizing.slo_planning.offline_configuration_search",
+    "sizing.slo_planning.ml_operator_simulator_search",
+    "sizing.slo_planning.offline_batch_throughput_planning",
+    "sizing.slo_planning.prediction_reconciliation"
+   ],
+   "gain_sources": [
+    {
+     "source": "CPU 算子原语剪枝结合预填/解码反向 mfs 与静态图裁剪",
+     "why": "零卡时淘汰低效切分，并将解码用不到的高并发档位静态图显存回收给长尾 KV 缓存。",
+     "typical": "较默认配置最高提升 40%–50% 吞吐；解码设 mfs = 0.95 并裁图后撤回重算下降约 70%（3.4x）。",
+     "observed_in": [
+      "Qwen3-32B@H100/H200(SM90)",
+      "DeepSeek-V3@H200/B200(SM90/SM100)",
+      "GLM-5.3@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_sz_aic_paper_gains",
+      "rn_sz_glm53_t24_kv_tail_budget",
+      "rn2_sz_vidur_search_cost"
+     ]
+    },
+    {
+     "source": "离线批前缀排序消除反复驱逐，配合零参数对账拦截错配扩卡",
+     "why": "同前缀请求紧邻执行只需一次预填集中复用；分时段零参数对账可提前暴露扩卡稀释。",
+     "typical": "离线前缀排序挽回 57% 乱序损失（整体 +134%）；全窗对账误差 +4.3%，拦住 -11.8% 盲目扩卡。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_sz_offline_prefix_sorting",
+      "rn_sz_fact_v3_anchor_val",
+      "rn_sz_fact_v3_reconcile_r1"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "预填与解码共用默认 mfs，或跳过真机单压回代直接压测",
+     "symptom": "预填激活显存溢出而解码缺 KV 重算；或正式压测因远端轮询阻塞、大批算子退化违约。",
+     "cause": "两阶段激活开销悬殊；离线模拟器未覆盖远端轮询开销（曾致 13% 掉速）或定制核拐点。",
+     "mitigation": "按角色反向设置 mfs_P 与 mfs_D，且仿真候选必须通过真机单压回代误差 <= 15% 门禁。",
+     "evidence": [
+      "rn2_sz_t01_engram_host_dram_budget",
+      "rn2_sz_glm53_l3_poll_13pct_drop"
+     ]
+    },
+    {
+     "issue": "拿稳态速率充当有限窗预测，或乘经验系数凑准单点",
+     "symptom": "有限窗口实测总比稳态预测低 3%–8%；或在旧并发凑准后一换并发或扩卡即严重超线。",
+     "cause": "全窗计分包含停发新单后的在途尾单排空阶段；固定线性乘数掩盖了非线性排队。",
+     "mitigation": "在公式中计入尾单排空耗时，固定 θ_scale ≡ 1.0 并要求同步复现至少 2 个锚点。",
+     "evidence": [
+      "rn_ea_phys_agentx_locked_contract",
+      "rn_ea_comp_receipt_sha256_bind"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 15,
+    "high_pct": 50,
+    "assumption": "相对于沿用默认并行切分与统一默认 mfs（含共享前缀的离线批可达 30%–130%）",
+    "basis": "verified",
+    "evidence": [
+     "rn_sz_aic_paper_gains",
+     "rn2_sz_offline_prefix_sorting"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "AIConfigurator、vLLM Prefix Sorting 与对账门禁",
+     "where": "ai-dynamo/aiconfigurator；vLLM PR #13762；verify_single_stress_backsub.py",
+     "verified_platforms_dtypes": "SM90/100/120 · wq:{bf16,fp8,w4a16,nvfp4}×kvq:{bf16,fp8}",
+     "perf_and_pitfalls": "约 30 s 初筛数千组配置、最高提吞吐 40%–50%；前缀排序挽回 57% 损失；单压回代 > 15% 直接阻断。",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn_sz_aic_paper_gains",
+      "rn_sz_aic_fpm_no_extrap",
+      "rn2_sz_offline_prefix_sorting",
+      "rn_ea_comp_receipt_sha256_bind"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_sizing_cap_aic_mfs_cotune",
+     "title": "用算子原语初筛衔接真机单压，反向设定 mfs 并固定 θ_scale=1.0 对账",
+     "track": "quick_cherry_pick",
+     "trigger": "候选配置 > 10 种，或正式长窗口压测启动前后",
+     "gain_estimate": {
+      "low_pct": 15,
+      "high_pct": 50,
+      "metric": "吞吐",
+      "assumption": "相对于沿用默认并行切分与全池统一 mfs",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "sizing",
+     "handoffs": [
+      "decode",
+      "audit"
+     ],
+     "evidence": [
+      "rn_sz_aic_paper_gains",
+      "rn_sz_glm53_t24_kv_tail_budget"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "auditor",
+     "target": "audit.compliance_and_ceilings.full_denominator_and_contract_audit",
+     "ask": "独立核验单压回代误差 <= 15% 且预测公式缩放系数恒为 1.0",
+     "contract": "核验通过后签发合规审计回执"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "漏算有限窗口末尾的尾单排空阶段而高估全窗吞吐",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "正式有限窗口压测包含停止发单后等待在途尾单全部生成完毕的排空期，直接填稳态速率会高估 3%–8%。",
+     "evidence": [
+      "rn_ea_phys_agentx_locked_contract",
+      "rn2_sz_replay_warmup_t02"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_sz_llmservingsim_iter_reuse",
+    "rn2_sz_offline_batch_prefix_group",
+    "rn_sz_fact_v3_reconcile_r1"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_sizing",
+   "topic": "sizing.capacity_and_pd_planning",
+   "domain": "sizing"
+  },
+  {
+   "id": "sizing.capacity_and_pd_planning.quantile_surface_goodput_model",
+   "kind": "proposal",
+   "title": "上下文长度与投机接受率二维联合分布蒙特卡洛并发寻优",
+   "summary": "设想方案：针对长上下文与低投机接受率共现的耦合负载，在 CPU 上对驻留步数加权的二维经验分布做蒙特卡洛批次抽样，读取真实 TPOT 分位数求解并发上限。",
+   "principles": [
+    "P02",
+    "P08"
+   ],
+   "idea": {
+    "problem": "现有标量求解器把平均上下文与中位接受率当独立常数代入；当超长请求恰好也是低接受率请求时，标量近似会漏判叠加慢尾导致违约，或被迫留过大余量浪费槽位。",
+    "insight": "步耗时随同批请求上下文总和线性增长，词间延迟等于步耗时除以个体接受长；且慢请求在批内驻留步数更多。对按预期步数 O_i / α_i 加权的二维分布做 CPU 蒙特卡洛批次抽样，不到 1 秒即可读出真实 TPOT 分位数，安全回收 5%–12% 槽位或提前拦住尾部违约。",
+    "how": [
+     "回放轨迹提取在途长度分布，并在关闭 ignore_eos 的单压中按长度桶采集自然终止接受长，建立带驻留步数权重 O_i / α_i 的二维样本库 {(L_ctx,i, α_i)}。",
+     "对候选并发 b 在 CPU 上做 10,000 次批次有放回抽样，逐次计算词间延迟 TPOT_i = [t_base(b) + κ_kv · ∑L_ctx,j] / α_i。",
+     "读取抽样 TPOT 的 p50 与 p90/p99 分位数对照 SLA 门限，输出满足约束的最大可行并发 b*_joint。"
+    ],
+    "when_to_think": "多轮负载上下文长度跨度 >= 10 倍且开启投机解码，发现独立标量公式预测的 TPOT 分位数偏差 > 10% 时考虑引入。"
+   },
+   "physics": "t_step(b,{L_j})=t_base(b)+κ_kv·∑_{j=1}^b L_ctx,j，权重∝O_i/α_i；Z_i=t_step/α_i，Cov(L_ctx,1/α)>0 时分位高于独立标量近似。",
+   "variants": [
+    {
+     "name": "驻留步数加权抽样",
+     "when": "单秩并发 b > 8 且上下文长度跨度 >= 10 倍时",
+     "note": "样本抽样权重乘上预期解码步数 O_i / α_i，还原真实稳态在途批次截面。"
+    },
+    {
+     "name": "静态图档位对齐抽样",
+     "when": "小并发 b <= 8 且 CUDA Graph 档位阶跃明显时",
+     "note": "先将基础步时 t_base(b) 对齐到捕获的图档位，再叠加批内请求的 KV 斜率项。"
+    }
+   ],
+   "merged_from": [
+    "sizing.capacity_models.quantile_surface_goodput_model"
+   ],
+   "gain_sources": [
+    {
+     "source": "刻画长文与低接受率协变尾部，回收一刀切安全折扣槽位（理论）",
+     "why": "直接抽样算出批内 KV 累加耗时除个体接受率的真实分位数，免去人为拍脑袋扣减并发。",
+     "typical": "上下文 p90/p50 > 2.5 的轨迹理论上可释放 5%–12% 解码吞吐（待回测验证）。",
+     "evidence": [
+      "rn2_sz_replay_062126_t02",
+      "rn2_sz_t01_tp8_context_decode_slope"
+     ]
+    },
+    {
+     "source": "零卡时提前拦截标量均值漏判的负相关尾部违约（理论）",
+     "why": "CPU 亚秒级批次抽样即可暴露长上下文与低接受率共现引起的 TPOT p90 超线。",
+     "typical": "用不到 1 秒的纯 CPU 回溯计算替代高成本的大规模集群盲测排错。",
+     "evidence": [
+      "rn_sz_solver_spec_anti_cheat",
+      "rn2_sd_dual_acceptance_script"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "抽样直接按请求到达分布等权抽取，漏乘驻留步数权重",
+     "symptom": "抽样拼出的批次总 KV 体积偏小，实测步时高于预测值。",
+     "cause": "输出多、单步接受词数少的慢请求在批内停留步数更多，在途被抽中的概率更高。",
+     "mitigation": "构建抽样池时将每条样本权重乘上预期解码步数 O_i / α_i。",
+     "evidence": [
+      "rn2_sz_replay_062126_t02"
+     ]
+    },
+    {
+     "issue": "超长上下文分桶样本过少，导致高分位尾延迟噪声偏大",
+     "symptom": "更换随机种子后抽样出的 TPOT p99 上下波动。",
+     "cause": "超过 128k token 的超长请求条数稀缺，尾部受个别极端点左右。",
+     "mitigation": "每个长度分桶补采不少于 30 条自然终止样本并做 Bootstrap 校核。",
+     "evidence": [
+      "rn2_sd_dual_acceptance_script"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 5,
+    "high_pct": 12,
+    "assumption": "长上下文多轮（p90/p50 > 2.5）开启投机对比粗糙标量选点（理论推导）",
+    "basis": "theory",
+    "evidence": [
+     "rn2_sz_replay_062126_t02",
+     "rn_sz_solver_spec_anti_cheat"
+    ]
+   },
+   "evidence_tier": "theory",
+   "implementations": [],
+   "validation_plan": {
+    "minimal_experiment": "零卡时取历史长上下文多轮压测逐请求日志，编写约百行 Python 驻留步数加权抽样脚本，对比二维抽样与独立标量公式的 TPOT p50/p90 预测误差。",
+    "success_criteria": "在至少 2 组长窗口实测锚点上 TPOT p50/p90 相对误差 <= 5%，较标量公式提升 >= 3 个百分点且单次 CPU 耗时 < 1 s。",
+    "kill_criteria": "若真实轨迹相关系数 |ρ(L_ctx, α)| < 0.08 且选出并发 b* 与标量公式相差不足 1 个槽位则放弃立项。",
+    "effort": "中"
+   },
+   "risks": [
+    "误用未经步数加权的到达分布抽样会低估稳态在途批次 KV 总长度",
+    "并发 b <= 4 时须先将基础步时对齐到离散 CUDA Graph 档位"
+   ],
+   "opt_points": [
+    {
+     "id": "op_sizing_cap_joint_quantile_mc",
+     "title": "研发驻留步数加权二维蒙特卡洛并发寻优原型",
+     "track": "long_term",
+     "trigger": "长上下文开启投机解码后标量 TPOT 分位偏差 > 10% 时",
+     "gain_estimate": {
+      "low_pct": 5,
+      "high_pct": 12,
+      "metric": "吞吐",
+      "assumption": "历史轨迹回测验证通过后安全推高并发上限",
+      "basis": "theory"
+     },
+     "effort": "中",
+     "owner_role": "sizing",
+     "handoffs": [
+      "specdec"
+     ],
+     "evidence": [
+      "rn2_sz_replay_062126_t02",
+      "rn_sz_solver_spec_anti_cheat"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "specdec",
+     "target": "specdec.viability_and_calibration.stratified_and_confidence_calibration",
+     "ask": "关闭 ignore_eos 按上下文长度分桶导出每请求投机接受长明细",
+     "contract": "每个长度分桶提供不少于 30 条 (L_ctx, O, α) 配对记录"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "抽样漏乘预期解码步数导致在途批次平均长度偏低",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "稳态在途批次抽中某请求的概率正比于驻留步数 O_i / α_i，等权抽样会低估慢请求占比。",
+     "evidence": [
+      "rn2_sz_replay_062126_t02"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_sz_replay_062126_t02",
+    "rn2_sz_t01_tp8_context_decode_slope",
+    "rn_sz_solver_spec_anti_cheat",
+    "rn2_sd_dual_acceptance_script"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_sizing",
+   "topic": "sizing.capacity_and_pd_planning",
+   "domain": "sizing"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "sizing.capacity_models.power_thermal_throttling_envelope",
+   "why": "设想，稳态测频已并入屋脊线。"
+  },
+  {
+   "v2_method": "sizing.pd_ratio_queueing.dynamic_role_fluid_sizing",
+   "why": "设想，已归入服务扩缩容。"
+  },
+  {
+   "v2_method": "sizing.pd_ratio_queueing.kv_aware_joint_admission_sizing",
+   "why": "设想，已归入服务准入。"
+  },
+  {
+   "v2_method": "sizing.slo_planning.joint_quantile_error_budget_split",
+   "why": "设想，已并入等交互选点。"
+  },
+  {
+   "v2_method": "sizing.slo_planning.phase_aware_memory_and_slo_trajectory",
+   "why": "设想，已并入全窗对账。"
+  }
+ ],
+ "domain": "sizing"
+}

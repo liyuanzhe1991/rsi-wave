@@ -1,0 +1,1095 @@
+{
+ "id": "specdec.verify_and_control",
+ "category": "specdec",
+ "owner_role": "specdec",
+ "title": "批量验证机制、全链路捕图与动态步长控制",
+ "summary": "一次前向验证多个候选：按并发选树或链、配多查询注意力核，去掉词表、发射、慢秩与状态读写开销，并按并发调步长。",
+ "principles": [
+  "P01",
+  "P02",
+  "P03",
+  "P04",
+  "P05",
+  "P06",
+  "P07",
+  "P10",
+  "P11",
+  "P12"
+ ],
+ "core_idea": "建立批量验证与动态步长控制模型：将单步耗时拆解为起草、多候选注意力与线性层验证、跨卡词表归约、图外启动空隙、多秩偏斜等待及递推状态回滚六项，并随在线负载动态调节投机宽度 γ(B)。",
+ "model": {
+  "objective": "在严格保持拒绝采样输出分布与静态图捕获稳定的前提下，最小化验证步固定开销并按实时并发自动收放投机步长以最大化每卡吞吐。",
+  "equations": [
+   "验证步全项拆解：T_step = T_draft + T_verify(R_pad, L_kv) + T_vocab + K_eager · t_launch + T_skew + T_state_commit；每卡有效吞吐 G = Σ_i τ_i / (T_step · N_gpu)，其中 R_pad 为本步全部请求候选词向上对齐到 CUDA Graph 档位后的总行数。",
+   "共享前缀验证与分片词表归约：将同请求 q 个候选查询折叠进同一键值头组可只读一遍历史 KV（B · L_kv · b_kv）；跨 TP 卡拒绝采样若收集全量词表 logits 需传 b_logit · V · R_pad 字节，改为卡内先求局部极值或指数和再归约可将通信压至每行十余字节。",
+   "定长递推状态延迟提交与自适应关停：含定长递推状态的层每步读写回滚流量为 2·B·|S|，利用环形槽缓存中间态每 m 步提交一次可将该流量压至 1/m；当高并发使最优步长满足 (1 + α_1)·T_step(B, 0) ≤ T_step(B, 1) 时，动态令 γ*(B) = 0 退回常规解码免除负收益。"
+  ],
+  "tradeoffs": [
+   "树状多分支验证 vs 链式定宽验证：树状拓扑能提高单步期望接受词数 τ，但验证总行数 R 随分支成倍增加、更容易提前撞上算力拐点与 SM 单波上限，且树掩码构造易引入图外开销。",
+   "定宽整图填充验证 vs 变长紧缩裁剪验证：按预测置信度裁掉低概率候选行能减少验证行数，但若打断静态胶水图或误裁掉本可接受的候选词，实测端到端反而慢于定宽整图验证。",
+   "加密验证 CUDA Graph 档位 vs 私有缓冲显存：细化 R_pad 分档能减少向上取整的空算与动态调步长跳变，但每多捕获一档图都要额外占用私有工作区显存。"
+  ],
+  "breaks_when": [
+   "拒绝采样随机数生成或目标词表头混入未校准的低比特截断误差，破坏无损平稳分布并引发精度退化。",
+   "多 DP 秩锁步执行时未按最忙秩验证行数控制全局步长，导致单秩跨波次拖慢整组。"
+  ]
+ },
+ "physics": "验证步全项拆解：T_step = T_draft + T_verify(R_pad, L_kv) + T_vocab + K_eager · t_launch + T_skew + T_state_commit；每卡有效吞吐 G = Σ_i τ_i / (T_step · N_gpu)，其中 R_pad 为本步全部请求候选词向上对齐到 CUDA Graph 档位后的总行数。；共享前缀验证与分片词表归约：将同请求 q 个候选查询折叠进同一键值头组可只读一遍历史 KV（B · L_kv · b_kv）；跨 TP 卡拒绝采样若收集全量词表 logits 需传 b_logit · V · R_pad 字节，改为卡内先求局部极值或指数和再归约可将通信压至每行十余字节。；定长递推状态延迟提交与自适应关停：含定长递推状态的层每步读写回滚流量为 2·B·|S|，利用环形槽缓存中间态每 m 步提交一次可将该流量压至 1/m；当高并发使最优步长满足 (1 + α_1)·T_step(B, 0) ≤ T_step(B, 1) 时，动态令 γ*(B) = 0 退回常规解码免除负收益。",
+ "glossary": [
+  {
+   "term": "拒绝采样验证",
+   "plain": "按 min(1,p/q) 接受，被拒时从 norm(max(0,p−q)) 重采，保持输出分布不变。"
+  },
+  {
+   "term": "候选树验证",
+   "plain": "多条候选拼成一段，用树形掩码在一次前向内并行打分。"
+  },
+  {
+   "term": "One-Model / verify glue graph",
+   "plain": "草稿与主模型同进程共图，含衔接草稿输出与验证输入的小静态图。"
+  },
+  {
+   "term": "Attention-DP / DEP",
+   "plain": "注意力数据并行与 MoE 专家并行组合部署。"
+  },
+  {
+   "term": "SPS 表 / cap-accept",
+   "plain": "实测图档位→步时表；定宽验证只采纳前 k_i 个候选以实测误裁词数。"
+  },
+  {
+   "term": "retract / L_slot",
+   "plain": "显存不足时撤回请求；递推层暂存未提交词状态的环槽长度。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "低并发紧 TPOT（不保证穷举）",
+   "requires_traits": [],
+   "num": {
+    "concurrency": "<=8",
+    "tpot_ms": "<=20"
+   },
+   "first_methods": [
+    "specdec.verify_and_control.tree_chain_verify_and_mq_dispatch",
+    "specdec.verify_and_control.adaptive_step_and_ragged_verify"
+   ]
+  },
+  {
+   "when": "PCIe 多卡 TP、大词表",
+   "requires_traits": [
+    "intra:pcie_pxb"
+   ],
+   "num": {
+    "vocab": ">=100000",
+    "gpus_per_node": ">=4"
+   },
+   "first_methods": [
+    "specdec.verify_and_control.sharded_vocab_and_full_cudagraph_verify",
+    "specdec.verify_and_control.sharded_gumbel_residual_verify"
+   ]
+  },
+  {
+   "when": "混合线性注意力模型",
+   "requires_traits": [
+    "attn:hybrid_linear"
+   ],
+   "num": {},
+   "first_methods": [
+    "specdec.verify_and_control.recurrent_state_rollback_and_async_spec"
+   ]
+  },
+  {
+   "when": "开放到达、并发波动",
+   "requires_traits": [
+    "arrival:open_qps"
+   ],
+   "num": {
+    "concurrency": ">=32"
+   },
+   "first_methods": [
+    "specdec.verify_and_control.adaptive_step_and_ragged_verify"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "specdec.verify_and_control.tree_chain_verify_and_mq_dispatch",
+   "kind": "established",
+   "title": "候选树或线性链验证与多查询注意力核",
+   "summary": "低并发启用多分支候选树配残差拒绝采样以提高单步接受词数，中高并发收敛为紧凑线性链控制验证行数，并将多候选验证路由至共享历史 KV 读取的多查询注意力核。",
+   "principles": [
+    "P01",
+    "P02",
+    "P05",
+    "P10"
+   ],
+   "merged_from": [
+    "specdec.verify_mechanics.tree_vs_chain_rejection_verify",
+    "specdec.verify_mechanics.multiquery_verify_attention_dispatch"
+   ],
+   "variants": [
+    {
+     "name": "多分支候选树验证",
+     "when": "低并发（B<=4）、草稿支持多分支输出且总验证行数 B·N_tree<=R_ridge",
+     "note": "通过二维因果树掩码一次前向打分多条分支，采样完成后仅保留选中路径对应的 KV 槽位。"
+    },
+    {
+     "name": "紧凑线性链或锚点 K 查询布局",
+     "when": "并发升高使总验证行数 R>R_ridge，或底层高速注意力核仅支持定长链",
+     "note": "将分支宽度收回到 topk=1；开启 sample_from_anchor 锚点采样时每条请求还可少算 1 个查询词位。"
+    },
+    {
+     "name": "多查询头组折叠与潜空间矩阵吸收",
+     "when": "每请求含多个候选词（q_seq_len>1），以及采用 attn:mla 或 attn:dsa 架构时",
+     "note": "将同请求的多个候选查询与 GQA 键值头组折叠进同一线程块，或在压缩潜向量空间直接完成矩阵吸收计算。"
+    }
+   ],
+   "idea": {
+    "problem": "单一线性候选链在首个预测偏差处就会截断后续全部候选词；多分支候选树在高并发下又会成倍放大无效验证行数；同时多候选查询若回退到常规预填核，会在长上下文中重复读取多遍历史 KV。",
+    "insight": "验证步耗时取决于权重与 KV 访存耗时同 R 行矩阵乘计算耗时的较大者。低并发受显存带宽限制，同前缀的多条兄弟分支共享一次读取，几乎不增加步时就能靠残差检验多接受输出词；当总行数 R 越过算力拐点 R_ridge 或单波分块边界后，步时随 R 线性增长，应收敛回紧凑线性链。无论树还是链，同请求的 N_q 个候选查询都须共享读取一遍历史 KV，否则长上下文验证注意力访存会膨胀约 N_q 倍。",
+    "how": [
+     "在单实例压测中扫描并发 B 与每请求验证词数 N_q，标定候选树与线性链的吞吐交叉点。",
+     "低并发启用候选树并在分支被拒后严格按残差分布继续检验同层兄弟节点；高并发切换为 topk=1 线性链。",
+     "核查内核剖析时间线，确认验证步命中多查询折叠解码核而非退回常规预填注意力核。"
+    ],
+    "when_to_think": "低并发场景下线性投机平均接受长度偏低、并发升高后步时随树节点数明显拉长，或长上下文下投机加速比显著回落时。"
+   },
+   "physics": "树优当 τ_tree/τ_chain > T_step(B·N_tree)/T_step(B·N_chain)，R<=R_ridge 时右侧约 1；折叠后注意力只读 B·L_kv·b_kv。",
+   "gain_sources": [
+    {
+     "source": "多分支共享访存配合多轮残差检验提升单步接受词数",
+     "why": "首个候选分支被拒后同深度兄弟分支可按残差分布继续接受检验，在不增权重读取的前提下提高单步产出。",
+     "typical": "树掩码共享单次读重多收词；TRT-LLM EAGLE-3 H200 TP8 并发 4 提速 1.26x–1.67x",
+     "evidence": [
+      "rn_sd_medusa_heads",
+      "rn2_sd_trtllm_eagle3_h200_b200"
+     ],
+     "observed_in": [
+      "Llama-3.3-70B@H200(SM90)，TP8",
+      "Llama-4-Maverick@H200(SM90)，TP8"
+     ]
+    },
+    {
+     "source": "中高并发收敛为紧凑线性链压低总验证行数",
+     "why": "算力受限区验证耗时主要由总验证行数 R 决定（同总行数波动仅 ±1.5%），砍去低命中旁支可直接缩短步时。",
+     "typical": "15 ms 档块宽 5→2/3，吞吐 450→508/501 tok/s",
+     "evidence": [
+      "rn2_sd_dsv41f_t37_block_sweep"
+     ],
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "特定草稿树验证模式受框架版本的并行度守卫限制",
+     "symptom": "在多卡张量并行（TP>1）下开启特定树模式时服务启动失败。",
+     "cause": "SGLang 25c1c439 快照中 UNO 树验证模式硬性要求单卡 TP=PP=1。",
+     "mitigation": "多卡部署改用支持 q_seq_len>1 多查询分页解码核的树运行器，或收敛为定长线性链。",
+     "evidence": [
+      "rn_sd_sglang_uno_constraints"
+     ]
+    },
+    {
+     "issue": "仅在短上下文标定验证开销而漏判长上下文注意力膨胀",
+     "symptom": "短文本测试加速显著，切到中长上下文后接受率未降但端到端加速比明显回落。",
+     "cause": "验证步注意力访存耗时随历史 KV 长度 L_kv 线性增长，长序列下占步时比重急剧上升。",
+     "mitigation": "在目标真实上下文长度下复测验证注意力耗时占比，确认启用头组折叠或潜空间吸收并按需配合 Split-KV。",
+     "evidence": []
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 10,
+    "high_pct": 35,
+    "assumption": "低并发 B<=4 由单链换用候选树，或中高并发 B>=8 由宽树收敛为紧凑链",
+    "basis": "verified"
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "TensorRT-LLM 动态树与 spec-dec attention",
+     "where": "use_dynamic_tree",
+     "verified_platforms_dtypes": "SM90/SM100；BF16、FP8",
+     "verified_models": "Llama-3.3-70B",
+     "perf_and_pitfalls": "H200 TP8 并发 4 实测端到端提速 1.26x。",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn2_sd_trtllm_eagle3_h200_b200"
+     ]
+    },
+    {
+     "name": "SGLang 验证与 FlashInfer 多查询解码核",
+     "where": "flashinfer.xqa.xqa",
+     "verified_platforms_dtypes": "SM90/SM100/SM120",
+     "verified_models": "DeepSeek-V4.1-Flash",
+     "perf_and_pitfalls": "支持多候选查询 q_seq_len>1 共享读取历史 KV，当前限制 beam_width=1。",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn2_ka_xqa_fi_api_specdec",
+      "rn2_sd_sglang_spec_dsa_topk_backend"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_specdec_verify_and_control_chain_tree_select",
+     "title": "按稳态并发区间切换多分支候选树与紧凑线性链",
+     "track": "quick_cherry_pick",
+     "trigger": "低并发 B<=4 线性链接受长度偏低，或高并发总验证行数 R>R_ridge",
+     "gain_estimate": {
+      "low_pct": 10,
+      "high_pct": 30,
+      "metric": "吞吐",
+      "assumption": "B<=4 切换候选树或 B>=8 收敛为紧凑链",
+      "basis": "verified"
+     },
+     "effort": "低"
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "kernels",
+     "target": "kernels.attention_dense.paged_gqa_xqa_fp8_and_splitkv_decode",
+     "ask": "确保 q_seq_len=2..8 多候选验证查询走键值头组折叠路径",
+     "contract": "单遍读取历史 KV 且完全兼容 CUDA Graph 静态捕获"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "多分支拒绝采样漏做残差分布更新导致输出分布失真",
+     "type": "ACCURACY_TRAP",
+     "detail": "同层首个分支被拒后须将目标分布更新为 norm(max(0, p−q))（其中 q 取实际抽取该分支的分布）再检验兄弟分支，否则会破坏输出无损性。",
+     "evidence": [
+      "rn_sd_leviathan_rejection_sampling"
+     ]
+    },
+    {
+     "title": "TensorRT-LLM 的 MTP-Eagle 动态树仅支持贪心解码且与按批缩步表互斥",
+     "type": "VERSION_TRAP",
+     "detail": "开启非零温度随机采样（T>0）或配置按批缩步表时，须关闭动态树改用静态树或线性链。",
+     "evidence": [
+      "rn2_sd_trtllm_eagle3_dynamic_tree"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_sd_leviathan_rejection_sampling",
+    "rn_sd_medusa_heads",
+    "rn2_sd_trtllm_eagle3_h200_b200",
+    "rn2_sd_trtllm_eagle3_dynamic_tree",
+    "rn_sd_vllm_dflash_layouts_dspine",
+    "rn_sd_sglang_uno_constraints",
+    "rn2_ka_xqa_fi_api_specdec",
+    "rn2_sd_dsv41f_t37_block_sweep",
+    "rn2_sd_sglang_spec_dsa_topk_backend"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_specdec",
+   "topic": "specdec.verify_and_control",
+   "domain": "specdec"
+  },
+  {
+   "id": "specdec.verify_and_control.sharded_vocab_and_full_cudagraph_verify",
+   "kind": "established",
+   "title": "分片词表验证、DP 本地词表头与全链路捕图",
+   "summary": "张量并行贪心验证仅跨卡交换 8 字节词表分片极值，Attention-DP 启用本地词表头消除跨组汇聚；将起草、验证与接受全链路收入静态图并为空闲秩补虚拟请求。",
+   "principles": [
+    "P03",
+    "P06",
+    "P07",
+    "P11"
+   ],
+   "merged_from": [
+    "specdec.verify_mechanics.sharded_vocab_verify",
+    "specdec.verify_mechanics.dp_draft_and_accept_graphs"
+   ],
+   "variants": [
+    {
+     "name": "TP 分片词表极值归约",
+     "when": "张量并行 TP>=2、贪心解码（T=0）且无需返回 logprobs",
+     "note": "各卡仅交换本地分片的 FP32 最大值与全局词号（8 字节）；无多播的 PCIe 节点改用点对点对称内存单播写入。"
+    },
+    {
+     "name": "Attention-DP 本地词表头",
+     "when": "开启 Attention-DP 且单秩处于中小批次区间",
+     "note": "跨 DP 组词表聚合通信降为 0，每卡独立读取完整词表头；若将词表头转 FP8 须通过千题精度与接受率门禁。"
+    },
+    {
+     "name": "全链路静态图捕获与空闲秩虚拟请求占位",
+     "when": "草稿段小算子密集，或部署于 Attention-DP + 跨卡 MoE 架构",
+     "note": "One-Model 将起草、验证与接受录进同图；当任意 DP 秩瞬时无请求时填入 1 条隔离虚拟请求重放最小图。"
+    },
+    {
+     "name": "TP 分片词表非零温度两轮统计量拒绝采样（纯 TP，attn_dp=1）",
+     "when": "张量并行 TP>=2、attn_dp=1、非零温度采样（T>0）且无需返回 logprobs",
+     "note": "第一轮每条验证行每张卡交换目标与草稿各 3 个 FP32 统计量（24 字节），第二轮仅按请求交换各词表分块加噪残差极值与词号（8·parts 字节），并录制进采样接受静态图。"
+    }
+   ],
+   "idea": {
+    "problem": "大词表验证每步跨卡收集完整对数几率矩阵会产生数十至上百 MB 通信；草稿小算子留在图外逐个由主机发射会引入毫秒级空隙；而 Attention-DP 下某个秩空闲退回逐算子执行会阻塞全组。",
+    "insight": "词表收集、主机发射与慢秩等待都是不随接受词数摊薄的固定开销，且投机验证把行数放大了 γ+1 倍。贪心验证只需全局最大值与词号，分片预归约后再合并可把跨卡通信从 MB 级压到 KB 级；将起草、验证与接受录成静态图可省掉每次 5–15 µs 的密集主机发射；而全组步时取决于最慢卡，让空闲秩跑 1 条虚拟请求重放最小图即可避免拖慢全组屏障。启用 FP8 词表头或非零温度采样时，还须守住精度门禁与跨卡同源随机数一致性。",
+    "how": [
+     "多卡 TP 贪心解码且无 logprobs 需求时开启分片词表验证，PCIe 节点放开多播守卫改走单播。",
+     "Attention-DP 开启 --enable-dp-lm-head，将起草、验证与接受三段全部录进静态图并补齐空秩占位。",
+     "非零温度（T>0）采样在纯 TP（attn_dp=1）且无 logprobs 需求时放开平台守卫启用分片统计量拒绝采样并接入采样接受静态图（多 DP 路径在修复采样图缺陷前保持关闭），强制 TP 组内共享同源随机数种子并核对自然接受长度无退化。"
+    ],
+    "when_to_think": "每步词表 AllGather 耗时 >=0.5 ms、草稿段存在密集小核发射空隙，或 Attention-DP 在低并发及收尾阶段出现单步耗时突增时。"
+   },
+   "physics": "全收集逻辑体积 b_logit·V·M 字节（跨卡单秩传输乘 (TP-1)/TP：V=129280、FP32 4B、TP=8、B=8 时，q=4 共 32 验证行逻辑 16.55 MB / 跨卡 14.48 MB，gamma=5 共 40 草稿行逻辑 20.68 MB / 跨卡 18.10 MB）；贪心分片仅传 8·TP·M 字节，T>0 分片采样传 24·TP·M + 8·parts·TP·B 字节；T_group=max_r T_r。",
+   "gain_sources": [
+    {
+     "source": "用 8 字节分片极值微包替代整张词表对数几率收集",
+     "why": "每条验证行每张卡的跨卡传输量从 V/TP 个浮点数缩减为 8 字节键对，消除 PCIe 链路通信瓶颈。",
+     "typical": "无多播 PCIe：c=8 TPOT −3.27%（7.50σ），c=24 −6.05%",
+     "evidence": [
+      "rn2_sd_glm53_t16_sharded_verify"
+     ],
+     "observed_in": [
+      "GLM-5.3@RTX PRO 6000D(SM120)，DP4"
+     ]
+    },
+    {
+     "source": "启用 DP 本地词表头并将草稿与接受尾段全部收进静态图",
+     "why": "彻底消除跨 DP 组的词表汇总通信，同时省去多层草稿小算子的逐核主机发射与空秩同步等待。",
+     "typical": "DEP8 b=16 单步 −10.12%（b=48 −0.48%）；逐秩草稿图配草稿 FP8，b=1 每步省约 2 ms",
+     "evidence": [
+      "rn2_sd_dsv41f_factory_t15_dp_accept_trap",
+      "rn2_sd_glm53f_dp_draft_graph"
+     ],
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，DEP8",
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，DEP16"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "无硬件多播的 PCIe 节点被默认多播守卫静默拦截",
+     "symptom": "已配置分片验证开关，但内核时间线里依然出现耗时的环形 RING AllGather。",
+     "cause": "SGLang 25c1c439 中 vocab_gather.py:204 等多处守卫默认要求具备硬件多播支持。",
+     "mitigation": "放开无多播 PCIe 节点的守卫限制，改用点对点对称内存单播写指令推送分片极值。",
+     "evidence": [
+      "rn2_cm_dsv41_v3_sharded_verify"
+     ]
+    },
+    {
+     "issue": "请求携带 logprobs 参数触发全量词表收集回退",
+     "symptom": "客户端请求开启返回对数概率后，单步验证耗时明显回升。",
+     "cause": "8 字节极值键对缺少全词表归一化分母，系统为计算精确概率分布会自动回退全表收集。",
+     "mitigation": "无需返回 token 对数概率的线上流量与标准压测显式关闭 logprobs。",
+     "evidence": [
+      "rn_sd_local_sharded_verify_contract"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 3,
+    "high_pct": 15,
+    "assumption": "无多播 PCIe 贪心分片省 3%–6%；DP 本地词表头省约 10%；尾段入图省 5%–10%",
+    "basis": "verified"
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "SGLang sharded_verify",
+     "where": "sharded_verify.py",
+     "verified_platforms_dtypes": "SM90/SM100 多播，SM120 P2P",
+     "verified_models": "DeepSeek-V4.1-Flash、GLM-5.3",
+     "perf_and_pitfalls": "输出结果与全词表收集后取 argmax 逐位严格一致。",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn_sd_local_sharded_verify_contract"
+     ]
+    },
+    {
+     "name": "SGLang 本地词表头与空闲 DP 伪批",
+     "where": "--enable-dp-lm-head",
+     "verified_platforms_dtypes": "SM90/SM100/SM120",
+     "verified_models": "DeepSeek-V4.1-Flash",
+     "perf_and_pitfalls": "Attention-DP 模式下运行 DFlash 草稿须开启该本地词表头开关。",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn2_sd_sglang_dflash_dp_pp_constraints",
+      "rn_dec_src_cg_bucket_align"
+     ]
+    },
+    {
+     "name": "SGLang Triton 分片拒绝采样与图内采样接受尾段",
+     "where": "sharded_accept_hip.py:194-287；dspark_worker_v2.py:376-391；dspark_sampling_accept_graph.py:80-96",
+     "verified_platforms_dtypes": "SM120 8×PCIe Gen5 纯 TP8/EP8（attn_dp=1）；BF16/FP8/NVFP4",
+     "verified_models": "DeepSeek-V4.1-Flash",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8+EP8"
+     ],
+     "perf_and_pitfalls": "纯 TP8（attn_dp=1）下 T=0.6 图内分片采样重放仅较 T=0 增加 0.111 ms（28.778->28.889 ms，未单独剥离修复前 T=0.6 基线）；联同草稿低比特专家 CUTLASS 路由的单点联合 D1（T=0.0）吞吐 +80.62%（T=0.0 smoke64 tau_p50=3.06），全轮多模块合流四臂 ABBA 保守收益 +213.58%（361.31 sigma，1344 题 94.35% vs 94.42%）。携带 logprobs 回退全词表收集，attn_dp>1 下仍受既有采样接受图缺陷约束。",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn_sd_dsv41f_v34_pcie_sharded_accept_trap",
+      "rn_sd_dsv41f_v34_dspark_cutlass_r1_verified"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_specdec_verify_and_control_sharded_p2p",
+     "title": "在无多播 PCIe 多卡 TP 上开启分片词表极值验证",
+     "track": "quick_cherry_pick",
+     "trigger": "TP>=4 贪心解码，且每步词表 AllGather>=0.8 ms",
+     "gain_estimate": {
+      "low_pct": 3,
+      "high_pct": 10,
+      "metric": "TPOT",
+      "assumption": "V>=128000、贪心无 logprobs",
+      "basis": "verified"
+     },
+     "effort": "低"
+    },
+    {
+     "id": "op_specdec_verify_and_control_fix_dp_graphs",
+     "title": "补齐逐秩草稿静态图与空秩占位并修复采样接受子图",
+     "track": "long_term",
+     "trigger": "Attention-DP 下草稿前向或接受尾段仍落在静态图外",
+     "gain_estimate": {
+      "low_pct": 4,
+      "high_pct": 10,
+      "metric": "单步时间",
+      "assumption": "单秩 b<=8",
+      "basis": "supported"
+     },
+     "effort": "高"
+    },
+    {
+     "id": "op_specdec_verify_and_control_pcie_sharded_sampling_graph",
+     "title": "在纯 TP 无多播 PCIe CUDA 节点放宽分片拒绝采样 is_hip() 守卫并接入采样接受静态图",
+     "track": "long_term",
+     "trigger": "纯 TP（attn_dp=1）无多播 PCIe 多卡投机解码在 T>0 时被 dspark_worker_v2.py:376 的 is_hip() 守卫回退至全词表收集",
+     "owner_role": "specdec",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8+EP8"
+     ],
+     "gain_estimate": {
+      "low_pct": null,
+      "high_pct": null,
+      "metric": "单步时间",
+      "assumption": "TP>=4、attn_dp=1、V>=128000、无多播 PCIe、T>0 且无 logprobs；本轮与草稿 CUTLASS 路由联合实测（修复后 T=0.6 步时较 T=0 仅 +0.111 ms，联同草稿路由 D1 +80.62%），未做 T>0 单项剥离消融。",
+      "basis": "supported"
+     },
+     "effort": "中",
+     "evidence": [
+      "rn_sd_dsv41f_v34_pcie_sharded_accept_trap",
+      "rn_sd_dsv41f_v34_dspark_cutlass_r1_verified"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "comm",
+     "target": "comm.collectives.algebraic_pre_reduce_vocab_and_lse",
+     "ask": "利用跨卡对称内存推送 8 字节分片极值键对并在图内归约",
+     "contract": "零主机同步且完全兼容 CUDA Graph"
+    },
+    {
+     "to_role": "decode",
+     "target": "decode.sampling_and_constraints.dp_local_lmhead",
+     "ask": "配置 DP 本地词表头并核定精度档位（默认保持 BF16）",
+     "contract": "若改用 FP8 词表头须通过千题精度与自然接受率门禁"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "SGLang c6f7be0e 在 attn_dp 下启用采样接受图使 T=0.6 接受长度从 3.28 跌至 1.16",
+     "type": "ACCURACY_TRAP",
+     "detail": "DsparkSamplingAcceptGraph 在多 DP 非零温度下存在采样缺陷，修复前须显式关闭并必检 T>0 自然接受长度。",
+     "evidence": [
+      "rn_sd_exp_factory_t15_sampling_graph_trap"
+     ]
+    },
+    {
+     "title": "静态显存占比设得过高导致多档投机图捕获期触发 OOM",
+     "type": "CONFIG_TRAP",
+     "detail": "实测静态显存占比设 0.88 在 163K/221K 长上下文叠加投机捕图时触发 OOM，下调至 0.80 后稳定通过。",
+     "evidence": [
+      "rn_ea_preflight_mem_fraction_oom"
+     ]
+    },
+    {
+     "title": "SGLang 25c1c439 将跨平台分片拒绝采样硬锁于 is_hip() 分支导致无多播 PCIe CUDA 节点退回全词表收集",
+     "type": "VERSION_TRAP",
+     "detail": "原装 dspark_worker_v2.py:376 仅对 is_hip() 分支启用纯 Triton 实现的 accept_sampling_sharded（sharded_accept_hip.py:194-287），使无多播 PCIe CUDA 节点在 T>0 时回退全词表对数几率收集（V=129280、FP32 4B、TP=8、B=8 下，q=4 共 32 验证行逻辑体积 16.55 MB、乘 (TP-1)/TP=7/8 单卡跨 PCIe 传输 14.48 MB，gamma=5 共 40 草稿行逻辑 20.68 MB、跨卡 18.10 MB）；在纯 TP8（attn_dp=1）下放宽守卫并适配 dspark_sampling_accept_graph.py:80-96 图内捕获即可改为交换 KB 级分片统计量（attn_dp>1 仍须遵守采样接受图关闭约束）。",
+     "evidence": [
+      "rn_sd_dsv41f_v34_pcie_sharded_accept_trap"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_sd_local_sharded_verify_contract",
+    "rn2_sd_glm53_t16_sharded_verify",
+    "rn2_cm_dsv41_v3_sharded_verify",
+    "rn2_sd_dsv41f_factory_t15_dp_accept_trap",
+    "rn2_sd_sglang_dflash_dp_pp_constraints",
+    "rn_sd_trtllm_one_model_retirement",
+    "rn_dec_src_cg_bucket_align",
+    "rn2_sd_glm53f_dp_draft_graph",
+    "rn2_sd_glm53f_idle_dp_graph",
+    "rn_ea_preflight_mem_fraction_oom",
+    "rn_sd_exp_factory_t15_sampling_graph_trap",
+    "rn_sd_dsv41f_v34_pcie_sharded_accept_trap",
+    "rn_sd_dsv41f_v34_dspark_cutlass_r1_verified"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_specdec",
+   "topic": "specdec.verify_and_control",
+   "domain": "specdec"
+  },
+  {
+   "id": "specdec.verify_and_control.recurrent_state_rollback_and_async_spec",
+   "kind": "established",
+   "title": "递推状态回滚与延迟提交、起草与验证异步重叠",
+   "summary": "对含定长递推状态的混合层采用检查点回滚或两步延迟提交减半状态显存读写；离线重草稿负载可将起草拆至独立 GPU 超前并行枚举以隐藏起草耗时。",
+   "principles": [
+    "P02",
+    "P03",
+    "P04"
+   ],
+   "merged_from": [
+    "specdec.verify_mechanics.linear_state_deferred_fold",
+    "specdec.adaptive_control.decoupled_specactor"
+   ],
+   "variants": [
+    {
+     "name": "递推状态快照保存与回滚",
+     "when": "混合线性注意力或状态空间架构（attn:hybrid_linear）开启投机解码",
+     "note": "验证前保留基础状态快照，采样后仅提交前 a+1 个确认词推进后的递推状态。"
+    },
+    {
+     "name": "环形槽两步延迟折叠提交",
+     "when": "两步最大候选跨度 2·(γ+1)<L_slot，且运行期零请求撤回（retract==0）",
+     "note": "奇数步将确认词暂留在轻量环形槽跳过主状态写回，下一步连同新候选词在寄存器内一并推进后再写回。"
+    },
+    {
+     "name": "独立 GPU 异步超前分支枚举",
+     "when": "离线批处理（work:batch_offline），且深层独立草稿耗时占单步超过 25%",
+     "note": "主模型执行验证的同时由独立起草卡预先并行算出每种接受结果对应的下轮草稿，验证后直接按结果选取。"
+    }
+   ],
+   "idea": {
+    "problem": "线性注意力或状态空间层无法像标准 KV 缓存那样只靠回退长度指针丢弃被拒词，每步多读写上百 MB 的递推状态矩阵会消耗大量带宽；而较重的独立草稿在同进程内又必须等待主模型算出接受长度后才能串行起草。",
+    "insight": "依赖本步接受长度 a 的后续操作位于关键路径上，既可推迟合并，也可超前对所有可能的 a 并行预计算。由于线性递推满足结合律，把确认词暂留在小容量环形槽中、留到下一步在片上寄存器内连同新候选词一起推进后再写回，可直接将主状态的显存读写流量减半；而在离线重草稿场景下，用少量独立 GPU 并行起草 γ+1 种接受分支与主验证重叠，只要省下的单步时间比例高于新增起草卡比例就能获得卡均正收益。",
+    "how": [
+     "先跑通基础状态快照回滚机制，确保每步仅提交前 a+1 个确认词的状态更新。",
+     "满足 2·(γ+1)<L_slot 且线上稳态零请求撤回时启用两步延迟提交；释放复用请求槽位前先做流同步再清零元数据。",
+     "离线场景先实测确认串行起草占比 T_draft/T_step>20%，并将全部起草 GPU 计入物理卡分母核算净吞吐。"
+    ],
+    "when_to_think": "剖析发现每步递推状态写回耗时 >=2 ms，或离线批处理使用重型独立草稿占单步耗时超过 25% 时。"
+   },
+   "physics": "状态每步读写 2·B·|S|，m 步提交后 (2/m)·B·|S|；异步 T_step=max(T_verify,T_draft_enum)+T_select。",
+   "gain_sources": [
+    {
+     "source": "两步延迟合并写回使庞大递推主状态的显存读写减半",
+     "why": "奇数步仅更新环形槽轻量游标而跳过整块递推主状态的显存读写。",
+     "typical": "34 层线性注意力（147.6 MB/请求）DEP8、γ+1=6：每步每请求省约 147.6 MB 状态写回（毫秒收益需实测）",
+     "evidence": [
+      "rn2_sd_glm53f_kdafold"
+     ],
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，DEP8"
+     ]
+    },
+    {
+     "source": "独立卡起草与主模型验证并行重叠",
+     "why": "将串行相加的验证耗时与起草耗时缩短为两者较大值加微秒级结果选取开销。",
+     "typical": "上游报告离线最高 2.0x–2.4x（未计起草卡）",
+     "evidence": [
+      "rn_sd_decoupled_specactor"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "推测块宽放大后占满环形槽导致延迟提交失效",
+     "symptom": "环形槽容量 L_slot=16 时，将验证宽度从 6 增至 8 后单步耗时反而变慢约 1.5 ms。",
+     "cause": "两步候选总词数 2·(γ+1) 达到环形槽上限，迫使内核每步都提前写回主状态。",
+     "mitigation": "协同约束推测块宽与环形槽深度，始终保持 2·(γ+1)<L_slot。",
+     "evidence": [
+      "rn2_sd_glm53f_kdafold"
+     ]
+    },
+    {
+     "issue": "对同进程轻量草稿头盲目拆出独立异步起草卡",
+     "symptom": "除以包含起草卡在内的全部物理 GPU 数后，卡均吞吐反而低于同进程 One-Model。",
+     "cause": "轻量特征草稿头每步仅占 0.1–1.4 ms，省下的时间不足以摊平新增独立 GPU 的卡数分母。",
+     "mitigation": "轻量草稿保持同进程部署；异步超前枚举仅用于离线重草稿，且起草卡一律计入分母。",
+     "evidence": [
+      "rn2_sd_dsv41f_t37_block_sweep"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TPOT",
+    "low_pct": 4,
+    "high_pct": 8,
+    "assumption": "单请求递推状态 >=100 MB 且零撤回；异步枚举独立核算（0%–30%，supported）",
+    "basis": "verified"
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "线性注意力两步延迟提交（历史分支）",
+     "where": "环形状态槽两步延迟写回实现",
+     "verified_platforms_dtypes": "SM120",
+     "verified_models": "GLM-5.3-Flash",
+     "perf_and_pitfalls": "输出数值与每步立即写回路径保持严格一致。",
+     "status": "LEGACY_BRANCH",
+     "refnotes": [
+      "rn2_sd_glm53f_kdafold"
+     ]
+    },
+    {
+     "name": "SGLang 检查点池与 SpecActor",
+     "where": "mamba_checkpoint_pool.py；PR #22520",
+     "verified_platforms_dtypes": "SM90/SM100/SM120",
+     "verified_models": "Qwen3-Next-80B、GLM-5.3-Flash",
+     "perf_and_pitfalls": "SGLang 25c1c439 快照中仅包含解耦消息数据结构，尚未合入完整异步枚举引擎。",
+     "status": "DOC_CLAIM",
+     "refnotes": [
+      "rn2_kv_src_int8_ckpt_mxfp8_ue8m0",
+      "rn2_sd_specbundle_model_coverage",
+      "rn_sd_local_decoupled_io"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_specdec_verify_and_control_port_deferred_fold",
+     "title": "移植环形槽两步延迟递推状态提交核",
+     "track": "long_term",
+     "trigger": "每步递推状态写回耗时 >=2 ms 且稳态运行零请求撤回",
+     "gain_estimate": {
+      "low_pct": 4,
+      "high_pct": 8,
+      "metric": "TPOT",
+      "assumption": "零撤回、状态>=100 MB/请求",
+      "basis": "verified"
+     },
+     "effort": "高"
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "kernels",
+     "target": "kernels.linear_hybrid.kda_fused_decode_and_spec_verify",
+     "ask": "在融合验证核内支持先推进环形槽暂存确认词再连续推进本步候选词",
+     "contract": "输出状态与逐拍写回路径数值一致"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "两步延迟提交期间若触发请求撤回（retract>0）会丢失未写回状态",
+     "type": "ACCURACY_TRAP",
+     "detail": "暂存在环形槽中的上步确认词尚未合并进主状态池，一旦显存吃紧撤回请求释放环形槽就会丢失这部分状态更新；审计时须核验 retract==0。",
+     "evidence": [
+      "rn2_sd_glm53f_kdafold"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_sd_glm53f_kdafold",
+    "rn2_kv_src_int8_ckpt_mxfp8_ue8m0",
+    "rn2_sd_specbundle_model_coverage",
+    "rn_sd_decoupled_specactor",
+    "rn_sd_local_decoupled_io",
+    "rn2_sd_dsv41f_t37_block_sweep"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_specdec",
+   "topic": "specdec.verify_and_control",
+   "domain": "specdec"
+  },
+  {
+   "id": "specdec.verify_and_control.adaptive_step_and_ragged_verify",
+   "kind": "established",
+   "title": "按并发与把握调整步长和验证行数",
+   "summary": "随并发升高按步长表逐级缩步直至 0 步关停；低并发按节点置信度或后缀匹配度动态伸缩起草；高并发裁除低把握尾词并前向紧缩至更小静态图档位。",
+   "principles": [
+    "P01",
+    "P05",
+    "P06",
+    "P10"
+   ],
+   "merged_from": [
+    "specdec.adaptive_control.batch_step_schedule",
+    "specdec.adaptive_control.ragged_adaptive_verify",
+    "specdec.adaptive_control.context_dynamic_draft_expansion"
+   ],
+   "variants": [
+    {
+     "name": "按批大小动态步长表（含 0 步关停）",
+     "when": "开放流量（arrival:open_qps）并发波动大；Attention-DP 下各秩需同步切档",
+     "note": "预先捕获含 0 步纯自回归在内的多档静态图，运行期按实时批次查表或按并发 EMA 平滑切换。"
+    },
+    {
+     "name": "动态候选树重排与后缀自适应起草",
+     "when": "低并发交互（B<=4）或高重复多轮 Agent 与代码负载",
+     "note": "神经树在固定预算内按累积概率跨层选点；后缀检索按匹配支持度动态决定起草词数，失配即置 0。"
+    },
+    {
+     "name": "低置信尾词裁剪与前向紧缩验证",
+     "when": "单机纯 TP、高并发算力受限且同批各请求接受长度差异显著",
+     "note": "按校准生存率裁掉低把握尾词并紧缩重放更小档位的静态图，同时保留 verify glue graph 衔接图。"
+    }
+   ],
+   "idea": {
+    "problem": "固定推测步长在低并发下偏短损失延迟收益，在流量高峰又因验证行数跨过算力饱和点而慢于不投机；同批请求难易不一时，定宽验证还会白算高熵请求的低命中尾词。",
+    "insight": "最优推测步长随并发单调递减：带宽受限区多验几行几乎免费，越过算力拐点 R_ridge 后每多验一行都按比例加时，当 (1+α_1)/T_step(B,1)<=1/T_step(B,0)（α_1 为首词接受率）时直接切为 0 步最快。预录含 0 步的多档静态图即可在运行期零重编译切换步长；而静态图按离散档位取整，批内逐请求裁尾必须让全批总验证词数跨档下降、且省时大于误裁丢词代价才真正净赚。",
+    "how": [
+     "单实例扫描并发 B 与步长 γ=0..5 制定步长表，确认捕获多档图后主 KV 缓存池缩减不超过 5%。",
+     "低并发启用动态树或后缀自适应起草，高并发或启用缩步表时收敛回线性链（topk=1）。",
+     "高并发纯 TP 先实测同硬件 SPS 步时代价表再开启紧缩验证，并与静态最优步宽跑同机 ABBA 对照。"
+    ],
+    "when_to_think": "开放流量高峰期固定步长吞吐反输不投机，或高并发同批各请求接受长度方差较大时。"
+   },
+   "physics": "γ*(B)=argmax Στ/(T_step·N_gpu)，越过 R_ridge 后随 B 递减；裁尾净赢：省下步时/T_step > 误裁词/Στ。",
+   "gain_sources": [
+    {
+     "source": "流量高峰自动缩步或关停、低谷恢复深步起草",
+     "why": "高并发饱和区将每步总验证行数压回接近活跃批大小 B，省去净亏的草稿与无效尾行计算。",
+     "typical": "块宽 2/3 比 5 吞吐高约 12%；200K 上下文 b=1 吞吐 +96.9%、b=24 +1.3%",
+     "evidence": [
+      "rn2_sd_dsv41f_t37_block_sweep",
+      "rn2_sd_dsv41f_factory_t03_batch_crossover"
+     ],
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8"
+     ]
+    },
+    {
+     "source": "按局部上下文把握将验证槽预算分配给易命中词位",
+     "why": "确定性拷贝段自动拉长候选串，高不确定段提前截断尾位，提高单位验证槽产出的有效词数。",
+     "typical": "后缀自适应在 Agent/代码负载最高 5.3x；B300 TP8 紧缩 bs=1 为 383.7 tok/s",
+     "evidence": [
+      "rn_sd_suffix_decoding_paper",
+      "rn_sd_dspark_sglang_blog"
+     ],
+     "observed_in": [
+      "DeepSeek-V4-Pro@B300(SM103)，TP8"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "单波尚未饱和的中低并发盲目开启裁尾紧缩反而变慢",
+     "symptom": "并发 C=4 开启紧缩验证后，端到端吞吐比静态步宽慢 3.8%–5.7%。",
+     "cause": "未满单波时少算几行几乎不省时，反而每步误裁了 0.79 个合法词并关闭了 verify glue graph 衔接图。",
+     "mitigation": "中低并发保持全链路静态定宽图，仅在高并发饱和且 ABBA 实测净正时启用紧缩。",
+     "evidence": [
+      "rn2_sd_dsv41f_t38_ragged_falsified"
+     ],
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8，C=4"
+     ]
+    },
+    {
+     "issue": "漏传 SPS 步时代价表或触发多 DP 守卫静默退回全量定宽验证",
+     "symptom": "配置了 compact 紧缩模式，但实际单步耗时与 static 定宽模式完全相同。",
+     "cause": "SGLang 缺代价表时不报错而按裁剪率 0 运行，且 attn_dp>1 下强制固定为 static；vLLM 自适应验证不支持 PP 与 LoRA。",
+     "mitigation": "显式传入当前硬件实测生成的 SPS 步时代价表，并核对运行日志确认裁剪生效。",
+     "evidence": [
+      "rn_sd_local_ragged_verify_modes",
+      "rn_sd_vllm_adaptive_verification"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 5,
+    "high_pct": 25,
+    "assumption": "开放流量跨越低载 B<=4 与高载 B>=32；固定闭环并发接近 0%；低并发紧缩可能为负",
+    "basis": "supported"
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "SGLang 自适应投机与紧缩验证",
+     "where": "--speculative-adaptive；ragged_verify.py",
+     "verified_platforms_dtypes": "紧缩验证实测 SM120/SM103",
+     "verified_models": "DeepSeek-V4-Pro、DeepSeek-V4.1-Flash",
+     "perf_and_pitfalls": "自适应缩步默认提供批大小 1/8/32/64 四档切换配置。",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn_sd_sglang_adaptive_ema",
+      "rn2_sd_dsv41f_t38_ragged_falsified",
+      "rn_sd_dspark_sglang_blog"
+     ]
+    },
+    {
+     "name": "TensorRT-LLM 步长表；vLLM 自适应验证",
+     "where": "draft_len_schedule；enable_adaptive_verification",
+     "verified_platforms_dtypes": "文档",
+     "verified_models": "文档未限定",
+     "perf_and_pitfalls": "TRT-LLM 当前版本暂不支持对 DSpark 草稿配置按批动态缩步。",
+     "status": "DOC_CLAIM",
+     "refnotes": [
+      "rn2_sd_trtllm_batch_draft_len_schedule",
+      "rn2_sd_trtllm_dspark_no_batch_ctrl",
+      "rn_sd_vllm_adaptive_verification"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_specdec_verify_and_control_step_schedule",
+     "title": "按单压实测反超点配置含 0 步的动态步长表",
+     "track": "quick_cherry_pick",
+     "trigger": "开放流量同时跨越低并发访存区与高并发饱和区",
+     "gain_estimate": {
+      "low_pct": 5,
+      "high_pct": 20,
+      "metric": "吞吐",
+      "assumption": "开放流量；闭环约 0%",
+      "basis": "supported"
+     },
+     "effort": "低"
+    },
+    {
+     "id": "op_specdec_verify_and_control_extend_schedule_keep_glue",
+     "title": "为非 EAGLE 类草稿打通动态缩步并保留静态衔接图",
+     "track": "long_term",
+     "trigger": "SGLang 25c1c439 下 DSpark、DFlash 或原生 MTP 无法启用动态缩步",
+     "gain_estimate": {
+      "low_pct": 8,
+      "high_pct": 18,
+      "metric": "吞吐",
+      "assumption": "共享图内存池",
+      "basis": "theory"
+     },
+     "effort": "高"
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "specdec",
+     "target": "specdec.viability_and_calibration.stratified_and_confidence_calibration",
+     "ask": "开启紧缩验证前先完成逐位置信度校准与 cap-accept 误裁率实测",
+     "contract": "每步平均误裁损失不超过 0.2 词"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "SGLang 25c1c439 的自适应缩步守卫仅放行 EAGLE-3 类草稿且要求 topk=1",
+     "type": "VERSION_TRAP",
+     "detail": "原装 adaptive_spec_params.py:25-60 拦截了其余草稿类型，需扩展守卫并共享多档图内存池。",
+     "evidence": [
+      "rn_sd_sglang_adaptive_guard_code"
+     ]
+    },
+    {
+     "title": "TensorRT-LLM 将永久熔断阈值与按批缩步表混用导致不可逆误关停",
+     "type": "CONFIG_TRAP",
+     "detail": "缩步后在线接受率仍以最大预留步长作分母，高并发缩步会误触发阈值熔断并永久停用投机。",
+     "evidence": [
+      "rn2_sd_trtllm_acceptance_cutoff_trap"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_sd_sglang_adaptive_ema",
+    "rn_sd_sglang_adaptive_guard_code",
+    "rn2_sd_trtllm_batch_draft_len_schedule",
+    "rn2_sd_trtllm_acceptance_cutoff_trap",
+    "rn2_sd_trtllm_dspark_no_batch_ctrl",
+    "rn2_sd_dsv41f_t37_block_sweep",
+    "rn2_sd_dsv41f_factory_t03_batch_crossover",
+    "rn_sd_dspark_sglang_blog",
+    "rn_sd_local_ragged_verify_modes",
+    "rn_sd_vllm_adaptive_verification",
+    "rn_sd_suffix_decoding_paper",
+    "rn2_sd_dsv41f_t38_ragged_falsified"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_specdec",
+   "topic": "specdec.verify_and_control",
+   "domain": "specdec"
+  },
+  {
+   "id": "specdec.verify_and_control.sharded_gumbel_residual_verify",
+   "kind": "proposal",
+   "title": "非零温度分片词表两阶段无损验证",
+   "summary": "设想：第一轮每行每卡交换 16 字节分片统计量确定接受长度，第二轮仅对每请求被拒的 1 行做分片 Gumbel-Max 残差重采样，使 T>0 也免收集全词表。",
+   "principles": [
+    "P07",
+    "P10",
+    "P11"
+   ],
+   "merged_from": [
+    "specdec.verify_mechanics.sharded_gumbel_residual_verify"
+   ],
+   "variants": [
+    {
+     "name": "纯温度采样或小 top_k 分片重采样",
+     "when": "非零温度采样（T>0）、不开启核采样（无 top_p）且无 logprobs 需求",
+     "note": "带小 top_k 时各卡先在本地分片取前 k 大候选再跨卡合并截断阈值，随后做分片 Gumbel 极值归约。"
+    },
+    {
+     "name": "带 top_p 核采样的双轮直方图阈值定位",
+     "when": "请求启用 top_p<1 核采样截断时",
+     "note": "先通过分桶直方图跨卡两轮归约确定累积概率截断阈值，再执行残差极值重采样。"
+    }
+   ],
+   "idea": {
+    "problem": "现有 8 字节分片词表极值验证仅支持贪心（T=0）解码；一旦开启非零温度随机采样（T>0），每步仍被迫跨卡收集数十 MB 的整张词表对数几率矩阵。",
+    "insight": "对数指数和（LSE）与 Gumbel-Max 抽样（对对数概率加独立 Gumbel 噪声后取最大值即精确服从原分布）均可先分片计算再跨卡合并。第一轮每条验证行每张卡仅交换局部最大值、缩放指数和与命中本分片的候选 logit 共 16 字节，即可精确合成候选概率 p(x) 并用同源随机数定出首个被拒位置；第二轮仅对每条请求被拒的那 1 行计算 log(max(0, p−q)) 加 Gumbel 噪声的分片最大值（交换 8 字节），跨卡取最大即严格服从残差分布。全局指数和须按固定秩号顺序做 FP32 归约以杜绝舍入分叉。",
+    "how": [
+     "阶段一：各卡对验证行交换 16·TP 字节分片统计量，按固定秩号顺序合成 p(x) 并判定接受长度。",
+     "阶段二：仅对每条请求的被拒行（或全中追加行）求加噪残差的分片极值，交换 8·TP 字节选出全局恢复词，两阶段融合进同一张 CUDA Graph。",
+     "保持草稿头与目标词表头分片一致以便本地计算 p−q；对携带 logprobs 的请求保留全量收集回退路径。"
+    ],
+    "when_to_think": "多卡 TP（TP>=4）、十万级大词表、无硬件多播互联，且线上主流量必须使用非零温度（T>0）采样时。"
+   },
+   "physics": "全收集>=2·V·B·N_q 字节，两阶段 16·TP·B·N_q+8·TP·B；V=129280、TP=8、B=32、N_q=4 时 33.1 MB→18.4 kB。",
+   "gain_sources": [
+    {
+     "source": "（理论推导）非零温度下免除跨卡收集整张词表对数几率矩阵",
+     "why": "以数十字节分片统计微包替代完整的 V 维对数几率向量传输。",
+     "typical": "暂无实测；按带宽模型 B=24..48、V>=128K 估计每步省 1.5–3.8 ms",
+     "evidence": [
+      "rn_sd_local_sharded_verify_contract"
+     ]
+    },
+    {
+     "source": "（理论推导）词表级随机数与残差重采样仅针对每请求 1 行计算",
+     "why": "其余已接受或已截断的候选行无需生成词表级 Gumbel 随机数与计算残差。",
+     "typical": "γ+1=4..6 时这部分计算减少 75%–83%",
+     "evidence": [
+      "rn_sd_leviathan_rejection_sampling"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "（潜在风险）草稿词表头与主模型词表头分片映射不一致",
+     "symptom": "使用热词表裁剪草稿或未切分草稿头时，无法直接在本地分片相减得到 p−q。",
+     "cause": "本地计算残差要求同一词号的主模型概率 p 与草稿概率 q 位于同一张 TP 卡上。",
+     "mitigation": "初始化期预建主词表分片到草稿输出槽位的本地映射表。",
+     "evidence": [
+      "rn2_sd_sglang_fr_spec_vocab"
+     ]
+    },
+    {
+     "issue": "（潜在风险）极低并发下双轮跨卡同步延迟抵消带宽收益",
+     "symptom": "验证总行数很少时原本全词表 AllGather 仅百余微秒，改用两阶段核后净省时有限。",
+     "cause": "两次跨卡微包同步栅栏的固定延迟与小包全收集耗时相近。",
+     "mitigation": "设置批次启用门槛，在并发较高（如 B>=16）使词表收集耗时显著时启用两阶段核。",
+     "evidence": [
+      "rn2_sd_glm53_t16_sharded_verify"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 5,
+    "high_pct": 12,
+    "assumption": "V>=128000、TP>=4、无多播、T>0、B>=16",
+    "basis": "theory"
+   },
+   "evidence_tier": "theory",
+   "implementations": [],
+   "opt_points": [
+    {
+     "id": "op_specdec_verify_and_control_proto_gumbel_sharded",
+     "title": "原型验证非零温度分片 Gumbel-Max 两阶段无损验证核",
+     "track": "long_term",
+     "trigger": "无多播 PCIe TP>=4、开启 T>0 采样且每步词表 AllGather>=1.5 ms",
+     "gain_estimate": {
+      "low_pct": 5,
+      "high_pct": 12,
+      "metric": "TPOT",
+      "assumption": "无 logprobs/top_p",
+      "basis": "theory"
+     },
+     "effort": "高"
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "comm",
+     "target": "comm.collectives.sharded_lse_topk_push",
+     "ask": "提供每步两轮对称内存微包推送与低延迟设备端同步栅栏",
+     "contract": "单步两次跨卡同步总开销不超过 40 µs"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "跨 TP 秩浮点累加顺序不同引发各卡接受长度判定分叉",
+     "type": "ACCURACY_TRAP",
+     "detail": "若各卡未按固定秩号顺序累加分片指数和，阈值边界处 1 ULP 的舍入差异可能使不同卡算出不同接受长度并导致后续集合通信挂起；须强制按秩号固定顺序做 FP32 求和。",
+     "evidence": [
+      "rn_sd_leviathan_rejection_sampling"
+     ]
+    }
+   ],
+   "validation_plan": {
+    "minimal_experiment": "在 8 卡 PCIe TP8 节点上实现两阶段融合核，在验证行数 M=128、温度 T=0.6 下对比全量收集路径的 10 万次重采样词频分布与单步耗时。",
+    "success_criteria": "重采样词频卡方检验 p>=0.05，真题准确率与平均接受长度偏差 <=0.3%，且单步耗时净节省 >=1.5 ms。",
+    "kill_criteria": "若每步净省时不足 0.3 ms，或压测中出现任何跨秩接受长度判定不一致，则终止方案。",
+    "effort": "高"
+   },
+   "risks": [
+    "跨秩浮点求和次序若未严格对齐会导致接受长度分叉",
+    "极低并发下双轮同步栅栏开销使净收益偏小"
+   ],
+   "refnotes": [
+    "rn_sd_leviathan_rejection_sampling",
+    "rn_sd_local_sharded_verify_contract",
+    "rn2_sd_glm53_t16_sharded_verify",
+    "rn2_sd_sglang_fr_spec_vocab"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_specdec",
+   "topic": "specdec.verify_and_control",
+   "domain": "specdec"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "specdec.verify_mechanics.grammar_pruned_verify_fusion",
+   "why": "重复：decode.sampling_and_constraints 已覆盖；设想限 1 个"
+  },
+  {
+   "v2_method": "specdec.adaptive_control.dp_allreduce_lockstep_controller",
+   "why": "价值低：设想限 1 个，同步切档并入变体"
+  },
+  {
+   "v2_method": "specdec.adaptive_control.ingraph_confidence_early_exit_draft",
+   "why": "价值低：设想限 1 个，转为长期项"
+  }
+ ],
+ "domain": "specdec"
+}

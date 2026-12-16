@@ -1,0 +1,983 @@
+{
+ "id": "decode.execution_paradigm",
+ "category": "parallelism_and_execution",
+ "owner_role": "decode",
+ "title": "解码步级执行：主机异步调度、微批重叠与持久化大核",
+ "summary": "消除解码单步的主机调度空隙、跨卡通信等待与小算子排空开销，按有效行数在跨步异步、单批旁路或双微批重叠、持久化大核及块级运行时间选型。",
+ "principles": [
+  "P04",
+  "P05",
+  "P06",
+  "P07",
+  "P12"
+ ],
+ "core_idea": "建立解码单步内主机调度、算子边界与跨卡通信的重叠账本：围绕 CPU-GPU 跨步异步流水、小批持久化常驻大核（或 PDL 核链）、层内单批旁路重叠与双微批乒乓（及跨池微批流水）四个旋钮，按每卡有效行数 M 权衡通信掩盖收益、半批变窄代价与片上容量上限。",
+ "model": {
+  "objective": "在输出数值等价（改归约顺序需过客观精度门禁）且通信缓冲不挤压所需 KV 状态池的前提下，最小化给定每卡有效行数 M 下的解码单步耗时 T_step。",
+  "equations": [
+   "跨步主从重叠与核边界消除：串行步时 T_step = T_cpu + T_gpu，L 层设备耗时 T_gpu = L · (T_c(M) + T_br(M) + T_x(M) + G)（T_c 为主计算，T_br 为旁路计算，T_x = n · α + V / BW_link 为跨卡通信，G 为逐核启动、尾波排空与激活读写 HBM 开销）；跨步异步配 CUDA Graph 压低 T_cpu 后步时降为 max(T_cpu, T_gpu)，常驻大核在片上上限 M <= M* 内消除 G。",
+   "层内旁路重叠、双微批与跨池流水：不拆批旁路重叠每层耗时 max(T_br / (1 - ρ), T_x)（ρ 为通信占 SM 比），至多省 min(T_br, T_x)；拆双微批交错每层约 2 · max(T_c(M/2), T_x(M/2)) + 2n · α，净节省为被掩盖通信减去 [2 · T_c(M/2) - T_c(M)] 与 n · α；分池 m 级流水需满足 L · m · t_hop <= TPOT 预算。"
+  ],
+  "tradeoffs": [
+   "CPU-GPU 跨步异步重叠 vs 同步步进：采样 token 留显存直传下一步并提前排批可省 min(T_cpu, T_gpu)，配合 CUDA Graph 保持 T_cpu < T_gpu 即可贴近设备下界；代价是存双份批元数据，且刚结束的请求多跑一步残余前向。",
+   "单批旁路重叠 vs 双微批拆半重叠：单批旁路不拆窄矩阵、不加握手，仅靠共享专家等旁路掩盖通信；双微批虽能用半批主计算掩盖 All-to-All，但若半批每专家行数跌破 CTA 分块高度使 T_c(M/2) ≈ T_c(M)、两轮把专家权重从 HBM 重复读取两次，拆批反而更慢。",
+   "小批常驻大核 / PDL 核链 vs 常规分离算子：M <= M* 时让 CTA 常驻 SM 经片上存储或单边直写传中间结果，可消掉尾波排空与 HBM 往返；一旦 M > M* 超出寄存器与 SRAM 容量触发按块重复读取权重，或常驻核挤占侧流通信 SM，耗时劣于分离算子。",
+   "跨池微批流水与按 M 动态分档切换：跨池流水汇聚多注意力实例的 token 推高专家矩阵行数，但每层 m 次跨池往返计入 TPOT 关键路径；波动流量下按 CUDA Graph 档位分别绑定常驻核链、单批旁路或双微批可贴合各区间最低步时，代价是多套通信缓冲占显存。"
+  ],
+  "breaks_when": [
+   "热路径残留标量回读、非锁页拷贝、默认流同步或通信库主机等待，会使跨步与层内异步重叠静默退回串行。",
+   "含线性递推状态或草稿槽的模型在残余异步步跑完前提前复用已结束请求的槽位，会写脏在跑状态污染输出。",
+   "跨机网络尾延迟抖动使 t_hop 或 All-to-All 的 P99 远超均值，或常驻大核与通信核争抢 SM 使放慢率偏离 max() 模型。"
+  ]
+ },
+ "physics": "跨步主从重叠与核边界消除：串行步时 T_step = T_cpu + T_gpu，L 层设备耗时 T_gpu = L · (T_c(M) + T_br(M) + T_x(M) + G)（T_c 为主计算，T_br 为旁路计算，T_x = n · α + V / BW_link 为跨卡通信，G 为逐核启动、尾波排空与激活读写 HBM 开销）；跨步异步配 CUDA Graph 压低 T_cpu 后步时降为 max(T_cpu, T_gpu)，常驻大核在片上上限 M <= M* 内消除 G。；层内旁路重叠、双微批与跨池流水：不拆批旁路重叠每层耗时 max(T_br / (1 - ρ), T_x)（ρ 为通信占 SM 比），至多省 min(T_br, T_x)；拆双微批交错每层约 2 · max(T_c(M/2), T_x(M/2)) + 2n · α，净节省为被掩盖通信减去 [2 · T_c(M/2) - T_c(M)] 与 n · α；分池 m 级流水需满足 L · m · t_hop <= TPOT 预算。",
+ "glossary": [
+  {
+   "term": "Overlap Scheduler",
+   "plain": "跨步异步调度，GPU 算第 k 步时 CPU 并行收尾第 k-1 步并排第 k+1 步元数据。"
+  },
+  {
+   "term": "占位词元",
+   "plain": "采样词拷回 CPU 前，用显存张量索引代表该词直接参与下步调度。"
+  },
+  {
+   "term": "SBO / TBO / DBO",
+   "plain": "SBO 辅助流让同批旁路与通信并行；TBO/DBO 拆双微批交替算与传。"
+  },
+  {
+   "term": "AFD",
+   "plain": "注意力与专家分池部署，靠多微批跨池轮转隐藏层间传输。"
+  },
+  {
+   "term": "Megakernel / TileRT",
+   "plain": "线程块常驻 SM 串联多算子或整步数据块，省启动排空与全局屏障。"
+  },
+  {
+   "term": "PDL / LSA / GIN",
+   "plain": "PDL 提前触发后核启动；LSA 与 GIN 为设备端对称内存直访与核内 RDMA。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "交互或紧延迟解码，消除步间 CPU 调度与采样回读空隙",
+   "requires_traits": [],
+   "num": {
+    "tpot_ms": "<=30"
+   },
+   "first_methods": [
+    "decode.execution_paradigm.host_device_async_overlap"
+   ]
+  },
+  {
+   "when": "低并发紧延迟解码或投机验证，具备 PDL",
+   "requires_traits": [
+    "cap:pdl"
+   ],
+   "num": {
+    "concurrency": "<=64",
+    "tpot_ms": "<=15"
+   },
+   "first_methods": [
+    "decode.execution_paradigm.persistent_megakernel_and_tile_runtime",
+    "decode.execution_paradigm.host_device_async_overlap"
+   ]
+  },
+  {
+   "when": "细粒度 MoE 专家并行，隐藏每层跨卡 A2A 或跨池往返延迟",
+   "requires_traits": [
+    "moe:fine"
+   ],
+   "num": {
+    "concurrency": ">=16"
+   },
+   "first_methods": [
+    "decode.execution_paradigm.moe_microbatch_and_afd_overlap",
+    "decode.execution_paradigm.host_device_async_overlap"
+   ]
+  },
+  {
+   "when": "细粒度 MoE 开环并发波动大，兼顾低谷延迟与高峰吞吐",
+   "requires_traits": [
+    "moe:fine",
+    "arrival:open_qps"
+   ],
+   "num": {},
+   "first_methods": [
+    "decode.execution_paradigm.adaptive_paradigm_dispatch"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "decode.execution_paradigm.host_device_async_overlap",
+   "kind": "established",
+   "title": "CPU-GPU 跨步异步重叠调度与静态图重放",
+   "summary": "通过显存内占位 token 直接传递、双缓冲锁页非阻塞拷贝与分档 CUDA Graph 重放，让 CPU 收尾上一步输出及编排下一步批次的工作与当前步 GPU 计算并行重叠，消除步间设备空转。",
+   "principles": [
+    "P04",
+    "P06"
+   ],
+   "idea": {
+    "problem": "传统同步调度每步都必须等待 GPU 算完末层采样、把新生成的 token 同步拷回主机内存后，CPU 才能处理停止条件、分配下一步页表并逐个发射数百个算子，每步 0.5–3 ms 的主机耗时直接造成 GPU 空转。",
+    "insight": "下一步解码所需的 KV 页表与批次槽位只取决于每条活跃请求固定新增的 token 数量，无需等待上一步采样出的具体词元 ID 揭晓后才能排批。让采样产出的 token 留在显存张量内，由下一步前向通过设备端占位索引原地回填输入，即可省去步间设备到主机（D2H）的同步等待；再配合分档 CUDA Graph 把每步约 400 次逐算子发射压缩为 1 次微秒级图重放以维持 T_cpu < T_gpu，便能将串行步时 T_cpu + T_gpu 缩短为 max(T_cpu, T_gpu)。",
+    "how": [
+     "开启引擎跨步异步重叠调度器，让每步采样出的 token ID 留在 GPU 张量中，下一步输入通过设备端占位索引直接回填，省去跨步同步回读。",
+     "为页表与批次输入元数据配置双缓冲加 CUDA 事件屏障，或采用持久状态与单步锁页临时缓冲分离的非阻塞拷贝（pin_memory 配 non_blocking=True），防止 CPU 覆写 GPU 仍在读取的页表。",
+     "捕获覆盖稳态并发范围的分档 CUDA Graph 压低主机发射耗时，逐一清除前向与采样路径中的 .item()、非锁页异步拷贝及默认流隐式同步；含线性递推层或草稿表时显式开启 extra_buffer 状态保护。"
+    ],
+    "when_to_think": "Nsight Systems 时间线显示相邻两步之间存在超过 0.3 ms 的 GPU 空闲间隙，或排查发现混合线性注意力、PD 分离部署的配置误关了解码端跨步重叠时，应立即启用并核查。"
+   },
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "单步耗时由串行 T_cpu + T_gpu 压缩为 max(T_cpu, T_gpu) + ε（调度衔接开销 ε < 0.1 ms），每步净省 min(T_cpu, T_gpu) - ε；刚命中结束符的请求在异步流水下会多跑 1 个残余步并丢弃输出，需靠静态图维持 T_cpu < T_gpu。",
+   "ceiling": "相邻两步之间的 GPU 空闲间隙可压至 100 µs 以内；实际差距主要来自残留的隐式主机同步回读、Python GIL 争用或有状态层关闭重叠。",
+   "variants": [
+    {
+     "name": "双缓冲批记录加事件屏障（SGLang）",
+     "when": "常规自回归解码、共池混部，或连续到达纯预填批次需保护首个请求 TTFT 时",
+     "note": "维护前后两份批次元数据并配合 CUDA 事件屏障防止提前覆写；遇到连续两次纯预填批次时可临时暂停跨步重叠，优先输出首个请求的预填结果。"
+    },
+    {
+     "name": "无锁状态分离加占位词元（vLLM V1/MRV2）",
+     "when": "单步 GPU 耗时较短（3–8 ms）、需进一步消除主机端显式互斥锁开销时",
+     "note": "将持久请求状态留在常规主机内存，每步把当步输入组装进预分配锁页临时缓冲并经 non_blocking 异步拷入显存，借助流顺序避免读写竞争。"
+    },
+    {
+     "name": "有状态槽双缓冲与分离角色独立开关",
+     "when": "模型含混合线性递推层（attn:hybrid_linear）、投机草稿状态槽，或采用 PD 分离部署时",
+     "note": "为递推状态和草稿表开启 extra_buffer 双缓冲及 page_size=64 对齐以防残余步脏写；PD 分离下即使预填侧关闭重叠，解码侧也独立保持开启。"
+    }
+   ],
+   "merged_from": [
+    "decode.execution_paradigm.async_overlap",
+    "comm.compute_comm_overlap.host_device_async_scheduling"
+   ],
+   "gain_sources": [
+    {
+     "source": "将步间主机排批、KV 页分配与算子发射隐藏在上一拍 GPU 计算之下",
+     "why": "CPU 准备第 k+1 步输入元数据与 GPU 执行第 k 步前向并行推进，分档静态图同时消除每步数百次逐核启动开销。",
+     "typical": "32 层模型每步约 400 次内核启动（约 2 ms）可占 H100 单步 5 ms 的 40%，开启跨步异步重叠配静态图可将解码单步缩短 15%–40%。",
+     "evidence": [
+      "rn3_ov_cudagraph_cpu_launch",
+      "rn3_ov_sglang_overlap_loop"
+     ]
+    },
+    {
+     "source": "通过显存内占位 token 原地传递省去跨步采样同步回读",
+     "why": "下一步词嵌入层直接从 GPU 张量读取上一步采样结果，免去主机阻塞等待采样核完成及往返 PCIe 拷贝。",
+     "typical": "每步直接消除约 0.5–3 ms 的跨步主机同步等待空隙。",
+     "evidence": [
+      "rn3_ov_vllm_async_placeholder",
+      "rn3_ov_vllm_mrv2_lockfree"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "热路径残留单处隐式主机同步导致跨步异步流水静默退回串行",
+     "symptom": "重叠调度开关已打开，但时间线上 CPU 每步末尾仍阻塞等待 GPU 流排空，步间出现毫秒级空白。",
+     "cause": "前向、采样或日志代码中触发了张量 .item()、对非锁页主机内存调用了 cudaMemcpyAsync（驱动静默降级为同步拷贝）或混入了默认流依赖。",
+     "mitigation": "抓取 20 步时间线定位阻塞调用栈，全部替换为设备端张量操作与锁页内存非阻塞拷贝。",
+     "evidence": [
+      "rn3_ov_overlap_pitfalls_sync",
+      "rn3_ov_vllm_mrv2_lockfree"
+     ]
+    },
+    {
+     "issue": "满槽高并发复用时已结束请求的残余 GPU 步写脏新入场请求的状态槽",
+     "symptom": "槽位跑满持续接单时，即使固定 temp=0 也会偶发输出不一致或乱码。",
+     "cause": "异步重叠下刚触发结束符的旧请求还会多跑 1 个残余 GPU 步，若其在 CPU 为新请求清零同一槽位之后才执行，就会覆盖线性递推状态或草稿表。",
+     "mitigation": "开启 extra_buffer 预留周转槽、显式配足 extra_slots，或将槽位清零严格放在上一请求前向完成事件之后。",
+     "observed_in": [
+      "GLM-5.3-Flash@B200(SM100)，TRT-LLM PD分离"
+     ],
+     "evidence": [
+      "rn2_prefill_hybrid_linear_gdn_page64",
+      "rn2_ea_reanchor_extra_slots_zero"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 10,
+    "high_pct": 40,
+    "assumption": "Hopper 与 Blackwell 平台上单步 GPU 耗时在 3–15 ms 区间，清除隐式同步后的异步重叠加静态图对比传统同步调度。",
+    "basis": "verified",
+    "evidence": [
+     "rn3_ov_cudagraph_cpu_launch",
+     "rn3_ov_sglang_overlap_loop",
+     "rn3_ov_vllm_async_placeholder"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "采样与前向主干不依赖当步输出同步拷回主机",
+    "线性递推状态槽与投机草稿表具备双缓冲或按流事件同步清零机制",
+    "配合分档 CUDA Graph 确保主机单步准备耗时 T_cpu < T_gpu"
+   ],
+   "implementations": [
+    {
+     "name": "SGLang / TRT-LLM Overlap Scheduler",
+     "where": "scheduler.py:L1448-1537；TRT-LLM disable_overlap_scheduler",
+     "verified_platforms_dtypes": "SM90/SM100/SM103/SM120 全精度",
+     "verified_models": "稠密、MoE、多模态及混合线性注意力",
+     "perf_and_pitfalls": "PD 分离部署下解码端应保持开启跨步重叠；含混合线性递推层时需配合 extra_buffer 与 page_size=64 防止残余步脏写。",
+     "status": "DOC_CLAIM",
+     "observed_in": [
+      "GLM-5.3-Flash@B200(SM100)"
+     ],
+     "refnotes": [
+      "rn3_ov_sglang_overlap_loop",
+      "rn3_ov_sglang_overlap_prefill_disable",
+      "rn2_prefill_hybrid_linear_gdn_page64",
+      "rn2_prefill_trtllm_glm53f_context_cfg"
+     ]
+    },
+    {
+     "name": "vLLM V1 AsyncScheduler & MRV2",
+     "where": "docs.vllm.ai/en/v0.17.1/design/model_runner_v2/",
+     "verified_platforms_dtypes": "SM90/SM100/SM103/SM120 全精度",
+     "verified_models": "稠密、MoE 与多模态模型",
+     "perf_and_pitfalls": "采样占位符常驻 GPU 显存，主机采用锁页临时缓冲非阻塞下发免去互斥锁开销，配合静态图每步省去约 2 ms 发射耗时。",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn3_ov_vllm_async_placeholder",
+      "rn3_ov_vllm_mrv2_lockfree",
+      "rn3_ov_cudagraph_cpu_launch"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_decode_execution_paradigm_purge_implicit_host_sync",
+     "title": "排查清除热路径隐式主机同步点、开启解码重叠调度并加严有状态槽隔离",
+     "track": "quick_cherry_pick",
+     "trigger": "时间线步间 GPU 空白 >=0.5 ms、PD 分离解码端误关了重叠调度，或满槽复用出现有状态槽脏写",
+     "expected_gain": "解码单步总耗时缩短 10%–35%",
+     "gain_estimate": {
+      "low_pct": 10,
+      "high_pct": 35,
+      "metric": "单步时间",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "decode",
+     "handoffs": [
+      "e2e",
+      "kvcache"
+     ],
+     "observed_in": [
+      "GLM-5.3-Flash@B200(SM100)"
+     ],
+     "evidence": [
+      "rn3_ov_overlap_pitfalls_sync",
+      "rn3_ov_cudagraph_cpu_launch",
+      "rn2_prefill_trtllm_glm53f_context_cfg"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "decode",
+     "target": "decode.batching_and_graph.cudagraph_buckets_and_special_models",
+     "ask": "捕获覆盖稳态并发区间的分档静态图以压低主机端发射耗时",
+     "contract": "稳态下主机单步耗时满足 T_cpu < 0.7*T_gpu"
+    },
+    {
+     "to_role": "kvcache",
+     "target": "kvcache.hybrid_state.recurrent_checkpoint_and_write_filter",
+     "ask": "为线性递推与混合状态表提供 extra_buffer 双缓冲或流事件同步清理",
+     "contract": "满槽连续复用下 temp=0 评测输出逐位一致"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "非锁页内存异步拷贝静默降级为同步，或共用单份批次页表引发先读后写污染",
+     "type": "ACCURACY_TRAP",
+     "detail": "对非锁页主机内存调用 cudaMemcpyAsync 会被驱动退回同步阻塞；前后步共用同一份页表缓冲还会导致 CPU 提前覆写 GPU 正在读取的 KV 索引，且 PD 分离单秩并发超过 32 时须显式配置 extra_slots。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn3_ov_overlap_pitfalls_sync",
+      "rn3_ov_sglang_overlap_loop",
+      "rn2_ea_reanchor_extra_slots_zero"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn3_ov_sglang_overlap_loop",
+    "rn3_ov_sglang_overlap_prefill_disable",
+    "rn3_ov_vllm_async_placeholder",
+    "rn3_ov_vllm_mrv2_lockfree",
+    "rn3_ov_cudagraph_cpu_launch",
+    "rn3_ov_overlap_pitfalls_sync",
+    "rn2_prefill_hybrid_linear_gdn_page64",
+    "rn2_prefill_trtllm_glm53f_context_cfg",
+    "rn2_ea_reanchor_extra_slots_zero"
+   ],
+   "group": "G_decode",
+   "topic": "decode.execution_paradigm",
+   "domain": "decode"
+  },
+  {
+   "id": "decode.execution_paradigm.persistent_megakernel_and_tile_runtime",
+   "kind": "established",
+   "title": "小批解码持久化大核、PDL 核链与整步块级运行时",
+   "summary": "在每卡有效行数 M<=M* 的小批量解码或投机验证区间，用设备信箱加 PDL 核链、对称内存常驻核或整步块级运行时消除逐算子尾波排空与中间激活显存往返，并在核内直接重叠单边跨卡通信。",
+   "principles": [
+    "P05",
+    "P06",
+    "P07"
+   ],
+   "idea": {
+    "problem": "在小批量解码（如 B<=16）或小并发投机验证下，即便捕获了完整 CUDA Graph，每层十余个独立算子之间仍存在全卡排空栅栏（前一个核最慢线程块算完写回 HBM 后下一个核才能读），导致单步耗时显著高于显存带宽下界。",
+    "insight": "常规算子边界相当于全卡级同步栅栏，既迫使所有 SM 等待尾波排空，又让中间激活反复读写 HBM。只要每卡有效行数 M 落在片上缓存与对称通信缓冲装得下的窗口 M<=M* 内，让工作线程块常驻 SM，通过设备信箱配 PDL 提前拉起、LSA/GIN 核内单边收发或整步 Tile 依赖图调度，就能在单个分块算完后立即原地消费或发往远端卡，省去尾波排空与中间激活 HBM 往返，使 B<=8 的单步耗时逼近 W_active/BW_mem 下界；当 M 超过 M* 时自动切回常规分离算子，即可避免片上装不下引发的按块重复读取权重。",
+    "how": [
+     "对有效行数 M = B·(1+k) <= 384 的稳态解码做内核级时间线剖析，确认算子边界尾波排空与独立通信核启动等待合计占总步时 15% 以上。",
+     "在 1–64 并发区间挂载设备信箱加 PDL 核链插件或启用对称内存持久化 MegaMoE 内核，并在调度层实测标定大批次回退阈值 M*。",
+     "对要求 tpot_ms<=5 且 B<=8 的机内 NVSwitch 场景，采用 PD 分离部署独立低延迟解码池并接入 TileRT 或 MPK 整步常驻核；运行全 SM 常驻核时同步关闭双微批重叠（TBO/DBO）并限制辅助流算子的 CTA 数量。"
+    ],
+    "when_to_think": "当并发 B<=8 追求 tpot_ms<=5 的低延迟响应，或有效行数 M<=384 在开启完整 CUDA Graph 后实测步时仍比显存带宽下界慢 1.3 倍以上、且硬件具备 cap:pdl 与高速互联时，适合评估该方案。"
+   },
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "在 M<=M*（通常 64–384 行）窗口内融合段的核边界损耗 G 趋近于 0，单层耗时收敛至 max(T_c,f(M), T_x)；整步块级运行时令全模型 L*G 趋近于 0，使 B<=8 步时贴近 W_active/BW_mem。一旦 M>M* 超出片上窗口引发按块重复读取权重（如融合 GEMM+AR 在 M>128 时反比分离核慢 1.3 倍）须自动回退；全卡常驻核占满 SM 时侧流算子会被迫串行等待。",
+   "ceiling": "MPK 实测最高降低解码延迟 1.7 倍，TileRT 在 8×B200 FP8 单并发下达到 494.2 tok/s/user；增益上限受片上容量窗口 M* 及高并发吞吐拐点制约。",
+   "variants": [
+    {
+     "name": "信箱加 PDL 核链（Mailbox + PDL）",
+     "when": "在支持可编程依赖启动（cap:pdl）的 SM90/SM100/SM103 上跑 1–64 并发解码或投机验证",
+     "note": "保留模块化算子实现，通过设备端信箱缓冲与 griddepcontrol 指令让前后算子头尾重叠执行，一旦有效行数超出上界 M* 自动回退至常规静态图。"
+    },
+    {
+     "name": "子层对称内存常驻核（MegaMoE / GEMM+AR）",
+     "when": "具备 NVSwitch、MNNVL 或 GDR+GIN 直通网络的细粒度 MoE 及 TP 中小批量场景",
+     "note": "在单个持久化常驻核内通过 LSA 对称内存或网卡 GIN 单边原语连续完成专家派发、分组矩阵乘、结果合并与在线负载统计，同时限制辅助侧流 CTA 数量防抢占 SM。"
+    },
+    {
+     "name": "整步块级与 SM 任务图运行时（TileRT / MPK）",
+     "when": "并发请求数 B<=8、要求严苛 TPOT<=5 ms 且具备机内 NVSwitch 高速互联",
+     "note": "将整步所有层拆解为细粒度数据分块（Tile）依赖图装入全卡单常驻大核内，任一分块就绪即刻接力计算与通信，常配合 PD 分离独立承载低延迟解码池。"
+    }
+   ],
+   "merged_from": [
+    "decode.execution_paradigm.megakernel_chain",
+    "decode.execution_paradigm.tile_runtime",
+    "kernels.operator_fusion.persistent_megakernel"
+   ],
+   "gain_sources": [
+    {
+     "source": "消除逐算子全卡尾波排空栅栏与中间激活的 HBM 往返读写",
+     "why": "上游分块在片上算出结果后下游分块立即接力消费，无需等待全卡最慢线程块写回 HBM 再重新读入。",
+     "typical": "MPK 整步常驻核最高将单步延迟降低 1.7 倍；TileRT 在 8×B200 FP8 的 b=1 场景达到 340–494.2 tok/s/user（较常规静态图栈快 1.9 倍）。",
+     "observed_in": [
+      "GLM-5@B200(SM100)，8卡NVSwitch FP8"
+     ],
+     "evidence": [
+      "rn2_dec_mpk_tgraph",
+      "rn_dec_tilert_persistent_kernel",
+      "rn2_dec_tilert_b200_lowlat"
+     ]
+    },
+    {
+     "source": "在计算核内部直接发起单边跨卡通信，细粒度重叠专家派发、矩阵乘与归约",
+     "why": "省去单独启动通信内核的空隙与主机代理线程介入，实现分块级计算与跨卡传输的流水线交织。",
+     "typical": "Cake MegaMoE v3 在小批量下降低单步延迟 6.2%–7.0%，支撑 40 卡 NVFP4 集群稳定跑出 707.85 tok/s/GPU。",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn3_ka_cake_megamoe_v3_pipeline",
+      "rn_kc_fi_moe_ep_modes",
+      "rn2_dec_glm53f_repro_dep16"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "有效行数 M 越过片上窗口 M* 后常驻核反而慢于常规分离分组矩阵乘",
+     "symptom": "调高并发请求数或拉大投机验证宽度后，开启持久化大核的单步耗时反而高于标准 CUDA Graph。",
+     "cause": "激活行数超出片上共享内存与对称通信缓冲上限，导致权重分块被重复加载或寄存器压力拉低 SM 驻留率。",
+     "mitigation": "上机微测标定准确的速度交叉行数 M*（常见在 128–384 行），超过 M* 的静态图档位自动切回标准分离算子。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@GB300/B300(SM103)"
+     ],
+     "evidence": [
+      "rn_dec_sgl_nvidia_mega",
+      "rn3_ov_fi_cake_gemm_ar_cutoff"
+     ]
+    },
+    {
+     "issue": "占满全卡 SM 的常驻主核与辅助侧流小算子争抢 SM，推迟主核整波拉起",
+     "symptom": "放到侧流希望并行隐藏的小算子不仅未能重叠，反而把常驻主核的启动时间推迟了 1 ms 以上。",
+     "cause": "持久化主核需要一次性占满全卡 sm_count 个 SM 才能整波常驻运行，侧流小核若先占住少量 SM 就会阻塞主核拉起。",
+     "mitigation": "使用全卡常驻核时关闭 TBO/DBO 等多流重叠开关，并对确需保留的辅助流算子严格限制最大 CTA 数量。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_kc_reanchor_side_stream_cta",
+      "rn2_dec_glm53f_repro_dep16"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TPOT",
+    "low_pct": 10,
+    "high_pct": 65,
+    "assumption": "有效行数 M<=M* 的小批量解码或投机验证场景（PDL 核链与 MPK 降低步时 10%–41%，B<=8 下 TileRT 降低 TPOT 45%–72%）。",
+    "basis": "verified",
+    "evidence": [
+     "rn2_dec_mpk_tgraph",
+     "rn3_fu_sgl_nvidia_mega_mailbox",
+     "rn_dec_tilert_persistent_kernel",
+     "rn2_dec_tilert_b200_lowlat"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "每卡有效行数处于 M<=M* 窗口内（整步 Tile 运行时通常要求 B<=8）",
+    "硬件支持 cap:pdl 以及机内对称内存（LSA/Multimem）或网卡 GDR+GIN 单边通信",
+    "调度器已配置 M>M* 大批次自动回退路径"
+   ],
+   "implementations": [
+    {
+     "name": "TileRT 与 MPK 整步常驻核",
+     "where": "tile-ai/TileRT（tilert.pd_vllm）；arXiv:2512.22219",
+     "verified_platforms_dtypes": "SM90/SM100（8×B200 NVSwitch FP8；多卡 BF16）",
+     "verified_models": "GLM-5 FP8 及多卡 Transformer",
+     "perf_and_pitfalls": "TileRT 在 8×B200 b=1 下达 340–494.2 tok/s/user，MPK 最高降低延迟 1.7 倍；高并发大吞吐场景下不及常规分档批处理。",
+     "status": "MEASURED_EXTERNAL",
+     "observed_in": [
+      "GLM-5@B200(SM100)"
+     ],
+     "refnotes": [
+      "rn_dec_tilert_persistent_kernel",
+      "rn2_dec_tilert_b200_lowlat",
+      "rn_dec_tilert_vllm_pd",
+      "rn2_dec_mpk_tgraph",
+      "rn3_fu_mpk_sm_task_graph"
+     ]
+    },
+    {
+     "name": "sgl-nvidia-mega 核链与 FlashInfer MegaMoE",
+     "where": "sgl-project/sgl-nvidia-mega；flashinfer.moe_ep & PR #56175",
+     "verified_platforms_dtypes": "SM90（FP8）、SM100/SM103（NVFP4/MXFP8/W4A16）；SM120 定制分支",
+     "verified_models": "DeepSeek-V4.1-Flash 及细粒度 MoE",
+     "perf_and_pitfalls": "支持串联 1–64 并发请求或单核融合专家派发、分组 GEMM、合并与在线负载统计；需配置大批次回退并关闭 TBO/DBO。",
+     "status": "DOC_CLAIM",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn_dec_sgl_nvidia_mega",
+      "rn3_fu_sgl_nvidia_mega_mailbox",
+      "rn_kc_fi_moe_ep_modes",
+      "rn_kc_fi_mega_sm100_backends",
+      "rn3_ov_fi_megamoe_sm90_eplb"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_decode_execution_paradigm_mega_plugin_attach",
+     "title": "在小批量区间挂载 PDL 核链、对称内存 MegaMoE 或独立 TileRT 低延迟解码池，并限幅侧流 CTA",
+     "track": "quick_cherry_pick",
+     "trigger": "有效行数 M<=384 时算子边界空隙与通信等待占步时超过 15%，或在 NVSwitch 机型上追求 tpot_ms<=5",
+     "expected_gain": "核链与 MegaMoE 缩短单步 10%–35%，B<=8 独立池挂载 TileRT 降低 TPOT 45%–72%",
+     "gain_estimate": {
+      "low_pct": 10,
+      "high_pct": 65,
+      "metric": "TPOT",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "decode",
+     "handoffs": [
+      "kernels",
+      "comm",
+      "serving"
+     ],
+     "observed_in": [
+      "GLM-5@B200(SM100)"
+     ],
+     "evidence": [
+      "rn3_fu_sgl_nvidia_mega_mailbox",
+      "rn_kc_fi_moe_ep_modes",
+      "rn2_dec_tilert_b200_lowlat",
+      "rn2_kc_reanchor_side_stream_cta"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "kernels",
+     "target": "kernels.moe.persistent_megamoe",
+     "ask": "提供适配目标精度的持久化 MegaMoE 或 PDL 融合核链，并实测标定交叉行数 M*",
+     "contract": "在 M<=M* 区间稳定快于分离算子且通过千题客观精度门禁"
+    },
+    {
+     "to_role": "comm",
+     "target": "comm.interconnect_runtime.symm_mem_and_nccl_device_api",
+     "ask": "打通机内 LSA/Multimem 对称内存或跨机核内 GIN/IBGDA 单边通信原语",
+     "contract": "核内单边收发全程零 CPU 介入且无死锁"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "未配置 M>M* 大批次回退阈值，或误将历史定制分支开关当成主线现成参数",
+     "type": "VERSION_TRAP",
+     "detail": "有效行数越过 M* 后继续运行常驻核会因重复加载权重而倒退；此外部分针对 SM120 的早期 MegaMoE 环境变量仅存在于历史定制分支，启用前需先核对当前引擎算子注册表。",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn3_ov_fi_cake_gemm_ar_cutoff",
+      "rn_kc_fi_moe_ep_modes"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_dec_sgl_nvidia_mega",
+    "rn2_dec_sgl_nvidia_mega",
+    "rn_kc_sgl_nvidia_mega_models",
+    "rn3_fu_sgl_nvidia_mega_mailbox",
+    "rn_dec_mpk_tgraph",
+    "rn2_dec_mpk_tgraph",
+    "rn3_fu_mpk_sm_task_graph",
+    "rn3_fu_mpk_cudagraph_comparison",
+    "rn_dec_tilert_persistent_kernel",
+    "rn2_dec_tilert_b200_lowlat",
+    "rn_dec_tilert_vllm_pd",
+    "rn3_ov_tilert_tile_runtime",
+    "rn2_dec_gptoss_b1_low_latency",
+    "rn_kc_fi_moe_ep_modes",
+    "rn_kc_fi_mega_sm100_backends",
+    "rn3_ov_fi_megamoe_sm90_eplb",
+    "rn3_ka_cake_megamoe_v3_pipeline",
+    "rn3_ov_fi_cake_gemm_ar_cutoff",
+    "rn2_kc_reanchor_side_stream_cta",
+    "rn2_dec_glm53f_repro_dep16"
+   ],
+   "group": "G_decode",
+   "topic": "decode.execution_paradigm",
+   "domain": "decode"
+  },
+  {
+   "id": "decode.execution_paradigm.moe_microbatch_and_afd_overlap",
+   "kind": "established",
+   "title": "细粒度 MoE 层内旁路重叠、双微批乒乓与跨池微批流水",
+   "summary": "针对稀疏 MoE 暴露的专家并行通信，中小有效行数采用不拆批的共享专家旁路重叠（SBO）遮盖通信，多机高并发越过矩阵分块拐点后按延迟预算选用同池双微批乒乓（TBO/DBO）或跨池微批流水（AFD）。",
+   "principles": [
+    "P04",
+    "P05",
+    "P07"
+   ],
+   "idea": {
+    "problem": "细粒度稀疏 MoE 开启跨卡宽专家并行或注意力—专家分池部署后，每层都要串行经历 dispatch 分发与 combine 回收两次跨卡 All-to-All 通信，直接暴露在关键路径上占去单步耗时的 15%–50%。",
+    "insight": "在中小批量下强行把批次对半拆成双微批，不仅会让每层跨卡通信启动延迟 α 翻倍，还会使每个专家分到的矩阵行数减半跌回带宽受限窄分块区（T_c(M/2) ≈ T_c(M)），导致全部激活专家的权重被重读两遍而得不偿失；此时适合采用不拆批的共享专家旁路重叠（SBO），在不折损路由专家矩阵行数的同时掩盖 min(T_br, T_x) 的通信时长。只有当多机高并发使拆半后的 M/2 依然越过 Tensor Core 分块与带宽拐点、令掩盖掉的跨网通信时间大于『窄批效率损失 [2T_c(M/2)-T_c(M)] + 多一次握手 n·α』时，双微批乒乓（TBO/DBO）或跨池流水（AFD）才能取得净收益。",
+    "how": [
+     "选用低 SM 占用（如通信核仅占 8–16 个 SM）或下发描述符后立即释放计算单元的异步 All-to-All 后端，避免通信核与计算核争抢 SM 波次。",
+     "在中小并发且模型自带共享专家的场景下，开启单批旁路重叠（SBO）并显式关闭双微批（TBO/DBO）。",
+     "在多机宽 EP 高并发（拆半后每卡有效行数 M/2>=64 且单压确认净赚）时开启 TBO/DBO，并配合空秩占位图对齐全组 DP 状态；若 TPOT 预算 >=30 ms 评估跨池 AFD，需先核验网络单跳 p99 延迟满足 <= TPOT/(L·m)。"
+    ],
+    "when_to_think": "剖析显示细粒度 MoE（moe:fine）的跨卡专家通信暴露超过单步耗时的 10%、排查发现小批量下开启 DBO/TBO 反而明显变慢，或在宽松 TPOT 预算下评估注意力与专家分池部署时，应采用该方案。"
+   },
+   "requires_traits": [
+    "moe:fine"
+   ],
+   "physics": "①SBO 单层耗时为 max(T_br/(1-ρ), T_x)，至多节省 min(T_br, T_x)。②TBO/DBO 单层耗时约 2*T_c(M/2) + 2n*α + V/BW_link - T_ovlp，净节省为 T_ovlp - [2T_c(M/2)-T_c(M)] - n*α；当单专家行数跌破屋脊拐点或 M/2<64 时因 T_c(M/2)≈T_c(M) 重读两遍权重而净亏。③跨池 AFD（m=2–4 微批）要求 TPOT >= L*m*max(T_attn, T_ffn, t_hop)，单跳网络 p99 延迟须满足 <= TPOT/(L*m)。",
+   "ceiling": "同池 SBO 通常可缩短单步耗时 5%–15%；18 机 H800 宽 EP144 双微批重叠达 14.8k tok/s/节点；Hopper FP8 跨池 AFD 在 50 ms TPOT 下达到共置方案 1.74 倍的单卡吞吐。",
+   "variants": [
+    {
+     "name": "单批共享专家旁路重叠（SBO）",
+     "when": "每卡有效行数处于中小规模（如 M<=128）且模型包含常驻共享专家",
+     "note": "不拆分当前批次、不增加通信握手次数，直接用辅助流上的共享专家或注意力输出投影计算遮盖专家 All-to-All 传输。"
+    },
+    {
+     "name": "同池双微批乒乓交错（TBO / DBO）",
+     "when": "双机及以上宽专家并行（EP>=16）且高并发使拆半行数 M/2>=64 越过带宽受限区",
+     "note": "将当步批次对半拆成两个微批交替执行『微批 A 算专家 / 微批 B 走网卡通信』，并跨全体 Attention-DP 秩统一对齐执行分支。"
+    },
+    {
+     "name": "跨池注意力-专家多微批流水（AFD）",
+     "when": "多机大规模高并发、TPOT 预算较宽松（>=30–50 ms）且将注意力与专家拆成独立硬件池",
+     "note": "将并发拆成 m=2–4 个微批在注意力池与专家池之间循环流转，依赖具备 GPUDirect RDMA 的低抖动专用通信层。"
+    }
+   ],
+   "merged_from": [
+    "decode.execution_paradigm.tbo_sbo_dbo",
+    "decode.execution_paradigm.afd_pingpong"
+   ],
+   "gain_sources": [
+    {
+     "source": "不拆批利用共享专家与投影计算掩盖跨卡专家通信（SBO）",
+     "why": "保持路由专家矩阵行数 M 与每层通信握手次数不变，把原本串行的旁路计算 T_br 与通信 T_x 压成两者较大值。",
+     "typical": "在带共享专家的细粒度 MoE 上可缩短解码单步耗时约 5%–15%。",
+     "evidence": [
+      "rn_dec_sglang_tbo_sbo",
+      "rn3_ov_sglang_sbo_h20_motivation",
+      "rn_cm_vllm_all2all_backends"
+     ]
+    },
+    {
+     "source": "在多机高并发下通过多微批乒乓交错掩盖跨机 RDMA 与跨池往返延迟（TBO / AFD）",
+     "why": "网卡异步收发微批 B 跨机激活的同时，GPU 计算单元满速计算微批 A 的注意力或专家矩阵乘。",
+     "typical": "18 机 H800 EP144 解码吞吐达 14.8k tok/s/节点；Hopper FP8 集群在 50 ms TPOT 下采用 AFD 取得 4,039 tok/s/GPU，达同机共置 2,324 tok/s/GPU 的 1.74 倍。",
+     "observed_in": [
+      "DeepSeek-V3@H800(SM90)，18机EP144",
+      "Step-3@Hopper集群(SM90)，AFD"
+     ],
+     "evidence": [
+      "rn_dec_deepseek_v3_ep144",
+      "rn2_dec_afd_megascale_infer",
+      "rn2_dec_afd_step3_throughput"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "在中小批量解码下开启 TBO/DBO 导致通信隐藏率虽高但总步时大幅倒退",
+     "symptom": "时间线显示 All-to-All 通信被掩盖了近 70%，但解码单步总耗时反而拉长了 2 倍以上。",
+     "cause": "批次拆半使每层通信启动延迟翻倍，且半批行数 M/2 掉进带宽受限窄分块区，导致每层专家权重被完整读取了两次。",
+     "mitigation": "中小批量区间关闭 DBO/TBO，改用不拆批的 SBO 或小批持久化常驻核。",
+     "observed_in": [
+      "DeepSeek-V2-Lite@H200(SM90)，2卡EP2 DBO（慢2.25倍）"
+     ],
+     "evidence": [
+      "rn_dec_vllm_dbo_decode_regress",
+      "rn2_dec_vllm_dbo_decode_trap"
+     ]
+    },
+    {
+     "issue": "Attention-DP 各秩微批准入条件不一致或跨机网络尾延迟抖动打断流水线",
+     "symptom": "TBO 线上运行时大量步数静默退回非重叠路径，或跨池 AFD 因等待网络包导致 TPOT 超标。",
+     "cause": "TBO 每步取全组所有 DP 秩 can_run_tbo 的最小值，任一秩并发不足即全组回退；AFD 单步需跨网往返 L·m 次，对网络队列拥塞十分敏感。",
+     "mitigation": "TBO 配合空闲 DP 秩占位图对齐全组档位；AFD 采用 GPUDirect RDMA 专用低抖动通信库并隔离网卡服务质量队列。",
+     "observed_in": [
+      "Step-3@Hopper集群(SM90)，StepMesh<=272us"
+     ],
+     "evidence": [
+      "rn_dec_src_tbo_dp_gate",
+      "rn2_dec_afd_stepmesh_272us"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 5,
+    "high_pct": 74,
+    "assumption": "中小批同池启用 SBO 提速 5%–15%；多机宽 EP 高并发启用 TBO 提升吞吐 15%–40%（宽松延迟下 Hopper 分池 AFD 提升达 74%）。",
+    "basis": "verified",
+    "evidence": [
+     "rn_dec_sglang_tbo_sbo",
+     "rn_dec_deepseek_v3_ep144",
+     "rn2_dec_afd_step3_throughput"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "底层具备发后即返或低 SM 占用的异步 All-to-All 通信原语",
+    "开启 TBO 须保证全组 DP 秩准入状态对齐，且拆半行数 M/2 越过权重重读亏损拐点",
+    "开启跨池 AFD 须实测核验网络单跳 p99 延迟 <= TPOT/(L*m)"
+   ],
+   "implementations": [
+    {
+     "name": "SGLang SBO/TBO、vLLM DBO 与宽 EP 微批流水",
+     "where": "two_batch_overlap.py:395-468；vLLM --enable-dbo；DeepSeek-V3 EP144",
+     "verified_platforms_dtypes": "SM90/SM100（H200/H800/B200）DeepEP/NIXL-EP/FlashInfer，BF16/FP8",
+     "verified_models": "DeepSeek-V2-Lite、DeepSeek-V3/R1",
+     "perf_and_pitfalls": "18 机 H800 EP144 双微批达 14.8k tok/s/节点；但 2×H200 小批量解码误开 DBO 会变慢 2.25 倍，中小批应改用 SBO。",
+     "status": "MEASURED_EXTERNAL",
+     "observed_in": [
+      "DeepSeek-V3@H800(SM90)",
+      "DeepSeek-V2-Lite@H200(SM90)"
+     ],
+     "refnotes": [
+      "rn_dec_sglang_tbo_sbo",
+      "rn_dec_src_tbo_dp_gate",
+      "rn_dec_vllm_dbo_schedule",
+      "rn_dec_vllm_dbo_decode_regress",
+      "rn_dec_deepseek_v3_ep144",
+      "rn3_ov_ds_v3_decode_2mb_rdma"
+     ]
+    },
+    {
+     "name": "StepMesh / MegaScale-Infer 跨池 AFD 流水",
+     "where": "arXiv:2507.19427 & arXiv:2504.02263",
+     "verified_platforms_dtypes": "SM90 Hopper 集群（IB/RoCE GDR），FP8",
+     "verified_models": "Step-3（321B MoE）及大参数 MoE",
+     "perf_and_pitfalls": "Hopper 集群在 50 ms TPOT 下达 4,039 tok/s/GPU（共置的 1.74 倍）；61 层模型拆 3 微批时要求网络单跳延迟稳定 <= 272 µs。",
+     "status": "MEASURED_EXTERNAL",
+     "observed_in": [
+      "Step-3@Hopper集群(SM90)"
+     ],
+     "refnotes": [
+      "rn2_dec_afd_megascale_infer",
+      "rn2_dec_afd_step3_throughput",
+      "rn2_dec_afd_stepmesh_272us"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_decode_execution_paradigm_sbo_over_small_tbo",
+     "title": "中小批量切至单批 SBO 并关掉负收益 TBO/DBO，多机高并发实测扫出双微批正收益拐点",
+     "track": "quick_cherry_pick",
+     "trigger": "每步暴露的 All-to-All 通信超过 10%，或在有效行数 M<=64 时误开了 TBO/DBO",
+     "expected_gain": "消除误开双微批导致的 2.25 倍减速，SBO 缩减 5%–15% 暴露通信，高并发 TBO 提升吞吐 15%–40%",
+     "gain_estimate": {
+      "low_pct": 5,
+      "high_pct": 55,
+      "metric": "吞吐",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "decode",
+     "handoffs": [
+      "comm",
+      "decode"
+     ],
+     "observed_in": [
+      "DeepSeek-V2-Lite@H200(SM90)"
+     ],
+     "evidence": [
+      "rn_dec_sglang_tbo_sbo",
+      "rn2_dec_vllm_dbo_decode_trap",
+      "rn_dec_deepseek_v3_ep144"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "comm",
+     "target": "comm.moe_a2a.deepep_and_nccl_gin_slotted_a2a",
+     "ask": "提供下发后立即释放 SM 的异步稀疏 All-to-All 原语及双微批独立收发缓冲",
+     "contract": "通信核占用不超过 16 个 SM 且长稳运行零死锁"
+    },
+    {
+     "to_role": "decode",
+     "target": "decode.batching_and_graph.idle_dp_dummy",
+     "ask": "跨全组 DP 秩对齐捕图档位并维护空闲秩最小占位图重放",
+     "contract": "稳态高并发下全组 can_run_tbo 命中率接近 100%"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "紧 TPOT 预算下盲目启用跨池 AFD 触及网络延迟下限，以及新模型 TBO 守卫拦截",
+     "type": "PHYSICAL_WALL",
+     "detail": "若要求 TPOT=10 ms，61 层模型跑 3 微批留给每次跨网单跳的预算仅约 55 µs，常规网络极易超标，此时宜维持同池部署；另外 SGLang 25c1c439 对部分新稀疏 MLA 模型禁用了 TBO，属于框架尚未接线。",
+     "evidence": [
+      "rn2_dec_afd_stepmesh_272us",
+      "rn_pf_src_dsv4_pp_tbo_guard"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_dec_sglang_tbo_sbo",
+    "rn_dec_src_tbo_dp_gate",
+    "rn3_ov_sglang_sbo_h20_motivation",
+    "rn_dec_vllm_dbo_schedule",
+    "rn_dec_vllm_dbo_decode_regress",
+    "rn2_dec_vllm_dbo_decode_trap",
+    "rn_dec_deepseek_v3_ep144",
+    "rn3_ov_ds_v3_decode_2mb_rdma",
+    "rn_cm_vllm_all2all_backends",
+    "rn2_dec_afd_megascale_infer",
+    "rn2_dec_afd_step3_throughput",
+    "rn2_dec_afd_stepmesh_272us",
+    "rn_pf_src_dsv4_pp_tbo_guard"
+   ],
+   "group": "G_decode",
+   "topic": "decode.execution_paradigm",
+   "domain": "decode"
+  },
+  {
+   "id": "decode.execution_paradigm.adaptive_paradigm_dispatch",
+   "kind": "proposal",
+   "title": "按每卡有效行数 M 分档动态切换执行范式",
+   "summary": "（设想方案）在服务启动捕图阶段共享同一个 CUDA Graph 激活内存池，按每卡有效行数 M 由小到大分段绑定融合核链、单批 SBO 与双微批 TBO 静态图，运行期每步按已知 M 零主机同步查表选图重放。",
+   "principles": [
+    "P04",
+    "P05",
+    "P06"
+   ],
+   "idea": {
+    "problem": "线上开环请求到达或多轮并发突发常使每卡有效行数 M 在个位数到数百行之间大幅变化；全程固定绑死单一执行范式，会在偏离其优势区时付出重读权重或成倍增加通信握手的代价。",
+    "insight": "持久化核链、单批 SBO 与双微批 TBO 三者共用同一份模型权重，且推理引擎原本就要为不同批大小录制分档 CUDA Graph 并通过同一个 graph pool 共享中间激活显存。只要在启动捕图时将小行数档位（M<=M_1）绑到融合核链前向、中等行数档位（M_1<M<M_2）绑到单批 SBO 前向、大行数档位（M>=M_2）绑到双微批 TBO 前向，每步调度器根据本已算出的有效行数 M 做一次 O(1) 查表就能直接重放当前区间的最优静态图，全程零权重复制、零动态重编译与零额外主机同步。",
+    "how": [
+     "上机用单实例微基准扫出当前模型与硬件上核链相对 SBO 的交叉行数 M_1（常见 128–192 行），以及双微批 TBO 反超 SBO 的拐点行数 M_2（如 256 行）。",
+     "在共享同一个 CUDA Graph 内存池的前提下分段捕获静态图：M<=M_1 档位录制融合核链图，M_1<M<M_2 档位录制 SBO 图，M>=M_2 档位录制 TBO 图。",
+     "每步排批后在 Attention-DP 组内顺带归约出最大有效行数以统一选定全局档位范式，并在 M_1、M_2 两侧设置 ±16 行滞回窗口避免临界点来回跳变。"
+    ],
+    "when_to_think": "开环流量（arrival:open_qps）使每卡有效行数 M 的分布同时横跨 <=128 的小批区与 >=256 的大批区，且离线实测显示不同区间各自最优范式的步时差距超过 10% 时，可评估该设想。"
+   },
+   "requires_traits": [
+    "moe:fine"
+   ],
+   "physics": "每步查表选图耗时近似为 0，等效步时收敛至各范式包络下界 T_step(M) = min_p T_p(M)，平均每步净省 E_M[T_{p_0}(M) - min_p T_p(M)]；中间激活复用同一静态图内存池，仅多套通信后端常驻缓冲会额外占用 ΔMem_comm。",
+   "ceiling": "在全并发动态范围内贴合各执行范式的最低步时包络线；实际收益受额外通信缓冲对 KV 池的挤压以及跨 DP 秩按最慢秩统一选档的对齐损耗限制。",
+   "variants": [
+    {
+     "name": "两段共享图池切换（核链 + SBO）",
+     "when": "单机或双机专家并行且显存预算紧凑、并发上限尚无需开启双微批 TBO",
+     "note": "仅在低并发 PDL 融合核链图与中高并发单批 SBO 图之间两段切换，省去双微批所需的第二套通信缓冲显存。"
+    },
+    {
+     "name": "三段全范围切换（核链 + SBO + TBO）",
+     "when": "多机宽 EP 显存充裕，且线上开环流量在个位数并发与数百高并发之间大幅潮汐波动",
+     "note": "跨全体 Attention-DP 秩同步选定三段执行范式之一，并在切换阈值处加入 ±16 行滞回区间防止临界抖动。"
+    }
+   ],
+   "merged_from": [
+    "decode.execution_paradigm.adaptive_paradigm_dispatch"
+   ],
+   "gain_sources": [
+    {
+     "source": "（理论推导）低谷期走常驻核链压低交互 TPOT，高峰期自动切 SBO/TBO 保证总吞吐",
+     "why": "既消除了小批量下硬跑双微批的双倍握手与重读权重损耗，又避免了大批量下运行常驻核超出片上窗口后的性能倒退。",
+     "typical": "按各区实测步时曲线折算，在跨区间大幅波动的开环流量下预计可降低混合 TPOT 或提升有效吞吐 8%–25%（待实测验证）。",
+     "evidence": [
+      "rn2_dec_sgl_nvidia_mega",
+      "rn2_dec_vllm_dbo_decode_trap",
+      "rn_dec_src_tbo_dp_gate"
+     ]
+    },
+    {
+     "source": "（理论推导）不同范式的分档静态图互斥重放并共享同一个激活内存池",
+     "why": "同一时刻只有一个档位的静态图在 GPU 上运行，不同范式图的中间激活张量可直接复用峰值显存块。",
+     "typical": "新增范式分支在中间激活张量上无重复显存开销。",
+     "evidence": [
+      "rn_dec_src_cg_bucket_align"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "同时初始化两套通信后端的常驻锁页缓冲会挤压可用 KV 缓存空间",
+     "symptom": "同时开启对称内存信箱与双微批异步 All-to-All 缓冲后，日志显示的可用 KV token 容量下降。",
+     "cause": "两套通信库各自独立申请并锁定了常驻物理显存页，未在底层共享同一块虚拟内存池。",
+     "mitigation": "显存受限时仅启用『核链 + SBO』两段切换，或交由通信岗通过统一虚拟内存管理（VMM）将两套缓冲复用同一物理页池。",
+     "evidence": [
+      "rn_kc_fi_moe_ep_modes"
+     ]
+    },
+    {
+     "issue": "在范式切换阈值附近因跨卡归约累加顺序变化产生末位浮点微差",
+     "symptom": "请求批次跨过 M_1 或 M_2 切换点时，末层 logits 最低有效位出现细微浮动。",
+     "cause": "持久化核内单边原子累加与分离通信核树状归约的浮点数相加顺序不同。",
+     "mitigation": "在切换点加入 ±16 行滞回窗口减少频繁切换，并按规范跑通动态并发下的千题客观真题精度门禁。",
+     "evidence": [
+      "rn_dec_src_tbo_dp_gate"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TPOT",
+    "low_pct": 8,
+    "high_pct": 25,
+    "assumption": "线上有效行数 M 落在两个及以上不同优势区间的步数占比均达到 30% 以上，且额外通信缓冲不挤压所需 KV 容量。",
+    "basis": "theory",
+    "evidence": [
+     "rn2_dec_sgl_nvidia_mega",
+     "rn2_dec_vllm_dbo_decode_trap",
+     "rn_dec_src_tbo_dp_gate"
+    ]
+   },
+   "evidence_tier": "theory",
+   "preconditions": [
+    "线上负载的每卡有效行数 M 实际跨越至少两种执行范式的性能交叉点",
+    "所有档位静态图共享同一个 CUDA Graph 内存池",
+    "多出的常驻通信缓冲不超过 0.5 GB/GPU"
+   ],
+   "implementations": [],
+   "validation_plan": {
+    "minimal_experiment": "先做 0 卡时离线估算：将单压实测得到的 T_mega(M)、T_sbo(M)、T_tbo(M) 步时表代入真实请求轨迹回放算出理论包络收益；若领先单一固定范式 >=8%，再在 8 卡单机原型打通共享图池的『核链 + SBO』两段切换实测开环负载。",
+    "success_criteria": "开环起伏负载下 p50/p99 TPOT 降低 8% 以上，单卡额外显存占用 <=0.5 GB，连续压测万步零死锁且通过千题客观精度门禁。",
+    "kill_criteria": "若轨迹回放显示落在次优范式区的步数不足 10%（折算总收益 <3%），或额外通信缓冲挤压 KV 池反而拉低端到端吞吐，则放弃该方案。",
+    "effort": "高"
+   },
+   "risks": [
+    "多套通信后端缓冲若未共享物理页会挤压长上下文 KV 容量",
+    "Attention-DP 各秩负载不均时统一按最大行数选档会使轻载秩跑在非最优范式"
+   ],
+   "opt_points": [
+    {
+     "id": "op_decode_execution_paradigm_multi_paradigm_graph_mux",
+     "title": "开发基于共享 CUDA Graph 内存池的按有效行数 M 分段范式分发器",
+     "track": "long_term",
+     "trigger": "线上轨迹回放显示有效行数 M 的 p10 与 p90 分别落在常驻核链区与 SBO/TBO 区，单一固定范式损失超过 8%",
+     "expected_gain": "潮汐开环负载下混合 TPOT 或有效吞吐预计改善 8%–25%",
+     "gain_estimate": {
+      "low_pct": 8,
+      "high_pct": 25,
+      "metric": "TPOT",
+      "basis": "theory"
+     },
+     "effort": "高",
+     "owner_role": "decode",
+     "handoffs": [
+      "decode",
+      "comm",
+      "kernels"
+     ],
+     "evidence": [
+      "rn2_dec_sgl_nvidia_mega",
+      "rn_dec_src_tbo_dp_gate",
+      "rn_dec_src_cg_bucket_align"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "decode",
+     "target": "decode.batching_and_graph.cudagraph_buckets_and_special_models",
+     "ask": "支持按交叉阈值 M_1、M_2 将不同静态图档位绑定到不同前向函数并共享同一个 graph pool",
+     "contract": "单卡额外激活池显存增量不超过 0.5 GB"
+    },
+    {
+     "to_role": "comm",
+     "target": "comm.interconnect_runtime.unified_vmm_mr_pool",
+     "ask": "支持对称内存信箱与异步 All-to-All 通信缓冲通过 VMM 共享物理显存池",
+     "contract": "跨范式连续切换万次以上无通信死锁或内存踩踏"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "在固定并发的闭环压测场景下开启多范式切换只会白占通信缓冲显存",
+     "type": "CONFIG_TRAP",
+     "detail": "闭环满载压测时每卡有效行数 M 长期稳定在并发上限附近，不会触发跨区间范式切换，反而多占一份异构通信缓冲挤压 KV 空间。",
+     "evidence": [
+      "rn_dec_src_tbo_dp_gate"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_dec_sgl_nvidia_mega",
+    "rn2_dec_vllm_dbo_decode_trap",
+    "rn_dec_src_tbo_dp_gate",
+    "rn_dec_src_cg_bucket_align",
+    "rn_kc_fi_moe_ep_modes"
+   ],
+   "group": "G_decode",
+   "topic": "decode.execution_paradigm",
+   "domain": "decode"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "decode.execution_paradigm.sm_partitioned_persistent_sbo",
+   "why": "价值低：未实现次级设想，小批分 SM 读旁路易争用带宽，已由辅助流 CTA 限幅覆盖。"
+  }
+ ],
+ "domain": "decode"
+}

@@ -1,0 +1,544 @@
+{
+ "id": "kernels",
+ "title": "算子",
+ "owner_role": "kernels",
+ "mission": "面向目标芯片微架构（矩阵乘指令代际、共享内存/张量内存/片上 L2 容量与显存带宽）及模型单步耗时瓶颈，先通过持续满载稳频、图内环形清 L2 与同流跨核重叠去重标定真实硬件屋脊线余量，并扫描容器已装底层算子库原语；在实达算力或带宽低于硬件稳态上限 85% 时，按权重×激活×KV 量化三元组与序列/并发特征选型、调优或开发 MoE 核、量化矩阵乘核、访存融合核及稠密/滑窗/多模态/潜变量稀疏/线性状态注意力核，同时满足客观真题精度与自然终止投机接受率门禁。",
+ "routing_rules": [
+  {
+   "when": "Hopper 跑 FP8，预填为主",
+   "traits_all": [
+    "arch:sm90",
+    "wq:fp8"
+   ],
+   "traits_any": [],
+   "numeric": "isl_p50>=1024",
+   "then_topics": [
+    "kernels.gemm_quant"
+   ],
+   "first_methods": [
+    "kernels.gemm_quant.fp8_and_blackwell_block_scaled_gemm"
+   ]
+  },
+  {
+   "when": "Blackwell 跑 NVFP4",
+   "traits_all": [
+    "cap:fp4_tc",
+    "wq:nvfp4",
+    "aq:nvfp4"
+   ],
+   "traits_any": [],
+   "numeric": "",
+   "then_topics": [
+    "kernels.gemm_quant"
+   ],
+   "first_methods": [
+    "kernels.gemm_quant.fp8_and_blackwell_block_scaled_gemm"
+   ]
+  },
+  {
+   "when": "低并发解码",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "concurrency<=16",
+   "then_topics": [
+    "kernels.gemm_quant"
+   ],
+   "first_methods": [
+    "kernels.gemm_quant.weight_only_dequant_gemm"
+   ]
+  },
+  {
+   "when": "Hopper 跑 4-bit 且长预填",
+   "traits_all": [
+    "arch:sm90",
+    "wq:mxfp4"
+   ],
+   "traits_any": [],
+   "numeric": "isl_p50>=2048",
+   "then_topics": [
+    "kernels.gemm_quant"
+   ],
+   "first_methods": [
+    "kernels.gemm_quant.w4a8_and_layer_unpack_fp8"
+   ]
+  },
+  {
+   "when": "多 LoRA",
+   "traits_all": [
+    "extra:lora"
+   ],
+   "traits_any": [],
+   "numeric": "",
+   "then_topics": [
+    "kernels.gemm_quant"
+   ],
+   "first_methods": [
+    "kernels.gemm_quant.lora_shrink_expand_quant_base"
+   ]
+  },
+  {
+   "when": "细粒度 MoE（experts>=64）宽 EP 且具对称内存或 GIN，紧解码延迟",
+   "traits_all": [
+    "moe:fine"
+   ],
+   "traits_any": [],
+   "numeric": "experts>=64 && tpot_ms<=25",
+   "then_topics": [
+    "kernels.moe"
+   ],
+   "first_methods": [
+    "kernels.moe.persistent_megamoe",
+    "kernels.moe.routing_topk_eplb",
+    "kernels.moe.grouped_and_mixed_precision_moe"
+   ]
+  },
+  {
+   "when": "Hopper/Blackwell 执行本地或分离式 EP 专家计算（含高 top-k 或长预填）",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "experts>=8",
+   "then_topics": [
+    "kernels.moe"
+   ],
+   "first_methods": [
+    "kernels.moe.grouped_and_mixed_precision_moe",
+    "kernels.moe.permute_act_finalize_fusion",
+    "kernels.moe.routing_topk_eplb",
+    "kernels.moe.adaptive_tier_dispatch"
+   ]
+  },
+  {
+   "when": "中长或增量预填",
+   "traits_all": [
+    "cap:tma"
+   ],
+   "traits_any": [],
+   "numeric": "isl_p50>=4096",
+   "then_topics": [
+    "kernels.attention_dense"
+   ],
+   "first_methods": [
+    "kernels.attention_dense.flash_async_fp8_and_ragged_prefill"
+   ]
+  },
+  {
+   "when": "GQA 解码卡带宽或低并发",
+   "traits_all": [
+    "attn:gqa"
+   ],
+   "traits_any": [],
+   "numeric": "tpot_ms<=50",
+   "then_topics": [
+    "kernels.attention_dense"
+   ],
+   "first_methods": [
+    "kernels.attention_dense.paged_gqa_xqa_fp8_and_splitkv_decode"
+   ]
+  },
+  {
+   "when": "Blackwell 长文卡 8-bit 容量",
+   "traits_all": [
+    "attn:gqa",
+    "cap:fp4_tc"
+   ],
+   "traits_any": [],
+   "numeric": "isl_p50>=16384",
+   "then_topics": [
+    "kernels.attention_dense"
+   ],
+   "first_methods": [
+    "kernels.attention_dense.kv4_gqa_dequant_and_nvfp4_decode"
+   ]
+  },
+  {
+   "when": "滑窗或多轮高前缀命中",
+   "traits_all": [
+    "work:agentic_multiturn"
+   ],
+   "traits_any": [],
+   "numeric": "prefix_hit>=0.5",
+   "then_topics": [
+    "kernels.attention_dense"
+   ],
+   "first_methods": [
+    "kernels.attention_dense.cascade_and_pod_fusion",
+    "kernels.attention_dense.swa_sink_and_vit_varlen_kernels"
+   ]
+  },
+  {
+   "when": "Hopper/Blackwell 跑 attn:mla，需吸收核、FP8 或大页直通（不保证全面）",
+   "traits_all": [
+    "attn:mla"
+   ],
+   "traits_any": [],
+   "numeric": "heads_q>=8",
+   "then_topics": [
+    "kernels.mla_sparse"
+   ],
+   "first_methods": [
+    "kernels.mla_sparse.mla_absorb_and_flashmla_fp8"
+   ]
+  },
+  {
+   "when": "cap:fp4_tc 跑 attn:mla，投机卡算力或长文卡容量/带宽（不保证全面）",
+   "traits_all": [
+    "attn:mla",
+    "cap:fp4_tc"
+   ],
+   "traits_any": [],
+   "numeric": "max_ctx>=32768",
+   "then_topics": [
+    "kernels.mla_sparse"
+   ],
+   "first_methods": [
+    "kernels.mla_sparse.nvfp4_mla_2d_block_and_rope_residual",
+    "kernels.mla_sparse.mla_absorb_and_flashmla_fp8"
+   ]
+  },
+  {
+   "when": "动态稀疏长文，消空扫、控 L2、宽头整除或流式设想（不保证全面）",
+   "traits_all": [
+    "attn:dsa"
+   ],
+   "traits_any": [],
+   "numeric": "isl_p50>=16384",
+   "then_topics": [
+    "kernels.mla_sparse"
+   ],
+   "first_methods": [
+    "kernels.mla_sparse.sparse_indexer_and_block_sparse",
+    "kernels.mla_sparse.wide_head_and_divisor_splitkv",
+    "kernels.mla_sparse.streaming_topk_fused_indexer"
+   ]
+  },
+  {
+   "when": "向量门线性层预填与拼批",
+   "traits_all": [
+    "attn:kda"
+   ],
+   "traits_any": [],
+   "numeric": "isl_p50>=1024",
+   "then_topics": [
+    "kernels.linear_hybrid"
+   ],
+   "first_methods": [
+    "kernels.linear_hybrid.chunked_linear_prefill_kda_gdn_ssd"
+   ]
+  },
+  {
+   "when": "混合线性架构原生核与捕图",
+   "traits_all": [
+    "attn:hybrid_linear"
+   ],
+   "traits_any": [],
+   "numeric": "isl_p50>=512",
+   "then_topics": [
+    "kernels.linear_hybrid"
+   ],
+   "first_methods": [
+    "kernels.linear_hybrid.chunked_linear_prefill_kda_gdn_ssd",
+    "kernels.linear_hybrid.kda_fused_decode_and_spec_verify"
+   ]
+  },
+  {
+   "when": "状态空间层分块与长文切分",
+   "traits_all": [
+    "attn:mamba"
+   ],
+   "traits_any": [],
+   "numeric": "isl_p50>=512",
+   "then_topics": [
+    "kernels.linear_hybrid"
+   ],
+   "first_methods": [
+    "kernels.linear_hybrid.chunked_linear_prefill_kda_gdn_ssd",
+    "kernels.linear_hybrid.sequence_split_cp_and_step_checkpoint"
+   ]
+  },
+  {
+   "when": "FP8 矩阵核超长文与检查点",
+   "traits_all": [
+    "cap:fp8_tc"
+   ],
+   "traits_any": [],
+   "numeric": "isl_p50>=24576",
+   "then_topics": [
+    "kernels.linear_hybrid"
+   ],
+   "first_methods": [
+    "kernels.linear_hybrid.sequence_split_cp_and_step_checkpoint",
+    "kernels.linear_hybrid.fp8_block_wy_linear_prefill"
+   ]
+  },
+  {
+   "when": "激活在线量化为 FP8",
+   "traits_all": [
+    "aq:fp8"
+   ],
+   "traits_any": [],
+   "numeric": "",
+   "then_topics": [
+    "kernels.fusion_and_memory"
+   ],
+   "first_methods": [
+    "kernels.fusion_and_memory.norm_rope_quant_and_view_fusion",
+    "kernels.fusion_and_memory.epilogue_and_sublayer_fusion_boundary"
+   ]
+  },
+  {
+   "when": "激活为 NVFP4，量化要直写交错缩放",
+   "traits_all": [
+    "aq:nvfp4"
+   ],
+   "traits_any": [],
+   "numeric": "",
+   "then_topics": [
+    "kernels.fusion_and_memory"
+   ],
+   "first_methods": [
+    "kernels.fusion_and_memory.norm_rope_quant_and_view_fusion",
+    "kernels.fusion_and_memory.epilogue_and_sublayer_fusion_boundary"
+   ]
+  },
+  {
+   "when": "长输入预填或离线大批，层间状态宽",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "isl_p50>=4096",
+   "then_topics": [
+    "kernels.fusion_and_memory"
+   ],
+   "first_methods": [
+    "kernels.fusion_and_memory.l2_chunk_residency_and_wide_residual",
+    "kernels.fusion_and_memory.norm_rope_quant_and_view_fusion"
+   ]
+  },
+  {
+   "when": "小共享内存、无 TMEM 的卡",
+   "traits_all": [
+    "arch:sm120"
+   ],
+   "traits_any": [],
+   "numeric": "smem_kb_per_sm<=100",
+   "then_topics": [
+    "kernels.toolchain_and_agents"
+   ],
+   "first_methods": [
+    "kernels.toolchain_and_agents.dsl_selection_jit_aot_and_ptx",
+    "kernels.toolchain_and_agents.profiling_guided_agent_synthesis"
+   ]
+  },
+  {
+   "when": "细粒度 MoE 低延迟解码",
+   "traits_all": [
+    "moe:fine"
+   ],
+   "traits_any": [],
+   "numeric": "tpot_ms<=50",
+   "then_topics": [
+    "kernels.toolchain_and_agents"
+   ],
+   "first_methods": [
+    "kernels.toolchain_and_agents.graph_safe_and_anticheat_contract"
+   ]
+  },
+  {
+   "when": "线性注意力混合结构的新算子",
+   "traits_all": [
+    "attn:hybrid_linear"
+   ],
+   "traits_any": [],
+   "numeric": "",
+   "then_topics": [
+    "kernels.toolchain_and_agents"
+   ],
+   "first_methods": [
+    "kernels.toolchain_and_agents.profiling_guided_agent_synthesis",
+    "kernels.toolchain_and_agents.graph_safe_and_anticheat_contract"
+   ]
+  }
+ ],
+ "north_star_metrics": [
+  "持续满载稳态下实达算力（TFLOPS）或显存带宽（TB/s）占硬件理论屋脊线上限的比例（达到 85%–90% 以上优先复用现有成熟算子，避免盲目手写内核）",
+  "剥离同流跨核尾头重叠（PDL）后的主流关键路径单步算子独占耗时（exclusive ms/step）与内核启动次数",
+  "中间激活、稀疏候选索引表、分页块及在线量化缓冲的峰值显存占用（MiB/GPU）与片上 L2 缓存命中率（控制工作集不超过可用 L2 容量，腾出显存扩大 KV 缓存池）",
+  "满并发逐题对比基线的客观真题准确率（主集 >= 基线×98%）、超长上下文子集净少对题数（<= max(2 题, 3%)）、新增复读比例及关闭 ignore_eos 后的自然终止草稿接受长度"
+ ],
+ "owns": [
+  "跨卡对称内存持久化通信-计算融合 MegaMoE 核、分组矩阵乘（Grouped GEMM）跨平台选核及门控路由 Top-K / 专家负载均衡（EPLB）映射融合核（kernels.moe）",
+  "带宽受限算子寄存器级向量化融合（归一化 / 位置编码 / 激活 / 在线量化）、片上 L2 容量感知行分块流水及多流超连接（mHC）残差融合与侧流线程块限幅（kernels.fusion_memory）",
+  "稠密 MHA/GQA、滑窗注意力（SWA）、分页块大小选型、长上下文自适应 Split-KV 解码、多模态视觉编码器（ViT）变长非因果打包、多级共享前缀 LSE 级联（Cascade）及预填-解码单核融合核（kernels.attention_dense）",
+  "潜变量注意力（MLA）矩阵吸收核、运行时大页零拷贝直通、动态稀疏注意力（DSA/NSA）分页与候选表打分索引器核、两阶段粗筛复核及宽头单线程块/整除因子切分核（kernels.mla_sparse）",
+  "线性注意力与状态空间模型计算核：分块矩阵化预填、多序列变长打包、因果卷积融合解码及投机多步验证共享超越函数外提核（kernels.linear_hybrid）",
+  "注意力核内 FP8 / INT8 / INT4 / NVFP4 块缩放 KV 读写与低精度矩阵乘、非相干正交平滑变换及选择性位置编码（RoPE）残差误差补偿核（kernels.kv_quant_attention）"
+ ],
+ "not_owns": [
+  {
+   "what": "NCCL Device API（对称内存 LSA / 核内发起 RDMA GIN）、IBGDA、DeepEP、Mooncake 传输引擎与 NIXL 跨卡/跨机通信底座配置",
+   "handoff_to": "comm"
+  },
+  {
+   "what": "解码阶段 TP / 宽专家并行（Wide-EP）/ 混合并行 / 解码上下文并行（DCP / Helix）拓扑选型、双微批重叠编排及 CUDA Graph 批次分桶与 SM 波次并发上限设定",
+   "handoff_to": "decode"
+  },
+  {
+   "what": "预填阶段 PP / 上下文并行 / 数据加专家并行拓扑选型、分块预填（Chunked Prefill）词数预算与队列抢占调度策略",
+   "handoff_to": "prefill"
+  },
+  {
+   "what": "KV 缓存与混合线性/滑窗状态的 L1/L2/L3 多级存储池规划、异步卸载写策略、前缀树索引复用及块驱逐生命周期管理",
+   "handoff_to": "kvcache"
+  },
+  {
+   "what": "投机解码草稿模型结构选型、动态步长自适应开关、环形草稿状态槽位协议及端到端有效吞吐损益测算",
+   "handoff_to": "specdec"
+  },
+  {
+   "what": "混部与预填-解码分离服务架构、前缀感知网关路由、准入控制及多 LoRA / 多模态编码器分离（EPD）顶层服务编排",
+   "handoff_to": "serving"
+  },
+  {
+   "what": "集群节点健康体检、可复现单分支部署、长稳压测分块归因监控与全局端到端测量物理校准",
+   "handoff_to": "e2e"
+  },
+  {
+   "what": "独立盲审复算、对称双臂统计显著性门禁、客观真题全量精度门禁及“版本未接线 vs 硬件物理上限”合规签章",
+   "handoff_to": "audit"
+  },
+  {
+   "what": "Nsight Systems、Nsight Compute、PyTorch Kineto、rocprof / Omniperf 及 compute-sanitizer 等通用剖析与除错工具的标准命令与读数操作规程",
+   "handoff_to": "tools"
+  }
+ ],
+ "routing_disclaimer": "候选方法按证据可靠度分为四层：已验证（verified，具备实测数据）→ 有明确支持（supported，有现成实现或官方文档支持但缺同场景实测）→ 理论推导（theory）→ 设想方案（proposal，尚未实现，必须先做 0 卡时算账或单卡最小可行验证并明确放弃条件）；每层内部结合 S1 单步算子耗时占比按预估收益从高到低排序。注意：本路由规则不保证全面覆盖所有情况；当遇到以下任一情形时——(1) 画像包含规则未覆盖的新硬件指令、新量化组合或新注意力结构，(2) 命中的候选方法预估收益均偏低，(3) S1 单步剖析显示主要耗时算子不在推荐列表内，或 (4) 升级了新版本引擎/底层算子库——必须回到屋脊线物理模型，扫描容器内算子符号并检索上游源码与论文做全面分析，验证通过后按知识提交规范补充入库。",
+ "glossary": [
+  {
+   "term": "Roofline（屋脊线模型）",
+   "plain": "用算子的计算量除以显存读写字节数得到算术强度，与硬件峰值算力除以峰值带宽的拐点比较，判断算子是受显存带宽限制还是受计算单元算力限制。"
+  },
+  {
+   "term": "PDL（Programmatic Dependent Launch）",
+   "plain": "NVIDIA Hopper 及后续架构支持的前后核尾头重叠机制，前一个核开始收尾写回时即可提前唤醒同一 CUDA 流上的后一个核做初始化和预取，直接按起止时间相减会重复统计重叠段耗时。"
+  },
+  {
+   "term": "WGMMA / tcgen05 / MFMA"
+  },
+  {
+   "term": "TMEM（Tensor Memory）",
+   "plain": "Blackwell SM100/SM103 每 SM 专配的 256KB 片上张量累加器内存（SM120 架构无此硬件单元，累加结果直接保存在寄存器中）。"
+  },
+  {
+   "term": "LSA / GIN",
+   "plain": "GPU 内核线程直接发起跨卡通信的硬件能力：LSA 通过机内或跨机 NVLink/PCIe 对称内存直接读写远端显存，GIN 从 GPU 核内直接向 RDMA 网卡投递单边跨机传输请求。"
+  },
+  {
+   "term": "量化三元组（wq × aq × kvq）与 qscale",
+   "plain": "分别描述权重精度（wq）、激活输入精度（aq）、KV 缓存精度（kvq）及缩放因子粒度（如整张量 per_tensor、逐通道/逐词、128×128 块 block128、32/16 元素组 group32/group16）。"
+  },
+  {
+   "term": "W4A16 / W4A8 混合输入量化",
+   "plain": "权重以 4-bit 存储以减少显存占用和读取字节，计算前或计算中配合 16-bit（W4A16）或 8-bit（W4A8）激活送入对应精度的 Tensor Core 运算。"
+  },
+  {
+   "term": "e4m3fnuz vs OCP e4m3fn"
+  },
+  {
+   "term": "MLA（多头潜变量注意力）矩阵吸收",
+   "plain": "把键值上投影矩阵合并到查询侧和输出侧，使推理时每个 token 只需缓存并读取一个压缩后的低维潜变量向量，大幅减少解码阶段的显存占用和带宽读取。"
+  },
+  {
+   "term": "DSA（动态稀疏注意力）索引器",
+   "plain": "在长上下文注意力计算前先用轻量级打分核从数万至数十万历史 token 中筛选出得分最高的 k 个候选位置，使主注意力只需读取和计算这 k 个位置。"
+  },
+  {
+   "term": "LSE（Log-Sum-Exp）级联",
+   "plain": "利用 Softmax 分母的对数和指数满足结合律的性质，对共享前缀和各请求独有后缀分别计算注意力后再精确合并，避免多个请求重复读取同一段长前缀 KV。"
+  },
+  {
+   "term": "KDA / GDN / Mamba-2 SSD",
+   "plain": "用固定大小的状态矩阵递推替代全历史键值缓存的线性复杂度序列模块；预填阶段可通过分块矩阵变换将串行扫描转为并行 Tensor Core 矩阵乘。"
+  },
+  {
+   "term": "mHC（多流超连接残差）",
+   "plain": "在层间维护多条并行残差流并通过可学习矩阵混合的结构，在长序列预填中若不按片上 L2 容量分块融合，会产生数倍于普通残差的显存读写开销。"
+  }
+ ],
+ "input_axes": [
+  {
+   "axis": "hardware",
+   "why": "决定硬件原生支持的矩阵乘指令与数值编码、算术强度拐点（算力与带宽之比）、每 SM 共享内存与片上可用 L2 分块上限、单轮 SM 波次容量及编译器架构目标后缀",
+   "routes_to": [
+    "e2e.profiling_and_anatomy",
+    "kernels.gemm_quant",
+    "kernels.fusion_and_memory",
+    "kernels.toolchain_and_agents",
+    "kernels.attention_dense",
+    "kernels.mla_sparse"
+   ]
+  },
+  {
+   "axis": "network",
+   "why": "决定跨卡或跨节点专家并行能否在单个持久化 MegaMoE 核内直接通过对称内存 LSA 与单边 RDMA GIN 完成收发，消除多次内核启动与主机流同步开销",
+   "routes_to": [
+    "kernels.moe",
+    "e2e.profiling_and_anatomy"
+   ]
+  },
+  {
+   "axis": "software",
+   "why": "用于识别引擎前端的架构断言守卫、静默精度回退（如低比特权重退回 16-bit 反量化）以及容器底层库已包含但尚未接线的现成高性能算子",
+   "routes_to": [
+    "e2e.profiling_and_anatomy",
+    "kernels.toolchain_and_agents",
+    "kernels.gemm_quant",
+    "kernels.moe",
+    "kernels.attention_dense",
+    "kernels.mla_sparse"
+   ]
+  },
+  {
+   "axis": "model",
+   "signal": "专家结构 moe:{dense,fine,coarse}（experts / topk / params_b / active_params_b）与权重×激活量化组合 wq:{bf16,fp16,fp8,int8,int4,fp6,nvfp4,mxfp4,mxfp8} × aq:{bf16,fp16,fp8,int8,mxfp8,nvfp4,mxfp4} × qscale:{per_tensor,per_channel,per_token,block128,group32,group16,group128}",
+   "why": "决定单卡本地专家活跃词数密度（选持久化 MegaMoE 还是分组矩阵乘）、访存受限与算力受限区间的批次交叉点（选 W4A16、W4A8、W8A8 还是原生 FP4）及敏感子层精度分级策略",
+   "routes_to": [
+    "kernels.moe",
+    "kernels.gemm_quant",
+    "kernels.fusion_and_memory"
+   ]
+  },
+  {
+   "axis": "model",
+   "signal": "注意力与序列模块 attn:{mha,gqa,mla,dsa,swa,kda,gdn,mamba,hybrid_linear}、KV 量化 kvq:{bf16,fp8,int8,int4,nvfp4}、kv_bytes_per_tok / heads_q / heads_kv / head_dim、跨层共享 xlayer:{kv_share,indexer_share,none}、异构模块 extra:{engram,vit,lora} 与草稿头 draft:{none,mtp,dspark,dflash,eagle3,ngram}",
+   "why": "区分稠密/滑窗/多模态双向注意力、潜变量吸收加动态稀疏索引与分块线性状态递推核；草稿多词并行验证将单步查询行数放大 gamma+1 倍，改变算术强度与解码波次边界",
+   "routes_to": [
+    "kernels.attention_dense",
+    "kernels.mla_sparse",
+    "kernels.linear_hybrid"
+   ]
+  },
+  {
+   "axis": "task",
+   "signal": "负载形态 work:{chat,rag,code,agentic_multiturn,longctx,batch_offline}、到达模式 arrival:{closed_loop,open_qps} 及序列统计 isl_p50 / isl_p99 / osl_p50 / prefix_hit / concurrency",
+   "why": "长输入预填触发片上 L2 行分块、多序列变长打包与稀疏候选索引；低并发长上下文解码依赖动态 Split-KV 占满带宽；高前缀复用使多级 LSE 级联显著减少重复访存",
+   "routes_to": [
+    "e2e.profiling_and_anatomy",
+    "kernels.fusion_and_memory",
+    "kernels.attention_dense",
+    "kernels.mla_sparse",
+    "kernels.linear_hybrid"
+   ]
+  },
+  {
+   "axis": "sla",
+   "signal": "单步解码延迟上限 tpot_ms、首字延迟上限 ttft_p50_s / ttft_p99_s 与精度门禁 acc_gate:{strict,relaxed}",
+   "why": "严苛 TPOT 要求在小批量区间消除核间启动间隙并启用单波次紧凑核或持久化核；严苛 TTFT 要求离线 AOT 预编译避免运行时编译抖动；严格精度门禁约束低比特平滑变换与位置编码残差补偿",
+   "routes_to": [
+    "kernels.moe",
+    "kernels.gemm_quant",
+    "kernels.toolchain_and_agents",
+    "kernels.mla_sparse",
+    "kernels.attention_dense"
+   ]
+  }
+ ]
+}

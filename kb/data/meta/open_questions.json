@@ -1,0 +1,5 @@
+[
+ "过渡期垫片策略：若 B2 先于知识库重构 Draft PR 合入 `main`，`KBProvider` 默认降级垫片在尚无 `kb_index.json` 时是否实时扫描 `domains/*/{OVERVIEW.md,cards/*.md}` 动态合成内存索引以无缝兼容 `id@sha256` 回执校验？建议采用该只读内存垫片，知识库 PR 合入后自动切为直接加载落盘 `kb_index.json`。",
+ "S2 开局 P2（架构岗方向声明）与 P3（底座岗重排提案）在 `round_plan` 中的落盘形式：是拆为两次显式 CLI 子步骤（`rsi brainstorm intent` → `rsi brainstorm propose`），还是在同一次 Lead 唤醒窗内通过 `mbx` 实时消息总线流式发布 `handoff_requests` 后统一在 P4 交叉审阅对齐？建议采用 `mbx` 实时广播 + P4 交叉审阅一次对齐，减少一轮全员串行等待墙钟。",
+ "`domains/<d>/scripts/*` 工具脚本在 `kb_index.json` 中的节点粒度：是按脚本文件一文一节点（`tool:<domain>.<stem>`，提取头部 docstring 参数契约），还是仅在对应 L2 `GUIDE.md` 的实现/优化点中引用路径？建议一文一 `tool` 节点入索引（`<=400B`），满足 `PENDING_FIXES.md` 工具登记契约并便于 T18 校验无僵尸脚本。"
+]

@@ -1,0 +1,1048 @@
+{
+ "id": "e2e.deploy_and_benchmark",
+ "category": "profiling_bench_and_audit",
+ "owner_role": "e2e",
+ "title": "节点健康体检、可复现部署、预热清存与压测口径",
+ "summary": "上机前核验 GPU 0 MiB 独占、NVSwitch 握手与网卡同构，规范容器扩展保全与保日志清场，完成编译捕图预热与多级缓存清零，并用多进程客户端对齐真实负载口径。",
+ "principles": [
+  "P03",
+  "P06",
+  "P08",
+  "P09",
+  "P12"
+ ],
+ "core_idea": "建立端到端压测读数的系统偏差与随机波动账本：围绕加载权重前的同构并发微压测、原生编译扩展校验、带隔离标识的全档位预热与多级缓存清零、计分窗口时长及多进程客户端发压校准五个旋钮，权衡准备阶段占卡耗时与正式读数的偏差和方差。",
+ "model": {
+  "objective": "在全部参战物理 GPU 计入分母、含尾部排空段的完整计分窗零丢单且输出长度取服务端真实生成 token 数的契约口径下，以最少准备卡时将系统偏差与随机波动压至待判别收益门限以下。",
+  "equations": [
+   "观测吞吐偏差分解与客户端发压上限：实测吞吐 Y_obs = min(Y_true · (1 + b_node + b_ext + b_cold + b_cache), R_cli) + ε，其中 b_node 为慢卡或慢网口负偏差，b_ext 为原生扩展被路径遮蔽退回解释器慢路径的负偏差，b_cold 为窗内首次触发即时编译、CUDA Graph 捕图或建链的冷停顿负偏差，b_cache 为残留前缀块虚增缓存命中率的正向偏差，R_cli = N_cli · k / t_parse 为客户端解析流式块的发压上限；随机误差 ε 按 σ/√n 衰减，系统偏差不随重复次数减小。",
+   "同步步时、稳态频率与开闭环口径：多卡同步步时 T_step = max_r(T_r(f_eff,r) + ΔT_r) + α + V / min_h(BW_h)，满载频率 f_eff,r = min(f_lock, f_pwr, f_thm) 取锁频上限、功耗墙与温度墙最小值；开环到达率 λ 下平均排队等待随利用率 ρ 按 ρ/(1 - ρ) 非线性攀升，无法由定并发闭环吞吐乘常数折算；单请求解码步延迟 TPOT = (E2EL - TTFT_valid) / max(L_out - 1, 1)，TTFT_valid 计至首个非空有效 token。"
+  ],
+  "tradeoffs": [
+   "秒级静态体检 vs 满载并发微压测编组：静态查询仅花数秒即可拦截残留显存与硬件错误计数，但测不出供电降频与并发重传；跨节点同负载极差超过收益门限时，加载权重前做短时满载微压测剔除慢节点，省下的整窗废跑卡时大于探测耗时。",
+   "全档位预热覆盖 vs 前缀缓存残留污染：预热覆盖的长度分桶、CUDA Graph batch 档位与跨机链路越全，冷停顿偏差 b_cold 越接近零；但预热请求若未带独立隔离盐值，或开测前未清空各级缓存并等待指标滞后周期结束，就会把消除的冷停顿转为虚高的 b_cache。",
+   "拉长计分窗口 vs 慢热漂移与占卡成本：延长窗口能覆盖多轮长对话周期、摊薄排空占比并压低随机误差 ε，但消耗卡时线性增长，且机房温升引起的慢热频率漂移在后段累积更明显。",
+   "扩大客户端进程数 N_cli vs 压测机调度争用：目标流式输出速率逼近单进程反序列化上限时吞吐被 R_cli 截断；增加 N_cli 可解除客户端瓶颈，但进程过多会引发压测主机 CPU 切换争抢与连接保活超时抖动。"
+  ],
+  "breaks_when": [
+   "散热积热降频或光模块边际误码重传在满载持续较久后才触发，使上机前短时微压测读数与长窗口稳态频率脱钩。",
+   "共享交换网络存在跨租户突发背景流量，导致并发测速下降及尾延迟抖动与被测节点自身的网卡异常相互混淆。",
+   "开环发压速率越过服务端饱和容量（ρ ≥ 1）使队列持续发散，或重尾会话周期长于计分窗，均值与分位数不再随延长窗口收敛。"
+  ]
+ },
+ "physics": "观测吞吐偏差分解与客户端发压上限：实测吞吐 Y_obs = min(Y_true · (1 + b_node + b_ext + b_cold + b_cache), R_cli) + ε，其中 b_node 为慢卡或慢网口负偏差，b_ext 为原生扩展被路径遮蔽退回解释器慢路径的负偏差，b_cold 为窗内首次触发即时编译、CUDA Graph 捕图或建链的冷停顿负偏差，b_cache 为残留前缀块虚增缓存命中率的正向偏差，R_cli = N_cli · k / t_parse 为客户端解析流式块的发压上限；随机误差 ε 按 σ/√n 衰减，系统偏差不随重复次数减小。；同步步时、稳态频率与开闭环口径：多卡同步步时 T_step = max_r(T_r(f_eff,r) + ΔT_r) + α + V / min_h(BW_h)，满载频率 f_eff,r = min(f_lock, f_pwr, f_thm) 取锁频上限、功耗墙与温度墙最小值；开环到达率 λ 下平均排队等待随利用率 ρ 按 ρ/(1 - ρ) 非线性攀升，无法由定并发闭环吞吐乘常数折算；单请求解码步延迟 TPOT = (E2EL - TTFT_valid) / max(L_out - 1, 1)，TTFT_valid 计至首个非空有效 token。",
+ "glossary": [
+  {
+   "term": "GPUDirect RDMA (GDR)",
+   "plain": "网卡经 PCIe 直访显存免主机拷贝，靠 DMA-BUF 或 peermem 钉页。"
+  },
+  {
+   "term": "Fabric Manager / Clique ID",
+   "plain": "NVSwitch 或 NVL72 路由进程与连通域 ID，握手且同 Clique 才直连。"
+  },
+  {
+   "term": "MIG",
+   "plain": "单卡切多实例；跨物理卡 MIG 无硬件 P2P，多卡并行须关闭。"
+  },
+  {
+   "term": "LWS / Pyxis (.sqsh)",
+   "plain": "K8s 多机原子编排器，及 SLURM 共享只读 .sqsh 容器插件。"
+  },
+  {
+   "term": "cache_salt",
+   "plain": "前缀块哈希前端隔离串，预热传唯一值免污染正式命中率。"
+  },
+  {
+   "term": "TTFT / TPOT / ITL",
+   "plain": "首非空词延迟 / 首词后每真实词耗时 / 块间隔（ITL≈k×TPOT）。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "多卡选机与容器补丁部署（不保证全面）",
+   "requires_traits": [],
+   "num": {
+    "gpus_per_node": ">=2"
+   },
+   "first_methods": [
+    "e2e.deploy_and_benchmark.cluster_health_fabric_and_homogeneity",
+    "e2e.deploy_and_benchmark.repro_deploy_so_guard_and_cleanup"
+   ]
+  },
+  {
+   "when": "长文、前缀复用或分离多模态预热清存（不保证全面）",
+   "requires_traits": [],
+   "num": {
+    "max_ctx": ">=32768"
+   },
+   "first_methods": [
+    "e2e.deploy_and_benchmark.preflight_prewarm_and_cache_flush"
+   ]
+  },
+  {
+   "when": "高并发、高 QPS 或投机压测校准（不保证全面）",
+   "requires_traits": [],
+   "num": {
+    "concurrency": ">=32"
+   },
+   "first_methods": [
+    "e2e.deploy_and_benchmark.workload_realism_and_client_calib",
+    "e2e.deploy_and_benchmark.preflight_prewarm_and_cache_flush"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "e2e.deploy_and_benchmark.cluster_health_fabric_and_homogeneity",
+   "kind": "established",
+   "title": "节点空闲零错、NVSwitch 握手与跨机同速网卡体检",
+   "summary": "起机前核验全卡 0 MiB 独占、零硬件报错、共享内存配额与 GPUDirect RDMA 兼容，排查 NVSwitch 握手与 MIG 状态，并锁定同构 CPU 与同速 RDMA 网卡白名单。",
+   "principles": [
+    "P03",
+    "P12"
+   ],
+   "idea": {
+    "problem": "节点存在后台进程争抢、供电或过热降频、NVSwitch 未完成握手、遗留 MIG 分区，或跨机混入异构 CPU 与慢速管理 RDMA 网卡时，会导致分布式起栈崩溃、通信带宽减半或组间对比产生系统偏差。",
+    "insight": "多卡同步步时受组内最慢 GPU 与最慢网卡制约：单卡存在后台争抢即可使矩阵乘变慢约 21%、标准差放大 30 倍；8 张 400G 网卡若混入第 9 张 200G 管理口，跨机有效带宽会按最慢口减半。同时硬件功耗上限与 85°C 结温保护高于手动锁频，异构 CPU 也会引入 ±2%–5% 的核发射速率差。起机前完成隔离度、互连握手与同速白名单门禁，可在数秒内排除慢节点与配置隐患。",
+    "how": [
+     "通过 nvidia-smi 与 dmesg 确认全卡显存为 0 MiB、无残留进程、初温 <= 58°C、ECC 为 0 且无 Xid/SXid，同时核验 CPU performance 调频与容器 /dev/shm >= 16 GiB。",
+     "Linux 内核 >= 6.1 时用 perftest --use_cuda_dmabuf 验证 DMA-BUF 直通；若宿主机仅加载旧版 nvidia_peermem，禁用 expandable_segments 以防 RDMA 注册失败。",
+     "核验 nvidia-fabricmanager 存活、Fabric State=Completed 且多机 Clique ID 一致，用 dcgmi 确认无 D 态断链口（区分无物理端口的 _ 空槽），并在多卡任务前排除 MIG 分区。",
+     "对齐各节点 CPU 型号与 NUMA 亲和，按实测线速设 NCCL_IB_HCA 白名单剔除低速口并统一 GID；CPU 异构时改跑双机 AB/BA 交叉，并在满载期用 nvidia-smi dmon 监控实际频率。"
+    ],
+    "when_to_think": "每次选机与正式压测前均需执行；当遇到同配置重跑波动 > 2%、分布式初始化超时、RDMA 报 ret=-202，或两台机器跑同一镜像吞吐相差 2%–5% 时立即排查。"
+   },
+   "physics": "M_used==0,M_shm>=16GiB,f_eff=min(f_lock,f_TDP,f_therm(<85C))；争抢 T≈1.21*T_iso,sigma≈30*sigma_iso；BW_inter=N_rail*min_h BW_nic(h)。",
+   "gain_sources": [
+    {
+     "source": "全卡 0 MiB 独占筛查与 GPUDirect RDMA / 共享内存互锁门禁",
+     "why": "保证测试进程独占流处理器与二级缓存，并提前排除共享内存溢出与旧版 peermem 无法钉住虚拟显存页引发的崩溃。",
+     "typical": "避免后台争抢造成的 21% 减速与 30 倍方差放大；16 卡任务 5 秒内拦截 RDMA 报错，省去约 25.6 GPU-h 废跑",
+     "observed_in": [
+      "ModelAgnostic@H100(SM90)",
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_ea_health_gpu_contention_30x"
+     ]
+    },
+    {
+     "source": "同速 RDMA 网卡白名单、NVSwitch 握手核验与跨机主机同构对齐",
+     "why": "剔除混插的低速管理网卡防止集合通信被慢口限速，并统一各节点 CPU 核函数发射速率。",
+     "typical": "避免混入 200G 端口使 400G 跨机带宽减半，消除异构 CPU ±2%–5% 偏差，守住细粒度改动的分辨力",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_ea_health_rdma_hca_guard"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "把空载手动锁频当作满载恒频，或仅凭 dcgmi health Healthy 判定交换网就绪",
+     "symptom": "空载显示满频或健康检查通过，但起栈时报 NVLink 不可达，或进入连续满载后单步明显变慢。",
+     "cause": "硬件 TDP 与 85°C 保护高于 nvidia-smi -lgc 锁频；dcgmi health 只读历史遥测，既不拉起 Fabric Manager 也不施加满载。",
+     "mitigation": "起机前独立检查 nvidia-fabricmanager 存活与 Fabric State=Completed，并在满载期运行 nvidia-smi dmon 核实稳态频率。",
+     "evidence": [
+      "rn_ea_phys_power_cap_overrides_lgc"
+     ]
+    },
+    {
+     "issue": "未配白名单误纳 200G 慢口，或把 dcgmi 端口状态中的 _ 误判为断链",
+     "symptom": "单口测速 400G 但多机通信带宽减半，或体检脚本将健康节点误报为断链而拒用。",
+     "cause": "部分 8 卡机型带有第 9 张 200G 管理口，全扫会将其混入；dcgmi 中 D 代表故障断连，而 _ 仅表示该槽位无物理端口。",
+     "mitigation": "按实测线速配置 NCCL_IB_HCA 同速白名单，链路脚本仅对 D 状态报错并按机型核对 U 状态端口总数。",
+     "evidence": [
+      "rn2_ea_hw_dcgm_link_status"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 2.0,
+    "high_pct": 21.0,
+    "assumption": "相对存在后台争抢或混入慢口异常节点的恢复幅度；在纯净同构节点上直接增益为 0%。",
+    "basis": "verified"
+   },
+   "evidence_tier": "verified",
+   "variants": [
+    {
+     "name": "PCIe+RoCE",
+     "when": "机内走 PCIe 拓扑且跨机采用 RoCE/IB GPUDirect RDMA 时",
+     "note": "确保容器 /dev/shm >= 16 GiB；若宿主机仅使用旧版 nvidia_peermem，需显式关闭 expandable_segments。"
+    },
+    {
+     "name": "NVSwitch/NVL72",
+     "when": "单机 NVSwitch 或多机 NVLink 机柜（MNNVL）部署时",
+     "note": "确认 Fabric State=Completed、同域 Clique ID 一致、NVLink 零 D 态故障口且未开启跨卡无 P2P 的 MIG 分区。"
+    },
+    {
+     "name": "跨机同构 HCA",
+     "when": "双机及以上并行或混插多速率网卡的节点池部署时",
+     "note": "用 NCCL_IB_HCA 白名单剔除低速附加口并锁定一致 GID；若节点 CPU 异构则改用双机同步 AB/BA 交叉对比。"
+    }
+   ],
+   "merged_from": [
+    "e2e.cluster_health.six_point_check",
+    "e2e.cluster_health.node_homogeneity",
+    "e2e.cluster_health.nvlink_fabric_and_mig_check"
+   ],
+   "implementations": [
+    {
+     "name": "nvidia-smi / perftest / NVSwitch CLI",
+     "where": "nvidia-smi & perftest & MNNVL",
+     "verified_platforms_dtypes": "SM90/100/103/120 及 NVL72",
+     "verified_models": "通用",
+     "perf_and_pitfalls": "核验全卡 0 MiB、Fabric State=Completed、Clique ID 一致、零 D 态断链口与 dmabuf 直通。",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn2_ea_hw_mnnvl_fabric_probe"
+     ]
+    },
+    {
+     "name": "六项门禁与 HCA/交叉护栏",
+     "where": "cluster_health_check_template.sh",
+     "verified_platforms_dtypes": "SM120（RoCEv2，NVFP4）",
+     "verified_models": "DeepSeek-V4.1-Flash, GLM-5.3-Flash",
+     "perf_and_pitfalls": "5 秒内完成空闲与 GDR 门禁并绑定 mlx5_1..8 高速口；双机同臂交叉差 > 20% 时拒绝入池。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn_ea_health_six_point_gate"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_e2e_deploy_and_benchmark_health_gdr_gate",
+     "title": "固化六项体检、GDR 虚拟显存互锁、Fabric 握手与同速 HCA 白名单门禁",
+     "track": "practice",
+     "trigger": "每次挑选节点与启动分布式压测前",
+     "expected_gain": "避免 21% 争抢降速与慢速网卡导致的跨机带宽减半",
+     "gain_estimate": {
+      "low_pct": 2.0,
+      "high_pct": 21.0,
+      "metric": "单步时间",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "e2e",
+     "evidence": [
+      "rn_ea_health_six_point_gate"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "comm",
+     "target": "comm.interconnect_runtime.pcie_numa_and_gdr_topology",
+     "ask": "复核 GPUDirect RDMA 直通路径与 PCIe/NUMA 亲和拓扑",
+     "contract": "交付单口线速且零主机中转的实测结果"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "硬件功耗与 85°C 保护覆盖手动锁频，且跨物理卡 MIG 不支持硬件 P2P",
+     "type": "PHYSICAL_WALL",
+     "detail": "即使设置 -lgc 锁频，满载触及 TDP 或 85°C 时仍会被硬件强制降频；跨物理卡的 MIG 实例无硬件 P2P 通路，实验性通信仅能退回主机共享内存。",
+     "evidence": [
+      "rn_ea_phys_power_cap_overrides_lgc",
+      "rn2_ea_hw_mig_no_p2p_nccl"
+     ]
+    },
+    {
+     "title": "旧版 nvidia_peermem 混开 expandable_segments 报错，或漏设白名单拖低带宽",
+     "type": "CONFIG_TRAP",
+     "detail": "旧版 peermem 不支持钉住 CUDA 虚拟内存分段，开启 expandable_segments 会在注册显存时报 ret=-202；未设网卡白名单则会让混插的 200G 慢口限制整组速率。",
+     "evidence": [
+      "rn2_prefill_reanchor_trap_expandable_rdma",
+      "rn_ea_health_rdma_hca_guard"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_ea_health_six_point_gate",
+    "rn_ea_health_gpu_contention_30x",
+    "rn_ea_phys_power_cap_overrides_lgc",
+    "rn2_prefill_reanchor_trap_expandable_rdma",
+    "rn_ea_health_rdma_hca_guard",
+    "rn_ea_health_epyc_mixed_cpu",
+    "rn2_ea_hw_mnnvl_fabric_probe",
+    "rn2_ea_hw_mig_no_p2p_nccl"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_e2e",
+   "topic": "e2e.deploy_and_benchmark",
+   "domain": "e2e"
+  },
+  {
+   "id": "e2e.deploy_and_benchmark.repro_deploy_so_guard_and_cleanup",
+   "kind": "established",
+   "title": "容器原生扩展保全、多机标准编排与保日志清场",
+   "summary": "采用增量代码覆盖保留容器内预编译 .so 扩展并做启动日志正面断言，依托 K8s LWS 或 SLURM .sqsh 标准编排多机，配合 SIGTERM 与独立看门狗先收齐日志再归零显存。",
+   "principles": [
+    "P03",
+    "P12"
+   ],
+   "idea": {
+    "problem": "将宿主机源码目录整包挂载进容器会遮蔽预编译 .so 库并静默退回纯 Python 慢路径；多机裸脚本分发易丢失可执行权限或并发拉取大镜像超时；外部 SIGKILL 强杀则会跳过清理钩子导致丢日志与残卡占用。",
+    "insight": "预编译容器包目录同时存放 .py 与 Rust/C++/CUDA 动态库，整包挂载遮蔽 .so 后每步主机调度会多花 0.35–0.48 ms 且无报错。多机采用 SLURM 只读 .sqsh 或 K8s LeaderWorkerSet 配合大容量 /dev/shm 与 IPC_LOCK，可消除拉取等待与 64 MiB 共享内存溢出；退出时用 SIGTERM 配独立看门狗先拉回日志再释放进程，可兼顾留证与 0 MiB 清场。",
+    "how": [
+     "禁止整包挂载遮蔽已安装包目录，改用 tar -x 增量覆盖改动文件，起机前校验源码哈希、基础镜像 *.so 清单零缺失，并在各 rank 日志中正面断言原生扩展类名已加载。",
+     "跨机分发脚本统一用 install -m 755 并同时核验内容哈希与 test -x 可执行位；用唯一容器名配 setsid 启动服务并记录自建 PID。",
+     "Kubernetes 下用 LeaderWorkerSet（>= 0.6.0）挂载 >= 16 GiB 内存型 /dev/shm 并配 IPC_LOCK；SLURM 下预先将固定摘要镜像转为并行文件系统上的只读 .sqsh。",
+     "主控脚本绑定 EXIT/INT/TERM 钩子，严格先拷回全节点 engine_logs/ 再发 SIGTERM 并复核全卡 0 MiB，同时部署独立心跳看门狗防范 SIGKILL 强杀。"
+    ],
+    "when_to_think": "向预编译容器挂载实验代码、在 K8s 或 SLURM 编排多机服务，或遇到算子改动实测反降约 3%、脚本报 Permission denied 及强杀丢日志占卡时。"
+   },
+   "physics": "T_step=T_native+I_shadow*dt_py（dt_py≈0.35–0.48ms，损 ~3.5%）；M_shm>=16GiB；回收 260s->81s。",
+   "gain_sources": [
+    {
+     "source": "增量源码覆盖与原生扩展正面断言消除纯 Python 慢路径回退",
+     "why": "保留容器构建期编译的 Rust/C++/CUDA .so 扩展模块，省去每步主机侧纯 Python 控制面遍历开销。",
+     "typical": "挽回约 3.5%（0.35–0.48 ms/步）的无告警损耗，将遮蔽下测成 -0.60% 的改动还原出 +3.02% 净收益",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_ea_reanchor_bind_mount_so_t41"
+     ]
+    },
+    {
+     "source": "标准化多机编排、可执行位双检与 SIGTERM 优雅清场",
+     "why": "拦截共享内存溢出、脚本丢权限与拉镜像超时引发的废跑，并避免强杀拖长驱动回收显存时间。",
+     "typical": "显存归零耗时从强杀下的 260 秒缩至 SIGTERM 下的 81 秒，避免加载权重后因丢权限白费约 30 分钟",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_tl_smi_04"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "框架 try/except ImportError 静默兜底，或在校验脚本中写死 .so 文件数量",
+     "symptom": "容器无报错跑完但吞吐比预期低 3%–4%，或升级基础镜像后预检脚本误报扩展缺失。",
+     "cause": "部分引擎导入原生扩展失败时自动切回纯 Python 实现且不打告警；不同版本与架构编译出的 .so 数量本身不同。",
+     "mitigation": "起机前动态扫描当前镜像自身的 *.so 列表校验覆盖后零缺失，并在探针中正面匹配日志原生类名。",
+     "evidence": [
+      "rn2_ea_reanchor_positive_native_assert"
+     ]
+    },
+    {
+     "issue": "重定向写脚本丢失可执行位逃过哈希检查，或仅靠进程内 trap 防范 SIGKILL",
+     "symptom": "预检哈希通过但切阶段时报 Permission denied，或超时强杀后丢失 engine_logs 且残留容器占卡。",
+     "cause": "重定向新文件按默认 umask 设为 0644，内容哈希不查权限位；内核直接终止收到 SIGKILL 的进程而不跑 bash trap。",
+     "mitigation": "分发脚本统一用 install -m 755 配 test -x 断言，并在节点侧用 setsid 启动监听心跳的独立清理看门狗。",
+     "evidence": [
+      "rn_ea_deploy_sigkill_watchdog"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 2.0,
+    "high_pct": 4.0,
+    "assumption": "原挂载遮蔽预编译 .so 时可恢复 2%–4% 吞吐；未遮蔽时直接吞吐增益为 0%。",
+    "basis": "verified"
+   },
+   "evidence_tier": "verified",
+   "variants": [
+    {
+     "name": "Docker 增量",
+     "when": "向单机或多机预编译容器注入实验分支改动代码时",
+     "note": "用 tar -x 增量覆盖改动源文件，保留镜像内 *.so 动态库并在启动日志中正面核验原生后端加载。"
+    },
+    {
+     "name": "K8s LWS",
+     "when": "在 Kubernetes 集群部署双机及以上多节点推理服务时",
+     "note": "配置 LeaderWorkerSet 原子重建策略，挂载 >= 16 GiB Memory emptyDir 至 /dev/shm 并声明 IPC_LOCK。"
+    },
+    {
+     "name": "SLURM .sqsh",
+     "when": "在配备共享并行文件系统的 SLURM 集群运行多节点作业时",
+     "note": "预先将镜像转为共享存储上的只读 .sqsh 单文件免除并发拉取超时，并配套节点侧独立心跳看门狗。"
+    }
+   ],
+   "merged_from": [
+    "e2e.deploy_repro.overlay_preserve_so",
+    "e2e.deploy_repro.single_branch_repro",
+    "e2e.deploy_repro.k8s_lws_and_slurm_pyxis",
+    "tools.debug_correctness.container_deploy_and_cleanup_audit"
+   ],
+   "implementations": [
+    {
+     "name": "tar 增量、.so 断言与 SIGTERM 清场",
+     "where": "t41_e2e_584fe7",
+     "verified_platforms_dtypes": "SM120（RoCEv2，NVFP4）",
+     "verified_models": "DeepSeek-V4.1-Flash, GLM-5.3-Flash",
+     "perf_and_pitfalls": "正面核验 RustUnifiedTreeCore 加载避免 3.5% 退化；SIGTERM 优雅退出 81 秒归零 0 MiB。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn2_ea_reanchor_bind_mount_so_t41"
+     ]
+    },
+    {
+     "name": "K8s LWS 与 SLURM Pyxis (.sqsh)",
+     "where": "vLLM lws & srt-slurm",
+     "verified_platforms_dtypes": "SM90/100 K8s 与 SLURM+pfs",
+     "verified_models": "通用",
+     "perf_and_pitfalls": "挂载 >= 16 GiB /dev/shm 配 IPC_LOCK；共享存储预置 .sqsh 固定提交指纹。",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn2_ea_k8s_lws_shm_restart",
+      "rn2_ea_slurm_pyxis_enroot_sqsh"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_e2e_deploy_and_benchmark_preserve_so_clean",
+     "title": "切换 tar 增量覆盖、加 .so 正面断言并固化 LWS/.sqsh 与 SIGTERM 保日志清场",
+     "track": "quick_cherry_pick",
+     "trigger": "容器挂载改动代码、多机起栈或实验结束清卡时",
+     "expected_gain": "挽回 2%–4% 回退损耗，显存归零时间从 260 秒缩至 81 秒",
+     "gain_estimate": {
+      "low_pct": 2.0,
+      "high_pct": 4.0,
+      "metric": "吞吐",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "e2e",
+     "evidence": [
+      "rn2_ea_reanchor_bind_mount_so_t41"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "auditor",
+     "target": "audit.compliance_and_ceilings.full_denominator_and_contract_audit",
+     "ask": "独立盲审 .so 加载日志、完整 engine_logs 与评测 stop 词配置",
+     "contract": "清卡前完整留存全节点引擎日志"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "整包目录挂载静默遮蔽预编译 .so，或补全接口评测漏传 stop 停止词",
+     "type": "CONFIG_TRAP",
+     "detail": "整目录挂载隐藏 .so 会使每步慢 0.35–0.48 ms；补全接口漏传 stop 序列会让模型答完继续续写新题与数字，导致提取器抓错末尾数字使表面准确率跌至 26%。",
+     "evidence": [
+      "rn2_tl_dbg_02",
+      "rn2_tl_bench_04"
+     ]
+    },
+    {
+     "title": "LWS 旧版本缺自动序号、沿用默认 64 MiB /dev/shm 或多节点实时拉大镜像",
+     "type": "VERSION_TRAP",
+     "detail": "LWS < 0.6.0 不自动注节点序号会引发冲突，未挂内存型 /dev/shm 会因 64 MiB 溢出崩溃；多机实时拉解压远程大镜像易因时间差触发握手超时。",
+     "evidence": [
+      "rn2_ea_k8s_lws_shm_restart",
+      "rn2_ea_slurm_pyxis_enroot_sqsh"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_ea_reanchor_bind_mount_so_t41",
+    "rn2_ea_reanchor_positive_native_assert",
+    "rn2_ea_reanchor_exec_bit_trap",
+    "rn_ea_deploy_sigkill_watchdog",
+    "rn2_ea_k8s_lws_shm_restart",
+    "rn2_ea_slurm_pyxis_enroot_sqsh",
+    "rn2_tl_dbg_02",
+    "rn2_tl_smi_04",
+    "rn2_tl_bench_04"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_e2e",
+   "topic": "e2e.deploy_and_benchmark",
+   "domain": "e2e"
+  },
+  {
+   "id": "e2e.deploy_and_benchmark.preflight_prewarm_and_cache_flush",
+   "kind": "established",
+   "title": "长上下文峰值探针、全桶编译建链预热与多级缓存清零",
+   "summary": "正式发压前用带唯一盐值的请求遍历最大上下文、大尺寸预填分块桶、静态图档位与分离式跨机通道完成编译建链并核验显存余量，随后排空联清各级缓存以消除跨轮污染。",
+   "principles": [
+    "P03",
+    "P06",
+    "P08",
+    "P09",
+    "P12"
+   ],
+   "idea": {
+    "problem": "仅发短请求探活会漏检长上下文显存溢出、大桶在线编译停顿与分离式跨机建链延迟；同容器换臂若只检查活跃缓存归零，会把可驱逐前缀池、视觉编码池与外部存储残留带入下一轮。",
+    "insight": "在线算子编译、静态图捕获与分离式 RDMA 首次建链会产生 0.5–4 秒冷停顿，长文工作区不足也会中途触发 OOM。同时请求结束瞬间活跃占用虽归零，但缓存块仍留在可驱逐树、主机 L2、独立外部 L3 与多模态编码池中，且部分引擎空闲指标刷新慢 17–30 秒。串联带盐全路径预热与全层联清核验，可同时消除冷尖峰与跨轮残留。",
+    "how": [
+     "按架构与版本隔离挂载 JIT 缓存，清存前发带唯一 cache_salt 请求覆盖 >= 4096/16384 预填大桶、有/无前缀路径及最大静态图档位，确保计分期零编译。",
+     "实发最大上下文 L_max 请求验证零 OOM 且网关超时大于冷预填时长；遍历全部 (E,P,D) 实例对、图像网格与常驻 LoRA 并核对高速网卡 RDMA 字节增长。",
+     "确认在途请求归零后，联动清空 L1 可驱逐池、混合状态池、多模态编码池、L2 与外部 L3，暂停会写缓存的 /health 轮询静默等待 >= 35 秒并验证金丝雀零命中。",
+     "零预灌单轮基准在预热期传唯一 cache_salt；多轮长会话基准全清后渐进爬坡，配合 10 秒时间切片确认越过冷启动进入稳态后再计分。"
+    ],
+    "when_to_think": "运行 >= 900 秒长窗口压测、同容器 ABBA 换臂对比、开启多级 KV 卸载，或部署分离式与多模态服务且看到首条长请求慢 1–4 秒时。"
+   },
+   "physics": "M_HBM*(1-f_static)>=M_graph+M_ws(B_max,L_max)+Delta_M_frag；|S_miss|=|C_uninit|=0；U_eff(t_0)==0（T_wait>Delta_t_gauge）。",
+   "gain_sources": [
+    {
+     "source": "大尺寸分块桶 JIT 预热、L_max 峰值探针与时间切片渐进热身",
+     "why": "把在线编译、连接池建链与冷根预填前移到起机期，并在正式跑分前提前暴露长文显存工作区缺口。",
+     "typical": "长文首单额外停顿从 +3.5–3.9s 降至 +0.29–0.35s；流式首切片冷启动 TTFT 降 29%–37%；长文 OOM 从 134 条清零",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_pf_exp_dsv41_prewarm_jit_spike"
+     ]
+    },
+    {
+     "source": "唯一 cache_salt 哈希隔离、全层级缓存联清与分离式全对建链",
+     "why": "彻底清除可驱逐池与外部存储跨轮残留词元，并提前完成全对 RDMA 队列握手与路由参数对齐。",
+     "typical": "拦截单查活跃占用漏掉的 4096 词元 L1 与 2048 词元 L3 残留，消除分离部署初期 KVPoll.Failed 报错",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_kv_dsv41_flush_verify_traps"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "仅用短请求预热放行过高静态显存占比，并遗漏 >= 16k 大分块桶",
+     "symptom": "预热通过但正式流量首遇长文停顿 3–4 秒，或在 > 128k 超长输入下大批报 OOM。",
+     "cause": "短请求既未触发大尺寸注意力与分组矩阵乘特化核编译，也未检验峰值长度下的索引与工作区显存余量。",
+     "mitigation": "起机期实跑 >= 16k 大分块桶与 L_max 探针，显存不足时将静态池占比从如 0.88 下调至 0.80。",
+     "evidence": [
+      "rn_ea_preflight_mem_fraction_oom"
+     ]
+    },
+    {
+     "issue": "换臂仅查活跃 token_usage==0、只调进程内 /flush_cache 或持续发 /health",
+     "symptom": "监控显示活跃占用为 0 但下一臂首轮仍高命中，或可驱逐词元指标迟迟无法归零。",
+     "cause": "请求完结后缓存转入可驱逐池，进程内清存不清理外部 L3 与多模态编码池；空闲指标慢 17–30 秒且 /health 会跑 1-token 前向写缓存。",
+     "mitigation": "联动清空 L1、混合状态池、编码池与外部 L3，暂停 /health 探活静默等待 >= 35 秒再核验零命中。",
+     "evidence": [
+      "rn2_kv_vllm_mm_encoder_cache"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TTFT",
+    "low_pct": 10.0,
+    "high_pct": 37.0,
+    "assumption": "适用于含在线 JIT 编译或未做渐进热身的流式压测场景。",
+    "basis": "verified"
+   },
+   "evidence_tier": "verified",
+   "variants": [
+    {
+     "name": "长文大桶",
+     "when": "最大上下文 >= 32768 或启用在线算子编译与分段预填静态图时",
+     "note": "预热须覆盖 >= 16k 大分块桶与 L_max 峰值长度，显存受限时调低静态池占比留足工作区。"
+    },
+    {
+     "name": "多级全清",
+     "when": "同容器多臂对比换臂，或启用主机内存 L2 与远端共享存储 L3 时",
+     "note": "除进程内清存外须显式清空外部 L3 存储池，并暂停 /health 探活等待 >= 35 秒核验归零。"
+    },
+    {
+     "name": "带盐/切片",
+     "when": "零初始缓存单轮压测 vs 长周期多轮会话流式压测",
+     "note": "单轮预热注入唯一 cache_salt 隔离前缀块；多轮全清后结合 10 秒切片剔除首片冷启动瞬态。"
+    },
+    {
+     "name": "分离/多模态",
+     "when": "部署 P-D/E-P-D 分离架构，或开启多模态视觉编码与多 LoRA 时",
+     "note": "遍历全量实例对、典型图像网格与常驻 LoRA，换臂时同步清空文本 KV 池与视觉 EncoderCacheManager。"
+    }
+   ],
+   "merged_from": [
+    "e2e.preflight_warmup.five_gate_preflight",
+    "e2e.preflight_warmup.flush_and_warmup",
+    "e2e.preflight_warmup.jit_compile_and_graph_prewarm",
+    "e2e.preflight_warmup.disagg_link_and_modality_prewarm"
+   ],
+   "implementations": [
+    {
+     "name": "L_max 探针、大桶预热与全层清存",
+     "where": "t41_e2e_584fe7",
+     "verified_platforms_dtypes": "SM120（SGLang 25c1c439，NVFP4）",
+     "verified_models": "DeepSeek-V4.1-Flash, GLM-5.3-Flash",
+     "perf_and_pitfalls": "降低长文首单编译停顿约 90%，静态池调至 0.80 防 OOM，停探活 >= 35 秒确认归零。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn2_ea_reanchor_preflight_gates"
+     ]
+    },
+    {
+     "name": "vLLM cache_salt/编码池与 SGLang RDMA/AIPerf",
+     "where": "EncoderCacheManager & SGLang & aiperf",
+     "verified_platforms_dtypes": "SM90/100/120（全精度）",
+     "verified_models": "通用",
+     "perf_and_pitfalls": "支持 cache_salt 与 mm_hash 哈希隔离，对齐 bootstrap 参数并输出 10 秒切片。",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn_ea_preflight_vllm_cache_salt",
+      "rn_srv_sglang_follow_bootstrap_conflict"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_e2e_deploy_and_benchmark_jit_lmax_prewarm",
+     "title": "挂载版本隔离 JIT 缓存，跑通大桶/全实例对/L_max 后联动清存并停探活 >= 35 秒",
+     "track": "quick_cherry_pick",
+     "trigger": "启用在线编译、评测长上下文或同容器换臂对比时",
+     "expected_gain": "长文首单额外停顿 <= 0.35s，消除首片延迟偏高与跨臂残留",
+     "gain_estimate": {
+      "low_pct": 10.0,
+      "high_pct": 37.0,
+      "metric": "TTFT",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "e2e",
+     "evidence": [
+      "rn_pf_exp_dsv41_prewarm_jit_spike"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "kvcache",
+     "target": "kvcache.reuse_and_events.cache_event_sync_and_flush_audit",
+     "ask": "提供进程内全层池与外部独立 L3 的清空及零残留核验接口",
+     "contract": "换臂后可驱逐词元与金丝雀探测严格 0 命中"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "SGLang 25c1c439 清存漏清外部 L3、指标刷新慢 17–30 秒及 bootstrap 冲突",
+     "type": "VERSION_TRAP",
+     "detail": "内置 /flush_cache 不清理独立外部 L3 且 /health 会写缓存；分离部署中外部路由覆盖 DP 秩若未对齐 follow_bootstrap_room 会报 KVPoll.Failed。",
+     "evidence": [
+      "rn_kv_dsv41_flush_verify_traps",
+      "rn_srv_sglang_follow_bootstrap_conflict"
+     ]
+    },
+    {
+     "title": "无盐预热零预灌基准，或换臂漏清多模态 EncoderCacheManager",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "直接用无 cache_salt 样本预热且不全清会提前写满前缀池；漏清独立视觉编码池则会让下一臂同图跳过视觉塔计算而虚增吞吐。",
+     "evidence": [
+      "rn_ea_preflight_vllm_cache_salt",
+      "rn2_kv_vllm_mm_encoder_cache"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_ea_reanchor_preflight_gates",
+    "rn_ea_preflight_mem_fraction_oom",
+    "rn_ea_preflight_vllm_cache_salt",
+    "rn_kv_dsv41_flush_verify_traps",
+    "rn2_kv_vllm_mm_encoder_cache",
+    "rn_ea_monitor_timeslice_warmup",
+    "rn_pf_exp_dsv41_prewarm_jit_spike",
+    "rn_srv_sglang_follow_bootstrap_conflict"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_e2e",
+   "topic": "e2e.deploy_and_benchmark",
+   "domain": "e2e"
+  },
+  {
+   "id": "e2e.deploy_and_benchmark.workload_realism_and_client_calib",
+   "kind": "established",
+   "title": "多进程压测客户端校准、流式词数口径统一与真实负载守恒",
+   "summary": "高并发下改用多进程压测客户端解除单核 GIL 瓶颈，统一非空首包、多词块 ITL/TPOT 与服务端真实生成词数口径，并核验解码批次饱和率、截止零丢单与实测前沿内插。",
+   "principles": [
+    "P03",
+    "P08",
+    "P12"
+   ],
+   "idea": {
+    "problem": "高 QPS 下单进程客户端受 Python GIL 限制会将观测吞吐压低数倍，混算空首帧或把多词流式块间隔当每词耗时也会扭曲延迟；而用合成词元、欠供流单压、截止丢慢单或离线吞吐固定折算在线，都会得出失真结论。",
+    "insight": "实测吞吐受服务端与客户端流式块解析上限中的较小者制约：1,000 QPS 下单进程客户端吞吐仅为多进程的 1/7.2。同时开环与离线吞吐比随模型在 85%–98% 间大幅变动，单压欠供流则会因实际批次不满测出假低延迟。统一多进程客户端与流式口径、核验批次饱和度与截止零丢单并在实测前沿内插，才能保证单压与正式跑分守恒。",
+    "how": [
+     "请求率 > 100 QPS 时改用多进程 AIPerf（保持单核 CPU < 70%）；闭环仅传 --concurrency，开环仅传 --request-rate，避免混传改变限流模式。",
+     "锁定首个非空内容块计 TTFT，显式传 include_usage 取服务端真实词数算 TPOT；开启投机或合批单块返多词时严格按均摊 TPOT 对账。",
+     "采用真实词元与图像分布及 >= 600–900 秒有效窗口；单压解码核验饱和率 >= 0.95，预填开启与线上一致的多级缓存。",
+     "限时工具强制核验 end_in_flight == 0 且 cancelled == 0；改精度或草稿头后关闭 ignore_eos 复测自然接受率，跨方案仅在实测 1000/TPOT 前沿内插。"
+    ],
+    "when_to_think": "客户端单核 CPU 近 100%、更换压测脚本后延迟偏移、开启投机解码后 ITL 比 TPOT 高一倍以上，及单压标定与正式跑分前。"
+   },
+   "physics": "R_tok_obs=min(R_tok_srv,N_cli*k_chunk/t_gil)（差 7.2 倍）；TPOT=(E2EL-TTFT_nonempty)/max(OSL_true-1,1)，E[ITL]=k_chunk*TPOT；eta_feed>=0.95；N_sent==N_done。",
+   "gain_sources": [
+    {
+     "source": "切换多进程压测客户端解除 GIL 瓶颈，并统一非空首包与 ITL/TPOT 口径",
+     "why": "将高频收发与流式解析分摊至多核以消除客户端积压假象，并防止把多词块间隔误判为每词解码变慢。",
+     "typical": "1,000 QPS 下多进程吞吐达单进程 7.2 倍（还原 +622%），消除投机解码下 ITL 比 TPOT 高约 2 倍的误判",
+     "evidence": [
+      "rn2_ea_bench_client_gil_7x"
+     ]
+    },
+    {
+     "source": "全开真实缓存通路做单压标定、实测前沿内插与截止零丢单校验",
+     "why": "提前暴露远端存储短尾轮询挂起、多轮并发折减与开环随机排队损耗，防止按理想满批错误排产。",
+     "typical": "提前检出远端存储尾轮询导致的 13% 预填降速，消除跨模型 Server/Offline 比横跨 85.36%–97.87% 的折算误差",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)",
+      "DeepSeek-R1@DGX B300(SM103)"
+     ],
+     "evidence": [
+      "rn2_ea_mlperf_server_offline_gap"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "跨脚本混比空首帧与结束帧时间戳，或投机解码下拿 ITL 核对 TPOT",
+     "symptom": "同一服务换压测脚本后延迟偏移，或开启投机解码后总耗时下降但报告的 ITL 反而翻倍。",
+     "cause": "各脚本对空首帧与 [DONE] 结束边界定义不兼容；投机一帧返回多词，ITL 记录块间隔而未按词数均摊。",
+     "mitigation": "锁定单一多进程 AIPerf 客户端，显式传 include_usage 并统一看均摊 TPOT。",
+     "evidence": [
+      "rn2_ea_bench_vllm_vs_sglang_incomp"
+     ]
+    },
+    {
+     "issue": "限时截止直接丢弃在途慢单，或用 200–300 秒短窗测长周期多轮负载",
+     "symptom": "报告的平均与 p99 尾延迟偏低但完结数少于发送数，或短窗吞吐与正式长窗严重不符。",
+     "cause": "部分工具在 --duration 到点时丢弃排队慢单造成幸存者偏差；多轮单通道周期达 46–60 秒，短窗难达稳态。",
+     "mitigation": "跑后强检 end_in_flight == 0 与 cancelled == 0，多轮闭环有效窗口不少于 900 秒。",
+     "evidence": [
+      "rn_ea_phys_trtllm_duration_drop"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 0.0,
+    "high_pct": 622.0,
+    "assumption": "低 QPS 下单进程未饱和时差异为 0%；1,000 QPS 下切多进程还原 +622%（7.2 倍）观测吞吐。",
+    "basis": "verified"
+   },
+   "evidence_tier": "verified",
+   "variants": [
+    {
+     "name": "高 QPS AIPerf",
+     "when": "请求率 > 100 QPS、高吞吐流式或开启投机解码与流式块合并时",
+     "note": "启用 10 进程以上多进程 AIPerf 解除单核 GIL 限制，并以真实词数均摊的 TPOT 替代块间隔 ITL。"
+    },
+    {
+     "name": "闭环多轮",
+     "when": "含客户端思考间隔与历史累积的多轮 Agentic 闭环会话负载时",
+     "note": "计入会话间隔导致的引擎活跃并发折减（约 0.23*C），保持有效窗口 >= 900 秒且截止零丢单。"
+    },
+    {
+     "name": "开环内插",
+     "when": "按泊松或突发请求率发压的开环在线服务（arrival:open_qps）对比时",
+     "note": "严禁拿离线吞吐乘固定折扣换算，仅在实测交互速率区间 [I_min, I_max] 内做内插。"
+    }
+   ],
+   "merged_from": [
+    "e2e.measurement_physics.workload_realism",
+    "e2e.measurement_physics.benchmark_tool_calibration"
+   ],
+   "implementations": [
+    {
+     "name": "NVIDIA AIPerf 与 MLPerf Server",
+     "where": "aiperf & MLPerf & vllm bench",
+     "verified_platforms_dtypes": "SM90/100/103/120（全精度）",
+     "verified_models": "DeepSeek-R1, gpt-oss-120b",
+     "perf_and_pitfalls": "10 进程消除 1/7.2 单核低估；禁离线固定折算，强制核验零丢单与前沿内插。",
+     "status": "MEASURED_EXTERNAL",
+     "observed_in": [
+      "DeepSeek-R1@DGX B300(SM103)"
+     ],
+     "refnotes": [
+      "rn2_ea_bench_aiperf_multiprocess"
+     ]
+    },
+    {
+     "name": "真实缓存单压与零卡时回放",
+     "where": "t02 回放 & 单压报告",
+     "verified_platforms_dtypes": "SM120（NVFP4，SGLang）",
+     "verified_models": "DeepSeek-V4.1-Flash, GLM-5.3-Flash",
+     "perf_and_pitfalls": "真实缓存单压检出 13% 尾轮询降速，离线回放零卡时还原 0.23*C 活跃度。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn2_sz_glm53_l3_poll_13pct_drop"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_e2e_deploy_and_benchmark_mp_client_calib",
+     "title": "切换多进程 AIPerf，锁定 include_usage/TPOT 并核验批次饱和率 >= 0.95 与零丢单",
+     "track": "practice",
+     "trigger": "请求率 > 100 QPS、开启投机解码或单压与正式压测前",
+     "expected_gain": "消除最高 7.2 倍客户端 GIL 压制与 13%–15% 口径偏差",
+     "gain_estimate": {
+      "low_pct": 0.0,
+      "high_pct": 622.0,
+      "metric": "吞吐",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "e2e",
+     "evidence": [
+      "rn2_ea_bench_client_gil_7x"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "sizing",
+     "target": "sizing.workload_and_calibration.controlled_pd_stress_calibration",
+     "ask": "在全开真实缓存且解码批次饱和率 >= 0.95 下采集单压曲线",
+     "contract": "交付覆盖线上并发且零外推的单压标定曲线"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "高 QPS 用单进程异步客户端，或拿离线吞吐固定折算与截止丢慢单",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "单进程在 1,000 QPS 下因 GIL 跌至多进程的 1/7.2；Server 与 Offline 吞吐比跨模型差超 12 个百分点；截止丢弃慢单会人为美化尾延迟。",
+     "evidence": [
+      "rn2_ea_bench_client_gil_7x",
+      "rn2_ea_mlperf_server_offline_gap"
+     ]
+    },
+    {
+     "title": "流式接口漏传 include_usage、混读 ITL/TPOT 或跨压测脚本混比",
+     "type": "CONFIG_TRAP",
+     "detail": "漏传 include_usage 会退回按预设长度估算而低估真实 TPOT；多词块下 ITL 不等于每词耗时；不同脚本首末帧定义不兼容。",
+     "evidence": [
+      "rn2_ea_bench_sglang_oai_usage_trap",
+      "rn2_ea_vllm_itl_vs_tpot_specdec"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_ea_phys_agentx_locked_contract",
+    "rn2_ea_mlperf_server_offline_gap",
+    "rn_ea_phys_iso_interactivity",
+    "rn_ea_phys_trtllm_duration_drop",
+    "rn2_sz_replay_062126_t02",
+    "rn2_sz_glm53_l3_poll_13pct_drop",
+    "rn2_ea_bench_aiperf_multiprocess",
+    "rn2_ea_bench_vllm_vs_sglang_incomp",
+    "rn2_ea_bench_client_gil_7x",
+    "rn2_ea_vllm_itl_vs_tpot_specdec",
+    "rn2_ea_bench_sglang_oai_usage_trap"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_e2e",
+   "topic": "e2e.deploy_and_benchmark",
+   "domain": "e2e"
+  },
+  {
+   "id": "e2e.deploy_and_benchmark.active_micro_burnin_fingerprint",
+   "kind": "proposal",
+   "title": "加载权重前短时并发微压测与同速节点编组",
+   "summary": "设想方案：在加载模型权重前全卡并发运行 10–15 秒计算、机内互连与 RDMA 满载微压测，按稳态频率与实测带宽指纹提前筛除快速热降频和边际重传慢节点。",
+   "principles": [
+    "P03",
+    "P12"
+   ],
+   "idea": {
+    "problem": "空载 0 MiB 静态体检无法暴露散热硅脂老化引起的秒级满载热降频、PCIe 隐性降宽或光模块在高吞吐下才触发的边际误码重传。",
+    "insight": "多机并行只要混入 1 台降频 df 或重传 delta_retx 的慢机，全组步耗即被拉长 T_gpu*df + (S_inter/BW_0)*(delta_retx/(1-delta_retx))。热阻劣化与边际误码在连续满载 8–10 秒即可显现；在加载权重前用 15 秒微探针按指纹优选极差 <= 2% 的同速节点组，可提前消除长窗口同步等待与测速方差。",
+    "how": [
+     "全卡连续运行 10 秒稠密矩阵乘与显存读写，采集第 8–10 秒实测频率 f_eff、显存带宽 BW_mem 与温升斜率 dT/dt。",
+     "并发测试机内 PCIe/NVLink 双向带宽（>= 标称 85%）及 5 秒全口 GPUDirect RDMA 写入，读取计数器区分 CRC 误码与 PFC 拥塞。",
+     "汇总 {f_eff, BW_mem, BW_intra, BW_rdma} 指纹，剔除偏离中位数 > 3% 或新增物理误码的慢机并按极差 <= 2% 编组。"
+    ],
+    "when_to_think": "在 >= 4 节点池挑机时静态体检全绿，但多机压测波动偏大、单卡温升过快或怀疑光模块重传时验证。"
+   },
+   "physics": "dT_step=T_gpu*df/(1-df)+(S_inter/BW_0)*(delta_retx/(1-delta_retx))；T_burn(10–15s)<<T_formal(>=900s)。",
+   "gain_sources": [
+    {
+     "source": "提前筛除散热老化导致的秒级满载热降频慢卡",
+     "why": "分布式同步受最慢卡制约，在加载权重前剔除热退化节点可省去全组在通信栅栏前的空等。",
+     "typical": "暂无可靠数字（理论剔除降频 5%–10% 的老化慢机可恢复整组 5%–10% 同步吞吐）",
+     "evidence": [
+      "rn_ea_phys_power_cap_overrides_lgc"
+     ]
+    },
+    {
+     "source": "主动满载写入配合硬件计数器隔离边际重传光模块",
+     "why": "用 5 秒满速 RDMA 流量配 CRC 计数检查，识别空载链路正常但高负载反复重传的隐患端口。",
+     "typical": "暂无可靠数字（理论可降低跨机传输与全交换通信的长尾抖动及异常重跑率）",
+     "evidence": [
+      "rn_ea_health_rdma_hca_guard"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "10–15 秒短时预烧漏检机柜风道层面的慢速积热",
+     "symptom": "微压测时结温 < 85°C，但正式压测连续满载 15 分钟后因进风升温触发降频。",
+     "cause": "芯片结温秒级响应硅脂热阻，但散热器与机柜风道达到热平衡通常需要数分钟。",
+     "mitigation": "联合考察温升斜率 dT/dt 与初始温度，并在正式长窗口期间保留 dmon 持续监控。",
+     "evidence": [
+      "rn_ea_phys_power_cap_overrides_lgc"
+     ]
+    },
+    {
+     "issue": "共享网络突发背景流量干扰微压测 RDMA 带宽读数",
+     "symptom": "跨机测速偶发偏低，单凭一次带宽读数剔除容易误杀硬件健康的节点。",
+     "cause": "仅看应用层带宽难以区分邻居作业引发的瞬时拥塞与本机光模块物理误码。",
+     "mitigation": "联查硬件计数器：出现物理 CRC 误码直接隔离，仅见 PFC 拥塞计数增长则退避复测。",
+     "evidence": [
+      "rn_ea_health_rdma_hca_guard"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 2.0,
+    "high_pct": 10.0,
+    "assumption": "理论推导：老化节点池存在退化 3%–10% 慢机时成立；全新同构池增益接近 0%。",
+    "basis": "theory"
+   },
+   "evidence_tier": "theory",
+   "variants": [
+    {
+     "name": "PCIe+RoCE",
+     "when": "4 节点及以上 PCIe 机内拓扑配 RoCE/IB 跨机网络挑机时",
+     "note": "重点采集满载第 8–10 秒频率 f_eff、双向 DMA 带宽与全口 RDMA 持续写入下的零 CRC 误码。"
+    },
+    {
+     "name": "NVSwitch/NVL72",
+     "when": "单机 NVSwitch 或多机 NVLink 机柜（MNNVL）高带宽互联挑机时",
+     "note": "叠加全对卡间 NVLink 并发读写测速，并核验压测前后 replay 与 link recovery 计数零增长。"
+    }
+   ],
+   "merged_from": [
+    "e2e.cluster_health.active_micro_burnin_fingerprint"
+   ],
+   "implementations": [],
+   "validation_plan": {
+    "minimal_experiment": "用 <= 15 秒探针（绑定 EXIT 保 0 MiB）采集 4–8 台合格机指纹，取高低分双机各跑 5 分钟单压对比吞吐与标准差。",
+    "success_criteria": "20 秒内筛出实测偏低 > 3% 的慢机，优选节点组内同臂极差 <= 1.5%。",
+    "kill_criteria": "若 10 秒与 15 分钟频率相关性 < 0.5，或全池极差本身 < 0.5%，则停止维护。",
+    "effort": "中"
+   },
+   "risks": [
+    "短时探针不替代长窗运行期的机柜风道积热监控",
+    "若未区分瞬时 PFC 拥塞与物理 CRC 误码，在共享网络高峰易误筛节点"
+   ],
+   "opt_points": [
+    {
+     "id": "op_e2e_deploy_and_benchmark_burnin_selector",
+     "title": "在加载权重前接入 15 秒并发微压测探针并按速率指纹同速编组",
+     "track": "long_term",
+     "trigger": ">= 4 节点共享池静态全绿但多机压测波动偏大时",
+     "expected_gain": "隔离快速热降频与边际重传慢机，降低多机同步等待",
+     "gain_estimate": {
+      "low_pct": 2.0,
+      "high_pct": 10.0,
+      "metric": "吞吐",
+      "basis": "theory"
+     },
+     "effort": "中",
+     "owner_role": "e2e",
+     "evidence": [
+      "rn2_ea_dcgm_diag_active"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "e2e",
+     "target": "tools.health_and_comm_probes.nvidia_smi_and_dcgm_diagnostics",
+     "ask": "提供 10 秒计算/DMA/RDMA 微负载与温升斜率采集脚本",
+     "contract": "15 秒内输出指纹 JSON 并确保退出恢复 0 MiB"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "微压测探针异常中断未挂载 EXIT 清理钩子导致显存残留",
+     "type": "CONFIG_TRAP",
+     "detail": "微压测本身占用显存并拉起计算核，脚本必须绑定 trap EXIT/INT/TERM 确保退出后全卡恢复 0 MiB。",
+     "evidence": [
+      "rn_ea_health_six_point_gate"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_ea_phys_power_cap_overrides_lgc",
+    "rn2_ea_dcgm_diag_active",
+    "rn_ea_health_rdma_hca_guard",
+    "rn2_ea_hw_dcgm_nvlink_errors",
+    "rn_ea_health_six_point_gate"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_e2e",
+   "topic": "e2e.deploy_and_benchmark",
+   "domain": "e2e"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "e2e.cluster_health.amd_rocm_xgmi_check",
+   "why": "非NV"
+  },
+  {
+   "v2_method": "e2e.deploy_repro.keepalive_frontend",
+   "why": "归入 serving.frontend"
+  },
+  {
+   "v2_method": "e2e.deploy_repro.adaptive_frontend_backpressure",
+   "why": "归入 serving.frontend"
+  },
+  {
+   "v2_method": "e2e.deploy_repro.immutable_manifest_fingerprint",
+   "why": "由增量覆盖断言覆盖"
+  },
+  {
+   "v2_method": "e2e.preflight_warmup.declarative_dryrun_envelope_synthesizer",
+   "why": "合入 L_max 探针"
+  },
+  {
+   "v2_method": "e2e.preflight_warmup.epoch_generation_instant_cache_fence",
+   "why": "由 cache_salt 与联清覆盖"
+  }
+ ],
+ "domain": "e2e"
+}

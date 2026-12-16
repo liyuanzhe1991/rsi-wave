@@ -1,0 +1,448 @@
+{
+ "id": "comm",
+ "title": "通信",
+ "owner_role": "comm",
+ "mission": "物理互联拓扑（NVLink / MNNVL / PCIe / RDMA）与通信运行时；稠密集合通信：对称内存单边归约、硬件多播与尾核融合；MoE 专家并行稀疏派发与合并传输（DeepEP / GIN / MNNVL / IBGDA）；P/D 分离与跨存储层 KV 状态传输；计算与通信重叠：微批交错、分块融合与 SM 资源隔离",
+ "routing_rules": [
+  {
+   "when": "机内 NVSwitch 多卡压延迟、省 SM 与核内直发",
+   "traits_all": [
+    "intra:nvswitch"
+   ],
+   "traits_any": [],
+   "numeric": "gpus_per_node>=2",
+   "then_topics": [
+    "comm.interconnect_runtime"
+   ],
+   "first_methods": [
+    "comm.interconnect_runtime.symm_mem_and_nccl_device_api",
+    "comm.interconnect_runtime.nccl_cost_tuning_direct_nic_and_efa",
+    "comm.interconnect_runtime.unified_vmm_mr_pool"
+   ]
+  },
+  {
+   "when": "MNNVL 统一地址域单边 FIFO 捕图与 Direct NIC",
+   "traits_all": [
+    "intra:mnnvl"
+   ],
+   "traits_any": [],
+   "numeric": "nvlink_domain_gpus>=16",
+   "then_topics": [
+    "comm.interconnect_runtime"
+   ],
+   "first_methods": [
+    "comm.interconnect_runtime.symm_mem_and_nccl_device_api",
+    "comm.interconnect_runtime.nccl_cost_tuning_direct_nic_and_efa"
+   ]
+  },
+  {
+   "when": "无 NVLink PCIe 多卡守 PXB/NUMA、防写折损或开 1:1 环回",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "gpus_per_node>=2 && nvlink_gbps==0",
+   "then_topics": [
+    "comm.interconnect_runtime"
+   ],
+   "first_methods": [
+    "comm.interconnect_runtime.pcie_numa_and_gdr_topology",
+    "comm.interconnect_runtime.nccl_cost_tuning_direct_nic_and_efa"
+   ]
+  },
+  {
+   "when": "多机跨网打通 GDR 或 NET/OFI、对齐无损队列并控并行半径",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "nodes>=2 && nic_gbps>=100",
+   "then_topics": [
+    "comm.interconnect_runtime"
+   ],
+   "first_methods": [
+    "comm.interconnect_runtime.pcie_numa_and_gdr_topology",
+    "comm.interconnect_runtime.nccl_cost_tuning_direct_nic_and_efa",
+    "comm.interconnect_runtime.symm_mem_and_nccl_device_api"
+   ]
+  },
+  {
+   "when": "单 NVLink 域 TP 解码",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "nvlink_gbps>=400",
+   "then_topics": [
+    "comm.collectives"
+   ],
+   "first_methods": [
+    "comm.collectives.in_network_nvls_and_ib_sharp",
+    "comm.collectives.ar_finalize_norm_quant_fusion"
+   ]
+  },
+  {
+   "when": "多节点同轨 IB",
+   "traits_all": [
+    "inter:ib",
+    "rail:optimized"
+   ],
+   "traits_any": [],
+   "numeric": "",
+   "then_topics": [
+    "comm.collectives"
+   ],
+   "first_methods": [
+    "comm.collectives.in_network_nvls_and_ib_sharp"
+   ]
+  },
+  {
+   "when": "无 NVLink PCIe 小包通信",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "nvlink_gbps<=0 && isl_p50<=16384",
+   "then_topics": [
+    "comm.collectives"
+   ],
+   "first_methods": [
+    "comm.collectives.symm_oneshot_twoshot_and_slotted_rs",
+    "comm.collectives.ar_finalize_norm_quant_fusion"
+   ]
+  },
+  {
+   "when": "长预填大包 AllReduce",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "isl_p50>=16384",
+   "then_topics": [
+    "comm.collectives"
+   ],
+   "first_methods": [
+    "comm.collectives.topology_algo_and_quantized_ar"
+   ]
+  },
+  {
+   "when": "大词表或开 DCP",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "vocab>=100000",
+   "then_topics": [
+    "comm.collectives"
+   ],
+   "first_methods": [
+    "comm.collectives.algebraic_pre_reduce_vocab_and_lse",
+    "comm.collectives.sharded_lse_topk_push"
+   ]
+  },
+  {
+   "when": "NVSwitch 或 MNNVL 宽 EP",
+   "traits_all": [
+    "moe:fine"
+   ],
+   "traits_any": [],
+   "numeric": "nvlink_domain_gpus>=8 && experts>=64",
+   "then_topics": [
+    "comm.moe_a2a"
+   ],
+   "first_methods": [
+    "comm.moe_a2a.nvswitch_and_mnnvl_onesided_a2a",
+    "comm.moe_a2a.quantized_payload_and_locality_a2a"
+   ]
+  },
+  {
+   "when": "纯 PCIe 多机配 DMA-BUF RDMA 宽 EP",
+   "traits_all": [
+    "moe:fine",
+    "gdr:dmabuf"
+   ],
+   "traits_any": [],
+   "numeric": "nodes>=2 && experts>=64",
+   "then_topics": [
+    "comm.moe_a2a"
+   ],
+   "first_methods": [
+    "comm.moe_a2a.mooncake_ep",
+    "comm.moe_a2a.quantized_payload_and_locality_a2a"
+   ]
+  },
+  {
+   "when": "NVSwitch 配跨机 IB/RoCE/EFA 宽 EP 或高并发偏斜",
+   "traits_all": [
+    "moe:fine",
+    "intra:nvswitch"
+   ],
+   "traits_any": [],
+   "numeric": "nodes>=2 && experts>=64",
+   "then_topics": [
+    "comm.moe_a2a"
+   ],
+   "first_methods": [
+    "comm.moe_a2a.deepep_and_nccl_gin_slotted_a2a",
+    "comm.moe_a2a.quantized_payload_and_locality_a2a",
+    "comm.moe_a2a.hierarchical_dedup_combine"
+   ]
+  },
+  {
+   "when": "PCIe 机型，每卡一张 RoCE 网卡",
+   "traits_all": [
+    "intra:pcie_pxb",
+    "inter:roce",
+    "nic_ratio:1to1"
+   ],
+   "traits_any": [],
+   "numeric": "nic_gbps>=200",
+   "then_topics": [
+    "comm.kv_transfer"
+   ],
+   "first_methods": [
+    "comm.kv_transfer.zero_copy_rdma_mnnvl_and_nixl",
+    "comm.kv_transfer.hetero_layout_mapping"
+   ]
+  },
+  {
+   "when": "NVL72 机柜内 P/D 同在 NVLink 域",
+   "traits_all": [
+    "intra:mnnvl"
+   ],
+   "traits_any": [],
+   "numeric": "nvlink_domain_gpus>=36",
+   "then_topics": [
+    "comm.kv_transfer"
+   ],
+   "first_methods": [
+    "comm.kv_transfer.zero_copy_rdma_mnnvl_and_nixl"
+   ]
+  },
+  {
+   "when": "大 KV 稠密模型长上下文，网卡共享",
+   "traits_all": [
+    "attn:gqa",
+    "nic_ratio:shared"
+   ],
+   "traits_any": [],
+   "numeric": "kv_bytes_per_tok>=65536 && isl_p50>=8192",
+   "then_topics": [
+    "comm.kv_transfer"
+   ],
+   "first_methods": [
+    "comm.kv_transfer.layerwise_streaming_and_wire_compression",
+    "comm.kv_transfer.hetero_layout_mapping"
+   ]
+  },
+  {
+   "when": "细粒度 MoE 宽 EP 高并发",
+   "traits_all": [
+    "moe:fine"
+   ],
+   "traits_any": [],
+   "numeric": "concurrency>=128 && gpus_per_node>=4",
+   "then_topics": [
+    "comm.compute_comm_overlap"
+   ],
+   "first_methods": [
+    "comm.compute_comm_overlap.microbatch_and_branch_interleaving",
+    "comm.compute_comm_overlap.device_initiated_and_sm_budget"
+   ]
+  },
+  {
+   "when": "低并发紧 TPOT 解码或机内 TP 通信突出",
+   "traits_all": [
+    "intra:nvswitch"
+   ],
+   "traits_any": [],
+   "numeric": "concurrency<128 && gpus_per_node>=2",
+   "then_topics": [
+    "comm.compute_comm_overlap"
+   ],
+   "first_methods": [
+    "comm.compute_comm_overlap.device_initiated_and_sm_budget",
+    "comm.compute_comm_overlap.tiled_gemm_collective_overlap",
+    "comm.compute_comm_overlap.wave_aware_cta_throttling"
+   ]
+  },
+  {
+   "when": "32K+ 长文序列并行、P/D 传 KV 或流水预填",
+   "traits_all": [
+    "work:longctx"
+   ],
+   "traits_any": [],
+   "numeric": "isl_p50>=32768",
+   "then_topics": [
+    "comm.compute_comm_overlap"
+   ],
+   "first_methods": [
+    "comm.compute_comm_overlap.pipeline_and_ring_cp_overlap"
+   ]
+  }
+ ],
+ "routing_disclaimer": "路由按“已验证 → 有明确支持 → 理论推导 → 设想方案（须先做最小验证）”四层展示，层内结合单步通信毫秒占比按预估收益排序；本规则不保证全面，新拓扑、新库版本或未覆盖瓶颈须做全面搜索与独立建模。",
+ "north_star_metrics": [
+  "小包启动延迟 α（μs/op）与暴露通信占比（%）：解码 <=512 KiB 集合通信或派发的单次延迟及扣除重叠后的关键路径占比",
+  "有效总线带宽 BusBW（GB/s）与流量倍数 κ：大包归约、宽专家并行 A2A 与 KV 传输相对单链线速达成率及转发放大比",
+  "同步与主机介入开销：每步显式栅栏次数、CPU 长度同步次数（目标为 0）及静态图（CUDA/HIP Graph）100% 捕获率",
+  "归约与量化传输精度：集合归约保持单级 FP32（或多播高精度）累加，FP8/INT8/NVFP4 通信压缩通过精度与接受率门禁"
+ ],
+ "owns": [
+  "集合通信与融合归约（comm.intranode_collectives：Ring/Tree/NVLS/SymmMem 拐点选路、IB SHARP、单级 FP32 CAR-v2 与 Lamport-Push RS/RSv、AR+Norm+Quant 融合、FP8/INT8 量化 AR、分片单播 P2P）",
+  "通信重叠传输底座（comm.overlap_substrate：LSA/Multimem/GIN/IBGDA 核内单边通道、GEMM+AR/RS 分块融合、TBO/DBO/SBO 双槽隔离缓冲及跨机 PP 异步 P2P 通道）",
+  "计算与通信/IO 重叠总纲（comm.compute_comm_overlap：统一暴露耗时与 SM/带宽争用模型，统筹微批交错、算子细粒度重叠、核内持久化融合、分层流水、主机准备与存储 IO 重叠六类方法族）"
+ ],
+ "not_owns": [
+  {
+   "what": "解码并行选型（TP/Wide-EP/Hybrid/DCP/Helix）、静态图分桶、单波次上限与 TBO/SBO/DBO 开关决策",
+   "handoff_to": "decode"
+  },
+  {
+   "what": "预填并行选型（DP/PP/TP/DEP/PCP）、分块词数预算与队列抢占策略",
+   "handoff_to": "prefill"
+  },
+  {
+   "what": "纯 GPU 计算核与数值格式（MegaMoE 计算体、分组矩阵乘、注意力核与独立量化核）",
+   "handoff_to": "kernels"
+  },
+  {
+   "what": "混部或 P-D/AFD/EPD 架构决策、前缀路由、占槽时机与 HTTP/SSE 前端协议",
+   "handoff_to": "serving"
+  },
+  {
+   "what": "多级缓存容量规划、写回驱逐策略、前缀复用及混合状态检查点管理",
+   "handoff_to": "kvcache"
+  },
+  {
+   "what": "投机草稿选型、步长控制及关闭 ignore_eos 的自然接受率标定",
+   "handoff_to": "specdec"
+  },
+  {
+   "what": "负载回放、单压标定、网卡容量上限核算与 P:D 整数配比仿真",
+   "handoff_to": "sizing"
+  },
+  {
+   "what": "集群空卡预检、容器复现部署、清缓存热身及长稳监控归因",
+   "handoff_to": "e2e"
+  },
+  {
+   "what": "ABBA 统计复核、千题客观精度门禁及版本守卫与物理上限盲审",
+   "handoff_to": "audit"
+  },
+  {
+   "what": "nccl-tests、ib_write_bw、Nsight/Kineto 工具命令与防误用规程",
+   "handoff_to": "tools"
+  }
+ ],
+ "glossary": [
+  {
+   "term": "BusBW",
+   "plain": "有效总线带宽（GB/s），按集合算法系数折算的单卡等效吞吐，可直接对比单链线速。"
+  },
+  {
+   "term": "GDR (DMA-BUF / peermem)",
+   "plain": "GPUDirect RDMA，网卡经 dma-buf 或 nvidia_peermem 直读直写显存，免主机中转。"
+  },
+  {
+   "term": "IBGDA / GIN",
+   "plain": "GPU 核在设备端直接向网卡门铃发起 RDMA 单边操作，省去 CPU 代理线程唤醒。"
+  },
+  {
+   "term": "NVLS / Multimem",
+   "plain": "利用 NVSwitch 硬件多播与网内归约完成集合通信，归约占用 SM 降至个位数。"
+  },
+  {
+   "term": "MNNVL",
+   "plain": "多节点 NVLink 统一交换域（如 72 卡域），支持跨托盘 GPU 高带宽对称地址直访。"
+  },
+  {
+   "term": "LSA / SymmMem",
+   "plain": "把同域多卡显存映射为对称虚拟地址窗口，供核内直访并兼容静态图捕获。"
+  },
+  {
+   "term": "EFA SRD",
+   "plain": "AWS 弹性结构网卡的多路径乱序数据报协议，经 libfabric 与 aws-ofi-nccl 接入。"
+  },
+  {
+   "term": "Lamport 哨兵",
+   "plain": "接收缓冲内嵌世代号标志，发送端单边写数据与标志，接收端轮询世代号免全局栅栏。"
+  }
+ ],
+ "input_axes": [
+  {
+   "axis": "network",
+   "why": "决定硬件多播与对称直访；PCIe 区分 PXB 与 SYS 防 Posted-Write 降速；intra:none 无机内通信",
+   "routes_to": [
+    "comm.interconnect_runtime",
+    "comm.collectives",
+    "comm.moe_a2a",
+    "comm.compute_comm_overlap"
+   ]
+  },
+  {
+   "axis": "network",
+   "signal": "inter:{ib,roce,efa,tcp,none} · gdr:{dmabuf,peermem,none} · gin:{yes,no} · nic_ratio:{1to1,shared} · rail:{optimized,shared} · nic_gbps, nodes",
+   "why": "决定跨机 EP/PP/KV 能否开 GDR 与 IBGDA/GIN；1:1 网卡助 PCIe 大包归约；EFA/TCP 推动跨机异步 PP",
+   "routes_to": [
+    "comm.interconnect_runtime",
+    "comm.collectives",
+    "comm.moe_a2a",
+    "comm.kv_transfer",
+    "comm.compute_comm_overlap"
+   ]
+  },
+  {
+   "axis": "hardware",
+   "why": "决定 TMA/PDL、预编译核兼容、低比特量化吞吐，及通信核对计算 SM 与带宽的争用",
+   "routes_to": [
+    "comm.interconnect_runtime",
+    "comm.collectives",
+    "comm.moe_a2a",
+    "comm.compute_comm_overlap"
+   ]
+  },
+  {
+   "axis": "storage",
+   "signal": "host:{numa1,numa2,grace_c2c} · store:{nvme,pfs,object,remote_dram} · host_dram_gb, c2c_gbps, nvme_gbps, pfs_gbps",
+   "why": "NUMA 与 Grace C2C/Direct NIC 决定亲和与直连带宽；远端池/NVMe 决定 KV 传输与 IO 重叠",
+   "routes_to": [
+    "comm.interconnect_runtime",
+    "comm.kv_transfer",
+    "comm.compute_comm_overlap"
+   ]
+  },
+  {
+   "axis": "software",
+   "signal": "engine:{sglang,vllm,trtllm,lmdeploy,tgi} · engine_version, cuda_version, nccl_version, kernel_libs",
+   "why": "决定 SymmMem、GIN、预编译 cubin 与跨机对称窗是否存在软件库版本限制",
+   "routes_to": [
+    "comm.interconnect_runtime",
+    "comm.collectives",
+    "comm.moe_a2a",
+    "comm.kv_transfer",
+    "comm.compute_comm_overlap"
+   ]
+  },
+  {
+   "axis": "model",
+   "signal": "attn:{mha,gqa,mla,dsa,swa,kda,gdn,mamba,hybrid_linear} · moe:{dense,fine,coarse} · wq×aq×kvq · qscale · draft · extra:{engram,vit,lora} · experts, topk, kv_bytes_per_tok",
+   "why": "细粒度 MoE 触发变长 A2A；激活精度决定低比特 Combine/AR；KV 字节与 vit 决定跨机流量；草稿触发分片校验",
+   "routes_to": [
+    "comm.collectives",
+    "comm.moe_a2a",
+    "comm.kv_transfer",
+    "comm.compute_comm_overlap"
+   ]
+  },
+  {
+   "axis": "task",
+   "signal": "work:{chat,rag,code,agentic_multiturn,longctx,reasoning_long_out,batch_offline,structured_output,multi_lora} · arrival · isl_p50, osl_p50, concurrency",
+   "why": "长输入产生百 MB 归约与 GB 级 KV 流；多秩长度不均带来到达偏斜，使单边推送优于双边同步",
+   "routes_to": [
+    "comm.collectives",
+    "comm.kv_transfer",
+    "comm.compute_comm_overlap"
+   ]
+  },
+  {
+   "axis": "sla",
+   "signal": "tpot_ms, ttft_p50_s, ttft_p99_s · acc_gate:{strict,relaxed}",
+   "why": "紧 TPOT 推动微秒级原语与核内/微批重叠；紧 TTFT P99 防慢传输阻塞；strict 要求单级 FP32 累加与精度复验",
+   "routes_to": [
+    "comm.collectives",
+    "comm.moe_a2a",
+    "comm.kv_transfer",
+    "comm.compute_comm_overlap"
+   ]
+  }
+ ]
+}

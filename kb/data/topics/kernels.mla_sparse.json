@@ -1,0 +1,1133 @@
+{
+ "id": "kernels.mla_sparse",
+ "category": "compute_and_kernels",
+ "owner_role": "kernels",
+ "title": "MLA 潜变量吸收、原生低比特 MLA 与稀疏索引注意力核",
+ "summary": "矩阵吸收使多头共享单潜变量，结合 Hopper/Blackwell 保位置精度的 FP8 与二维块 NVFP4 核、分层稀疏索引器及宽头整除切分，压每词字节、提算力并消无效扫描。",
+ "principles": [
+  "P01",
+  "P02",
+  "P05",
+  "P11"
+ ],
+ "core_idea": "建立矩阵吸收后共享潜向量注意力与动态稀疏索引的访存、算力与波次账本：围绕每 token 字节 B_c、共享潜向量复用行数 M_lat = q_s · H_loc、稀疏选块比 k_sel / L 及 CTA 头打包与切分段数 s 四个旋钮，权衡 HBM 容量带宽、低比特双矩阵乘算力、索引打分开销与跨波次损耗。",
+ "model": {
+  "objective": "在旋转位置精度、稀疏选词重合率及长文精度达标的前提下，最小化每步稀疏打分与共享潜向量注意力耗时，并压低每 token 字节 B_c 以扩大并发上限。",
+  "equations": [
+   "矩阵吸收与潜向量拐点：键值上投影吸收进查询与输出侧后，H_loc 个头共享 d_c 维潜向量与 d_r 维位置向量缓存（每 token 占 B_c 字节）；每个词元被 M_lat = q_s · H_loc 行复用，算术强度 2 · M_lat · (2 d_c + d_r) / B_c，拐点 M_lat* = B_c · P_TC / (2 · (2 d_c + d_r) · BW)。",
+   "分层稀疏索引与片上过滤：索引器在全量层扫描全长 L、候选层仅扫描 K_cand 个候选位，选出 k_sel << L 个词元使主注意力按 k_sel / L 缩减；分立打分与选优产生 2 · R · L_scan · b_logit 的 HBM 往返（R = B · q_s），片上 SRAM 流式阈值过滤可在 s = 1 时省去落盘。",
+   "SM 波次边界与正约数切分：单 CTA 处理 h_tile 个头并沿 N_blk 块切 s 段时，总块数 N_CTA = R · (H_loc / h_tile) · s；R 处于单波容量 N_SM 内且填满大半 SM 时，取 h_tile = H_loc 且 s = 1 可单次读取免归约，刚越过 N_SM 即触发尾波次阶跃。"
+  ],
+  "tradeoffs": [
+   "压低字节 B_c 与低比特双矩阵乘 vs 位置误差：M_lat < M_lat* 时降 B_c 按字节省时扩并发，M_lat >= M_lat* 时将两次矩阵乘同切二维块缩放低比特 Tensor Core 翻倍 P_TC；但 d_r 维位置向量经指数放大对截断敏感，需留高精度或补残差防掉点。",
+   "收窄选块比 k_sel / L 与低比特打分 vs 重合率：缩减 k_sel 降低主注意力耗时，超长文下打分反成主导；键池裸压极低比特会漏选长尾块，步内瞬态低比特粗筛数倍候选再读原精度键复核，仅在省下的扫描大于粗筛与复核开销时净加速。",
+   "注意力 TP 扩卡（缩小 H_loc）vs 请求维并行保宽头：增大注意力 TP 分摊权重，但等比缩小 H_loc 与 M_lat；一旦 H_loc 跌破原生核最小头数门限，就会退回慢速通用核导致吞吐大幅下跌。",
+   "单波宽头免归约（h_tile = H_loc, s = 1）vs 低并发正约数切段（s | N_blk）：R 处于 [0.5 · N_SM, N_SM] 时单块包揽全头少读数遍键值且免归约；R 较小时增大 s 铺满 SM，枚举 N_blk 正约数取最小 s 可避免 2 幂次折半停在高路数慢归约。"
+  ],
+  "breaks_when": [
+   "索引键池超出可用 L2 容量时，多长请求交错扫描相互驱逐热 L2，拖慢同步尾卡并使缓存命中假设失效。",
+   "查询行数 R 刚比单波 SM 数多出数行迫使少数 CTA 独占新波次，或分立索引缓冲触及上限使预填切碎。",
+   "冷页微测在空缓存上夸大省去拆页拷贝的收益（稳态多驻留 L2），或仅跑短文评测漏检长距剪枝退化。"
+  ]
+ },
+ "physics": "矩阵吸收与潜向量拐点：键值上投影吸收进查询与输出侧后，H_loc 个头共享 d_c 维潜向量与 d_r 维位置向量缓存（每 token 占 B_c 字节）；每个词元被 M_lat = q_s · H_loc 行复用，算术强度 2 · M_lat · (2 d_c + d_r) / B_c，拐点 M_lat* = B_c · P_TC / (2 · (2 d_c + d_r) · BW)。；分层稀疏索引与片上过滤：索引器在全量层扫描全长 L、候选层仅扫描 K_cand 个候选位，选出 k_sel << L 个词元使主注意力按 k_sel / L 缩减；分立打分与选优产生 2 · R · L_scan · b_logit 的 HBM 往返（R = B · q_s），片上 SRAM 流式阈值过滤可在 s = 1 时省去落盘。；SM 波次边界与正约数切分：单 CTA 处理 h_tile 个头并沿 N_blk 块切 s 段时，总块数 N_CTA = R · (H_loc / h_tile) · s；R 处于单波容量 N_SM 内且填满大半 SM 时，取 h_tile = H_loc 且 s = 1 可单次读取免归约，刚越过 N_SM 即触发尾波次阶跃。",
+ "glossary": [
+  {
+   "term": "MLA 矩阵吸收",
+   "plain": "键值解压并入查询与输出投影，多头共享单潜变量缓存。"
+  },
+  {
+   "term": "NoPE / RoPE / 656B 混合 FP8",
+   "plain": "512 维无位置潜变量与 64 维旋转位置通道；SM90 以 1×128 FP8 存 NoPE（含 16B 缩放）并留 BF16 RoPE。"
+  },
+  {
+   "term": "BMM1 / BMM2",
+   "plain": "注意力双矩阵乘：沿通道维算 Q*K^T 与沿词维算 P*V。"
+  },
+  {
+   "term": "UE8M0 / WGMMA",
+   "plain": "32 元素共享 8 位纯指数缩放（0xFF 为 NaN）；SM90 的 128 线程异步矩阵乘指令。"
+  },
+  {
+   "term": "SparseTable",
+   "plain": "全量索引层筛出 16,384 候选词供下游稀疏层复用打分的共享表。"
+  },
+  {
+   "term": "PDL / Split-KV",
+   "plain": "前序核尾声提前拉起后继核的重叠机制；行数不足时沿历史切段并行再做 LSE 归约。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "Hopper/Blackwell 跑 attn:mla，需吸收核、FP8 或大页直通（不保证全面）",
+   "requires_traits": [
+    "attn:mla"
+   ],
+   "num": {
+    "heads_q": ">=8"
+   },
+   "first_methods": [
+    "kernels.mla_sparse.mla_absorb_and_flashmla_fp8"
+   ]
+  },
+  {
+   "when": "cap:fp4_tc 跑 attn:mla，投机卡算力或长文卡容量/带宽（不保证全面）",
+   "requires_traits": [
+    "attn:mla",
+    "cap:fp4_tc"
+   ],
+   "num": {
+    "max_ctx": ">=32768"
+   },
+   "first_methods": [
+    "kernels.mla_sparse.nvfp4_mla_2d_block_and_rope_residual",
+    "kernels.mla_sparse.mla_absorb_and_flashmla_fp8"
+   ]
+  },
+  {
+   "when": "动态稀疏长文，消空扫、控 L2、宽头整除或流式设想（不保证全面）",
+   "requires_traits": [
+    "attn:dsa"
+   ],
+   "num": {
+    "isl_p50": ">=16384"
+   },
+   "first_methods": [
+    "kernels.mla_sparse.sparse_indexer_and_block_sparse",
+    "kernels.mla_sparse.wide_head_and_divisor_splitkv",
+    "kernels.mla_sparse.streaming_topk_fused_indexer"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "kernels.mla_sparse.mla_absorb_and_flashmla_fp8",
+   "kind": "established",
+   "title": "MLA 潜变量吸收、运行时大页直通与混合精度 FP8 注意力核",
+   "summary": "通过键值上投影矩阵吸收让局部多头共享单份潜变量缓存，配合局部头数对齐、16B 大页直通及保留 RoPE 精度的混合 FP8 核，压减缓存显存并提升张量核算力。",
+   "principles": [
+    "P01",
+    "P02",
+    "P05",
+    "P11"
+   ],
+   "idea": {
+    "problem": "若在注意力前显式解压多头键值会令显存访存放大数十倍；而 TP 切分致局部头数 H_local < 8 退回慢核、逐层把原生大页拆拷贝为小页、SM90 升级主干断代或直接粗量化 RoPE 通道，都会严重损伤吞吐或长文精度。",
+    "insight": "将键值上投影矩阵分别吸收进查询侧与输出侧，使局部全部查询头共享同一份紧凑潜变量缓存；保持 H_local >= 8 留在原生核路径，并在满足 16B 对齐时直接透传原生大页省去每层拆页核；当 M_mla >= M_mla* 进入算力受限区时，对 512 维 NoPE 用细粒度块缩放 FP8、对敏感的 64 维 RoPE 保留 BF16或启用 SM100 融合核，省下约四成缓存并翻倍算力。",
+    "how": [
+     "控制注意力 TP 度数确保每卡局部头数 H_local >= 8，多卡扩展改用 PP×TP 或 Attention-DP×TP 加宽 EP。",
+     "SM90 锁定兼容提交 17944550（固定 page=64）开启 656B 混合 FP8 路径；148 TFLOPs 低算力卡及早切换至 FP8 WGMMA。",
+     "SM100+ 加载期预重排权重以启用融合核；SM120 显式传入 kv_scale_format=ue8m0_g32 并直传 16B 对齐的原生大页。"
+    ],
+    "when_to_think": "部署潜变量注意力模型发现吞吐极低且时间线落入通用 Triton 核、每层注意力前出现拆页重排拷贝核、SM90 编译新版主干报错，或 BF16 缓存占满显存时。"
+   },
+   "requires_traits": [
+    "attn:mla"
+   ],
+   "physics": "Bytes_MLA：BF16 1152B、SM90 FP8 656B(-43.1%)、SM120 528B；拐点 M_mla*=(Bytes_MLA/(2*(2*d_c+d_r)))*(P_TC/BW_mem)（BF16 下 H800≈128，148 TFLOPs 卡≈19）。",
+   "ceiling": "H800 3000 GB/s、660 TFLOPs；B200 融合 1460/950、稀疏 1024 TFLOPs；直通省 129 核/步。",
+   "gain_sources": [
+    {
+     "source": "潜变量吸收、H_local>=8 与融合",
+     "why": "省二十余倍读写与慢核回退",
+     "typical": "B200 1460 TFLOPs；<1 tok/s 恢复",
+     "observed_in": [
+      "DeepSeek-V4.1@B200(SM100)"
+     ],
+     "evidence": [
+      "rn_ka_flashmla_b200_perf",
+      "rn2_ka_exp_glm53_heads8_gate"
+     ]
+    },
+    {
+     "source": "保 RoPE FP8 与大页直通",
+     "why": "NoPE 减半开 FP8，直通省拆页",
+     "typical": "省 43.1% KV；直通省 0.32–0.58 ms/步",
+     "observed_in": [
+      "DeepSeek-V3@H800(SM90)",
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_ka_flashmla_sm90_fp8_656b",
+      "rn2_ka_exp_dsv41_pbs256_mla"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "局部头数 H_local < 8 触发回退或 SM120 下 528B 行宽分支歧义",
+     "symptom": "高 TP 下吞吐跌至不足 1 tok/s，或 SM120 误入错误的 528B 缩放解码分支导致数值异常",
+     "cause": "底层原生核硬性要求每卡至少 8 个查询头；且 SM120 上两种不同块缩放布局恰好同为 528B 行宽",
+     "mitigation": "调整并行切分保证 H_local >= 8，并在 SM120 调用处显式传入 ue8m0_g32 标识消除歧义",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_ka_exp_glm53_heads8_gate",
+      "rn_ka_src_fi_sparse_mla_sm120_families"
+     ]
+    },
+    {
+     "issue": "新版主干移除 SM90 符号或 148 TFLOPs 低算力卡过早算力饱和",
+     "symptom": "SM90 更新仓库后报缺失内核符号，或在 148 TFLOPs 卡上批大小达 128 时实测带宽仅约 1 TB/s",
+     "cause": "上游新版主干聚焦 SM100 移除了部分 SM90 内核；低算力卡在 M_mla >= 19 时即跨过拐点触及 BF16 算力上限",
+     "mitigation": "SM90 环境固定锁定 17944550 版本，并在低算力卡上开启 656B FP8 WGMMA 提升算力上限",
+     "observed_in": [
+      "DeepSeek-V3@H20(SM90)"
+     ],
+     "evidence": [
+      "rn_ka_flashmla_sm100_breaking",
+      "rn2_ka_flashmla_h20_limit"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 4,
+    "high_pct": 40,
+    "assumption": "开 FP8、融合或直通（KV 省 43.1%）",
+    "basis": "verified",
+    "evidence": [
+     "rn2_ka_flashmla_sm90_fp8_656b",
+     "rn2_ka_exp_dsv41_pbs256_mla"
+    ]
+   },
+   "evidence_tier": "verified",
+   "variants": [
+    {
+     "name": "SM90 656B",
+     "when": "arch:sm90,page=64",
+     "note": "锁定兼容 SM90 的提交版本（17944550，page=64），以块缩放 FP8 存储 NoPE 并保留 BF16 RoPE。"
+    },
+    {
+     "name": "SM100+ 融合",
+     "when": "arch:sm100/103",
+     "note": "加载期预重排投影权重，启用融合前后置处理的 Blackwell 原生核。"
+    },
+    {
+     "name": "SM120 528B+直通",
+     "when": "arch:sm120/page=256",
+     "note": "显式传入 ue8m0_g32 缩放格式，满足 16B 对齐直接透传 page=256 原生大页免去拆页拷贝。"
+    }
+   ],
+   "merged_from": [
+    "kernels.mla_sparse.mla_absorb_and_page_passthrough",
+    "kernels.mla_sparse.flashmla_hopper_sm90"
+   ],
+   "preconditions": [
+    "H_local>=8 且 16B 对齐",
+    "SM90 锁 17944550；SM100+ CUDA>=13.1"
+   ],
+   "implementations": [
+    {
+     "name": "FlashMLA (SM100+ & SM90)",
+     "where": "github.com/deepseek-ai/FlashMLA",
+     "verified_platforms_dtypes": "SM100/103(bf16/fp8/nvfp4)；SM90(656B FP8)",
+     "verified_models": "MLA/DSA",
+     "perf_and_pitfalls": "B200 1460/950 TFLOPs；新主干删 SM90。",
+     "status": "MEASURED_EXTERNAL",
+     "observed_in": [
+      "DeepSeek-V4.1@B200(SM100)"
+     ],
+     "refnotes": [
+      "rn_ka_flashmla_b200_perf",
+      "rn_ka_flashmla_sm100_breaking",
+      "rn2_ka_flashmla_sm90_fp8_656b"
+     ]
+    },
+    {
+     "name": "FlashInfer SM120 & SGLang 直通",
+     "where": "flashinfer _sparse_mla_sm120；SGLang flash_mla_sm120.py",
+     "verified_platforms_dtypes": "SM120(528B ue8m0_g32/288B nvfp4)；SM100(CuTe-DSL)",
+     "verified_models": "MLA/DSA/SWA",
+     "perf_and_pitfalls": "传 ue8m0_g32；直通省 129 核/步（空拼接属 LEGACY_BRANCH）。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn_ka_src_fi_sparse_mla_sm120_families",
+      "rn2_ka_exp_dsv41_pbs256_mla"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_mla_absorb_fp8_pbs",
+     "title": "保 H_local>=8、开 FP8/融合核并直传大页",
+     "track": "quick_cherry_pick",
+     "trigger": "回退、缺显存、拆页或前后置小核重",
+     "expected_gain": "省 43.1% KV；直通省 0.32–0.58 ms/步",
+     "gain_estimate": {
+      "low_pct": 4,
+      "high_pct": 43,
+      "metric": "显存",
+      "basis": "verified"
+     },
+     "effort": "中",
+     "owner_role": "kernels",
+     "handoffs": [
+      "decode.parallelism.tp_and_low_latency_intra"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn2_ka_flashmla_sm90_fp8_656b",
+      "rn2_ka_exp_dsv41_pbs256_mla"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "decode",
+     "target": "decode.parallelism.tp_and_low_latency_intra",
+     "ask": "保 H_local>=8 匹配拐点",
+     "contract": "H_local in [8,128]"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "冷页微测高估直通收益 4–8 倍",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "冷扫省 2.53 ms，驻 L2 实服省 0.32–0.58 ms/步。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_ka_exp_dsv41_pbs256_mla"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_ka_flashmla_b200_perf",
+    "rn_ka_flashmla_sm100_breaking",
+    "rn_ka_flashmla_fused_perm_req",
+    "rn_ka_src_fi_sparse_mla_sm120_families",
+    "rn2_ka_exp_dsv41_pbs256_mla",
+    "rn2_ka_exp_glm53_heads8_gate",
+    "rn2_ka_flashmla_sm90_fp8_656b",
+    "rn2_ka_flashmla_h20_limit"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.mla_sparse",
+   "domain": "kernels"
+  },
+  {
+   "id": "kernels.mla_sparse.nvfp4_mla_2d_block_and_rope_residual",
+   "kind": "established",
+   "title": "原生 FP4 张量核全操作数 MLA：16×16 二维共享块与 RoPE 残差核",
+   "summary": "对 NoPE 潜变量采用 16×16 二维共享块缩放直通两次原生 FP4 张量核，对敏感的 RoPE 通道补充低比特残差块或保留 FP8，在倍增算力与再省四成缓存的同时守住长文精度。",
+   "principles": [
+    "P01",
+    "P02",
+    "P05",
+    "P11"
+   ],
+   "idea": {
+    "problem": "多词投机验证或大批预填使 M_mla 触及 FP8 算力上限，但若简单按一维 1×16 块把四个矩阵乘操作数压成 4-bit，会在第二次沿词维归约的矩阵乘（BMM2）上遭遇缩放轴失配，且 RoPE 位置维截断会导致严重掉点。",
+    "insight": "对 NoPE 潜变量采用 16 词 × 16 通道的二维共享块缩放，无需运行时转置重标定即可同时对齐沿通道归约的 BMM1 与沿词归约的 BMM2 原生 FP4 张量核；对 RoPE 通道额外存储一组 1×16 量化残差拼成 128 维单次归约（或保留 FP8），并将 Softmax 概率 P 乘常数 1/2688 映射为 FP4 且全程 FP32 累加，把每词缓存压至 288–352B的同时将算力较 FP8 翻倍。",
+    "how": [
+     "确认目标 GPU 具备原生 FP4 张量核（cap:fp4_tc），将分页长度 page_size 设为 16 的整数倍且不跨页计算块缩放。",
+     "NoPE 部分按 16×16 二维块求极值缩放并编码为 E2M1，解码追加新词时对未满 16 词的尾块动态重算缩放。",
+     "RoPE 通道开启双块残差补偿（或采用 352B 混合 FP8-RoPE 布局），注意力权重 P 乘固定缩放 1/2688 送入原生 FP4 BMM2。"
+    ],
+    "when_to_think": "具备 cap:fp4_tc 的平台上运行潜变量注意力，多词验证或预填使 M_mla >= 192 逼近 FP8 算力上限，或超长文仍受限于 FP8 缓存容量与跨机传输带宽时。"
+   },
+   "requires_traits": [
+    "attn:mla",
+    "cap:fp4_tc"
+   ],
+   "physics": "NoPE 16×16 共享缩放；RoPE q_R^T c_hat_R+q_R^T e_R（拼 128 维单次归约），288–352B/词；P_scale=1/2688，FP32 累加。",
+   "ceiling": "KV 省 33%–46%，算力 2x FP8；残差使 NMSE 降 60%–66%，误差比留 FP8 低逾 9 倍。",
+   "gain_sources": [
+    {
+     "source": "双原生 FP4 张量核 2x 算力",
+     "why": "16×16 免转置，1/2688 省归约",
+     "typical": "峰值提 2 倍",
+     "observed_in": [
+      "DeepSeek-R1@GB200 NVL72(SM100)"
+     ],
+     "evidence": [
+      "rn_ka_nvfp4_mla_2d_block_scale"
+     ]
+    },
+    {
+     "source": "288–352B/词与 RoPE 残差",
+     "why": "NoPE 0.5B/元素，RoPE 补残差",
+     "typical": "省 33%–46% 字节，NMSE 降 60%–66%",
+     "observed_in": [
+      "Kimi-K3@GB200 NVL72(SM100)"
+     ],
+     "evidence": [
+      "rn_ka_nvfp4_mla_rope_residual"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "未加 RoPE 残差或高精度保护就直开全四操作数 FP4 导致掉点",
+     "symptom": "数学推理与长文基准得分下跌 5.71–16.48 分",
+     "cause": "RoPE 旋转位置通道的截断相位误差在内积后被 Softmax 指数函数剧烈放大",
+     "mitigation": "开启 64 维 RoPE 双块残差补偿，或改用保留 FP8 RoPE 的 352B 混合行布局",
+     "observed_in": [
+      "DeepSeek-R1@GB200 NVL72(SM100)"
+     ],
+     "evidence": [
+      "rn_ka_nvfp4_mla_rope_residual"
+     ]
+    },
+    {
+     "issue": "末尾未满 16 个词元的活跃页块出现缩放失配或破坏前缀复用",
+     "symptom": "增量解码在页尾几个位置数值失真，或跨页计算缩放导致前缀缓存复用失效",
+     "cause": "16×16 二维缩放块跨连续 16 个词元共享同一个缩放因子",
+     "mitigation": "设置 page_size 为 16 的整数倍禁止跨页共享缩放，并在新词写入未满 16 词的尾块时重算该块缩放",
+     "observed_in": [],
+     "evidence": [
+      "rn_ka_nvfp4_mla_2d_block_scale"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 25,
+    "high_pct": 90,
+    "assumption": "cap:fp4_tc 受限 FP8 容量/传输或验证算力",
+    "basis": "supported",
+    "evidence": [
+     "rn_ka_nvfp4_mla_rope_residual",
+     "rn_ka_nvfp4_mla_2d_block_scale"
+    ]
+   },
+   "evidence_tier": "verified",
+   "variants": [
+    {
+     "name": "四操作数+残差",
+     "when": "SM100/103 投机",
+     "note": "NoPE 采用 16×16 共享块缩放，RoPE 补充 1×16 残差块，注意力概率 P 乘固定常数 1/2688 直入第二次 FP4 矩阵乘。"
+    },
+    {
+     "name": "352B/288B 紧凑行",
+     "when": "vLLM/FlashInfer",
+     "note": "vLLM 352B 保留 FP8 RoPE 或 FlashInfer SM120 288B 紧凑 4-bit 行布局，上线前须通过长文与接受率门禁。"
+    }
+   ],
+   "merged_from": [
+    "kernels.kv_quant_attention.nvfp4_mla_2d_block_and_rope_residual"
+   ],
+   "preconditions": [
+    "cap:fp4_tc 且 page_size%16==0",
+    "开 RoPE 保护并过门禁"
+   ],
+   "implementations": [
+    {
+     "name": "TRT-LLM NVFP4 MLA & vLLM 352B / FlashInfer 288B",
+     "where": "TRT-LLM v1.4+；vllm nvfp4_ds_mla；flashinfer _sparse_mla_sm120",
+     "verified_platforms_dtypes": "SM100/103(2D+残差/352B)；SM120(288B)",
+     "verified_models": "DeepSeek-R1/V4.1, Kimi-K3",
+     "perf_and_pitfalls": "双 BMM 原生 FP4；必关 ignore_eos 验真。",
+     "status": "MEASURED_EXTERNAL",
+     "observed_in": [
+      "DeepSeek-R1@GB200 NVL72(SM100)"
+     ],
+     "refnotes": [
+      "rn_ka_nvfp4_mla_rope_residual",
+      "rn_ka_nvfp4_mla_2d_block_scale",
+      "rn2_kv_vllm_nvfp4_ds_mla_352b_layout"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_nvfp4_mla_enable_or_port",
+     "title": "SM100+ 开内置 NVFP4 MLA，或向 SM120 移植 2D+残差核",
+     "track": "quick_cherry_pick",
+     "trigger": "M_mla>=192 卡容量、传输或算力",
+     "expected_gain": "KV 省 33%–46%，算力最高 2x",
+     "gain_estimate": {
+      "low_pct": 20,
+      "high_pct": 80,
+      "metric": "吞吐",
+      "basis": "supported"
+     },
+     "effort": "高",
+     "owner_role": "kernels",
+     "handoffs": [
+      "audit.stats_and_accuracy_gates.paired_full_eval_and_nondeterminism"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn_ka_nvfp4_mla_rope_residual",
+      "rn_ka_nvfp4_mla_2d_block_scale"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "comm",
+     "target": "comm.kv_transfer.zero_copy_rdma_mnnvl_and_nixl",
+     "ask": "按 NVFP4 行直传",
+     "contract": "page_size%16==0，省 ~40%"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "一维 1×16 缩放无法直通 BMM2",
+     "type": "PHYSICAL_WALL",
+     "detail": "BMM2 沿词归约各行缩放不同，须用 16×16 块。",
+     "observed_in": [],
+     "evidence": [
+      "rn_ka_nvfp4_mla_2d_block_scale"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_ka_nvfp4_mla_rope_residual",
+    "rn_ka_nvfp4_mla_2d_block_scale",
+    "rn_ka_trtllm_nvfp4_mla_kernel_quant",
+    "rn2_kv_vllm_nvfp4_ds_mla_352b_layout"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.mla_sparse",
+   "domain": "kernels"
+  },
+  {
+   "id": "kernels.mla_sparse.sparse_indexer_and_block_sparse",
+   "kind": "established",
+   "title": "分层候选表分页稀疏索引、L2 感知扫键与两阶段粗筛块稀疏核",
+   "summary": "打通按真实序列长度扫描的分页索引与 16k 候选表块缩放核，配合超 L2 容量串行扫键、步内瞬态粗筛复核及上界跳块核，消除空扫浪费并守住长尾召回率。多词验证时检查尾页对齐是否导致快速核回退。",
+   "principles": [
+    "P01",
+    "P02",
+    "P05",
+    "P11"
+   ],
+   "idea": {
+    "problem": "长文稀疏索引若因架构门控关闭分页或候选表优化，会退回按最大上下文上限空扫甚至触发显存溢出；当多请求索引键池超出 L2 容量时并发扫描会相互冲刷缓存，而把常驻 FP8 索引键直接裸压成纯 FP4 又会漏掉近两成长尾关键块。",
+    "insight": "分页扫描真实序列和候选表，先验证实际选核。对于长上下文，可以步内临时转为 FP4 粗筛，再用原 FP8 键复核候选。候选集可能漏选，需测量输出误差、临时显存和服务收益。",
+    "how": [
+     "放行目标架构上的 paged=True 门控、关闭冲突回退开关，并将元数据与内核的 split_kv 分段粒度统一对齐为 128。",
+     "为下游消费层接入 16k SparseTable 块缩放核（中间缓冲限幅 512 MiB）；当批内键池总字节超过可用 L2 时切换为按请求串行扫键。",
+     "固定长度、批量和精度基线，比较直接打分与粗筛后复核，分别测试短文和长文。"
+    ],
+    "when_to_think": "16k–1M 长上下文场景下稀疏索引器单步耗时达数毫秒以上、报显存溢出、同步组尾卡明显拖慢步时，或 >=64k 长预填卡在索引打分时。"
+   },
+   "requires_traits": [
+    "attn:dsa"
+   ],
+   "physics": "以键块为单位，复核占比为 min(1,4·k_top/L)。占比低不保证总时间减少，须计入量化、粗选、回读及复核开销。",
+   "ceiling": "只扫描真实候选时，读键量受候选数与上下文长度之比限制。端到端收益还受索引占比和其他阶段限制。",
+   "gain_sources": [
+    {
+     "source": "DeepSeek 分页候选索引",
+     "why": "按实际长度与候选表限制读键范围。",
+     "typical": "AgentX C=24 四臂对照的平均吞吐为 28.96 与 79.67 tok/s/GPU，约 +175.1%。候选 TPOT 中位数的两臂均值 16.57 ms，未满足 15 ms，不能算作合规提升。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_ka_card_sm120_fp4_sparse_idx_perf"
+     ]
+    },
+    {
+     "source": "GLM 长上下文的 L2 容量调度",
+     "why": "键池放不进缓存时对比按请求串行和并行扫键。",
+     "typical": "单卡回放最慢 rank 的 11 层，九个时刻均值依次为 split 5.923、native 3.952、sync 3.796 ms/步。单加同步调度约 −3.9%。",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_ka_exp_glm53_idxdec_kpool_l2"
+     ]
+    },
+    {
+     "source": "GLM 瞬态 FP4 粗筛和 FP8 复核",
+     "why": "瞬态粗筛缩小后续精确打分范围。应同时验证接受长度与长文精度。",
+     "typical": "112k 缓存加 16k 新输入时，未缓存预填输入吞吐 +3.32%。单流全冷 128k 为 +1.75%，单流全冷 64k 为 +0.18%。不能据此推断输出吞吐。",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_ka_exp_glm53_hybfp4_idx",
+      "rn_ka_hybrid_prefill_rank_overlap"
+     ]
+    },
+    {
+     "source": "排除投机缓冲区引入的不可分配尾页",
+     "why": "核对容量、页表步长和实际可用槽位。仅当尾部残页对所有合法序列及投机词均不可达时才能裁剪。保留可写残页并回退通用核。",
+     "typical": "85k 五层索引 1.510 ms 降到 0.215 ms，约 7 倍。该工况的单点解码吞吐提高 6.35%，不能直接外推为端到端收益。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8+EP8 DSpark q=4"
+     ],
+     "evidence": [
+      "rn_ka_sm120_trailing_page_trim_idx_r4"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "架构门控误关分页与候选表核，或元数据与内核的 split_kv 粒度不一致",
+     "symptom": "单步索引飙升至 40 ms 以上、触发显存溢出，或部分历史区间被漏扫导致掉点",
+     "cause": "原装门控仅放行 arch==10 或 is_sm90，且元数据层按 256 切分而 JIT 内核硬编码按 128 读取",
+     "mitigation": "放行对应架构门控、关闭冲突环境变量，并将元数据构建与内核的 split_kv 统一设为 128",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_ka_src_sglang_v41_indexer_sm100_gate",
+      "rn_ka_src_sglang_metadata_splitkv_mismatch"
+     ]
+    },
+    {
+     "issue": "直接使用纯 FP4 索引打分掉点，或短文未旁路及保留双份常驻键池",
+     "symptom": "选词重合率跌至 78.6% 引起长文掉点；短于 16k 时耗时反升，同时常驻 FP8 与 FP4 两份键池使显存增加 50%",
+     "cause": "纯 FP4 粗档位漏选约 18% 分数接近的长尾块；短序列上两阶段启动与瞬态量化开销大于省下的扫描时间",
+     "mitigation": "采用 4 倍候选粗筛加 FP8 复核，对 L < 16k 短序列直接旁路走原核，并在步内用完即释放瞬态 FP4 缓冲",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_ka_exp_glm53_pure_fp4_idx_eval",
+      "rn2_ka_exp_glm53_hybfp4_idx"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": null,
+    "high_pct": null,
+    "assumption": "不同模型和基线的结果不能合成通用区间。先查是否实际触发回退，再在同配置下验证。",
+    "basis": "verified",
+    "evidence": [
+     "rn_ka_card_sm120_fp4_sparse_idx_perf",
+     "rn2_ka_exp_glm53_idxdec_kpool_l2",
+     "rn2_ka_exp_glm53_hybfp4_idx"
+    ]
+   },
+   "evidence_tier": "verified",
+   "variants": [
+    {
+     "name": "分页+SparseTable",
+     "when": "attn:dsa >=16k",
+     "note": "消费层开启 PDL 仅扫描前序筛出的 16k 共享候选表，并将中间分数缓冲限制在 512 MiB 以内。"
+    },
+    {
+     "name": "超 L2 串行",
+     "when": "W_kpool>L2_usable",
+     "note": "当批次索引键池体积 W_kpool 超过可用 L2 容量时，改为按请求串行扫键防止并发互冲缓存。"
+    },
+    {
+     "name": "瞬态 4×FP4+FP8",
+     "when": "支持 FP4 粗筛和原精度复核，且临时显存足够",
+     "note": "合成张量 8192×128k，键已预打包。FP8 实测 8.67 ms，2048 个候选实测 5.53 ms。替换复核耗时后，1536 个候选估算为 5.44 ms。另测真实 11 层 top-512 重合率，2048 与 1536 分别为 99.95% 和 99.75%。"
+    },
+    {
+     "name": "块稀疏",
+     "when": "attn:nsa 或 >64k",
+     "note": "NSA 和 SpargeAttn 提供按块选择的思路。验证跳块后的精度与实际跳过的计算。"
+    }
+   ],
+   "merged_from": [
+    "kernels.mla_sparse.paged_and_candidate_sparse_indexer",
+    "kernels.mla_sparse.hybrid_coarse_fine_and_trainable_sparse"
+   ],
+   "preconditions": [
+    "16B 对齐且 split_kv 一致",
+    "必跑 >16k 长文并关 ignore_eos",
+    "历史私有补丁在原装引擎中无对应开关，仅作物理上限与移植设计参考。先确认目标版本已有的实现与选核条件。"
+   ],
+   "implementations": [
+    {
+     "name": "DeepGEMM & SGLang SM120 SparseTable",
+     "where": "DeepGEMM；SGLang sm120_fp4_sparse_mqa.cuh",
+     "verified_platforms_dtypes": "SM90(FP8)，SM100(FP8/FP4)，SM120(nvfp4×mxfp4 PDL)",
+     "verified_models": "DSA",
+     "perf_and_pitfalls": "五层索引的两次抓取分别为 45.54 ms/步（b=24，约 175k）和 0.630 ms/步（b=13–14，约 261k）。工况不同，不能据此估计同负载加速比。服务四臂结果另列。",
+     "status": "LEGACY_BRANCH",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn_ka_khub_dsa_deepgemm_contract",
+      "rn2_ka_exp_dsv41_fp4_sparse_idx_r1",
+      "rn_ka_card_sm120_fp4_sparse_idx_perf"
+     ]
+    },
+    {
+     "name": "GLM 索引调度与 FP4 粗筛",
+     "where": "LEGACY_BRANCH: n2_idxdec.py 与 n2/sglang-pr-pfopt 上的 n2_pf_hybrid_fp4_idx.py",
+     "verified_platforms_dtypes": "SM120, FP8/FP4",
+     "verified_models": "GLM-5.3-Flash",
+     "perf_and_pitfalls": "分开记录最慢 rank 的索引耗时与粗筛后的续算 TTFT。粗筛和跳块还需验证召回率和最终精度。",
+     "status": "LEGACY_BRANCH",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn2_ka_exp_glm53_idxdec_kpool_l2",
+      "rn2_ka_exp_glm53_hybfp4_idx",
+      "rn_ka_hybrid_prefill_rank_overlap"
+     ]
+    },
+    {
+     "name": "SGLang 低压缩比分页稀疏索引残缺尾页对齐裁剪与元数据复用",
+     "where": "sglang/srt/layers/attention/dsv4/{metadata.py,v41_indexer/scoring.py} (SGLang f3eb19a8 本地定制补丁)",
+     "verified_platforms_dtypes": "SM120 GDDR7; wq:nvfp4 × aq:mxfp4/fp8 × kvq:bf16/fp8 × qscale:ue8m0/fp8",
+     "verified_models": "采用低压缩比分页候选索引与多词投机校验的稀疏注意力模型",
+     "perf_and_pitfalls": "单点 478fc81b 在 D1@85k 从 1868.0 提高到 1986.5 tok/s。合流 f3eb19a8 的 600s 计分结果为 35.4655 tok/s/GPU，精度 1279/1344，不能单独归因于尾页裁剪。",
+     "status": "LEGACY_BRANCH",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8+EP8 DSpark q=4"
+     ],
+     "refnotes": [
+      "rn_ka_sm120_trailing_page_trim_idx_r4"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_dsa_paged_sparse_l2_rerank",
+     "title": "核对现有支持并按需移植。放行 paged/split_kv=128，接 SparseTable、超 L2 串行与瞬态粗筛",
+     "track": "long_term",
+     "trigger": "索引慢、OOM、超 L2 拖尾卡或 >=64k 预填慢",
+     "expected_gain": "检查真实选核，分别记录索引耗时、最慢 rank、端到端吞吐及长文正确率。",
+     "gain_estimate": {
+      "low_pct": null,
+      "high_pct": null,
+      "metric": "吞吐",
+      "basis": "verified",
+      "assumption": "不同模型和基线的结果不能合成通用区间。先查是否实际触发回退，再在同配置下验证。",
+      "evidence": [
+       "rn_ka_card_sm120_fp4_sparse_idx_perf",
+       "rn2_ka_exp_glm53_idxdec_kpool_l2",
+       "rn2_ka_exp_glm53_hybfp4_idx"
+      ]
+     },
+     "effort": "中",
+     "owner_role": "kernels",
+     "handoffs": [
+      "audit.stats_and_accuracy_gates.longctx_repeat_and_modality_gates"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn_ka_card_sm120_fp4_sparse_idx_perf",
+      "rn2_ka_exp_glm53_idxdec_kpool_l2",
+      "rn2_ka_exp_glm53_hybfp4_idx"
+     ]
+    },
+    {
+     "id": "op_kernels_dsa_trailing_page_trim",
+     "title": "核对现有支持并按需移植。检查多词投机页表尾部对齐和候选索引回退",
+     "track": "long_term",
+     "trigger": "启用多词投机后，分页索引实际选核随页表容量改变，检查合法槽位及页表对齐",
+     "expected_gain": "恢复符合条件的分页核，按当前负载对照验证。",
+     "gain_estimate": {
+      "metric": "解码吞吐",
+      "low_pct": null,
+      "high_pct": null,
+      "assumption": "只记录匹配版本与工况下的单点观测。",
+      "basis": "supported"
+     },
+     "effort": "中",
+     "owner_role": "kernels",
+     "handoffs": [
+      "audit.stats_and_accuracy_gates.longctx_repeat_and_modality_gates"
+     ],
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8+EP8 DSpark q=4"
+     ],
+     "evidence": [
+      "rn_ka_sm120_trailing_page_trim_idx_r4"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "auditor",
+     "target": "audit.stats_and_accuracy_gates.longctx_repeat_and_modality_gates",
+     "ask": "用 >16k 长文与关 ignore_eos 审剪枝",
+     "contract": "主集>=base*98%"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "短题集 <16k 漏测剪枝与粗筛",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "须跑 >16k 长文验真。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_ka_exp_dsv41_fp4_sparse_idx_long320"
+     ]
+    },
+    {
+     "title": "多词投机附加非页对齐缓冲列产生残缺尾页静默击穿分页快速核门禁",
+     "type": "VERSION_TRAP",
+     "detail": "当词池表宽度因附加投机槽位而非 page_size 整数倍时（dsv4/metadata.py 与 v41_indexer/scoring.py），向上取整页数多出不可分配残缺尾页使有效上限不等于压缩页表容量且不满足 8 对齐，导致低压缩比候选层静默回退通用核慢 7 倍；须在构造期安全裁剪残缺尾页。先证明被裁剪的页不可分配，覆盖最长上下文与最大投机长度的组合，并测试整页前后边界。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8+EP8"
+     ],
+     "evidence": [
+      "rn_ka_sm120_trailing_page_trim_idx_r4"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_ka_khub_dsa_deepgemm_contract",
+    "rn_ka_src_sglang_v41_indexer_sm100_gate",
+    "rn_ka_src_sglang_metadata_splitkv_mismatch",
+    "rn_ka_exp_dsv41_t18_paged_idx",
+    "rn2_ka_exp_dsv41_fp4_sparse_idx_r1",
+    "rn2_ka_exp_dsv41_fp4_sparse_idx_long320",
+    "rn2_ka_exp_glm53_idxdec_kpool_l2",
+    "rn2_ka_exp_glm53_hybfp4_idx",
+    "rn2_ka_exp_glm53_pure_fp4_idx_eval",
+    "rn_ka_nsa_architecture",
+    "rn_ka_spargeattn_filter",
+    "rn_ka_sm120_trailing_page_trim_idx_r4",
+    "rn_ka_card_sm120_fp4_sparse_idx_perf",
+    "rn_ka_hybrid_prefill_rank_overlap"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.mla_sparse",
+   "domain": "kernels",
+   "status": "LEGACY_BRANCH"
+  },
+  {
+   "id": "kernels.mla_sparse.wide_head_and_divisor_splitkv",
+   "kind": "established",
+   "title": "稀疏 MQA 宽头单线程块核与全整除因子键值切分调度",
+   "summary": "在多头共享同一稀疏选页表的条件下，单波次并发用单线程块包揽全部局部头省去重复读键值与归约，低并发则枚举键值块数的全部正约数切分以消除高路数慢归约。",
+   "principles": [
+    "P01",
+    "P02",
+    "P05"
+   ],
+   "idea": {
+    "problem": "当局部 64 个查询头共享同一张稀疏选页表时，若按默认 16 头切分 CTA 会把同一批稀疏键值重复读取 4 遍并多跑归约；而低并发 Split-KV 若只按 2 的幂次折半试探，遇到 66 个键值页块这类含奇素因子的长度就会提前停在 33 路高开销归约。",
+    "insight": "当总查询行数处于单波 SM 容量内（或预填行数 >= 1024）时，让单个 CTA 包揽全部 64 个头且取 s=1，整批稀疏键值只需读取 1 遍并彻底省去归约核；低并发行数较少时，改为枚举键值块数 N_blk 的全部正整除因子并取满足驻留度的最小 s，可将归约路数压减 70%–90%。",
+    "how": [
+     "确认局部所有查询头共享同一稀疏选页表，且单 CTA 寄存器与共享内存装得下全头块宽。",
+     "对单波区间 [0.5*sm_count, sm_count] 及长预填（rows >= 1024）分派宽头免归约核（s=1），越过单波上限立即回退。",
+     "将低并发 Split-KV 启发式从 2 幂次折半改为遍历 N_blk 的全部正约数，选取使总 CTA 数达标的最小切分段数 s。"
+    ],
+    "when_to_think": "稀疏注意力 Combine 归约核耗时接近主核、多头重复读取同一份稀疏键值，或并发请求仅增加 1 条导致步时跨波次阶梯跳升时。"
+   },
+   "requires_traits": [
+    "attn:dsa"
+   ],
+   "physics": "CTAs=rows*(H_local/h_tile)*s；单波 s=1 省 3/4 读字节零归约，超 sm_count 翻倍；低并发取 {s:N_blk%s==0} 最小 s。",
+   "ceiling": "156 SM 卡 [80,156] 行省 1.34–1.62 ms/步，预填 +4.7%；66 块降至 3–6 路省 0.66 ms/步。",
+   "gain_sources": [
+    {
+     "source": "单波宽头单块核免重读与归约",
+     "why": "全头共享读 1 遍稀疏键值",
+     "typical": "省 1.34–1.62 ms/步",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_ka_exp_glm53_dsa_b64_wide_tile"
+     ]
+    },
+    {
+     "source": "奇素因子全正整除切分",
+     "why": "枚举正约数消早停",
+     "typical": "66 块降至 3–6 路省 0.66 ms/步",
+     "observed_in": [],
+     "evidence": [
+      "rn2_ka_exp_glm53_dsa_splitkv_divisors"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "在极低并发或刚越过单波上限时误派宽头单块核",
+     "symptom": "36 行小并发下比切段核更慢，或 156 SM 卡跑 162 行时耗时突然接近翻倍",
+     "cause": "行数太少无法铺满全卡 SM 造成大量空转；而行数刚超过 sm_count 会迫使多出的少数 CTA 独占第二轮波次",
+     "mitigation": "按 [0.5*sm_count, sm_count] 门控宽头核，并协同解码调度将并发上限控制在单波容量以内",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_ka_exp_glm53_dsa_b64_wide_tile"
+     ]
+    },
+    {
+     "issue": "按 2 的幂次折半搜索切分段数提前停在高路数归约",
+     "symptom": "特定序列长度下 LSE Combine 归约核耗时几乎追平主注意力核",
+     "cause": "例如 N_blk=66 除以 2 得到奇数 33 后折半循环即终止，错失 s=3 或 s=6 的小路数整除因子",
+     "mitigation": "枚举 N_blk 的全部正整除因子并从中挑选满足 SM 占用下限的最小 s",
+     "observed_in": [],
+     "evidence": [
+      "rn2_ka_exp_glm53_dsa_splitkv_divisors"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 3,
+    "high_pct": 12,
+    "assumption": "行数匹配单波开宽头核，或低并发奇数块正约数切分",
+    "basis": "verified",
+    "evidence": [
+     "rn2_ka_exp_glm53_dsa_b64_wide_tile",
+     "rn2_ka_exp_glm53_dsa_splitkv_divisors"
+    ]
+   },
+   "evidence_tier": "verified",
+   "variants": [
+    {
+     "name": "单波宽头(s=1)",
+     "when": "rows in [0.5*sm_count,sm_count]",
+     "note": "总查询行数落在单波区间时，单 CTA 包揽全部局部头且不切段，免去重复读与归约。"
+    },
+    {
+     "name": "全正整除(s|N_blk)",
+     "when": "rows<0.5*sm_count 奇素因子",
+     "note": "低并发行数不足半波且键值块数含奇素因子时，枚举全部正约数选取最小达标切分段数以压减归约。"
+    }
+   ],
+   "merged_from": [
+    "kernels.mla_sparse.wide_head_and_divisor_splitkv"
+   ],
+   "preconditions": [
+    "共享选页表满足寄存器/SMEM",
+    "配 sm_count 波次门控"
+   ],
+   "implementations": [
+    {
+     "name": "FlashInfer & TileLang 宽头/整除（旧分支）",
+     "where": "flashinfer.attention；LEGACY_BRANCH: tilelang_kernel.py",
+     "verified_platforms_dtypes": "SM100/120(BF16/FP8)",
+     "verified_models": "64 头 DSA",
+     "perf_and_pitfalls": "默认 16 头归约；旧分支宽头省 1.34–1.62 ms、正约数省 0.66 ms。",
+     "status": "LEGACY_BRANCH",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn_ka_fi_primts_qtoken",
+      "rn2_ka_exp_glm53_dsa_b64_wide_tile",
+      "rn2_ka_exp_glm53_dsa_splitkv_divisors"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_dsa_divisors_and_wide_head",
+     "title": "枚举全正约数并开发单波宽头免归约核",
+     "track": "quick_cherry_pick",
+     "trigger": "奇数块归约重或高并发重读键值",
+     "expected_gain": "正约数省 0.66 ms；宽头省 1.3–1.6 ms/步",
+     "gain_estimate": {
+      "low_pct": 3,
+      "high_pct": 12,
+      "metric": "单步时间",
+      "basis": "verified"
+     },
+     "effort": "高",
+     "owner_role": "kernels",
+     "handoffs": [
+      "decode.batching_and_graph.wave_aligned_concurrency_cap"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn2_ka_exp_glm53_dsa_splitkv_divisors",
+      "rn2_ka_exp_glm53_dsa_b64_wide_tile"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "decode",
+     "target": "decode.batching_and_graph.wave_aligned_concurrency_cap",
+     "ask": "设并发上限 floor(sm_count/q_len)",
+     "contract": "rows in [0.5*sm_count,sm_count]"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "rows>sm_count 开第 2 波次阶跃",
+     "type": "PHYSICAL_WALL",
+     "detail": "162>156 SM 多 6 块独占新波次。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_ka_exp_glm53_dsa_b64_wide_tile"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_ka_exp_glm53_dsa_b64_wide_tile",
+    "rn2_ka_exp_glm53_dsa_splitkv_divisors",
+    "rn_ka_fi_primts_qtoken",
+    "rn_ka_khub_dsa_fi_sparse_mla_contract"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.mla_sparse",
+   "domain": "kernels"
+  },
+  {
+   "id": "kernels.mla_sparse.streaming_topk_fused_indexer",
+   "kind": "proposal",
+   "title": "片上流式阈值过滤与分块 Top-k 融合稀疏索引核",
+   "summary": "设想在打分线程块片上共享内存直接维护第 k 大动态阈值与候选槽，先扫序列首尾高分块拉高阈值并在寄存器内丢弃低分词元，省去中间分数显存往返与独立选页核。",
+   "principles": [
+    "P01",
+    "P02",
+    "P05"
+   ],
+   "idea": {
+    "problem": "现有分立式稀疏索引管线先将完整的 [rows, L_scan] 分数矩阵写回显存，再启动独立 Top-k 核重读整张表选页，单次往返高达数百 MiB 至上 GiB，还会因触及工作区上限迫使长预填切碎分块。",
+    "insight": "在打分 CTA 的共享内存内直接维护大小为 k_top 的候选槽与当前第 k_top 大动态阈值 tau，先扫描注意力集中的序列首尾块迅速拉高 tau，后续低于 tau 的词元直接在寄存器内丢弃，即可把 O(rows*L_scan) 的全局显存往返压至 O(rows*s*k_top)（当 s=1 时降为零），省下带宽并解除工作区对预填块长的限制。",
+    "how": [
+     "在共享内存中为当前处理的每条查询行分配候选索引与分数槽并维护动态阈值 tau。",
+     "调整扫描顺序先处理序列首部汇聚窗与末尾近期局部窗口以快速建立高阈值 tau，对其余上界低于 tau 的低分块直接跳过槽位更新。",
+     "s=1 单段模式直接输出最终 k_top 选页表省去独立选页核；s>1 多段模式仅写出局部紧凑候选对交由轻量归并核合成。"
+    ],
+    "when_to_think": ">=64k 超长上下文下稀疏索引打分加 Top-k 选页占单步耗时超过 10%，或长预填分块大小受限于 512 MiB 分数缓冲上限时。"
+   },
+   "requires_traits": [
+    "attn:dsa"
+   ],
+   "physics": "Bytes_sep=2*rows*L_scan*b_logit（2048×131072×2B 往返=1.0 GiB）；融合后 s=1 为 0，s>1 为 O(rows*s*k_top)。T_onchip_filter<Bytes_sep/BW_mem+T_launch_topk 时净加速。",
+   "ceiling": "消除 s=1 候选层 100% 中间往返与选页核，缓冲压至数 MiB；受 k_top SMEM 限制。",
+   "gain_sources": [
+    {
+     "source": "消除 O(rows*L_scan) 分数往返",
+     "why": "低分词寄存器丢弃",
+     "typical": "暂无实测（省 s=1 全部读写）",
+     "observed_in": [],
+     "evidence": [
+      "rn_ka_khub_dsa_deepgemm_contract"
+     ]
+    },
+    {
+     "source": "解缓冲切分并在 s=1 省选页核",
+     "why": "免大表与 Top-k 启动",
+     "typical": "暂无实测（缓冲 <16 MiB）",
+     "observed_in": [],
+     "evidence": [
+      "rn_ka_khub_dsa_select_write_contracts"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "较大的选中词数 k_top（如 2048）占用过多共享内存拉低驻留率",
+     "symptom": "每行候选槽占约 12 KB 共享内存，导致单 SM 可驻留 CTA 数下降",
+     "cause": "片上候选槽体积随每块并行处理的查询行数乘 k_top 线性增长",
+     "mitigation": "限制单个 CTA 每次仅处理 1–2 条查询行，或改为按页粒度维护块级候选槽",
+     "observed_in": [],
+     "evidence": [
+      "rn_ka_khub_dsa_fi_sparse_mla_contract"
+     ]
+    },
+    {
+     "issue": "按自然时间正序扫描遇到后半程高分词元导致候选槽频繁替换",
+     "symptom": "扫描序列前半段时动态阈值 tau 偏低，大量中间平庸词元触发共享内存槽位更新",
+     "cause": "长文本高注意力分数普遍高度聚集在序列开头的汇聚锚点与末尾的近期上下文窗口",
+     "mitigation": "固定先扫描首部锚点块与末尾近期窗口块以一步拉高初始阈值 tau，再扫描中间历史块",
+     "observed_in": [],
+     "evidence": []
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 3,
+    "high_pct": 18,
+    "assumption": "理论推导：>=64k 打分+Top-k 占 10%–30% 首尾优先",
+    "basis": "theory",
+    "evidence": [
+     "rn_ka_khub_dsa_deepgemm_contract",
+     "rn_ka_khub_dsa_select_write_contracts"
+    ]
+   },
+   "evidence_tier": "theory",
+   "variants": [
+    {
+     "name": "单段直出(s=1)",
+     "when": "16k 候选或单块预填",
+     "note": "16k 候选复用层或单块预填无需切段，核内直接写出最终 k_top 页索引，中间分数显存读写归零。"
+    },
+    {
+     "name": "分段归并(s>1)",
+     "when": ">=64k Split-KV",
+     "note": "超长上下文（>=64k）启用 Split-KV 切段时，每段仅写出局部 k_top 候选对再做轻量归并。"
+    }
+   ],
+   "merged_from": [
+    "kernels.mla_sparse.streaming_topk_fused_indexer"
+   ],
+   "preconditions": [
+    "k_top<<L_scan 装入 SMEM",
+    "过重合率与 >16k 审查"
+   ],
+   "implementations": [],
+   "opt_points": [
+    {
+     "id": "op_kernels_mla_sparse_streaming_topk_proto",
+     "title": "验证首尾优先片上流式阈值过滤融合索引原型核",
+     "track": "long_term",
+     "trigger": ">=64k 打分+Top-k 占 >10% 或受 512 MiB 限制",
+     "expected_gain": "索引降 25%–50%、整步降 3%–18%",
+     "gain_estimate": {
+      "low_pct": 3,
+      "high_pct": 18,
+      "metric": "单步时间",
+      "basis": "theory"
+     },
+     "effort": "高",
+     "owner_role": "kernels",
+     "handoffs": [
+      "audit.stats_and_accuracy_gates.longctx_repeat_and_modality_gates"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn_ka_khub_dsa_select_write_contracts"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "auditor",
+     "target": "audit.stats_and_accuracy_gates.longctx_repeat_and_modality_gates",
+     "ask": "审重合率与 >16k 长文",
+     "contract": "重合>=99.9%"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "基准须对比 DeepGEMM+DeviceBatchedTopK",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "同口径对比生产双核。",
+     "observed_in": [],
+     "evidence": [
+      "rn_ka_khub_dsa_select_write_contracts"
+     ]
+    }
+   ],
+   "validation_plan": {
+    "minimal_experiment": "算 128k 读写占比；单卡微测 16k(s=1) 与 131k 对比融合原型与 DeepGEMM+DeviceBatchedTopK。",
+    "success_criteria": "重合>=99.9%，索引降>=25%，缓冲降>=80%。",
+    "kill_criteria": "净提速<5% 或长文回退即放弃。",
+    "effort": "高"
+   },
+   "risks": [
+    "k_top=2048 占 12 KB/行 SMEM 限驻留。",
+    "算力受限预填降幅收窄。"
+   ],
+   "refnotes": [
+    "rn_ka_khub_dsa_deepgemm_contract",
+    "rn_ka_khub_dsa_select_write_contracts",
+    "rn_ka_khub_dsa_fi_sparse_mla_contract",
+    "rn2_ka_exp_dsv41_fp4_sparse_idx_r1"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.mla_sparse",
+   "domain": "kernels"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "kernels.mla_sparse.rocm_aiter_mla",
+   "why": "非NV平台"
+  }
+ ],
+ "domain": "kernels"
+}

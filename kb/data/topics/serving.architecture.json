@@ -1,0 +1,1113 @@
+{
+ "id": "serving.architecture",
+ "category": "arch_and_sizing",
+ "owner_role": "serving",
+ "title": "服务部署形态：混部、阶段分离与异构多模态编排",
+ "summary": "决定预填、解码、专家、视觉编码器与 LoRA 同池还是分池：分池能各选并行度与硬件、消除排队，代价是切口传输与配比空转。",
+ "principles": [
+  "P01",
+  "P02",
+  "P03",
+  "P04",
+  "P07",
+  "P08",
+  "P09"
+ ],
+ "core_idea": "建立预填与解码、注意力与稀疏专家、多模态编码器与主干网络、底座与多个低秩适配器同池混部或拆成独立实例池串联执行的吞吐与延迟账本：围绕切分位置、各池卡数 N_s 与池内并行度三个旋钮，权衡混部干扰消除、算术强度匹配与跨池通信及配卡余量损耗。",
+ "model": {
+  "objective": "在单请求 TTFT 与 TPOT 不超 SLA 上限的前提下，最大化计入全部预填、解码、编码与缓存物理卡在内的每卡达标 token 吞吐。",
+  "equations": [
+   "混部步时放大与串联吞吐：同池混部设预填占 GPU 时间比为 ρ_pf、纯解码步时为 T_dec，稳态平均解码步时近似为 TPOT_coloc ≈ T_dec / (1 - ρ_pf)（缩小预填 chunk 只降低单步停顿峰值，不改变均值放大）；拆成串联实例池后，每卡吞吐 R_sys = min_s(N_s · R_s, R_link) / Σ_s(N_s · g_s)，由产能最紧的池或链路上限 R_link 决定，其余池超出产能化为配比空转。",
+   "跨池交接与合批缓存收益：跨池交接暴露耗时 C_cut = max(0, K_cut · (T_sync + V_cut / BW) - T_ovl)，预填-解码分离下 V_cut = L_in · (1 - h_D) · b_kv 且受 λ · V_cut ≤ BW 约束，T_ovl 为边算边传或微批流水掩盖的时长；汇聚 m 个注意力实例的解码 token 到专家池可使每专家矩阵行数放大约 m 倍，同批合并 A 个低秩适配器可分摊一次底座权重 HBM 读取，特征缓存仅当命中省下的计算时间超过加载与查找开销之和时产生净收益。"
+  ],
+  "tradeoffs": [
+   "预填-解码分离 vs 同池混部与条件旁路：拆成独立池能够消除 1 / (1 - ρ_pf) 步时干扰并让两阶段各选并行度，代价是承受 T_sync + V_cut / BW 交接开销与整数配卡空转；对新增预填 token 极少的高命中续接请求，若跨池排队加传输耗时超过本地补算增幅且本地 TPOT 仍达标，按请求旁路留在本地混部吞吐更高。",
+   "缩小混部预填 chunk：把长输入切细插入解码 batch 能降低单步 ITL 尾延迟峰值，但切块过碎会拉低预填矩阵算术强度并增加 kernel 启动开销，反而推高总预填忙时比 ρ_pf。",
+   "注意力-专家拆池与主存卸载 vs 同池宽 EP：跨注意力实例汇聚 token 能把稀疏专家推向算力受限区，但每层需付两次跨池激活往返，仅当单跳延迟能被另一微批计算掩盖时才不拉长步时；低频稀疏参数驻留主存同样只在每步搬运耗时不超过计算掩盖窗口时无损。",
+   "独立编码池与多适配器共驻：独立编码池可隔离预处理抖动，但编码卡计入物理卡分母且图像较少或网络较慢时特征传输可能反超编码耗时；单底座共驻多个低秩适配器虽能摊薄底座权重的 HBM 读取带宽，但驻留与换入权重会挤占分页 KV 显存池。"
+  ],
+  "breaks_when": [
+   "突发大请求集中完成预填或长解码步拖慢握手响应，使固定延迟 T_sync 陡增并占满网卡实测有效带宽 BW。",
+   "在线流量的输入输出长度比或前缀命中率剧烈漂移，使静态配卡的串联池交替陷入空转等待与队列积压。",
+   "解码池分页 KV 显存余量不足以接纳在途迁入状态，引发交接阻塞或被迫驱逐历史缓存触发重算。"
+  ]
+ },
+ "physics": "混部步时放大与串联吞吐：同池混部设预填占 GPU 时间比为 ρ_pf、纯解码步时为 T_dec，稳态平均解码步时近似为 TPOT_coloc ≈ T_dec / (1 - ρ_pf)（缩小预填 chunk 只降低单步停顿峰值，不改变均值放大）；拆成串联实例池后，每卡吞吐 R_sys = min_s(N_s · R_s, R_link) / Σ_s(N_s · g_s)，由产能最紧的池或链路上限 R_link 决定，其余池超出产能化为配比空转。；跨池交接与合批缓存收益：跨池交接暴露耗时 C_cut = max(0, K_cut · (T_sync + V_cut / BW) - T_ovl)，预填-解码分离下 V_cut = L_in · (1 - h_D) · b_kv 且受 λ · V_cut ≤ BW 约束，T_ovl 为边算边传或微批流水掩盖的时长；汇聚 m 个注意力实例的解码 token 到专家池可使每专家矩阵行数放大约 m 倍，同批合并 A 个低秩适配器可分摊一次底座权重 HBM 读取，特征缓存仅当命中省下的计算时间超过加载与查找开销之和时产生净收益。",
+ "glossary": [
+  {
+   "term": "P-D 分离",
+   "plain": "预填与解码分在两组实例，KV 从预填侧传给解码侧。"
+  },
+  {
+   "term": "分块预填 / 条件式分离",
+   "plain": "长输入切块与解码同批执行；净新词很少的请求不跨池传。"
+  },
+  {
+   "term": "DEP / 宽专家并行",
+   "plain": "注意力数据并行、专家按专家并行；宽专家并行把专家分到很多卡上。"
+  },
+  {
+   "term": "AFD / EPD",
+   "plain": "注意力与专家分两组 GPU；视觉编码器拆成独立实例池。"
+  },
+  {
+   "term": "GDR / MNNVL / NVLink-C2C",
+   "plain": "网卡直读写显存；跨节点 NVLink 域（如 NVL72）；Grace 与 GPU 间 900 GB/s 双向互联。"
+  },
+  {
+   "term": "mm_hash / LPM / HiCache / CSGMV",
+   "plain": "多模态内容哈希；最长前缀优先调度；SGLang 分级 KV 缓存；多 LoRA 旁路合批核。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "单节点",
+   "requires_traits": [
+    "inter:none"
+   ],
+   "num": {},
+   "first_methods": [
+    "serving.architecture.colocated_and_conditional_disagg"
+   ]
+  },
+  {
+   "when": "多机 IB/RoCE 或多节点 NVLink、紧 TPOT、长输入，需核实实际传输路径与带宽",
+   "requires_traits": [],
+   "num": {
+    "nodes": ">=2",
+    "tpot_ms": "<=25",
+    "isl_p50": ">=8192"
+   },
+   "first_methods": [
+    "serving.architecture.pd_disagg_and_asymmetric_pools",
+    "serving.architecture.kv_aware_elastic_tri_pool"
+   ]
+  },
+  {
+   "when": "细粒度 MoE 或稀疏记忆表",
+   "requires_traits": [
+    "moe:fine"
+   ],
+   "num": {
+    "experts": ">=128"
+   },
+   "first_methods": [
+    "serving.architecture.sublayer_afd_and_host_sparse_disagg"
+   ]
+  },
+  {
+   "when": "视觉多模态",
+   "requires_traits": [
+    "extra:vit"
+   ],
+   "num": {},
+   "first_methods": [
+    "serving.architecture.multimodal_epd_disagg"
+   ]
+  },
+  {
+   "when": "多租户 LoRA",
+   "requires_traits": [
+    "extra:lora"
+   ],
+   "num": {},
+   "first_methods": [
+    "serving.architecture.multi_lora_serving"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "serving.architecture.colocated_and_conditional_disagg",
+   "kind": "established",
+   "title": "单池混部与条件式分离",
+   "summary": "让预填与解码同驻同一实例以省去跨池 KV 传输与配比空转；在分离式集群中让短增量请求跳过跨池传输，并在读写负载漂移时排空切换实例角色。",
+   "principles": [
+    "P08",
+    "P03",
+    "P07",
+    "P02"
+   ],
+   "idea": {
+    "problem": "在慢速网络或少卡规模下强行拆分预填与解码池，会白白付出跨网传输与整数配比空转开销；而纯单池混部在长输入请求增多时又会拉长解码步间隔。",
+    "insight": "单池混部没有跨池切口（V_cut = 0），省去了跨池 KV 搬运、建连握手与池间配比取整带来的算力空转；代价是预填占用的 GPU 时间比 ρ_pf 会把平均解码步间隔放大为纯解码的 1/(1−ρ_pf) 倍（缩小分块大小只能削平单步停顿峰值，无法消除均值放大），且两阶段共用显存池更容易驱逐历史前缀并触发重算。条件式分离则按单条请求实时算账：只要跨池传输开销高于在目标池本地补算未命中 token 的耗时，就跳过跨池切分直接就地完成。",
+    "how": [
+     "单池混部时，根据 TPOT 上限标定分块预填（Chunked Prefill）的 token 预算（低延迟场景常取 2048–4096 token），同时开启最长前缀匹配（LPM）调度与分块边界抢占。",
+     "配合网关前缀亲和路由与主机/远端分级 KV 缓存，尽量压低未命中输入长度 L_miss 与预填时间占比 ρ_pf。",
+     "在分离式集群中启用条件式旁路：当未命中长度 L_miss ≤ 2048 token 时直接发往解码池本地补算，只需生成 1 个 token 的请求留在预填池一步算完返回；遇到潮汐流量导致读写比长期漂移时，先将实例排空再切换其预填或解码角色。"
+    ],
+    "when_to_think": "当单机部署、跨机缺少 GPUDirect RDMA、跑离线批处理负载，或者分离式集群中短增量请求占比超过 20% 时，应考虑采用单池混部或条件式分离。"
+   },
+   "gain_sources": [
+    {
+     "source": "省去跨池 KV 传输与建连握手开销",
+     "why": "多轮续接请求直接在持有历史前缀的实例上只计算新增未命中 token，无需跨网搬运历史 KV。",
+     "typical": "共享缓存下多轮续接请求 TTFT p50 降低 93.76%",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，共享缓存"
+     ],
+     "evidence": [
+      "rn_srv_local_t09_mooncake_router_ca"
+     ]
+    },
+    {
+     "source": "消除池间整数配比空转与短请求无效传输",
+     "why": "单池混部无池间产能取整浪费，条件式旁路让单 token 输出请求与短增量请求免传 KV。",
+     "typical": "视短请求占比与池规模而定，目前暂无统一的公开百分比",
+     "evidence": [
+      "rn_srv_dynamo_cond_disagg"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "高并发长上下文混部导致 TPOT 超出 SLA 上限",
+     "symptom": "解码 TPOT p90 随长输入并发升高而越过 SLA 阈值。",
+     "cause": "预填时间占比 ρ_pf 放大了平均解码步间隔，同时长请求挤占公共 KV 池驱逐了活跃前缀。",
+     "mitigation": "收紧单步预填分块预算、挂载分级 KV 缓存减少重算，或在网络条件允许时改用预填-解码分离。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，128 卡标定仿真 TPOT p90 71.24 ms"
+     ],
+     "evidence": [
+      "rn_sz_fact_v3_mono_fail_pareto"
+     ]
+    },
+    {
+     "issue": "未命中缓存的超长冷请求阻塞多轮热续接请求",
+     "symptom": "高缓存命中的多轮热续接请求 TTFT p99 飙升至数十秒。",
+     "cause": "先来先服务（FCFS）队列不区分新增未命中 token 数量，短增量请求被迫排在超长冷请求之后等待。",
+     "mitigation": "开启最长前缀匹配（LPM）排序与分块边界抢占（实测热续接 TTFT p99 从 32.53 s 降至 3.21 s）。",
+     "evidence": [
+      "rn_srv_local_t12_lpm_preempt_dual_router"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 10,
+    "high_pct": 35,
+    "assumption": "无高速 RDMA、总卡数 ≤ 8 卡或 TPOT 约束较宽松时，相对于强行拆分为预填与解码双池",
+    "basis": "supported"
+   },
+   "evidence_tier": "verified",
+   "variants": [
+    {
+     "name": "单池混部",
+     "when": "单机部署、跨机网络带宽受限或离线批处理场景",
+     "note": "结合分块预填、最长前缀匹配（LPM）调度与前缀缓存复用，避免跨池传输与配比空转。"
+    },
+    {
+     "name": "请求级条件旁路",
+     "when": "分离式集群中短输入或高命中短增量请求占比较高时",
+     "note": "需要解码池向网关实时上报 KV 缓存块事件，以便按未命中长度决定是否跳过预填池。"
+    },
+    {
+     "name": "实例级动态角色翻转",
+     "when": "输入输出长度比发生明显潮汐漂移、单侧实例池出现排队积压时",
+     "note": "翻转角色不会重新分配底层分页 KV 池，切换前必须先摘流并排空该实例上的在途请求。"
+    }
+   ],
+   "merged_from": [
+    "serving.architecture.monolithic_colocated",
+    "serving.architecture.conditional_dynamic_role"
+   ],
+   "implementations": [
+    {
+     "name": "SGLang 分块预填/LPM + Dynamo 条件式分离",
+     "where": "--schedule-policy lpm；--router-conditional-disagg",
+     "verified_platforms_dtypes": "SM120 NVFP4；Dynamo 文档：vLLM/TRT-LLM",
+     "verified_models": "DeepSeek-V4.1-Flash",
+     "perf_and_pitfalls": "开启 LPM 与分块抢占后热轮续接 TTFT p99 降低 90.14%；Dynamo 条件式分离默认未命中旁路阈值为 2048 token。",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn_srv_local_t12_lpm_preempt_dual_router",
+      "rn_srv_dynamo_cond_disagg"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_serving_sglang_cond_disagg_and_ep_roleswitch",
+     "title": "为 SGLang 补齐 EP 与投机解码下的在线角色翻转及条件旁路支持",
+     "track": "long_term",
+     "trigger": "开启 EP 或投机解码时角色切换被 pd_disaggregation_hook.py:175-206 版本守卫拦截",
+     "gain_estimate": {
+      "low_pct": 15,
+      "high_pct": 25,
+      "metric": "吞吐",
+      "basis": "theory"
+     },
+     "evidence": [
+      "rn_srv_sglang_role_switch_guards"
+     ],
+     "effort": "高"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "缩小预填分块只能降低单步停顿峰值，不能消除平均步间隔放大",
+     "type": "PHYSICAL_WALL",
+     "detail": "稳态平均解码步间隔遵循 T_dec / (1 − ρ_pf)；当预填时间占比 ρ_pf = 6.9% 时，无论如何缩小 chunk，平均步间隔仍会被放大 1.074 倍。",
+     "evidence": [
+      "rn_pf_overview_tpot_stall_formula"
+     ]
+    },
+    {
+     "title": "条件旁路与在线角色翻转受引擎版本守卫限制",
+     "type": "VERSION_TRAP",
+     "detail": "SGLang 25c1c439 在开启 EP/PP/DCP > 1 或投机解码时拒绝在线翻转角色（pd_disaggregation_hook.py:175-206）；Dynamo v1.7.1 条件式分离尚未接入 SGLang 后端。",
+     "evidence": [
+      "rn_srv_sglang_role_switch_guards",
+      "rn_srv_dynamo_cond_disagg_backends"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_srv_vllm_pd_no_throughput",
+    "rn_srv_sglang_role_switch"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_serving",
+   "topic": "serving.architecture",
+   "domain": "serving"
+  },
+  {
+   "id": "serving.architecture.pd_disagg_and_asymmetric_pools",
+   "kind": "established",
+   "title": "预填-解码分离与按阶段专用实例池",
+   "summary": "将预填与解码拆入独立实例池并通过高速网络单向传输 KV 状态；两池各自独立选择并行策略、实例配比与 GPU 卡型，使解码步免受预填打断。",
+   "principles": [
+    "P01",
+    "P08",
+    "P03",
+    "P07",
+    "P04"
+   ],
+   "idea": {
+    "problem": "当严格的 TPOT 约束与长输入请求并存时，单池混部会放大解码步间隔并在公共显存池中互相挤占，还迫使预填与解码共用同一套并行度与卡型。",
+    "insight": "预填阶段一次处理成千上万个输入 token，主要受矩阵乘算力限制；解码阶段每步每条请求只处理 1 个（或数个草稿）token，主要受显存带宽与 KV 容量限制。拆分成独立池后，解码池的预填时间占比 ρ_pf 归零，预填池可用 Attention-DP 加 EP 或流水线并行隔离超长冷请求，解码池可用宽 EP 汇聚大 batch 提升专家算术强度，异构集群还能按每元算力或带宽为两阶段分别选卡。代价是每条请求需跨池传输一次 L_in·(1−h_D)·b_kv 字节的 KV 状态（可通过分块边算边发掩盖），且整套系统吞吐受产能较慢的那一池制约。",
+    "how": [
+     "拆池前先核算链路带宽账：优先开启解码池本地前缀缓存（使 h_D > 0，配合会话或前缀亲和路由直接复用解码侧本地 HBM 历史 KV，仅跨池传输新增增量），确保请求到达率 × L_in·(1−h_D)·b_kv 远低于预填到解码池的有效传输带宽；采用低秩压缩 KV 结构或 FP8 KV 量化可进一步减小每 token 状态字节 b_kv。",
+     "跨机部署优先启用 GPUDirect RDMA（每张 GPU 绑定同 PCIe 拓扑域网卡）或机柜级多节点 NVLink（MNNVL）；单机内也可按子卡切分为预填与解码实例（如 4P+4D）。",
+     "对预填池与解码池分别开展受控单压标定，求出产能平衡的整数实例配比 mP:nD；同时开启分块异步发送 KV、小块聚合传输缓冲以及非零的解码缓冲槽（extra_slots）。"
+    ],
+    "when_to_think": "当 TPOT 上限紧至 15–25 ms 导致单池混部违约、预填与解码的最优并行切分明显不同，或集群混有不同代 GPU 时，应考虑采用预填-解码分离。"
+   },
+   "gain_sources": [
+    {
+     "source": "彻底消除预填对解码步的插入打断",
+     "why": "解码池不再穿插长预填算子（ρ_pf = 0），在严苛 TPOT 约束下可稳定承载更高的解码并发 batch。",
+     "typical": "TRT-LLM 基准较同卡混部吞吐提升 1.73–2 倍；生产集群请求承载量 +107%；128 卡标定仿真达标吞吐由 59.16 升至 112.2 tok/s/GPU",
+     "observed_in": [
+      "Kimi@H800(SM90)，Mooncake",
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，128 卡标定仿真"
+     ],
+     "evidence": [
+      "rn_srv_trtllm_disagg",
+      "rn_srv_mooncake_kv_centric",
+      "rn_sz_fact_v3_r2_128gpu_pareto",
+      "rn_sz_fact_v3_mono_fail_pareto"
+     ]
+    },
+    {
+     "source": "预填与解码两池独立寻优并行度与实例配比",
+     "why": "预填池可将超长冷请求隔离在单个 Attention-DP 秩内，并按实际读写负载配平 mP:nD 实例数。",
+     "typical": "DEP8+HiCache 预填使 TTFT p99 从 22.74 s 降至 6.42 s；1P2D 配比较 1P1D 每卡吞吐提升 29.7%",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，1P1D",
+      "GLM-5.3@RTX PRO 6000D(SM120)，1P2D"
+     ],
+     "evidence": [
+      "rn2_srv_local_t34_dep8_hic_pd",
+      "rn_sz_glm53_t24_1p2d_vs_1p1d"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "每 token KV 字节大且前缀命中高时跨网传输反成瓶颈",
+     "symptom": "分离部署后的首字延迟（TTFT）反而高于单池混部。",
+     "cause": "解码池未命中本地缓存时仍需从预填池拉取全量历史 KV，大 KV 字节模型迅速跑满共享网卡带宽。",
+     "mitigation": "开启解码池本地前缀缓存（使 h_D > 0，配合会话/前缀亲和路由复用解码侧本地 HBM 历史 KV，仅传增量），并可叠加 FP8 KV 量化、挂载跨池共享 KV 缓存或对高命中短增量请求开启条件旁路。",
+     "evidence": [
+      "rn2_sz_kv_nic_wall_t02"
+     ]
+    },
+    {
+     "issue": "预填与解码建连握手变慢或触发 KVPoll.Failed 超时",
+     "symptom": "交接 bootstrap 耗时从 42.5 ms 涨至 73–99 ms，高并发下偶发 KVPoll.Failed 报错。",
+     "cause": "开启投机解码拉长了单步耗时；SGLang 25c1c439 在单秩并发 > 32 时默认把 extra_slots 置 0；多 DP 秩下还会遇到预填房间号取模冲突。",
+     "mitigation": "显式配置非零 extra_slots 与最大总 token 容量，并在多 DP 下开启 SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK。",
+     "evidence": [
+      "rn2_srv_local_t36_dspark_pd_hol",
+      "rn2_srv_reanchor_pd_slots_perworker32",
+      "rn_srv_sglang_follow_bootstrap_conflict"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 25,
+    "high_pct": 110,
+    "assumption": "具备 GPUDirect RDMA 或 MNNVL 高速互联、受紧 TTFT/TPOT 双端约束，相对于同物理卡数的单池混部",
+    "basis": "verified"
+   },
+   "evidence_tier": "verified",
+   "variants": [
+    {
+     "name": "跨机同构 P-D 分离",
+     "when": "具备 IB/RoCE GPUDirect RDMA 或 MNNVL 高速网络时",
+     "note": "低秩压缩 KV 模型实测跨池流量仅占 8×400G 网络带宽的 1.6–12.5 GB/s。"
+    },
+    {
+     "name": "机内子卡分离",
+     "when": "单个模型实例仅需 1–4 张卡、希望在单机内隔离预填与解码时",
+     "note": "走机内 NVLink/PCIe 零网卡开销；B200 实测示例中预填实例可关闭 overlap_scheduler 与 CUDA Graph 以省显存。"
+    },
+    {
+     "name": "非对称并行度与实例配比",
+     "when": "总规模 ≥ 16 卡，同构 1P1D 出现单侧算力或显存长期闲置时",
+     "note": "例如预填池用 DEP8 或 PP 扛长输入，解码池用 DEP16 凑大 batch，并按实测产能配比 mP:nD。"
+    },
+    {
+     "name": "跨代异构 GPU 分工与独立分池",
+     "when": "集群混有算力强与显存带宽高的不同代际 GPU 时",
+     "note": "处于同一高速 RDMA 平面时按每元算力/带宽分配预填与解码，否则拆成独立同构池按流量分桶；目前暂无纯 Hopper/Blackwell 跨代配对公开实测。"
+    }
+   ],
+   "merged_from": [
+    "serving.architecture.pd_disagg",
+    "serving.heterogeneous.asymmetric_parallel_pd",
+    "serving.heterogeneous.phase_specialized_hetero_pd",
+    "serving.heterogeneous.cost_aware_pool_routing"
+   ],
+   "implementations": [
+    {
+     "name": "SGLang PD 分离（Mooncake/NIXL）",
+     "where": "--disaggregation-mode、--disaggregation-ib-device",
+     "verified_platforms_dtypes": "SM120 RoCEv2 GDR",
+     "verified_models": "DeepSeek-V4.1-Flash、GLM-5.3",
+     "perf_and_pitfalls": "C=48 并发下 TTFT p99 压至 6.42 s，支持按 chunk 边算边异步发送 KV。",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn2_srv_local_t34_dep8_hic_pd",
+      "rn3_ov_sglang_chunked_kv_send"
+     ]
+    },
+    {
+     "name": "TensorRT-LLM disaggregated",
+     "where": "trtllm-serve disaggregated",
+     "verified_platforms_dtypes": "SM100（B200 文档）",
+     "verified_models": "未记录",
+     "perf_and_pitfalls": "官方文档基准测试较同卡单池混部吞吐提升 1.73–2 倍。",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn_srv_trtllm_disagg",
+      "rn2_prefill_trtllm_glm53f_context_cfg"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_serving_pd_disagg_hetero_parallel",
+     "title": "启用预填-解码分离并独立配置两池并行度与 mP:nD 配比",
+     "track": "quick_cherry_pick",
+     "trigger": "紧 TPOT 约束下单池混部因预填穿插频繁违约",
+     "gain_estimate": {
+      "low_pct": 25,
+      "high_pct": 110,
+      "metric": "吞吐",
+      "basis": "verified"
+     },
+     "evidence": [
+      "rn2_srv_local_t34_dep8_hic_pd",
+      "rn_dec_factory_t14_dep16_200k"
+     ],
+     "effort": "低"
+    },
+    {
+     "id": "op_serving_unlock_dsa_dcp_pd_ownership",
+     "title": "打通全稀疏注意力模型在 DCP > 1 下的 P-D 分离交接支持",
+     "track": "long_term",
+     "trigger": "在 SGLang 25c1c439 上同时开启全稀疏注意力 DCP > 1 与 PD 分离被 deepseek_v2.py:21-25 拦截",
+     "gain_estimate": {
+      "low_pct": 20,
+      "high_pct": 60,
+      "metric": "吞吐",
+      "basis": "theory"
+     },
+     "evidence": [
+      "rn_srv_local_t13_dsa_dcp_reject"
+     ],
+     "effort": "高"
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "sizing",
+     "target": "sizing.capacity_and_pd_planning.pd_and_multistage_ratio_allocation",
+     "ask": "根据两池单压产能标定最优整数 P:D 实例配比与跨池链路吞吐上限",
+     "contract": "配比预测误差 ≤ 15%"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "非对称并行组合受特定引擎版本静态守卫拦截",
+     "type": "VERSION_TRAP",
+     "detail": "SGLang 25c1c439（deepseek_v2.py:21-25）拒绝全稀疏注意力在 DCP > 1 时开启 PD 分离，且纯 CPU 参数校验可能漏检；vLLM NixlConnector 对含状态空间层的模型禁用异构块大小传输。",
+     "evidence": [
+      "rn_srv_local_t13_dsa_dcp_reject",
+      "rn_srv_vllm_nixl_compat_matrix"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_srv_splitwise_hetero",
+    "rn2_srv_hexgen2_hetero_pd",
+    "rn2_srv_melange_hetero_gpu",
+    "rn2_cm_sglang_pd_hetero_staging_buffer"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_serving",
+   "topic": "serving.architecture",
+   "domain": "serving"
+  },
+  {
+   "id": "serving.architecture.sublayer_afd_and_host_sparse_disagg",
+   "kind": "established",
+   "title": "层内子模块分池：AFD 与稀疏模块驻留主存",
+   "summary": "将注意力层与稀疏 MoE 专家层拆分到两组独立配卡的 GPU 池中，用多微批乒乓流水掩盖逐层跨池往返；或将低激活率的大容量稀疏表驻留在主机或 Grace 内存。",
+   "principles": [
+    "P01",
+    "P02",
+    "P04",
+    "P07"
+   ],
+   "idea": {
+    "problem": "细粒度 MoE 模型解码时，注意力层受 KV 显存限制难以扩批，而专家层需要大 batch 才能跑满算力，同卡混放总有一侧闲置；此外，大容量稀疏查找表若常驻显存会白白占用 GPU 卡数。",
+    "insight": "稀疏专家矩阵乘的算术强度随每专家分到的 token 数增长，与 KV 同卡放置时单卡 batch 太小导致专家长期受带宽限制；注意力-专家分离（AFD）把多个注意力实例的解码 token 汇聚到专用专家池，使专家层越过拐点进入算力受限区，注意力池则按 KV 容量与带宽独立配卡。只要单跳跨池传输短于另一微批的计算耗时，就能用微批乒乓流水掩盖逐层往返。对静态体积大但单步激活字节极少的稀疏表，将其驻留主机内存按需拉取活跃项，可腾出显存扩充 KV 池与 CUDA Graph。",
+    "how": [
+     "采用 AFD 时，按注意力 KV 带宽需求与专家算力需求之比确定注意力池与专家池卡数配比 M:N，使用绕过 CPU 的零拷贝 M-to-N 传输把单跳延迟压到百微秒级。",
+     "将解码 batch 切分成 2–3 个微批执行乒乓流水隐藏逐层通信，并对注意力段与专家段分段捕获 CUDA Graph。",
+     "采用稀疏模块主存驻留时，挑选静态体积与单步活跃读取字节比值悬殊的查找表放入主机锁页内存，严格绑定同侧 NUMA 节点（Grace 平台直接走 NVLink-C2C 高速直连）。"
+    ],
+    "when_to_think": "当细粒度 MoE 模型（专家数 ≥ 128）高并发解码时仍受限于专家 batch 过小且单跳跨池延迟可 ≤ 250 µs，或模型含大容量稀疏记忆表（extra:engram）挤占显存时，应考虑该方案。"
+   },
+   "gain_sources": [
+    {
+     "source": "注意力池与专家池各自按瓶颈配卡并汇聚专家大 batch",
+     "why": "多路注意力实例把解码 token 汇聚到专家池，显著提高每专家矩阵乘行数与算术强度。",
+     "typical": "Hopper FP8、4K 上下文、50 ms TPOT 下实测 4,039 tok/s/GPU（对照模型 2,324 tok/s/GPU，含模型结构差异）",
+     "observed_in": [
+      "Step-3@Hopper GPU(SM90)"
+     ],
+     "evidence": [
+      "rn_srv_step3_afd",
+      "rn_srv_megascale_infer_afd"
+     ]
+    },
+    {
+     "source": "将大容量冷稀疏表移出 GPU 显存",
+     "why": "释放出的数十 GB 显存可全数留给分页 KV 池与投机解码多桶 CUDA Graph。",
+     "typical": "Grace NVLink-C2C 提供 900 GB/s 双向带宽（约为 PCIe Gen5 x16 的 7 倍），按需拉取稀疏条目开销极低",
+     "evidence": [
+      "rn2_kv_c2c_bandwidth_unified_mem",
+      "rn2_meta_gpu_grace_c2c"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "单跳跨池传输耗时超出微批计算掩盖窗口",
+     "symptom": "逐层未掩盖延迟累加导致解码单步耗时突破 TPOT 上限。",
+     "cause": "AFD 每层每步都需跨池往返一次，网络延迟过高或微批太小都会导致通信暴露。",
+     "mitigation": "必须运行在超低延迟 RDMA 或高速 NVLink 域内，无法满足时退回同池宽专家并行（Wide-EP）。",
+     "evidence": [
+      "rn_srv_step3_afd"
+     ]
+    },
+    {
+     "issue": "未预留投机解码 CUDA Graph 显存导致启动捕图 OOM",
+     "symptom": "主存驻留模块初始化后，引擎在捕获 CUDA Graph 阶段触发显存溢出（OOM）。",
+     "cause": "静态显存占比（mem-fraction-static）设得过高，未给多桶静态图缓冲区留足余量。",
+     "mitigation": "将 mem-fraction-static 下调至 ≤ 0.80，分配大容量主机锁页内存时开启异步初始化（async_init）。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，0.88 时 OOM"
+     ],
+     "evidence": [
+      "rn2_sz_t01_engram_host_dram_budget",
+      "rn3_ov_vllm_offload_async_init"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 20,
+    "high_pct": 70,
+    "assumption": "细粒度 MoE 高并发解码且跨池单跳延迟 ≤ 250 µs；AFD 相对同模型宽 EP 的独立净增益暂无公开 Hopper 同口径实测",
+    "basis": "supported"
+   },
+   "evidence_tier": "verified",
+   "variants": [
+    {
+     "name": "注意力-专家分池（AFD）",
+     "when": "细粒度 MoE（moe:fine）处于高并发解码且具备百微秒级低延迟互联时",
+     "note": "若总并发切不出至少 2 个算力饱和微批来做乒乓重叠，则不宜开启 AFD。"
+    },
+    {
+     "name": "大容量稀疏模块驻留主存",
+     "when": "模型含大体积稀疏查找表（extra:engram）或运行在 Grace C2C 超节点（host:grace_c2c）上时",
+     "note": "仅适合每步读取活跃字节极少的稀疏模块，严禁用于每步全量读取的稠密权重。"
+    }
+   ],
+   "merged_from": [
+    "serving.architecture.afd_disagg",
+    "serving.heterogeneous.host_cpu_gpu_sparse_offload"
+   ],
+   "implementations": [
+    {
+     "name": "StepMesh（arXiv:2507.19427）",
+     "where": "论文 §3",
+     "verified_platforms_dtypes": "SM90 FP8",
+     "verified_models": "Step-3",
+     "perf_and_pitfalls": "论文推导与实测要求跨池单跳传输延迟控制在 ≤ 272 µs 以内才能被微批计算完全掩盖。",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn_srv_step3_afd"
+     ]
+    },
+    {
+     "name": "SGLang 主存 Engram + DeepEP EngramBuffer",
+     "where": "CPU Engram 放置",
+     "verified_platforms_dtypes": "SM120 x86 主存",
+     "verified_models": "DeepSeek-V4.1-Flash",
+     "perf_and_pitfalls": "需绑同侧 NUMA 锁页内存并将 mem-fraction-static 下调至 ≤ 0.80，防止捕获 CUDA Graph 时显存溢出。",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn2_sz_t01_engram_host_dram_budget",
+      "rn_cm_deepep_v25_v26_features"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_serving_afd_pingpong_prototype",
+     "title": "评估细粒度 MoE 的 AFD 注意力-专家拆池与微批乒乓流水",
+     "track": "long_term",
+     "trigger": "解码期每专家平均 token 数偏小困在带宽区，且跨池单跳通信可压至 < 200 µs",
+     "gain_estimate": {
+      "low_pct": 20,
+      "high_pct": 70,
+      "metric": "吞吐",
+      "basis": "supported"
+     },
+     "evidence": [
+      "rn_srv_step3_afd"
+     ],
+     "effort": "高"
+    },
+    {
+     "id": "op_serving_heterogeneous_host_sparse_offload",
+     "title": "将大容量稀疏记忆表卸载驻留至主机锁页内存并绑定同侧 NUMA",
+     "track": "quick_cherry_pick",
+     "trigger": "模型带有 extra:engram 大稀疏表且单机空闲主机内存 ≥ 128 GB",
+     "gain_estimate": {
+      "low_pct": 15,
+      "high_pct": 45,
+      "metric": "显存",
+      "basis": "supported"
+     },
+     "evidence": [
+      "rn2_sz_t01_engram_host_dram_budget"
+     ],
+     "effort": "低"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "逐层跨池往返延迟与稠密权重卸载受物理链路硬上限约束",
+     "type": "PHYSICAL_WALL",
+     "detail": "AFD 单跳一旦超出微批计算窗口就会逐层累加拖垮 TPOT；而经约 64 GB/s 的 PCIe Gen5 每步搬运 10 GB 稠密权重耗时超过 150 ms，绝不可将稠密层按步卸载到主存。",
+     "evidence": [
+      "rn_srv_step3_afd",
+      "rn2_kv_c2c_bandwidth_unified_mem"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_srv_megascale_infer_afd"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_serving",
+   "topic": "serving.architecture",
+   "domain": "serving"
+  },
+  {
+   "id": "serving.architecture.multimodal_epd_disagg",
+   "kind": "established",
+   "title": "视觉编码器分离（EPD）与图像特征缓存",
+   "summary": "将无 KV 状态的视觉编码器拆分为独立扩缩的编码实例池，经 GPUDirect RDMA 直传图像特征并按内容哈希缓存；少图或慢网场景则保持内联混部。",
+   "principles": [
+    "P03",
+    "P08",
+    "P07",
+    "P09"
+   ],
+   "idea": {
+    "problem": "多模态请求的图像数量与分辨率跨度极大，同池内联执行时多图高分辨率编码会严重阻塞文本预填与解码，且同一张热门图片在多轮或多请求间会被反复编码。",
+    "insight": "视觉编码器不产生自回归 KV 状态、参数量远小于语言主干，却是多模态 TTFT 关键路径上耗时波动最剧烈的一段；将其拆成独立编码池（EPD）后可彻底消除大图对语言主干的队头阻塞，并按实际图文负载比独立扩缩编码副本。拆池代价是每张未命中图片需做一次特征张量传输，借助 GPUDirect RDMA 直写显存可省去主机内存中转。按图像内容哈希（mm_hash）缓存视觉特征则是以存储换计算，只要命中省下的编码耗时大于哈希查找与特征拉取开销即可获得净收益。",
+    "how": [
+     "仅在视觉编码占 TTFT 超过 25% 的多图/高分辨率负载下拆分为独立编码池（--encoder-only / --language-only）；编码器采用小张量并行（TP1–TP4）并通过增加副本数扩展吞吐。",
+     "跨机部署使用 Mooncake GPUDirect RDMA 零拷贝直传视觉特征张量，单机内部署则走共享内存通道。",
+     "开启全局多模态特征缓存与 mm_hash 块事件广播（如 vLLM 默认端口 6558）；底层视觉特征可跨不同 LoRA 共享，而语言侧前缀缓存键须同时纳入 lora_name 与 cache_salt。"
+    ],
+    "when_to_think": "当服务多模态视觉模型（extra:vit）处理多图或视频流负载，观测到视觉编码耗时占 TTFT 超过 25% 或存在大量重复上传图片时，应考虑采用 EPD 分离与特征缓存。"
+   },
+   "requires_traits": [
+    "extra:vit"
+   ],
+   "gain_sources": [
+    {
+     "source": "独立编码池物理隔离大图计算，消除语言主干队头阻塞",
+     "why": "高分辨率多图编码不再抢占语言预填与解码 GPU 的执行流，两侧可按图文耗时比独立配卡。",
+     "typical": "2E1P（共 6 卡）对比 4 卡内联混部，TTFT 降低 6–8 倍、总吞吐提升约 2 倍（折合每卡吞吐约 1.3 倍）",
+     "observed_in": [
+      "Qwen3-VL-235B-A22B@H20(SM90)，FP8 多图"
+     ],
+     "evidence": [
+      "rn2_prefill_lmsys_epd_perf",
+      "rn2_sz_epd_scaling_ratio_rule"
+     ]
+    },
+    {
+     "source": "多模态特征哈希缓存与 RDMA 零拷贝直传",
+     "why": "命中 mm_hash 的重复图片直接复用已编码特征，未命中特征经网卡直写 GPU 显存免除主机拷贝。",
+     "typical": "视图片重复率与单图 token 数而定，目前暂无拆离编码隔离后的独立公开百分比",
+     "evidence": [
+      "rn_srv_sglang_epd_mm_cache",
+      "rn2_prefill_sglang_epd_mooncake_rdma"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "少图轻负载或慢速网络下强行拆池导致 TTFT 不降反升",
+     "symptom": "单图低分辨率轻负载下，EPD 分离的首字延迟慢于单池内联混部。",
+     "cause": "跨进程序列化与跨网特征传输耗时达到甚至超过了单张小图本身的视觉编码耗时。",
+     "mitigation": "轻图负载保持内联混部，或在网关按请求图像 token 总数动态决定走独立编码池还是内联旁路。",
+     "evidence": [
+      "rn2_sz_sglang_epd_crossover"
+     ]
+    },
+    {
+     "issue": "盲目把视觉编码器 TP 并行度设得过大反而变慢",
+     "symptom": "编码器设为 TP8 时的单图编码延迟反而高于 TP4。",
+     "cause": "视觉编码器参数量较小，切到 TP8 后逐层 AllReduce 通信延迟超过了矩阵分片省下的计算时间。",
+     "mitigation": "将编码器限制在 TP1–TP4 以内，通过水平增加独立编码副本数来扩展多图并发吞吐。",
+     "observed_in": [
+      "Qwen3-VL-235B-A22B@H20(SM90)，TP2/4/8：492/466/524 ms"
+     ],
+     "evidence": [
+      "rn2_sz_sglang_epd_crossover"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TTFT",
+    "low_pct": 50,
+    "high_pct": 85,
+    "assumption": "多图或高分辨率重编码负载、采用独立编码池配高速 RDMA 传输，相对于内联混部；少图轻负载下收益可能为负",
+    "basis": "verified"
+   },
+   "evidence_tier": "verified",
+   "variants": [
+    {
+     "name": "独立视觉编码池（EPD）",
+     "when": "多图或高分辨率视频帧导致视觉编码占 TTFT 显著比重时",
+     "note": "核算每卡吞吐时，所有承载视觉编码与特征缓存的物理 GPU 均须完整计入分母。"
+    },
+    {
+     "name": "多模态特征缓存、亲和路由与前端去重",
+     "when": "多轮图文对话、多模态 RAG 重复引用同图，或前端图像解码与 IPC 占高 CPU 时",
+     "note": "缓存命中请求仅需传递图像哈希键；正式压测前须清空暖缓存防止虚增命中，严禁私自降低输入图像分辨率。"
+    }
+   ],
+   "merged_from": [
+    "serving.multitenant_mm.epd_multimodal",
+    "serving.multitenant_mm.mm_preprocess_mirror_budget",
+    "prefill.execution_overlap.multimodal_epd"
+   ],
+   "implementations": [
+    {
+     "name": "SGLang EPD",
+     "where": "--encoder-only、--enable-mm-global-cache、Mooncake（PR #22587）",
+     "verified_platforms_dtypes": "SM90（H20 FP8）",
+     "verified_models": "Qwen3-VL",
+     "perf_and_pitfalls": "启用 Mooncake RDMA 可零拷贝直传特征；旧版默认 ZMQ 后端需经主机内存序列化中转，大图高并发下易成瓶颈。",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn2_prefill_sglang_epd_arch",
+      "rn2_prefill_sglang_epd_mooncake_rdma"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_serving_multitenant_mm_epd_cache",
+     "title": "拆分小 TP 独立视觉编码池并开启 GPUDirect RDMA 传输与全局特征缓存",
+     "track": "quick_cherry_pick",
+     "trigger": "多模态负载下视觉编码耗时占 TTFT 超过 25%",
+     "gain_estimate": {
+      "low_pct": 50,
+      "high_pct": 85,
+      "metric": "TTFT",
+      "basis": "verified"
+     },
+     "evidence": [
+      "rn2_prefill_lmsys_epd_perf"
+     ],
+     "effort": "低"
+    },
+    {
+     "id": "op_prefill_overlap_adaptive_epd_bypass",
+     "title": "网关按请求图像 token 量与特征缓存命中动态旁路轻图请求",
+     "track": "long_term",
+     "trigger": "线上同时混跑单张小图快交互与数十张高清大图请求",
+     "gain_estimate": {
+      "low_pct": 15,
+      "high_pct": 35,
+      "metric": "TTFT",
+      "basis": "theory"
+     },
+     "evidence": [
+      "rn2_prefill_lmsys_epd_perf"
+     ],
+     "effort": "高"
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "auditor",
+     "target": "audit.compliance_and_ceilings.full_denominator_and_contract_audit",
+     "ask": "核查所有独立视觉编码节点与多模态特征缓存节点的 GPU 均已计入物理卡总分母",
+     "contract": "物理 GPU 分母 100% 完整且未私改图像分辨率"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "核算每卡吞吐时漏计独立视觉编码池或缓存节点的物理 GPU",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "凡参与图像预处理、视觉编码或特征存储的 GPU 节点均属于服务产能成本，漏计分母会人为虚增每卡吞吐。",
+     "evidence": [
+      "rn_srv_sglang_epd_mm_cache"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_srv_vllm_epd_ec_events",
+    "rn2_kv_vllm_mm_cache_p0_p1_mirror",
+    "rn2_kv_vllm_apc_mm_and_salt_keys"
+   ],
+   "group": "G_serving",
+   "topic": "serving.architecture",
+   "domain": "serving"
+  },
+  {
+   "id": "serving.architecture.multi_lora_serving",
+   "kind": "established",
+   "title": "单底座多 LoRA 共驻与亲和路由",
+   "summary": "在单份共享底座权重上共驻多个低秩适配器（LoRA），同批请求合并执行一次底座矩阵乘并用分段分组矩阵乘批量计算旁路，配合异步换入与驻留亲和路由消除切换停顿。",
+   "principles": [
+    "P01",
+    "P02",
+    "P04",
+    "P09"
+   ],
+   "idea": {
+    "problem": "为每个低秩适配器单独部署完整模型副本会迅速耗尽显存；而在单副本上串行切换适配器或跨副本随机轮询又会打碎解码 batch、频繁触发主机到显存同步拉取，同名适配器热更新还会误复用旧权重的 KV 缓存。",
+    "insight": "解码阶段底座大模型矩阵乘严重受权重 HBM 读取带宽限制，将携带不同适配器的请求合并进同一 batch 后，整批只需从 HBM 读取一次底座权重即可服务所有请求；单个低秩适配器体积通常不足底座的 1%，可与分页 KV 缓存在统一显存池中按需共驻，并通过后台异步 H2D 传输与前向计算重叠隐藏换入延迟，再由网关驻留亲和路由最大化内存命中率。",
+    "how": [
+     "在推理引擎开启分段分组矩阵乘后端（如 SGLang 设置 --lora-backend csgmv 与 --max-loras-per-batch 8）及后台异步重叠加载。",
+     "在多副本网关配置适配器驻留亲和打分（如 llm-d 的 lora-affinity-scorer），优先将请求派往已加载该适配器的副本，副本满载时平滑溢出至次优节点并按 LRU 驱逐冷适配器。",
+     "将前缀缓存哈希键同时纳入 (lora_name, lora_path, cache_salt)，同名适配器更新权重时强制递增版本号或更换盐值；若线上仅长期固定服务单个适配器，则离线将其合并进底座权重。"
+    ],
+    "when_to_think": "当单集群需并发服务 8 个以上活跃低秩适配器（extra:lora），观测到解码 batch 被切碎或频繁出现适配器 H2D 换入停顿时，应考虑多 LoRA 共驻合批与亲和路由。"
+   },
+   "requires_traits": [
+    "extra:lora"
+   ],
+   "gain_sources": [
+    {
+     "source": "跨适配器同批共享底座权重读取",
+     "why": "一次底座 HBM 权重读取由同批内不同适配器的所有请求共同分摊，大幅提升解码有效带宽利用率。",
+     "typical": "目前暂无 Hopper/Blackwell 同口径公开实测百分比；早期架构公开论文报告相对独立部署可提升数倍总吞吐",
+     "evidence": [
+      "rn_srv_punica_sgmv",
+      "rn_srv_slora_unified_paging"
+     ]
+    },
+    {
+     "source": "驻留亲和路由减少冷换入与版本化键保证缓存安全",
+     "why": "请求聚拢到已驻留该适配器的副本减少 PCIe 换入次数，版本化前缀键杜绝跨权重误命中脏 KV。",
+     "typical": "5 万 token 上下文额外哈希计算开销可忽略，文档标称单次适配器热切换耗时约 1–5 ms",
+     "evidence": [
+      "rn2_kv_vllm_lora_name_cross_instance",
+      "rn2_srv_kserve_wva_lora"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "原地覆盖同名适配器权重后误命中旧权重的历史 KV 缓存",
+     "symptom": "热更新适配器权重文件后，多轮或相同提示词请求输出错乱或仍表现为旧模型行为。",
+     "cause": "前缀缓存仅按适配器名称（lora_name）建立索引，未能感知底层权重文件内容已变更。",
+     "mitigation": "每次更新适配器权重时同步递增 lora_name 版本后缀或刷新请求侧 cache_salt。",
+     "evidence": [
+      "rn_srv_sgl_router_lora_key"
+     ]
+    },
+    {
+     "issue": "云原生网关组件版本不支持动态 LoRA 路由或模型名匹配报错",
+     "symptom": "接入网关后请求指定 LoRA 适配器返回 404 或启动插件报错。",
+     "cause": "Dynamo v1.2.1 的 GAIE 路由插件暂不支持启用动态 LoRA；KServe 默认精确模型名路由未放行子适配器名。",
+     "mitigation": "在不支持动态 LoRA 的版本切回原生路由器，或在 KServe 网关中开启模型名称正则匹配路由规则。",
+     "evidence": [
+      "rn2_srv_dynamo_gaie_token_router",
+      "rn2_srv_kserve_lora_regex_route"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 100,
+    "high_pct": 300,
+    "assumption": "并发活跃适配器数 ≥ 8，相对于按适配器逐个串行切换或拆成小并发独立副本",
+    "basis": "supported"
+   },
+   "evidence_tier": "supported",
+   "variants": [
+    {
+     "name": "单实例多适配器合批（CSGMV）",
+     "when": "单个模型副本算力与显存足以承载全部活跃适配器流量时",
+     "note": "开启分段分组矩阵乘算子（csgmv）与异步重叠换入即可消除串行切换停顿。"
+    },
+    {
+     "name": "多副本驻留亲和路由",
+     "when": "总适配器数量远超单副本显存可常驻上限、跨多副本部署时",
+     "note": "网关按驻留状态亲和打分并配合副本内 LRU 淘汰；若长期只跑单一固定适配器则直接离线合并进底座。"
+    }
+   ],
+   "merged_from": [
+    "serving.multitenant_mm.multi_lora_serving"
+   ],
+   "implementations": [
+    {
+     "name": "SGLang csgmv + vLLM lora_name 哈希 + 网关亲和",
+     "where": "SGLang lora 后端；vLLM PR #27211；llm-d、Ray Serve",
+     "verified_platforms_dtypes": "未记录",
+     "verified_models": "PEFT 适配器",
+     "perf_and_pitfalls": "使用确定性的版本化 lora_name 可保证跨副本前缀缓存块哈希一致，避免亲和溢出时算错缓存键。",
+     "status": "DOC_CLAIM",
+     "refnotes": [
+      "rn_srv_sglang_lora_backends",
+      "rn2_kv_vllm_lora_name_cross_instance",
+      "rn2_srv_llmd_lora_affinity"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_serving_multitenant_mm_csgmv_overlap",
+     "title": "启用 CSGMV 合批算子、异步重叠换入与多副本驻留亲和路由",
+     "track": "quick_cherry_pick",
+     "trigger": "多适配器并发下出现频繁 H2D 换入停顿或单步解码合批效率低下",
+     "gain_estimate": {
+      "low_pct": 100,
+      "high_pct": 300,
+      "metric": "吞吐",
+      "basis": "supported"
+     },
+     "evidence": [
+      "rn_srv_sglang_lora_backends"
+     ],
+     "effort": "低"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "原地覆盖同名 LoRA 权重而不更新版本号会导致静默精度污染",
+     "type": "ACCURACY_TRAP",
+     "detail": "前缀缓存树无法自动识别同名路径下的权重数值变化，新请求会直接复用旧适配器生成的历史 KV 块。",
+     "evidence": [
+      "rn_srv_sgl_router_lora_key"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_kv_vllm_lora_name_path_hash"
+   ],
+   "group": "G_serving",
+   "topic": "serving.architecture",
+   "domain": "serving"
+  },
+  {
+   "id": "serving.architecture.kv_aware_elastic_tri_pool",
+   "kind": "proposal",
+   "title": "冷预填池、热混部池与纯解码池三池分流",
+   "summary": "设想方案：将未命中缓存的长输入冷请求送往冷预填池再交接至纯解码池，而将长历史短增量的多轮热续接请求留在小分块混部池原地推进，免去每轮重传历史 KV。",
+   "principles": [
+    "P07",
+    "P08",
+    "P09",
+    "P03"
+   ],
+   "idea": {
+    "problem": "多轮 Agent 长文负载中绝大多数请求是携带数万 token 历史前缀、仅追加上千 token 的热续接，同时夹杂少量超长冷突发：若用纯混部池会被冷突发拖超 TPOT，若用静态 P-D 分离又会在每一轮续接时跨网重传庞大历史 KV。",
+    "insight": "按跨池切口需要搬运的字节与本地补算代价分流：未命中长度 L_miss 很大的冷请求走冷预填池算完再进纯解码池，保证纯解码池 ρ_pf = 0；而历史前缀长、新增未命中少的热续接请求若走分离池，搬运 L_hit·b_kv 历史 KV 的耗时反而高于在小分块混部池原地补算，因此将其粘连在热混部池并用小 chunk 预算锁住 ρ_pf，首轮冷预填产出的 KV 同步写入共享缓存供后续轮次直接命中。该方案总规模至少需 4–6 个实例，否则拆成三池的整数配比空转会抵消收益。",
+    "how": [
+     "先通过离线轨迹回放统计冷突发与热续接的算力及显存占比，将集群划分为冷预填池、纯解码池与小分块热混部池。",
+     "网关对未命中长度 L_miss > L_cold_th 的冷请求路由至“冷预填池 → 纯解码池”并将首轮 KV 写入跨池共享缓存，后续第 2 轮起的热续接请求亲和路由至热混部池。",
+     "实时监控热混部池的预填时间占比 ρ_pf，一旦逼近 TPOT 安全红线即动态下调分流阈值 L_cold_th，将部分中等增量请求溢出回冷预填池。"
+    ],
+    "when_to_think": "当集群规模 ≥ 32 卡、承载多轮对话或 Agent 负载（超过 70% 请求为长历史短增量续接且混有冷长文突发），同时跨池历史 KV 传输已成为静态 P-D 分离瓶颈时，可评估该设想方案。"
+   },
+   "requires_traits": [
+    "work:agentic_multiturn"
+   ],
+   "gain_sources": [
+    {
+     "source": "免除多轮热续接请求每轮跨网重传全量历史 KV（机制推导）",
+     "why": "热会话常驻在热混部池内原地追加新 token 并解码，不再在预填池与解码池之间往返搬运历史状态。",
+     "typical": "暂无实测数字（理论推导：当历史命中 L_hit ≥ 64K 且单轮新增 L_miss ≤ 4K 时，可削减 60%–80% 续接跨池传输量）",
+     "evidence": [
+      "rn_srv_dynamo_cond_disagg"
+     ]
+    },
+    {
+     "source": "将超长冷请求物理隔离在热混部池与纯解码池之外（机制推导）",
+     "why": "热混部池只接纳短增量预填并受小 chunk 预算约束，避免超长冷预填打穿 TPOT 或冲刷热前缀缓存。",
+     "typical": "暂无可靠实测数字（待原型验证）",
+     "evidence": [
+      "rn_sz_fact_v3_mono_fail_pareto"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "实例总数过少时强拆三池引发严重的配比取整空转",
+     "symptom": "三个池中总有一池利用率长期不足半载，整群每卡有效吞吐反而不如双池。",
+     "cause": "三池架构抬高了最小整数配比粒度，少卡下无法精细贴合实时冷热负载比例。",
+     "mitigation": "仅在总实例数 ≥ 4–6 个的大规模集群上立项启用，中小规模直接采用双池配合请求级条件旁路。",
+     "evidence": [
+      "rn_sz_glm53_t24_1p2d_vs_1p1d"
+     ]
+    },
+    {
+     "issue": "长轨迹会话常驻把热混部池显存占满触发频繁驱逐",
+     "symptom": "热混部池分页 KV 显存满载，多轮会话在轮间思考间隙被驱逐并退化为全量重算。",
+     "cause": "多轮长轨迹会话在轮间持续驻留显存，累计状态超出了热混部池本地显存上限。",
+     "mitigation": "为热混部池挂载主机内存或远端共享 KV 缓存，并在显存高水位时将新会话溢出回静态 P→D 链路。",
+     "evidence": [
+      "rn_srv_local_t09_mooncake_router_ca"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 10,
+    "high_pct": 30,
+    "assumption": "总规模 ≥ 32 卡、多轮高命中负载且跨网 KV 传输已成为静态 P-D 分离瓶颈时，相对于静态双池的理论估计",
+    "basis": "theory"
+   },
+   "evidence_tier": "theory",
+   "variants": [],
+   "merged_from": [
+    "serving.architecture.kv_aware_elastic_tri_pool"
+   ],
+   "implementations": [],
+   "opt_points": [
+    {
+     "id": "op_serving_tri_pool_gateway_prototype",
+     "title": "在路由网关构建三池冷热分流原型并回放验证",
+     "track": "long_term",
+     "trigger": "静态 P-D 分离下多轮续接的跨池 KV 传输耗时占 TTFT 超过 35%",
+     "gain_estimate": {
+      "low_pct": 10,
+      "high_pct": 30,
+      "metric": "吞吐",
+      "basis": "theory"
+     },
+     "evidence": [
+      "rn_srv_dynamo_cond_disagg"
+     ],
+     "effort": "高"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "冷预填池与热混部池之间未桥接共享 KV 缓存导致次轮全量重算",
+     "type": "CONFIG_TRAP",
+     "detail": "若首轮在冷预填池算出的 KV 未写入跨池共享缓存，第 2 轮转入热混部池时本地无历史块，反而会触发全量冷预填。",
+     "evidence": [
+      "rn_srv_local_t09_mooncake_router_ca"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_sz_kv_nic_wall_t02"
+   ],
+   "validation_plan": {
+    "minimal_experiment": "先用 0 卡时离散事件仿真器在多轮轨迹上对比静态 2P2D 与“1 冷P + 2 热混部 + 1 纯D”三池方案；模拟净收益 ≥ 10% 后，在 32 卡集群修改网关分流规则实测 15 分钟回放。",
+    "success_criteria": "在相同物理总卡数与相同 SLA 约束下，整群达标吞吐提升 ≥ 10% 或热续接轮 TTFT p90 降低 ≥ 25%。",
+    "kill_criteria": "0 卡时仿真净收益 < 3%，或热混部池因显存不足频繁发生前缀驱逐重算。",
+    "effort": "中"
+   },
+   "risks": [
+    "当模型每 token KV 状态极小（如低秩压缩 KV 约 1.6 KB/token）且配高速 RDMA 时，跨网传输并非瓶颈，三池收益仅剩隔离冷预填。",
+    "线上流量冷热比例剧烈波动时，静态划分的三池容易失衡，需配合实例级动态角色翻转。"
+   ],
+   "physics": "热续接分流判据：当未命中长度 L_miss ≤ L_th 且热混部池步时 T_d / (1 − ρ_P,hot) ≤ TPOT_max 时，留在热混部池可省去 α + (L_hit + L_miss)·b_s / BW 的跨池状态搬运；当 L_miss > L_th 时路由至冷预填池再交接纯解码池，保证纯解码池 ρ_P,D = 0。",
+   "group": "G_serving",
+   "topic": "serving.architecture",
+   "domain": "serving"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "serving.architecture.layer_hetero_hybrid_split",
+   "why": "价值低：设想限额，依据为已删非 NV 实测"
+  },
+  {
+   "v2_method": "serving.heterogeneous.normalized_capability_router",
+   "why": "重复：归 serving.routing.predicted_latency_and_slo_routing"
+  },
+  {
+   "v2_method": "serving.heterogeneous.cross_arch_kv_bridge_pd",
+   "why": "跨厂商与旧架构：针对非本库目标硬件的异构桥接"
+  },
+  {
+   "v2_method": "serving.multitenant_mm.conditional_epd_bypass",
+   "why": "重复：并入 multimodal_epd_disagg 长期优化点"
+  },
+  {
+   "v2_method": "serving.multitenant_mm.pd_disagg_lora_co_residency",
+   "why": "价值低：设想限额"
+  }
+ ],
+ "domain": "serving"
+}

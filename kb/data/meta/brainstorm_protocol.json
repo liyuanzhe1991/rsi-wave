@@ -1,0 +1,111 @@
+{
+ "phases": [
+  {
+   "name": "P0_fact_pack_and_targeted_study",
+   "time": "flow_spec 配置（开局期间既有 long 长线与 backfill_list 补位任务照常占卡运行）",
+   "actions": [
+    "框架汇总 `anatomy_report.json`、`sizing_spec.json`、`knowledge_scout.json`、`long_dev/*/project.json`、`round_plan/bulletin.jsonl`（新卡片、长线里程碑、重大实测）及前提已变的事件驱动搁置项，生成本轮共享事实包与变化包",
+    "执行 `rsi study targeted`：比对上轮 `index_manifest_sha256` 与 `bulletin.jsonl`，对新增/演化且命中当前画像的索引节点按需读取并落盘 `round_plan/knowledge_receipt_r{n}.json`（绑定条目 `id + sha256`）"
+   ]
+  },
+  {
+   "name": "P1_zero_memory_bottleneck_analysis",
+   "time": "flow_spec 配置（R1 > R2+）",
+   "actions": [
+    "拉起全新零记忆 `heavy` 分析 Agent（严禁携带 `resume`）独立审视事实包，输出毫秒级瓶颈拆解与候选攻击方向（不写死 `--bottleneck` 枚举，不硬指定角色名单）",
+    "框架自动核对分析引用的原始实测数字；对声称存在整步收益的候选方向，由 `sizing` 按需用单压曲线与排队/Roofline 模型给出 0 卡收益上限估算"
+   ]
+  },
+  {
+   "name": "P2_arch_intent_and_handoff_broadcast",
+   "time": "flow_spec 配置（架构岗先行窗口）",
+   "actions": [
+    "架构与编排岗 Lead（`serving, sizing, prefill, decode, kvcache, specdec`，同 case 跨轮 `resume`）先查 `bulletin.jsonl` 与 `rsi kb route/find`（`--level summary`），发布本轮拓扑/状态/投机方向声明",
+    "经 `mbx` 向底座岗广播结构化 `handoff_requests`：例 `decode` 宣告 `decode.parallelism.wide_ep`（Wide-EP）→ 请求 `kernels` 提升 `kernels.moe.persistent_megamoe` / grouped GEMM 优先级，请求 `comm` 提升 `comm.moe_a2a.*` 传输底座优先级；`prefill` 宣告 PP/DEP → 请求 `comm` 大包集合通信与 `kernels` 稀疏索引/MLA；`specdec` 宣告分片草稿 → 请求 `kernels` 草稿核、`comm` 校验 P2P 与 `decode` 波次上限对齐"
+   ]
+  },
+  {
+   "name": "P3_substrate_reprioritize_and_dual_track_submit",
+   "time": "flow_spec 配置（R1 > R2+；超时记 TIMEOUT 并给宽限期补交，禁止静默丢弃）",
+   "actions": [
+    "底座与保障岗 Lead（`kernels, comm, e2e`）消费上游 `handoff_requests` 重排本域候选方法优先级，全体 Lead 均须响应：提交提案至 `proposals/<role>.json`（每岗 `<=5` 条 `short` + `<=2` 条 `long`）或填写有实测依据的 `abstain_reason`",
+    "每条提案必填单一 `owner_role`、`handoffs`、`basis`（`anatomy` 实测 `ms`、Roofline 账、至少 1 条可解析的知识库 `id@sha256`；不可解析当场拒收）、`single_point_gain`、`e2e_gain`、`cost.dev_hours` 与验收口径",
+    "反懒惰硬约束：凡遇 `VERSION_TRAP` / `UNWIRED_ENGINE_OR_KERNEL`（源码守卫、缺预编译核、引擎未接线）且 Roofline 整步可榨空间 `>=15%` 时，严禁以 `not in stock` 跳过，必须以 `term=\"long\"` 立项并写明里程碑与止损条件"
+   ]
+  },
+  {
+   "name": "P4_cross_review_and_handoff_ack",
+   "time": "flow_spec 配置（单轮交叉审阅）",
+   "actions": [
+    "全体 Lead 交叉审阅一轮：标记跨岗越界重复提案（如 `decode/prefill` 误写算子核或 RDMA 传输代码）、运行期互斥冲突（如 `expandable_segments` 与 RDMA 注册冲突、CUDA Graph 静态槽位与 A2A overalloc 冲突）",
+    "接收方 Lead 对每条入站 `handoff_requests` 回复 `ACCEPTED_SHORT / ACCEPTED_LONG / REJECTED_WITH_EVIDENCE` 并对齐接口契约；各 Lead 允许据此修订一次提案"
+   ]
+  },
+  {
+   "name": "P5_plenary_arbitration_and_lock",
+   "time": "主会话裁决并原子锁定",
+   "actions": [
+    "主会话（`heavy`）裁决 `owner_role` 归属争议与宽限期后仍超时的角色，建立跨岗 DAG 前置依赖边（底座先验或联合分支合流）",
+    "锁定 `short` Top-N 主执行队列、`backfill_list` 免等待补位清单与 `long` 长线轨（新长线自动建档 `long_dev/<id>/project.json`），执行 `rsi plan-round --lock`"
+   ]
+  }
+ ],
+ "handoff_message_schema": [
+  {
+   "field": "handoff_id",
+   "desc": "全局唯一交接标识（格式 `ho_r<round>_<from_role>_to_<to_role>_<seq>`），供提案依赖与调度器引用"
+  },
+  {
+   "field": "from_role",
+   "desc": "发起方向声明或诉求的角色 ID（取自 `flow_spec` 角色注册表，如 `decode`、`prefill`、`specdec`、`serving`）"
+  },
+  {
+   "field": "from_method",
+   "desc": "发起方选定的本域 L2 方法 ID（如 `decode.parallelism.wide_ep`）及关联提案 `proposal_id`"
+  },
+  {
+   "field": "to_role",
+   "desc": "接收交接的单一权责角色 ID（取自 `flow_spec` 角色注册表，如 `comm`、`kernels`、`kvcache`、`decode`）"
+  },
+  {
+   "field": "target_methods",
+   "desc": "请求接收方提升优先级的目标域 L2 方法 ID 列表或专题前缀（如 `[\"kernels.moe.persistent_megamoe\"]`、`[\"comm.moe_a2a.*\"]`）"
+  },
+  {
+   "field": "brainstorm_signal",
+   "desc": "上游架构决策与工作点参数信号（如 `Wide-EP DEP16, step_tokens<=160, 384 experts top-6, RoCEv2 GID=3, TPOT<=15ms`）"
+  },
+  {
+   "field": "ask",
+   "desc": "对接收方的能力与性能诉求（只提接口与指标目标，不越权指定对方内部实现细节）"
+  },
+  {
+   "field": "bottleneck_ms_and_ceiling",
+   "desc": "`anatomy` 实测当前子项耗时（`ms`）与 `sizing`/Roofline 估算的整步可榨上限（`ms` 及占比 `%`），支撑接收方优先级计算"
+  },
+  {
+   "field": "contract",
+   "desc": "跨岗交付与验收契约（输入输出张量 shape/dtype/layout、CUDA Graph 可捕获性、精度不变量、单压微测验收线）"
+  },
+  {
+   "field": "urgency_track",
+   "desc": "协同模式枚举：`blocking_short`（本轮短线前置依赖）| `co_design_short`（同轮联调合流）| `spawn_long`（触发 S2-B 长线立项）"
+  },
+  {
+   "field": "kb_refs",
+   "desc": "支撑该交接的知识库条目列表（格式 `<node_id>@<sha256>`，含 L2 方法、`refnote` 或 L3 卡片，由框架强校验）"
+  },
+  {
+   "field": "ack_status",
+   "desc": "接收方在 P4 交叉审阅的确认回执：`ACCEPTED_SHORT` | `ACCEPTED_LONG` | `REJECTED_WITH_EVIDENCE`（附绑定 `proposal_id` 或物理拒因）"
+  }
+ ],
+ "priority_rules": [
+  "单一权责硬归属：GPU 计算核与数值格式一律归 `kernels`，跨卡/跨机字节搬运底座一律归 `comm`，并行拓扑与执行范式编排归 `decode/prefill`，KV 存留复用归 `kvcache`，路由与池化形态归 `serving`；跨界提案在 P4/P5 强制收敛为对唯一 `owner_role` 的 `handoff`。",
+  "架构信号驱动底座提权：当架构岗锁定拓扑方向并发出 `ACCEPTED_*` 的 `handoff_requests`（如 `decode` 宣告 Wide-EP 联动 `kernels.moe.persistent_megamoe` 与 `comm.moe_a2a.*`），对应底座提案继承该架构方向的联合 E2E 收益上限参与全局排序，并注入调度前置边，避免底座任务因单点独立收益被低估而沉底。",
+  "实测校准收益/成本主序（零静态预设）：调度主序按 `集体定案排名 × sizing/Roofline 校准 E2E 收益上限 ÷ (cost.dev_hours × 占用物理卡数)` 降序排列；代码不内置 `--bottleneck` 枚举或角色固定权重表，主会话仅在并列时凭实测证据显式破平。",
+  "`short` 速赢先行与 `long` 破墙并行：同一专题同时具备 `quick_cherry_pick`（`<=2h` 现成实现/底层库开关/上游小 PR）与 `long_term`（`>2h` 新核/引擎接线）时，`short` 先入 S2-A 落袋确定性收益并刷新比较基线；整步理论上限 `>=15%` 的未接线 `VERSION_TRAP` 同步入 S2-B `long` 轨推进。",
+  "双轨资源隔离与补位防空转：S2-B `long` 轨常驻物理卡配额硬上限 `<=30%`；当集群存在空闲且无即将到期的 `short` 预留时允许 `long` 临时借卡并在唤醒前释放；`short` 队列遇前置依赖等待或尾窗碎片时自动从 `backfill_list` 回填免依赖 `EASY/short` 任务。",
+  "证据与状态词门禁过滤：缺少 `anatomy` 实测 `ms`、缺失可解析 `kb_refs`（`id@sha256`）或把 `VERSION_TRAP` 无公式伪称为 `PHYSICAL_WALL` 的提案拒收；标为 `LEGACY_BRANCH` 的历史定制分支条目仅作物理上限与移植参考（`long`），严禁排入原装 `quick_cherry_pick`。"
+ ]
+}

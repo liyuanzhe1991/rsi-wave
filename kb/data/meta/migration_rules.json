@@ -1,0 +1,44 @@
+[
+ {
+  "id": "MIG-01",
+  "category": "四层剥离与 L0 瘦身",
+  "scope": "现有 9 个 `domains/<d>/OVERVIEW.md`（总计 61,675 B，均值 6,853 B，9/9 超 3KB）+ 新增 `domains/comm/OVERVIEW.md`",
+  "rule": "将混排在旧 `OVERVIEW.md` 中的原理对比图下沉至 L1 `TOPIC.md`（`<=6KB`），启动开关/核名称/避雷参数下沉至 L2 `GUIDE.md`（`<=8KB`），单次战报数字（如 `72.3x`、`+175.1%`）归还 L3 `cards/*.md`；L0 只保留任务定义、北极星指标、`owns/not_owns` 边界、画像路由规则与 L1 菜单，严格压入 `<=3KB`。",
+  "verification": "T18-03 校验 10 个 `OVERVIEW.md` 全部 `<= 3072 B` 且零具体战报长表"
+ },
+ {
+  "id": "MIG-02",
+  "category": "113 张存量卡唯一归树与 `comm` 域抽离",
+  "scope": "存量 `domains/*/cards/*.md` 全部 113 张卡片（含原散落在 `decode/prefill/kvcache/specdec/kernels` 5 域的通信卡）",
+  "rule": "每张存量卡按『单一权责』精确挂载到一个目标 L2 方法目录 `domains/<d>/<topic>/<method>/cards/<card_id>.md`（动作枚举：`keep | move | merge | rewrite | legacy_tag | retire`）：CAR-v2、Lamport push RS、PcieIpc、NCCL SYS、Mooncake IBGDA/TE、DeepEP、`expandable_segments` RDMA 陷阱、`page1` RDMA、分片校验 P2P 统一迁入 `comm.*` 对应方法；跨方法巨型复合卡拆出跨岗引用或合并同机理重复卡，严禁一卡双挂或孤儿遗漏。",
+  "verification": "`build_kb_html.py` 与 T18-02/T18-07 校验 `unmapped_cards == 0` 且 `card_conflicts == 0`"
+ },
+ {
+  "id": "MIG-03",
+  "category": "`LEGACY_BRANCH` 清查与轨道降级隔离",
+  "scope": "73 张源自旧 GLM-5.3-Flash 等历史定制分支的存量卡及所有含私有开关/文件的卡片",
+  "rule": "逐卡核对原装引擎（如 SGLang 主线/基准 commit）与标准容器底层库：凡依赖历史私有分支专属开关、环境变量或未合入文件（如 `SGLANG_SM120_FP4_MEGA_MOE`、`sm120_fp4_mega.py`、`DSEF`、`ACCSEF`、`flashinfer_rdma`、`SGLANG_X_*`、KDA 定制补丁）的卡片与实现，强制标记 `status: \"LEGACY_BRANCH\"`，在正文中写明『原装无此开关，仅作物理上限与移植设计参考』，在 L2 中只允许关联 `long_term` 移植优化点，严禁混入 `quick_cherry_pick`。",
+  "verification": "T18-09 正则与枚举联合扫描 0 漏标、0 误入 `quick_cherry_pick`"
+ },
+ {
+  "id": "MIG-04",
+  "category": "补齐结构化 `requires_traits` 与废除旧子串打分",
+  "scope": "113/113 张 `applicable_regimes` 为空的存量卡片 + `rsi/study_align.py` + `rsi/suggest.py`",
+  "rule": "依据每张卡已有的 `tested_sku / tested_model / tested_workload / regime_boundary_condition` 精确提取两类标签写入 front matter：① `requires_traits`（机制成立的最小物理/结构前提，如 `[\"arch:sm120\", \"intra:pcie_pxb\"]` 或 `[\"attn:mla\"]`，用于硬过滤）；② `verified_traits`（已实测验证的完整画像标签，用于同族加分）。同步删除 `study_align.py` 的 `blob` 子串匹配、`[\"universal\"]` 84 分保底及 `suggest.py` 重复的 `_hardware_bonus_and_note`。",
+  "verification": "T18-05 与 T18-12 校验 100% 卡片具备合法 `traits` 且路由不再发生 P0 饱和"
+ },
+ {
+  "id": "MIG-05",
+  "category": "去绝对化封条与 `VERSION_TRAP` / `PHYSICAL_WALL` 重分类",
+  "scope": "全量存量陷阱卡（`trap_*.md`）与优化卡的 `regime_boundary_condition` 及结论段落",
+  "rule": "遵循开放世界原则清理旧卡中的排他性封条（如『X 只支持 SM90/SM100』『SM120 不可行』）：① 若本质是特定版本源码 `assert/ValueError`、分页分支守卫（如 `scoring.py:566` 仅放行 SM90）、缺预编译 cubin 或引擎未接线，统一重标为 `VERSION_TRAP`（注明 `file:line` + commit/版本号）并在对应 L2 方法补上 `long_term` 接线/移植优化点；② 仅当受硬件指令集缺失、PCIe/网卡带宽硬上限或容量守恒固定时才标 `PHYSICAL_WALL` 并附上可计算物理不等式；实现列统一改为『已证实支持的平台与精度』。",
+  "verification": "T18-08 封条扫描 0 违规且每条 `VERSION_TRAP` 均带精确源码/版本锚点"
+ },
+ {
+  "id": "MIG-06",
+  "category": "原地演进（In-place Evolution）与自下而上同步",
+  "scope": "存量卡冲突结论合并及后续每轮 S4 知识回流（`rsi contribute` / `pr-sync`）",
+  "rule": "当新硬件/新模型/新版本实测补充或推翻既有卡片结论时，严禁新建平行重复卡；必须在目标 L2 方法下的原 L3 卡片内原地追加新工况相图、更新 `verified_traits` 与版本边界，并同步上浮刷新所属 L2 `GUIDE.md` 实现表/避雷表（必要时更新 L1 交叉点），拆细新增外部来源至 `refs/<ref_id>.json` 后执行 `rsi kb index` 更新节点 `sha256`；对完全过时且已被标准实现吸收的纯临时绕行卡执行 `retire` 软归档（索引标 `yanked=true`，保留历史可追溯但默认不参与路由推荐）。",
+  "verification": "`detect_overlapping_existing_cards` 查重通过 + `rsi kb index --check` 零漂移"
+ }
+]

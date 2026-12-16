@@ -1,0 +1,942 @@
+{
+ "id": "comm.kv_transfer",
+ "category": "comm_and_overlap",
+ "owner_role": "comm",
+ "title": "P/D 分离与跨存储层 KV 状态传输",
+ "summary": "把预填产生的 KV 与递归状态搬到解码实例或外部存储层。耗时≈启动开销+字节数÷最窄有效带宽，未被计算掩盖的部分计入首词延迟；手段是零拷贝直通、拼成大块、按层流式、压缩或去重。",
+ "principles": [
+  "P07",
+  "P02",
+  "P04",
+  "P08",
+  "P09",
+  "P11"
+ ],
+ "core_idea": "建立预填与解码分离（P/D 分离）及跨节点状态搬运的复制倍数、门铃分块、流式掩盖与占槽账本：围绕零拷贝 RDMA / NVLink 直通与多网卡并发、大页跨层连续排布与显存拼块、重复状态单秩写出、按层流式与完算整传切换及在途压缩去重五个旋钮，权衡 TTFT 暴露延迟、网卡上限与解码并发。",
+ "model": {
+  "objective": "在网卡流量不超请求率上限、解码占槽不死锁、缓冲不挤占 KV 池且精度达标的前提下，最小化状态搬运进入 TTFT 的暴露时间并消除主存中转。",
+  "equations": [
+   "状态复制与线上字节：记按 token 存储的状态 s 沿头维独立组数为 G_s、注意力组卡数为 P_a、序列切分度为 C_seq，复制倍数 R_dup(s)=P_a/(min(P_a,G_s)·C_seq)；相同副本单秩写出并结合 M_dedup 路同前缀合并与压缩比 r_comp 后，未命中长 L_xfer 与递推状态 B_rec 的线上字节 V_wire=(L_xfer·Σ_s k_dup(s)·b_s+B_rec)/(M_dedup·r_comp)，网卡请求率上限 R_max=N_P·BW_eff/V_wire。",
+   "门铃分块、流式掩盖与占槽守恒：传输耗时 T_xfer=T_boot+max(N_wqe·t_db/N_prep, V_wire/BW_eff)+k_bounce·V_wire/BW_host+T_serde（N_wqe≈ceil(L_xfer/P_page)·G_layout·G_hetero 为连续块数，零拷贝令 k_bounce=0）；DMA 不占 SM 时暴露耗时 T_exp≈T_boot+max(0,T_xfer-T_ovl)，按层推送最多掩盖 ((L_layers-1)/L_layers)·T_pf，但提前锁页多占并发槽位 ΔN_hold=λ·(W_qP+T_pf)。"
+  ],
+  "tradeoffs": [
+   "大页加同页跨层连续排布 vs 小页按层存放：平均切片 V_wire/N_wqe<BW_eff·t_db/N_prep 时受门铃速率限制，调大页 P_page 并改为同页跨层连续排布配显存拼块可将 N_wqe 缩小 L_layers·P_page 倍回到带宽区，代价是复用与分配粒度变粗。",
+   "按层流式早占槽 vs 完算晚占槽整传：传输占 TTFT 比例高且解码槽充裕时，按层推送可把传输藏入后续层计算；传输极短而预填排队或计算漫长时，早占槽让 ΔN_hold 空占解码页，改完算整传吞吐更高。",
+   "低比特直传与比特流编码 vs 原精度传输：两侧统一相同低比特 KV 格式时 T_serde=0 且字节减半；有损比特流编码仅在慢链路上省下的 (1-1/r_comp)·V_wire/BW_eff > T_serde 时划算，高速 RDMA 配紧凑状态得不偿失。",
+   "在途前缀合并与单收机内分发 vs 各秩独立拉取：高前缀共享打向冷解码节点或有跨秩重复状态时，在途块挂接与单卡接收后经硬件拷贝引擎（零 SM）机内分发可削减跨机流量，但增加引用计数与断连移交开销。"
+  ],
+  "breaks_when": [
+   "漏挂 RDMA 设备、回退慢后端、虚拟内存分段破坏注册或多网卡线程切片失当，导致退回 TCP、主存中转或卡在单口带宽。",
+   "解码端仅在步边界响应握手，开启投机解码拉长步时后使握手等待 T_boot 反超实际数据搬运时间。",
+   "预填与解码并行异构或开序列分片时，不随序列分片的辅助状态仍需完整副本，触发守卫拦截或块大小失配。"
+  ]
+ },
+ "physics": "状态复制与线上字节：记按 token 存储的状态 s 沿头维独立组数为 G_s、注意力组卡数为 P_a、序列切分度为 C_seq，复制倍数 R_dup(s)=P_a/(min(P_a,G_s)·C_seq)；相同副本单秩写出并结合 M_dedup 路同前缀合并与压缩比 r_comp 后，未命中长 L_xfer 与递推状态 B_rec 的线上字节 V_wire=(L_xfer·Σ_s k_dup(s)·b_s+B_rec)/(M_dedup·r_comp)，网卡请求率上限 R_max=N_P·BW_eff/V_wire。；门铃分块、流式掩盖与占槽守恒：传输耗时 T_xfer=T_boot+max(N_wqe·t_db/N_prep, V_wire/BW_eff)+k_bounce·V_wire/BW_host+T_serde（N_wqe≈ceil(L_xfer/P_page)·G_layout·G_hetero 为连续块数，零拷贝令 k_bounce=0）；DMA 不占 SM 时暴露耗时 T_exp≈T_boot+max(0,T_xfer-T_ovl)，按层推送最多掩盖 ((L_layers-1)/L_layers)·T_pf，但提前锁页多占并发槽位 ΔN_hold=λ·(W_qP+T_pf)。",
+ "glossary": [
+  {
+   "term": "GPUDirect RDMA / DMA-BUF / peermem",
+   "plain": "网卡直访显存零拷贝机制；DMA-BUF 走内核缓冲导出，peermem 要求传统连续物理段。"
+  },
+  {
+   "term": "IBGDA / WQE / Doorbell",
+   "plain": "GPU 直发网卡请求（IBGDA）；每块连续传输生成工作队列项（WQE）并敲门铃通知网卡。"
+  },
+  {
+   "term": "MNNVL / NIXL / Mooncake TE",
+   "plain": "机柜跨主机统一地址 NVLink（MNNVL），以及多后端零拷贝 KV 传输运行时（NIXL / Mooncake TE）。"
+  },
+  {
+   "term": "page_first / GPU staging buffer",
+   "plain": "同页各层连续存放（page_first）；异构并行时先在显存暂存区拼成连续大块再发 RDMA。"
+  },
+  {
+   "term": "DCP / Index-K",
+   "plain": "DCP 把解码 KV 按词切到多卡；Index-K 是稀疏注意力的选词索引，不随 DCP 分片。"
+  },
+  {
+   "term": "bootstrap 握手 / prefill_complete",
+   "plain": "传输前交换目标页地址 / 预填算完才申请解码槽。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "PCIe 机型，每卡一张 RoCE 网卡",
+   "requires_traits": [
+    "intra:pcie_pxb",
+    "inter:roce",
+    "nic_ratio:1to1"
+   ],
+   "num": {
+    "nic_gbps": ">=200"
+   },
+   "first_methods": [
+    "comm.kv_transfer.zero_copy_rdma_mnnvl_and_nixl",
+    "comm.kv_transfer.hetero_layout_mapping"
+   ]
+  },
+  {
+   "when": "NVL72 机柜内 P/D 同在 NVLink 域",
+   "requires_traits": [
+    "intra:mnnvl"
+   ],
+   "num": {
+    "nvlink_domain_gpus": ">=36"
+   },
+   "first_methods": [
+    "comm.kv_transfer.zero_copy_rdma_mnnvl_and_nixl"
+   ]
+  },
+  {
+   "when": "大 KV 稠密模型长上下文，网卡共享",
+   "requires_traits": [
+    "attn:gqa",
+    "nic_ratio:shared"
+   ],
+   "num": {
+    "kv_bytes_per_tok": ">=65536",
+    "isl_p50": ">=8192"
+   },
+   "first_methods": [
+    "comm.kv_transfer.layerwise_streaming_and_wire_compression",
+    "comm.kv_transfer.hetero_layout_mapping"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "comm.kv_transfer.zero_copy_rdma_mnnvl_and_nixl",
+   "kind": "established",
+   "title": "零拷贝直通搬运 KV：多网卡 GDR、MNNVL 与 NIXL 后端",
+   "summary": "网卡或 NVLink 直接读写显存，不经主机内存、不占 SM；选对 Mooncake TE 或 NIXL 后端，网卡同 NUMA、走多路径、多线程发送，带宽接近多口线速。",
+   "principles": [
+    "P07",
+    "P02",
+    "P04"
+   ],
+   "merged_from": [
+    "comm.kv_transfer.mooncake_te",
+    "comm.kv_transfer.nixl_transfer",
+    "comm.kv_transfer.ib_roce_tuning"
+   ],
+   "variants": [
+    {
+     "name": "多网卡 GDR",
+     "when": "inter:ib 或 inter:roce",
+     "note": "无 HCA 时静默回退 TCP"
+    },
+    {
+     "name": "MNNVL / NVLink",
+     "when": "intra:mnnvl（机柜内跨主机 NVLink）",
+     "note": "带宽高一个数量级以上，传输通常不是瓶颈"
+    },
+    {
+     "name": "IBGDA / EFA / GDS",
+     "when": "小块高频；inter:efa；store:nvme",
+     "note": "IBGDA 需 DMA-BUF；EFA 需开 NIXL Libfabric；GDS（显存直通 NVMe）仅 L1 层直通"
+    }
+   ],
+   "idea": {
+    "problem": "回退 TCP、主机内存中转、网卡跨 NUMA 或只用一张网卡，使跨机有效带宽远低于硬件能力。",
+    "insight": "KV 搬运只是按地址复制：显存注册给网卡或走 NVLink 后一跳到位（k_bounce=0），省两次主机内存往返；DMA 不占 SM，与解码重叠无争用；再让 B_eff = N_nic×B_port×η_numa×η_ecmp 接近线速。",
+    "how": [
+     "容器挂载 /dev/infiniband 并设置 IPC_LOCK 与无限制 memlock；预热阶段核对传输后端日志与网卡硬件计数器。",
+     "用 --disaggregation-ib-device 为每张 GPU 绑定同 NUMA 亲和网卡；RoCEv2 网络对齐 MC_GID_INDEX 并开启 MC_MLX5_QP_UDP_SPORTS 多路径散列。",
+     "将队列深度设为 >=4、增加前端并发准备线程、按网卡数量调优 MC_SLICE_SIZE 切片尺寸，并在 peermem 环境下关闭 expandable_segments。"
+    ],
+    "when_to_think": "TTFT 远高于 V_wire/B_eff 估算、网卡计数器不涨、多网卡停在单口或跨机注册失败时。"
+   },
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "T_xfer = T_boot + V_wire/B_eff + k_bounce×V_wire/B_host；零拷贝 k_bounce=0 且不占 SM。",
+   "ceiling": "文档：单网卡最高 200 Gbps，可多卡聚合；差距多来自回退 TCP、跨 NUMA、线程不足。",
+   "gain_sources": [
+    {
+     "source": "DMA 直通",
+     "why": "省主机往返字节，不抢解码 SM。",
+     "typical": "共部署 16 TB 共享池时满槽解码步长 57.99 vs 58.00 ms",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_kv_exp_glm53f_store_5node"
+     ]
+    },
+    {
+     "source": "多网卡 + 同 NUMA + 多路径",
+     "why": "带宽随网卡数叠加。",
+     "typical": "上限约为单口 N_nic 倍；暂无端到端数字",
+     "observed_in": [],
+     "evidence": [
+      "rn2_cm_mooncake_te_roce_ib_tuning"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "静默回退至 TCP 或主机缓冲慢路径",
+     "symptom": "服务不报错但 TTFT 明显偏高，且 RDMA 网卡硬件计数器几乎不增长",
+     "cause": "容器漏挂 HCA 设备退回 TCP、NIXL 默认仅开启 UCX，或二级存储 GDS 落回主机内存缓冲",
+     "mitigation": "在启动预检阶段强制核对传输后端日志与 RDMA 端口字节计数器",
+     "observed_in": [],
+     "evidence": [
+      "rn_cm_mooncake_te_protocols",
+      "rn2_cm_nixl_backend_selection"
+     ]
+    },
+    {
+     "issue": "多网卡节点总吞吐卡在单口带宽",
+     "symptom": "配备 4–8 张高速网卡，但实测聚合 KV 传输带宽仅接近单张网卡线速",
+     "cause": "前端准备线程或队列深度不足，或单次切片尺寸过大未能打散到多张网卡并发发送",
+     "mitigation": "将队列深度调至 >=4、增加准备线程数并按网卡数调小切片粒度",
+     "observed_in": [],
+     "evidence": [
+      "rn2_cm_mooncake_te_cpu_threads_slice"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TTFT",
+    "low_pct": 0,
+    "high_pct": 70,
+    "assumption": "对比回退 TCP/主机中转/单网卡；降幅 ≈ 原传输占比 ×(1−B_旧/B_新)，每词数 KiB 且已走 RDMA 时近 0",
+    "basis": "theory",
+    "evidence": [
+     "rn2_sz_kv_nic_wall_t02"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "容器有 RDMA 设备，GPU 与网卡同 NUMA"
+   ],
+   "implementations": [
+    {
+     "name": "Mooncake TE + SGLang MooncakeKVManager",
+     "where": "sglang/srt/disaggregation/mooncake/conn.py",
+     "verified_platforms_dtypes": "本地 SM120 + RoCEv2；文档 IB、MNNVL（未列出不代表不支持）",
+     "verified_models": "DeepSeek-V4.1-Flash、GLM-5.3-Flash",
+     "perf_and_pitfalls": "多网卡聚合；无 HCA 回退 TCP",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，1P1D"
+     ],
+     "refnotes": [
+      "rn_cm_mooncake_te_protocols",
+      "rn2_srv_local_t34_dep8_hic_pd"
+     ]
+    },
+    {
+     "name": "NIXL（SGLang / vLLM / LMCache）",
+     "where": "ai-dynamo/nixl 文档",
+     "verified_platforms_dtypes": "Hopper/Blackwell、Grace；UCX、Libfabric、NVLink、GDS",
+     "verified_models": "GQA、MLA",
+     "perf_and_pitfalls": "默认只开 UCX；GDS L1 才直通显存",
+     "status": "DOC_CLAIM",
+     "observed_in": [],
+     "refnotes": [
+      "rn_cm_nixl_architecture_plugins",
+      "rn2_kv_lmcache_gds_l1_backends"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_comm_kv_transfer_mooncake_gdr_roce_tuning",
+     "title": "接通零拷贝，校准网卡映射、RoCE 参数、队列与切片",
+     "track": "quick_cherry_pick",
+     "trigger": "计数器不涨或多网卡停在单口",
+     "expected_gain": "不回退 TCP，带宽接近 N_nic×单口",
+     "gain_estimate": {
+      "low_pct": 5,
+      "high_pct": 50,
+      "metric": "TTFT",
+      "basis": "theory"
+     },
+     "effort": "低",
+     "owner_role": "comm",
+     "handoffs": [
+      "e2e"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn2_cm_mooncake_te_roce_ib_tuning"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "comm",
+     "target": "comm.interconnect_runtime.pcie_numa_and_gdr_topology",
+     "ask": "同域绑卡与 GDR 驱动",
+     "contract": "单口接近线速"
+    },
+    {
+     "to_role": "e2e",
+     "target": "e2e.deploy_and_benchmark.preflight_prewarm_and_cache_flush",
+     "ask": "预检核对后端与计数器",
+     "contract": "0 次静默回退"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "单机冒烟通过不代表跨机零拷贝可用",
+     "type": "CONFIG_TRAP",
+     "detail": "peermem 不能注册 VMM 拼接的显存段：单机正常、跨机注册失败；长期见 comm.interconnect_runtime.unified_vmm_mr_pool。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_cm_dsv41_t34_pd_mooncake_env"
+     ]
+    },
+    {
+     "title": "SGLang 25c1c439 每 worker 并发 >32 时默认 extra_slots 为 0",
+     "type": "VERSION_TRAP",
+     "detail": "未显式设 --disaggregation-decode-extra-slots 时静默为 0（pd_disaggregation_hook.py:133-143）。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_srv_sglang_extra_slots_hook"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_cm_mooncake_te_protocols",
+    "rn_cm_mooncake_ibgda_devx_transport",
+    "rn2_cm_dsv41_t34_pd_mooncake_env",
+    "rn2_cm_mooncake_te_roce_ib_tuning",
+    "rn2_cm_mooncake_te_cpu_threads_slice",
+    "rn2_kv_exp_glm53f_store_5node",
+    "rn_srv_sglang_extra_slots_hook",
+    "rn_cm_nixl_architecture_plugins",
+    "rn2_cm_nixl_backend_selection",
+    "rn2_sz_kv_nic_wall_t02",
+    "rn2_srv_local_t34_dep8_hic_pd",
+    "rn2_kv_lmcache_gds_l1_backends"
+   ],
+   "group": "G_comm",
+   "topic": "comm.kv_transfer",
+   "domain": "comm"
+  },
+  {
+   "id": "comm.kv_transfer.hetero_layout_mapping",
+   "kind": "established",
+   "title": "拼成大块再传：大页、页优先布局与异构并行分片重映射",
+   "summary": "将 page_size 设为 >=64 并采用同页各层连续排布（page_first），异构 TP 时先在显存暂存区拼成连续大块，MLA 共享潜变量仅由单秩写出，使传输从受门铃次数限制回到受链路带宽限制。",
+   "principles": [
+    "P07",
+    "P02"
+   ],
+   "merged_from": [
+    "comm.kv_transfer.hetero_layout_mapping"
+   ],
+   "variants": [
+    {
+     "name": "大页 + page_first / 显存暂存拼块",
+     "when": "长上下文传输或 P/D 两侧 TP 度数不同",
+     "note": "将连续 RDMA 工作请求数 N_wqe 缩小 L_layers × P 倍，消除门铃瓶颈。"
+    },
+    {
+     "name": "MLA 单秩写出与 DCP 传输计划",
+     "when": "attn:mla 架构或解码侧开启 DCP 序列分片",
+     "note": "共享潜变量仅由 tp_rank==0 写出；Index-K 等不分片状态按完整副本计入。"
+    }
+   ],
+   "idea": {
+    "problem": "小页、按层存放或 P/D 并行方式不同，会把长序列拆成大量几 KiB 甚至几十字节的切片，每片一个 WQE 和一次门铃，吞吐远低于线速。",
+    "insight": "每个连续块有固定提交开销：切片很小时耗时 ≈ N_wqe×t_db/N_prep，几乎与字节数无关；同页各层连续存放并调大页，单块变大 L_layers×P 倍。异构 TP 在显存里拼块代价很小；MLA 各秩潜变量相同，单秩写出省 (TP−1)/TP。",
+    "how": [
+     "预填池、解码池与外部缓存池统一配置 page_size>=64 与 page_first 布局；混合线性注意力模型保持两侧块大小一致。",
+     "异构 TP 部署开启 GPU staging buffer 显存预拼块；跨异构拓扑共享外部缓存池时开启 --enable-kv-cache-sharding。",
+     "MLA（dcp_size=1）仅让 tp_rank==0 写出共享潜变量 KV；不随 DCP 分片的稀疏索引等状态按完整副本核算带宽与显存。"
+    ],
+    "when_to_think": "长上下文 RDMA 吞吐远低于线速，或 P/D 的 TP/CP/DCP 不同时。"
+   },
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "N_wqe ≈ ceil(L_xfer/P)×G_layout×G_hetero；60 层从 P=1+layer_first 改 P=64+page_first，N_wqe 缩小 3,840 倍；DCP 下每秩 V_wire = L_xfer×b_kv/DCP + S_state。",
+   "ceiling": "连续块达百 KiB 级即可接近多口线速。",
+   "gain_sources": [
+    {
+     "source": "大块传输消除门铃瓶颈",
+     "why": "WQE 与门铃写次数大幅下降。",
+     "typical": "异构 TP 开 staging buffer，高并发传输吞吐比逐词切片高 2–5 倍（SGLang 文档）",
+     "observed_in": [],
+     "evidence": [
+      "rn2_cm_sglang_pd_hetero_staging_buffer"
+     ]
+    },
+    {
+     "source": "MLA 单写与压缩 KV",
+     "why": "单秩写出省 (TP−1)/TP；压缩 KV 不易碰到网卡上限。",
+     "typical": "每词约 1.6 KiB + 3 MB 滑窗状态，8×400G RoCEv2、2–7 请求/s 下只用 1.6–12.5 GB/s（上限约 8×46 GB/s）",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_kv_sgl_is_storage_writer",
+      "rn2_sz_kv_nic_wall_t02"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "全 DSA 稀疏注意力模型开启 DCP>1 时被 P/D 守卫拦截",
+     "symptom": "服务启动阶段直接报错拒绝分离部署",
+     "cause": "SGLang 25c1c439 resolve_once() 静态守卫拦截；Index-K 索引在每个 DCP 秩均需保存完整副本",
+     "mitigation": "短期采用无 DCP 的分离配置；长期补齐 P→D 异构传输与 Index-K 完整副本复制接线",
+     "observed_in": [
+      "GLM-5.3@RTX PRO 6000D(SM120)，DCP=4"
+     ],
+     "evidence": [
+      "rn_srv_local_t13_dsa_dcp_reject",
+      "rn_cm_dcp_index_k_non_sharding"
+     ]
+    },
+    {
+     "issue": "混合线性模型预填与解码两侧块大小不一致导致映射失败",
+     "symptom": "KV 连接器初始化或建连时报错退出",
+     "cause": "vLLM NixlConnector 要求收发两侧物理块大小严格一致",
+     "mitigation": "统一预填与解码实例的 page_size 与状态池块配置",
+     "observed_in": [],
+     "evidence": [
+      "rn_srv_vllm_nixl_compat_matrix"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 100,
+    "high_pct": 400,
+    "assumption": "指 KV 传输吞吐；异构 TP 或长上下文高并发、原为逐词/按层小切片；对 TTFT 的影响要乘传输占比",
+    "basis": "supported",
+    "evidence": [
+     "rn2_cm_sglang_pd_hetero_staging_buffer"
+    ]
+   },
+   "evidence_tier": "supported",
+   "preconditions": [
+    "P、D、外部池同 page_size 与布局"
+   ],
+   "implementations": [
+    {
+     "name": "SGLang staging buffer 与 DCP/DSA 传输计划",
+     "where": "sglang/srt/disaggregation/mooncake/conn.py",
+     "verified_platforms_dtypes": "本地 SM120 + RoCEv2；GQA、MLA、DSA",
+     "verified_models": "DeepSeek-V4.1-Flash、GLM-5.3",
+     "perf_and_pitfalls": "25c1c439 拒绝全 DSA DCP>1 配 P/D",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，1P1D P=DEP8→D=TP8",
+      "GLM-5.3@RTX PRO 6000D(SM120)，DCP=4"
+     ],
+     "refnotes": [
+      "rn_cm_sglang_disagg_connectors",
+      "rn_kv_hicache_unified_sharding",
+      "rn_kv_sgl_is_storage_writer",
+      "rn2_srv_local_t34_dep8_hic_pd"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_comm_kv_transfer_page64_staging_sharding",
+     "title": "page_size≥64 + page_first，开 staging buffer 与 MLA 单写",
+     "track": "quick_cherry_pick",
+     "trigger": "isl_p50≥16k 或异构 TP 下小包降速",
+     "expected_gain": "传输吞吐 2–5 倍（文档）",
+     "gain_estimate": {
+      "low_pct": 100,
+      "high_pct": 400,
+      "metric": "吞吐",
+      "basis": "supported"
+     },
+     "effort": "低",
+     "owner_role": "comm",
+     "handoffs": [
+      "kvcache"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn2_cm_sglang_pd_hetero_staging_buffer"
+     ]
+    },
+    {
+     "id": "op_comm_kv_transfer_wire_dsa_dcp_pd",
+     "title": "接线全 DSA 模型 DCP>1 的 P→D 传输与 Index-K 复制",
+     "track": "long_term",
+     "trigger": "解码需 DCP≥2 扩容且要 P/D 分离",
+     "expected_gain": "打通 DCP>1 解码的分离部署",
+     "gain_estimate": {
+      "low_pct": 10,
+      "high_pct": 35,
+      "metric": "吞吐",
+      "basis": "theory"
+     },
+     "effort": "中",
+     "owner_role": "comm",
+     "handoffs": [
+      "decode"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn_srv_local_t13_dsa_dcp_reject"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "sizing",
+     "target": "sizing.capacity_and_pd_planning.five_ceilings_and_kv_capacity",
+     "ask": "按实测 b_kv、S_state、k_dup 算 R_max",
+     "contract": "峰值 KV 流量 ≤0.8×B_eff"
+    },
+    {
+     "to_role": "decode",
+     "target": "decode.parallelism.decode_context_parallel_dcp_helix",
+     "ask": "DCP 选型计入不分片的 Index-K",
+     "contract": "核算误差 ≤10%"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "小页 + layer_first 的海量小切片受 WQE 处理速率限制",
+     "type": "PHYSICAL_WALL",
+     "detail": "每个 WQE 都要一次门铃写和网卡处理，单位时间可处理数有硬件上限，与软件版本无关。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_cm_mooncake_te_cpu_threads_slice"
+     ]
+    },
+    {
+     "title": "SGLang 25c1c439 拒绝全 DSA 模型 DCP>1 配 P/D",
+     "type": "VERSION_TRAP",
+     "detail": "resolve_once() 守卫属版本未接线；Index-K 字节不能除以 DCP。",
+     "observed_in": [
+      "GLM-5.3@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_srv_local_t13_dsa_dcp_reject"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_cm_sglang_pd_hetero_staging_buffer",
+    "rn_cm_sglang_disagg_connectors",
+    "rn_kv_hicache_unified_sharding",
+    "rn_kv_sgl_is_storage_writer",
+    "rn_srv_local_t13_dsa_dcp_reject",
+    "rn_cm_dcp_index_k_non_sharding",
+    "rn_srv_vllm_nixl_compat_matrix",
+    "rn2_srv_local_t34_dep8_hic_pd",
+    "rn2_sz_kv_nic_wall_t02",
+    "rn2_cm_mooncake_te_cpu_threads_slice"
+   ],
+   "group": "G_comm",
+   "topic": "comm.kv_transfer",
+   "domain": "comm"
+  },
+  {
+   "id": "comm.kv_transfer.layerwise_streaming_and_wire_compression",
+   "kind": "established",
+   "title": "把传输藏到计算后面或减少在途字节：按层流式推送与 KV 在途压缩",
+   "summary": "传输占首词延迟比例大时：槽有余量就按层异步推送，用后续层计算掩盖；网卡不够就用 FP8/NVFP4 KV 或比特流编码减字节；占比 <5% 时改为算完再占槽。",
+   "principles": [
+    "P04",
+    "P07",
+    "P08",
+    "P11"
+   ],
+   "merged_from": [
+    "comm.kv_transfer.layerwise_streaming",
+    "comm.kv_transfer.compressed_kv_wire"
+   ],
+   "variants": [
+    {
+     "name": "按层流式（早占槽）",
+     "when": "T_xfer/TTFT >15% 且槽有余量",
+     "note": "首层前需拿到目标页"
+    },
+    {
+     "name": "完算整传（prefill_complete）",
+     "when": "T_xfer/TTFT <5% 且慢预填排队",
+     "note": "SGLang 25c1c439 限 Mooncake、TP1/CP1/PP1，与逐层传输互斥"
+    },
+    {
+     "name": "在途压缩（FP8/NVFP4 直传或 CacheGen）",
+     "when": "网卡紧张、共享或走 TCP",
+     "note": "同格式 T_serde=0，NVFP4 需 SM100+；CacheGen 宜慢链路，高速 RDMA 配小 KV 可能得不偿失"
+    }
+   ],
+   "idea": {
+    "problem": "大 KV 或弱网下，算完再整传把 T_xfer 全部加进 TTFT；KV 流量占满网卡时还限制请求率。",
+    "insight": "T_exposed ≈ T_boot + max(0, V_wire/B_eff − T_overlap)。加大 T_overlap：预填用 SM、RDMA 用网卡，互不争用，最多掩盖 (L_layers−1)/L_layers，但首层前就要占解码页，被占槽数 = 到达率 × 占用时长。减小 V_wire：两侧同为 FP8/NVFP4 时无需编解码；比特流编码要付 T_serde，低比特误差随层累积。",
+    "how": [
+     "先在 1P1D 单对实例测清握手耗时 T_boot、纯传输耗时 T_xfer 与预填计算耗时 T_pf，核算 T_xfer / TTFT 占比与网卡利用率。",
+     "传输占 TTFT >15% 且解码槽充裕时开启按层流式推送；占比 <5% 且慢预填排队时改用 prefill_complete 完算整传；投机验证拉长步时后将握手移入独立后台线程。",
+     "跨机网卡吃紧时两侧统一开启 kvq:fp8 / nvfp4 低比特直传（MLA 保留 RoPE 位置维高精度），仅在慢速链路启用 CacheGen 比特流压缩，改精度后跑满并发真题门禁。"
+    ],
+    "when_to_think": "T_xfer 占 TTFT >15%、网卡利用率 >80%，或开投机后握手等待上升时。"
+   },
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "流式 T_exposed ≈ T_boot + max(0, T_xfer - T_pf) + min(T_pf, T_xfer)/L_layers；早占槽 T_hold_D = T_queue_P + T_pf + T_xfer，晚占槽 ≈ T_boot + T_xfer。压缩在 V_kv×(1−1/r_comp)/B_eff > T_serde 时净省；r_comp：GQA FP8≈2，MLA FP8≈1.76，NVFP4≈3.27。",
+   "ceiling": "流式最多掩盖 (L_layers−1)/L_layers（60 层约 98%）；压缩使 R_max 提高约 1.8–4.3 倍。",
+   "gain_sources": [
+    {
+     "source": "按层流式与预填重叠",
+     "why": "每层写完即后台发送，省掉算完后的串行等待。",
+     "typical": "T_pf ≥ T_xfer 时理论最多掩盖 (L_layers−1)/L_layers",
+     "observed_in": [],
+     "evidence": [
+      "rn_cm_sglang_disagg_connectors"
+     ]
+    },
+    {
+     "source": "减少在途字节",
+     "why": "同格式低比特无需编解码；比特流按分布压缩。",
+     "typical": "稠密 GQA 每词 BF16 320 KiB → FP8 160 KiB；MLA 每层每词 FP8 656 B、NVFP4 352 B（BF16 1152 B）；CacheGen 比特流体积缩小 3.5–4.3 倍（慢网省下传输时长大于编解码耗时时净降 TTFT）",
+     "observed_in": [
+      "DeepSeek-V3.2@Hopper GPU(SM90)，FlashMLA FP8 布局"
+     ],
+     "evidence": [
+      "rn2_kv_gqa_llama70b_bf16_vs_fp8",
+      "rn2_kv_flashmla_fp8_656b_layout",
+      "rn2_kv_vllm_nvfp4_ds_mla_352b_layout",
+      "rn_kv_cachegen_sigcomm24"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "长步长投机批量验证阻塞解码端控制面握手",
+     "symptom": "开启投机解码后 P/D 握手等待从 42.5 ms 升至 73–99 ms",
+     "cause": "解码主循环仅在单步前向边界轮询响应传输握手请求",
+     "mitigation": "将控制面握手监听移入独立后台线程异步处理",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，1P1D + DSpark"
+     ],
+     "evidence": [
+      "rn2_srv_local_t36_dspark_pd_hol"
+     ]
+    },
+    {
+     "issue": "按层推送早占槽叠加慢预填导致解码槽被长时间空占",
+     "symptom": "冷启动突发时单台预填占住 25–29/32 个解码槽，TTFT p50 飙至 56.6 s（预热稳态后为 0.38 s）",
+     "cause": "首层前即申请解码页使单请求占槽时长 T_hold_D 叠加了预填排队与计算时间",
+     "mitigation": "当纯传输占 TTFT 低于 5% 时改用 prefill_complete 算完再申领解码槽",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_srv_reanchor_early_slot_slow_p"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TTFT",
+    "low_pct": 10,
+    "high_pct": 70,
+    "assumption": "传输占 TTFT ≥15%：槽充裕时流式约 10%–35%；带宽受限、每词 ≥64 KiB 的长前缀用压缩约 30%–70%；占比 <5% 时近 0",
+    "basis": "verified",
+    "evidence": [
+     "rn_kv_cachegen_sigcomm24"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "已测清 T_xfer、T_pf 及占比；改精度前备好真题门禁"
+   ],
+   "implementations": [
+    {
+     "name": "SGLang 按层推送与 prefill_complete",
+     "where": "pd_disaggregation_hook.py:209-251；disaggregation/common/conn.py:454-467",
+     "verified_platforms_dtypes": "CUDA（本地 SM120 1P1D）；Mooncake/NIXL",
+     "verified_models": "全注意力与 DSA 池",
+     "perf_and_pitfalls": "早占槽可流式，但慢预填会占槽",
+     "status": "MEASURED_EXTERNAL",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn_srv_sglang_prefill_complete_guards"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_comm_kv_transfer_stream_or_complete_select",
+     "title": "按占比与网卡利用率选流式、整传或低比特直传",
+     "track": "quick_cherry_pick",
+     "trigger": "T_xfer/TTFT >15% 或 <5%，或 KV 流量 >0.8×B_eff",
+     "expected_gain": "掩盖或减少传输，或少占槽",
+     "gain_estimate": {
+      "low_pct": 10,
+      "high_pct": 35,
+      "metric": "TTFT",
+      "basis": "supported"
+     },
+     "effort": "低",
+     "owner_role": "comm",
+     "handoffs": [
+      "serving",
+      "kvcache"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn_srv_sglang_prefill_complete_guards"
+     ]
+    },
+    {
+     "id": "op_comm_kv_transfer_relax_prefill_complete_tp_hybrid",
+     "title": "握手放独立线程，补齐多卡/混合池完算整传",
+     "track": "long_term",
+     "trigger": "握手等待 >50 ms，或晚占槽被守卫拒绝",
+     "expected_gain": "消除验证步长对握手的放大",
+     "gain_estimate": {
+      "low_pct": 10,
+      "high_pct": 30,
+      "metric": "TTFT",
+      "basis": "theory"
+     },
+     "effort": "中",
+     "owner_role": "comm",
+     "handoffs": [
+      "serving"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn2_srv_local_t36_dspark_pd_hol"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "serving",
+     "target": "serving.admission_and_slo.pd_slot_reservation_and_quota",
+     "ask": "按 T_xfer/TTFT 选占槽时机，显式设 extra_slots",
+     "contract": "慢预填不长期占槽"
+    },
+    {
+     "to_role": "kvcache",
+     "target": "kvcache.compression_eviction.online_fp8_fp4_int4_kv_quant",
+     "ask": "驻留与传输同一 KV 格式",
+     "contract": "T_serde=0"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "SGLang 25c1c439 的 prefill_complete 限制",
+     "type": "VERSION_TRAP",
+     "detail": "只支持 Mooncake、TP1/CP1/PP1、全注意力/DSA 池且禁逐层流式（pd_disaggregation_hook.py:209-251），属版本未接线。",
+     "observed_in": [],
+     "evidence": [
+      "rn_srv_sglang_prefill_complete_guards"
+     ]
+    },
+    {
+     "title": "改 KV 精度后只看吞吐",
+     "type": "ACCURACY_TRAP",
+     "detail": "RoPE 段对量化误差敏感，须保留高精度（INT4 类保留全精度残差缓冲）；跑满并发真题门禁并关 ignore_eos 复测。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_kv_flashmla_fp8_656b_layout",
+      "rn2_kv_paper_kivi_residual_buf"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_srv_sglang_prefill_complete_guards",
+    "rn2_srv_reanchor_early_slot_slow_p",
+    "rn2_srv_local_t36_dspark_pd_hol",
+    "rn_cm_sglang_disagg_connectors",
+    "rn_kv_cachegen_sigcomm24",
+    "rn2_kv_gqa_llama70b_bf16_vs_fp8",
+    "rn2_kv_flashmla_fp8_656b_layout",
+    "rn2_kv_vllm_nvfp4_ds_mla_352b_layout",
+    "rn_kv_lmcache_cachegen_cfg",
+    "rn2_kv_paper_kivi_residual_buf"
+   ],
+   "group": "G_comm",
+   "topic": "comm.kv_transfer",
+   "domain": "comm"
+  },
+  {
+   "id": "comm.kv_transfer.inflight_dedup_fanout",
+   "kind": "proposal",
+   "title": "合并发往冷解码节点的在途重复前缀，并在目标机内二次分发",
+   "summary": "设想方案：并发请求向同一冷解码节点发相同前缀块时只跨机传一次；节点内多卡都要的数据由一张卡跨机接收，再经 NVLink 或 PCIe P2P 机内分发。",
+   "principles": [
+    "P07",
+    "P09",
+    "P04"
+   ],
+   "merged_from": [
+    "comm.kv_transfer.inflight_dedup_fanout"
+   ],
+   "variants": [
+    {
+     "name": "在途前缀合并",
+     "when": "prefix_hit≥0.5，请求分到冷解码节点",
+     "note": "M 个同前缀请求只跨机发 1 次"
+    },
+    {
+     "name": "单卡接收 + 机内分发",
+     "when": "k_dup≥2 的不分片副本（如 DCP 下 Index-K）",
+     "note": "按 NVLink 域或同一 PCIe 交换机分组"
+    }
+   ],
+   "idea": {
+    "problem": "高前缀共享负载分到冷解码节点，或跨秩存在相同副本时，同样的字节被跨机发送多次，先占满网卡。",
+    "insight": "跨机网卡带宽远低于机内 NVLink 或同交换机 PCIe P2P。按（目标实例，块哈希）登记在途块，后到的同前缀请求挂到已在传的块上，跨机发送从 M 次降为 1 次，代价只是查表与引用计数；多卡都要的数据由一张卡跨机收，再用 Copy Engine（专用拷贝单元，不占 SM）机内分发。",
+    "how": [
+     "解码实例维护以块哈希为键的在途接收表，遇到相同前缀块正在跨机接收时直接返回“挂接”状态，通知发送端跳过重复传输。",
+     "在途块接收落盘完成后统一增加前缀树页面引用计数，并批量唤醒所有挂接在该块上的等待请求。",
+     "每个机内 NVLink 域或同根 PCIe 交换机域指定 1 个主接收秩跨机拉取公共副本，收齐后调用 cudaMemcpyPeerAsync 经硬件拷贝引擎机内分发。"
+    ],
+    "when_to_think": "prefix_hit≥0.5 的扩容或冷启动、网卡利用率 >80%，或有 k_dup≥2 的跨秩重复传输时。"
+   },
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "重复部分跨机字节降为 V_wire/(M×k_dup)，机内增加 L_shared×b_kv/B_intra；去掉占跨机流量比例 f 的重复字节，R_max 提高 1/(1−f)。",
+   "ceiling": "重复部分最多降到 1/(M×k_dup)；受同一节点并发重叠度限制。",
+   "gain_sources": [
+    {
+     "source": "在途合并并发同前缀",
+     "why": "后到请求复用正在传的页。",
+     "typical": "理论：同前缀并发 4–16 路时共享段跨机字节减少 75%–94%（待实测）",
+     "observed_in": [],
+     "evidence": []
+    },
+    {
+     "source": "单卡接收 + 机内分发",
+     "why": "用充裕的机内带宽代替网卡带宽。",
+     "typical": "理论：k_dup=4–8 时该部分跨机流量减少 75%–87.5%（待实测）",
+     "observed_in": [],
+     "evidence": [
+      "rn_cm_dcp_index_k_non_sharding"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "首个触发传输的请求中途断连取消，导致挂接其上的并发请求一并超时",
+     "symptom": "单条客户端请求超时断开，拖累共享同一在途前缀块的其余请求全部失败",
+     "cause": "挂接请求直接依赖首个请求的传输任务完成信号，未做生命周期解耦",
+     "mitigation": "存在挂接跟随者时禁止中止底层块传输，或将传输所有权平滑移交给存活跟随者",
+     "observed_in": [],
+     "evidence": []
+    },
+    {
+     "issue": "机内二次分发占用计算资源干扰并发解码步时",
+     "symptom": "跨秩分发公共块期间在线解码 TPOT 抬升超过 0.5 ms",
+     "cause": "使用常规计算核做跨卡拷贝抢占了主解码核的 SM 与显存带宽",
+     "mitigation": "改用不占 SM 的硬件 Copy Engine（cudaMemcpyPeerAsync），或将自定义拷贝核限制在 <=4 个 CTA",
+     "observed_in": [],
+     "evidence": []
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 10,
+    "high_pct": 50,
+    "assumption": "网卡是瓶颈（利用率 >80%）且重复字节占跨机流量 10%–33%；网卡不是瓶颈时为 0",
+    "basis": "theory",
+    "evidence": [
+     "rn2_sz_kv_nic_wall_t02"
+    ]
+   },
+   "evidence_tier": "theory",
+   "validation_plan": {
+    "minimal_experiment": "① 0 卡时用回放轨迹统计 100 ms 窗口内发往同一解码节点的重复字节占比；② 双节点微测：8 秩各自跨机拉 64 MB 相同副本，对比 1 秩跨机拉取 + 机内 1→8 分发。",
+    "success_criteria": "跨机字节降 ≥70%，就绪延迟降 ≥35%，步长增加 ≤0.3 ms。",
+    "kill_criteria": "网卡峰值利用率 <40%，或跨 NUMA 分发慢于多网卡直收。",
+    "effort": "中"
+   },
+   "risks": [
+    "块哈希登记需各秩一致，否则部分秩缺块。",
+    "每卡独享网卡且无 NVLink 时直收可能更快。"
+   ],
+   "preconditions": [
+    "跨机网卡是瓶颈，且有并发同前缀冷传或 k_dup≥2 的副本"
+   ],
+   "implementations": [],
+   "opt_points": [
+    {
+     "id": "op_comm_kv_transfer_inflight_dedup_fanout",
+     "title": "原型实现冷解码节点在途前缀合并与机内单收二次分发",
+     "track": "long_term",
+     "trigger": "跨机网卡利用率 >80%，且有并发同前缀冷传或 k_dup≥2 的跨秩重复副本",
+     "expected_gain": "共享段或重复副本跨机字节减少 70%–87.5%，抬高网卡请求率上限",
+     "gain_estimate": {
+      "low_pct": 10,
+      "high_pct": 50,
+      "metric": "吞吐",
+      "assumption": "网卡利用率 >80% 且重复字节占跨机流量 10%–33%",
+      "basis": "theory"
+     },
+     "effort": "高",
+     "owner_role": "comm",
+     "handoffs": [
+      "kvcache"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn_cm_dcp_index_k_non_sharding",
+      "rn2_sz_kv_nic_wall_t02"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "kvcache",
+     "target": "kvcache.reuse_and_events.inflight_leader_follower_coalescing",
+     "ask": "前缀树支持“接收中”状态与共享引用唤醒",
+     "contract": "在途块写一次多请求可读"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "无 NVLink 双路主机跨 NUMA 全机分发可能慢于多网卡直收",
+     "type": "CONFIG_TRAP",
+     "detail": "跨插槽机内拷贝带宽可能低于网卡线速，应按 NVLink 域或同一 PCIe 交换机分组。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_cm_sglang_pd_nic_json_mapping"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_cm_dcp_index_k_non_sharding",
+    "rn2_cm_sglang_pd_nic_json_mapping",
+    "rn2_sz_kv_nic_wall_t02"
+   ],
+   "group": "G_comm",
+   "topic": "comm.kv_transfer",
+   "domain": "comm"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "comm.kv_transfer.lastchunk_jit_slot_stream",
+   "why": "重复：末块占槽设想已由 serving.admission_and_slo.token_credit_staged_reservation 保留。"
+  }
+ ],
+ "domain": "comm"
+}

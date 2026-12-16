@@ -1,0 +1,1116 @@
+{
+ "id": "kvcache.reuse_and_events",
+ "category": "memory_and_kvcache",
+ "owner_role": "kvcache",
+ "title": "前缀与知识块缓存复用、多租户隔离与事件同步",
+ "summary": "利用页对齐基数树、单写去重与离线聚类复用公共前缀，结合同批级联读取与非前缀稀疏重算削减访存和预填耗时，并通过确定性命名空间哈希、增量事件及全层清存核验保障隔离与评测真实。",
+ "principles": [
+  "P02",
+  "P09",
+  "P11",
+  "P12"
+ ],
+ "core_idea": "建立前缀与知识块复用、命名空间隔离及跨副本事件路由的耗时与容量账本：围绕链式块键的命名空间数 M_ns、跨卡复制状态单写去重、同批共享前缀扇出路数 B_f、同窗冷请求合并数 k_cold、非前缀块稀疏重算比 r 与增量事件同步六个旋钮，权衡省下的预填计算和显存访存与搬运同步及热点排队开销。",
+ "model": {
+  "objective": "在满足 TTFT/TPOT 延迟预算、各副本利用率 ρ < 1 且输出一致（或通过精度门禁）的前提下，最小化每条请求实际执行的预填重算耗时与重复读取的 KV 字节，最大化单卡有效 token 吞吐。",
+  "equations": [
+   "有效命中与复用净收益：记输入长度为 L，各子池块键一致且仍在驻留的命中下界为 L_h = min_s L_s（命中比 η = L_h / L），命中后预填线性层算量按 (1 - η) 缩减、因果注意力算量按 (1 - η²) 缩减；仅当 ΔT = p · (T_pf(L) - T_pf(L - L_h) - T_load(L_h)) - T_lookup - T_sync > 0 时复用才有净省时。",
+   "块键隔离与跨卡去重：链式块键将前缀哈希、页内 token 与扩展标识一并编码，划出 M_ns 个隔离命名空间，单空间平均容量降为 C_pool / M_ns；状态跨卡复制倍数 R_dup(s) = P_a / (min(P_a, G_s) · C_seq)，当 G_s = 1 且 C_seq = 1 使各 TP 卡数据逐位一致时，仅由单卡写外部池可省去 (1 - 1/P_a) 的写入字节与容量。",
+   "同批级联、同窗合并与非前缀稀疏重算：同批 B_f 条请求共享长 L_h 前缀时，两级注意力加 LSE 归并省去 (B_f - 1) · L_h · b_kv / BW_mem - T_merge 的 HBM 访存耗时；预填窗内到达 k_cold 条同源冷请求时，主从合并把公共计算量由 k_cold · L_sh 压至 L_sh；文档重排打破前缀时，偏移块做相对位置旋转并仅重算比例 r 的高偏差 token，耗时为 r · T_pf(L_blk) + T_rot + T_sel。"
+  ],
+  "tradeoffs": [
+   "块键隔离粒度 vs 共享命中率：把适配器路径、媒体摘要与租户盐值编入块键能杜绝串扰，但会放大 M_ns 摊薄单空间容量；将与语言适配器无关的冻结编码特征按内容摘要独立缓存，可在保障隔离的同时保留跨适配器共享。",
+   "事件亲和选路 vs 热点排队：N_rep 个副本随机分发使命中率跌至 1/N_rep，按增量事件做亲和路由可恢复命中率，但会把热门前缀聚向少数副本使排队按 ρ/(1 - ρ) 放大，选路打分需同时计入在途负载；单副本开启事件流只会增加主线程序列化负担。",
+   "级联扇出 B_f 与稀疏重算比 r 的边界：级联注意力仅在省下的 (B_f - 1) 次前缀访存超过核启动与 LSE 归并耗时 T_merge 时提速；压低非前缀重算比 r 能省算力，但会损失跨块注意力交互、增加长文多跳题退化风险。"
+  ],
+  "breaks_when": [
+   "模型含有不可跨位置偏移拼接的定长线性递推状态层时，非前缀块重排融合失效；混合层模型的有效命中受最先淘汰的子池制约。",
+   "底层算子缺批大小不变性使同前缀 KV 不逐位一致，或多臂对比前未清空各级可淘汰页与外部池、未等异步指标刷新归零，会导致输出漂移或基准失真。"
+  ]
+ },
+ "physics": "有效命中与复用净收益：记输入长度为 L，各子池块键一致且仍在驻留的命中下界为 L_h = min_s L_s（命中比 η = L_h / L），命中后预填线性层算量按 (1 - η) 缩减、因果注意力算量按 (1 - η²) 缩减；仅当 ΔT = p · (T_pf(L) - T_pf(L - L_h) - T_load(L_h)) - T_lookup - T_sync > 0 时复用才有净省时。；块键隔离与跨卡去重：链式块键将前缀哈希、页内 token 与扩展标识一并编码，划出 M_ns 个隔离命名空间，单空间平均容量降为 C_pool / M_ns；状态跨卡复制倍数 R_dup(s) = P_a / (min(P_a, G_s) · C_seq)，当 G_s = 1 且 C_seq = 1 使各 TP 卡数据逐位一致时，仅由单卡写外部池可省去 (1 - 1/P_a) 的写入字节与容量。；同批级联、同窗合并与非前缀稀疏重算：同批 B_f 条请求共享长 L_h 前缀时，两级注意力加 LSE 归并省去 (B_f - 1) · L_h · b_kv / BW_mem - T_merge 的 HBM 访存耗时；预填窗内到达 k_cold 条同源冷请求时，主从合并把公共计算量由 k_cold · L_sh 压至 L_sh；文档重排打破前缀时，偏移块做相对位置旋转并仅重算比例 r 的高偏差 token，耗时为 r · T_pf(L_blk) + T_rot + T_sel。",
+ "glossary": [
+  {
+   "term": "RadixCache / APC",
+   "plain": "按页切分词并用基数树或块哈希表管理键值页的自动前缀缓存。"
+  },
+  {
+   "term": "ns_ext / cache_salt",
+   "plain": "拼入块哈希的扩展元组（适配器路径、媒体哈希、租户盐），保一致与防串扰。"
+  },
+  {
+   "term": "MLA",
+   "plain": "多头潜变量注意力，潜向量跨张量并行各卡逐位一致。"
+  },
+  {
+   "term": "Cascade Attention / LSE",
+   "plain": "分段级联注意力，拆共享前缀与后缀并用对数和指数（LSE）无损归并。"
+  },
+  {
+   "term": "CacheBlend",
+   "plain": "非前缀块融合，相对旋转加约 15% 高偏差词跨层稀疏重算恢复关联。"
+  },
+  {
+   "term": "EC Events",
+   "plain": "多模态编码器缓存事件，按媒体哈希广播特征位置支持跨适配器路由。"
+  },
+  {
+   "term": "write_through",
+   "plain": "同步双写策略，生成键值页时镜像写入下级池以持久保活块索引。"
+  },
+  {
+   "term": "evictable_tokens",
+   "plain": "引用归零但留池待复用的可淘汰词数，不计入 token_usage。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "多轮、长提示、MLA 挂外部池或离线重复前缀",
+   "requires_traits": [],
+   "num": {
+    "prefix_hit": ">=0.3",
+    "isl_p50": ">=1024"
+   },
+   "first_methods": [
+    "kvcache.reuse_and_events.radix_tree_and_sharded_dedup",
+    "kvcache.reuse_and_events.cache_event_sync_and_flush_audit"
+   ]
+  },
+  {
+   "when": "多模态看图与图文检索开前缀缓存",
+   "requires_traits": [
+    "extra:vit"
+   ],
+   "num": {
+    "isl_p50": ">=1024"
+   },
+   "first_methods": [
+    "kvcache.reuse_and_events.mm_lora_namespace_hash_isolation",
+    "kvcache.reuse_and_events.radix_tree_and_sharded_dedup"
+   ]
+  },
+  {
+   "when": "多适配器共驻开前缀缓存与共享池",
+   "requires_traits": [
+    "extra:lora"
+   ],
+   "num": {
+    "prefix_hit": ">=0.2"
+   },
+   "first_methods": [
+    "kvcache.reuse_and_events.mm_lora_namespace_hash_isolation",
+    "kvcache.reuse_and_events.cache_event_sync_and_flush_audit"
+   ]
+  },
+  {
+   "when": "多文档重排检索或高并发共享长前缀扇出",
+   "requires_traits": [],
+   "num": {
+    "isl_p50": ">=4096",
+    "concurrency": ">=16"
+   },
+   "first_methods": [
+    "kvcache.reuse_and_events.cascade_prefix_and_nonprefix_blend",
+    "kvcache.reuse_and_events.inflight_leader_follower_coalescing"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "kvcache.reuse_and_events.radix_tree_and_sharded_dedup",
+   "kind": "established",
+   "title": "页对齐基数树前缀复用、单写去重与离线字典序聚类",
+   "summary": "用页对齐基数树跳过共享前缀预填，对跨 TP 复制的潜变量仅由单卡写出并编码统一分片键，离线批处理按字典序聚类消除超显存淘汰。",
+   "principles": [
+    "P02",
+    "P09"
+   ],
+   "merged_from": [
+    "kvcache.prefix_reuse.radix_block_tree",
+    "kvcache.prefix_reuse.sharded_dedup_key",
+    "kvcache.prefix_reuse.offline_dfs_cluster_and_pin"
+   ],
+   "variants": [
+    {
+     "name": "基数树/APC 与层组交集",
+     "when": "prefix_hit>=0.3 的多轮对话、Agent 循环及混合层模型",
+     "note": "混合层有效命中取各子池交集，同批共享 >=32 token 冷前缀可延后跟随首条请求复用。"
+    },
+    {
+     "name": "MLA 单写与统一分片键",
+     "when": "attn:mla 在 TP>=2 下开启卸载，或异构并行实例共用 L3 缓存池",
+     "note": "复制型潜变量仅由 tp_rank==0 单卡写出省 (TP-1)/TP 容量；切分张量按 tp_lcm_size 对齐逻辑分片键。"
+    },
+    {
+     "name": "离线字典序聚类",
+     "when": "work:batch_offline 且总公共前缀字节 WS_prefix > Cap_L1",
+     "note": "客户端预分词按字典序排序并记录原序号，同前缀组连续执行可将驻留峰值压至单分支。"
+    }
+   ],
+   "idea": {
+    "problem": "相同前缀在多轮或批处理中被重复预填浪费算力；多卡张量并行卸载时各卡各自写出复制型潜变量会导致外部池按 TP 倍膨胀，而离线批处理乱序提交则会让超显存前缀集反复淘汰。",
+    "insight": "相同前缀在确定性算子下产出恒定 KV，页对齐基数树可直接跳过命中块（异构层取各子池命中交集），省去命中部分的预填计算。MLA 共享潜变量跨 TP 各卡逐位一致，仅由单卡写出可省去 (TP-1)/TP 的外部写入字节与容量；离线批处理按 token 序列字典序预排等价于在前缀树上做深度优先遍历，可将活跃缓存峰值压回单条分支大小。",
+    "how": [
+     "开启页对齐基数树或自动前缀缓存并统一客户端分词模板，启动时断言原生高性能树扩展（如 Rust .so）已加载。",
+     "混合架构模型补齐滑窗尾保护槽或递推状态检查点档位，并保留同批冷前缀延后跟随门限。",
+     "MLA 模型挂载下级缓存时开启单写者去重（仅 tp_rank==0 写出），按 TP 切分的异构状态保留 tp_rank 后缀；预填与解码并行度不同时启用 page_unified 统一分片键。",
+     "离线批处理先在客户端预分词并按字典序聚类排序、绑定原始 request_id，服务端开启最长前缀匹配（LPM / DFS_WEIGHT）执行，收齐结果后按原序号归位。"
+    ],
+    "when_to_think": "前缀命中率 prefix_hit>=0.3 需压低 TTFT、MLA 模型在 TP>=2 下挂载外部缓存出现容量成倍膨胀，或离线批处理总前缀超显存导致命中率偏低时。"
+   },
+   "physics": "预填 L_in−L_eff；复制比 R_dup(s)=P_a/(min(P_a,G_s)·C_seq)，G_s=1 单写占 B_KV；聚类压峰值至 L_shared·B_KV。",
+   "gain_sources": [
+    {
+     "source": "跳命中预填并补辅池",
+     "why": "复用历史页防尾池先满",
+     "typical": "命中 93.45%~98.76%，TTFT p50 -93.8%；扩尾池 p99 11.73s->3.39s",
+     "observed_in": [
+      "GLM-5.3@RTX PRO 6000D(SM120)",
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_kv_glm53_mooncake_1tb_dedup",
+      "rn_kv_dsv41_swa_tails_2048"
+     ]
+    },
+    {
+     "source": "潜变量单写与离线防冲刷",
+     "why": "省 TP 副本并在 L1 用完同组",
+     "typical": "TP=8 每百万词 401.9->50.24GiB（-87.5%），1TB 存 21.12M 词",
+     "observed_in": [
+      "GLM-5.3@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_kv_sgl_is_storage_writer"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "容器整包挂载源码目录遮蔽已编译的 Rust .so 扩展",
+     "symptom": "高并发下树查找变慢，端到端吞吐下降约 3.5%",
+     "cause": "整目录覆盖挂载隐藏了镜像内的编译产物，使前缀树静默回退到纯 Python 实现",
+     "mitigation": "改为单文件增量挂载，并在启动脚本中断言 RustUnifiedTreeCore 已生效",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_ea_reanchor_bind_mount_so_t41"
+     ]
+    },
+    {
+     "issue": "将单写去重误用于按 TP 切分的状态，或离线排序后漏还原请求顺序",
+     "symptom": "远端恢复缓存后长文准确率骤降甚至乱码，或离线评测答案与题目错位",
+     "cause": "沿 TP 切分的线性递推状态各卡不同，共用无 rank 键会被 rank 0 覆盖；客户端排序改变了返回次序",
+     "mitigation": "按层区分存储键，切分型状态强制附带 tp_rank 后缀；客户端按绑定的原始下标还原结果",
+     "evidence": [
+      "rn2_kv_src_int8_ckpt_mxfp8_ue8m0"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TTFT",
+    "low_pct": 50,
+    "high_pct": 93,
+    "assumption": "命中>=60%，配亲和路由与去重池",
+    "basis": "verified",
+    "evidence": [
+     "rn_kv_glm53_mooncake_1tb_dedup"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "SGLang RadixCache 与 HiCache 单写",
+     "where": "sglang/{unified_radix_cache,hicache_storage}.py",
+     "verified_platforms_dtypes": "SM90/SM100/SM120；kvq:{bf16,fp8,nvfp4,int8}",
+     "verified_models": "DeepSeek-V3/R1/V4.1-Flash, GLM-5.3, Qwen3/Llama-3",
+     "perf_and_pitfalls": "tp_rank==0 单写（见于 GLM-5.3@RTX PRO 6000D(SM120)：命中 93.45%）；25c1c439 全 DSA DCP>1 拒开 HiCache。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "GLM-5.3@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn_kv_hicache_tier_scope",
+      "rn_kv_sgl_is_storage_writer"
+     ]
+    },
+    {
+     "name": "vLLM V1 HybridKVCacheManager 与 NIXL",
+     "where": "vLLM v1; NixlConnector",
+     "verified_platforms_dtypes": "SM90/SM100/SM120；kvq:{bf16,fp8,int8,int4,nvfp4}",
+     "verified_models": "GQA, MLA/稀疏 MLA, 混合 Mamba",
+     "perf_and_pitfalls": "取层组交集并异构 TP 直读；DSA Index-K 固定 block_size=64。",
+     "status": "DOC_CLAIM",
+     "refnotes": [
+      "rn_kv_vllm_hybrid_prefix_intersect",
+      "rn_srv_vllm_nixl_compat_matrix"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kv_dedup",
+     "title": "开亲和路由、MLA 单写与字典序预排并验原生树",
+     "track": "quick_cherry_pick",
+     "trigger": "prefix_hit>=0.3 多副本、MLA TP>=2 卸载或离线超 Cap_L1",
+     "expected_gain": "恢复 93%+ 命中，TP=8 省 87.5% 占用",
+     "gain_estimate": {
+      "low_pct": 50,
+      "high_pct": 93,
+      "metric": "TTFT",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "kvcache",
+     "handoffs": [
+      "serving",
+      "e2e"
+     ],
+     "observed_in": [
+      "GLM-5.3@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_kv_glm53_mooncake_1tb_dedup"
+     ]
+    },
+    {
+     "id": "op_kv_dsa_dcp",
+     "title": "补稀疏注意力 DCP>1 分片键并解除 HiCache 守卫",
+     "track": "long_term",
+     "trigger": ">128K 同开 DCP>1 与 HiCache（报 ValueError）",
+     "expected_gain": "兼得 DCP 省显存与复用；净益<3% 回退",
+     "gain_estimate": {
+      "low_pct": 25,
+      "high_pct": 50,
+      "metric": "显存",
+      "basis": "theory"
+     },
+     "effort": "中",
+     "owner_role": "kvcache",
+     "handoffs": [
+      "decode",
+      "comm"
+     ],
+     "evidence": [
+      "rn_srv_local_t13_dsa_dcp_reject"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "serving",
+     "target": "serving.routing.prefix_and_dp_watermark_routing",
+     "ask": "事件亲和路由并统一键匹配",
+     "contract": "命中逼近单池上限"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "SGLang 25c1c439 拦全 DSA DCP>1 与 HiCache",
+     "type": "VERSION_TRAP",
+     "detail": "resolve_once() ValueError 属未接线守卫。",
+     "observed_in": [
+      "GLM-5.3@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_srv_local_t13_dsa_dcp_reject"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_kv_hicache_tier_scope",
+    "rn_kv_glm53_mooncake_1tb_dedup",
+    "rn_pf_src_schedule_policy_modes"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_kvcache",
+   "topic": "kvcache.reuse_and_events",
+   "domain": "kvcache"
+  },
+  {
+   "id": "kvcache.reuse_and_events.mm_lora_namespace_hash_isolation",
+   "kind": "established",
+   "title": "多模态特征缓存、多适配器确定性块哈希与多租户命名空间隔离",
+   "summary": "按媒体哈希缓存并跨适配器共享编码特征，把媒体哈希、确定性适配器路径与租户盐编入块键及事件流，兼顾跨实例复用与零串扰。",
+   "principles": [
+    "P02",
+    "P09",
+    "P11"
+   ],
+   "merged_from": [
+    "kvcache.prefix_reuse.multimodal_encoder_and_mm_hash",
+    "kvcache.prefix_reuse.lora_aware_prefix_isolation",
+    "kvcache.cache_events.namespace_mm_lora_isolation"
+   ],
+   "variants": [
+    {
+     "name": "编码池与 mm_hash",
+     "when": "含 extra:vit 的多轮看图、图文 RAG 或编码器分离（EPD）部署",
+     "note": "冻结编码特征按 mm_hash 跨 LoRA 共享，语言层块键同时拼入 mm_hash 防异图串用。"
+    },
+    {
+     "name": "(lora_name, lora_path) 确定性哈希",
+     "when": "含 extra:lora 且开启前缀缓存与跨实例共享池",
+     "note": "替代进程自增整数 ID 保持跨机哈希一致，更新权重改版本路径即可免清池平滑切换。"
+    },
+    {
+     "name": "cache_salt 租户隔离",
+     "when": "公有多租户服务或压测热身流量隔离",
+     "note": "在首块哈希与缓存事件中注入唯一盐值，隔离不同租户或热身分支的前缀树。"
+    }
+   ],
+   "idea": {
+    "problem": "纯文本 token 哈希在多模态、多 LoRA 或多租户场景下无法区分不同图片与适配器权重，容易引发跨请求串扰；而用进程内自增整数 ID 标识适配器又会导致各副本块哈希不一致，使跨机共享与亲和路由失效。",
+    "insight": "冻结视觉编码器的输出特征与下游语言模型 LoRA 无关，以媒体内容摘要 mm_hash 为键独立缓存即可跨不同适配器共享，省去重复执行 ViT 编码；语言层将确定性的 (lora_name, lora_path, mm_hash, cache_salt) 元组统一编入链式块键与事件流，既保证跨实例哈希一致以打通亲和路由，又从源头阻断跨权重与跨租户误命中。",
+    "how": [
+     "为多模态输入生成确定性内容摘要 mm_hash 并规划独立编码器特征缓存槽，保持前端进程（P0）与引擎进程（P1）镜像同步更新或开启编码器缓存事件（EC Events）。",
+     "语言层整页块哈希注入确定性 ('lora', lora_name, lora_path) 替代进程自增 ID，基座模型请求将该字段置空。",
+     "热更新同名适配器权重时同步修改版本后缀或 lora_path，使旧权重残留块自动隔离并随 LRU 自然淘汰。",
+     "多租户场景按租户注入唯一 cache_salt 并透传至路由网关，按适配器亲和分流以收敛单实例命名空间数 M_ns。"
+    ],
+    "when_to_think": "工作负载含视觉编码（extra:vit）、动态多适配器（extra:lora）或多租户安全隔离，尤其出现跨实例零命中、同图重复跑编码器或热换权重后掉点时。"
+   },
+   "physics": "T_pf=I_mm_miss·T_enc+T_llm(L_in-L_eff)；K_ec=mm_hash（M_ns=1）；单空间 Cap_L1/M_ns。",
+   "gain_sources": [
+    {
+     "source": "mm_hash 池跳过重复 ViT 及图文预填",
+     "why": "跨 LoRA 共享嵌入且镜像免 IPC",
+     "typical": "同图重复编码耗时降为 0（暂无统一百分比）",
+     "evidence": [
+      "rn2_kv_vllm_mm_encoder_cache"
+     ]
+    },
+    {
+     "source": "确定性适配器键打通跨副本命中",
+     "why": "同版本哈希跨机一致，换权重不冲刷他组",
+     "typical": "50K 词哈希开销近 0，恢复共享池命中",
+     "evidence": [
+      "rn2_kv_vllm_lora_name_cross_instance"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "热换同名适配器权重未改版本路径，或语言层漏拼适配器键",
+     "symptom": "更新权重后带长公共前缀的请求准确率下跌，短冷请求却正常",
+     "cause": "新请求按旧名称误命中旧权重留下的 KV 块，或不同 LoRA 之间串用了语言层缓存",
+     "mitigation": "更新权重时同步切换版本化路径；确保语言层块键同时包含 mm_hash 与完整适配器标识",
+     "evidence": [
+      "rn2_kv_vllm_lora_name_path_hash"
+     ]
+    },
+    {
+     "issue": "前端 P0 与引擎 P1 编码缓存镜像失步，或视觉特征槽配额偏小",
+     "symptom": "高并发偶发未命中报错重试拉高尾延迟，或文本池未满仍反复重跑 ViT",
+     "cause": "单侧插入跳过分支破坏了 P0/P1 的同序 LRU 状态，或高分辨率大图占槽超出默认预算",
+     "mitigation": "严守前端与引擎同容量成对同序更新；按并发峰值视觉 token 数调大编码器缓存配额",
+     "evidence": [
+      "rn2_kv_vllm_mm_cache_p0_p1_mirror"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TTFT",
+    "low_pct": 15,
+    "high_pct": 60,
+    "assumption": "重复看图或多 LoRA 共享提示（>=30%）",
+    "basis": "supported",
+    "evidence": [
+     "rn2_kv_vllm_lora_name_cross_instance"
+    ]
+   },
+   "evidence_tier": "supported",
+   "implementations": [
+    {
+     "name": "vLLM V1 扩展哈希、EncoderCache 与 EC 事件",
+     "where": "vllm/v1/core/kv_cache_utils.py (PR #27211)",
+     "verified_platforms_dtypes": "SM90/SM100/SM120；BF16/FP8/INT8/W4A16/NVFP4",
+     "verified_models": "vLLM V1 多 LoRA 与多模态",
+     "perf_and_pitfalls": "跨机哈希一致，编码跨 LoRA 共享；P0/P1 须同序更新。",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn2_kv_vllm_apc_mm_and_salt_keys",
+      "rn_srv_vllm_epd_ec_events"
+     ]
+    },
+    {
+     "name": "SGLang KvEventLoraNames 与 Dynamo 投影",
+     "where": "sglang events.py; Dynamo v1.5.0",
+     "verified_platforms_dtypes": "SM90/SM100/SM120；BF16/FP8/NVFP4",
+     "verified_models": "SGLang / Dynamo 多 LoRA 与多模态",
+     "perf_and_pitfalls": "投影纯路由虚拟 token 不改执行序列；换权重须改版本名。",
+     "status": "DOC_CLAIM",
+     "refnotes": [
+      "rn_kv_sgl_events_recorder",
+      "rn_srv_dynamo_v150_mm_routing"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kv_mm_lora",
+     "title": "开版本化适配器哈希与 mm_hash/EC 事件并配网关投影",
+     "track": "quick_cherry_pick",
+     "trigger": "含 extra:vit 或 extra:lora 且实例>=2",
+     "expected_gain": "消跨机失配与重复 ViT，收敛 M_ns",
+     "gain_estimate": {
+      "low_pct": 15,
+      "high_pct": 60,
+      "metric": "TTFT",
+      "basis": "supported"
+     },
+     "effort": "低",
+     "owner_role": "kvcache",
+     "handoffs": [
+      "serving"
+     ],
+     "evidence": [
+      "rn2_kv_vllm_lora_name_cross_instance"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "serving",
+     "target": "serving.architecture.multimodal_epd_disagg",
+     "ask": "统一 mm_hash/lora_name 并订阅 EC",
+     "contract": "零串扰"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "旧版自增 lora_int_id 致跨机失配",
+     "type": "VERSION_TRAP",
+     "detail": "vLLM PR #27211 前按加载序赋 ID 致零命中。",
+     "evidence": [
+      "rn2_kv_vllm_lora_name_cross_instance"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_kv_vllm_mm_encoder_cache",
+    "rn2_kv_vllm_apc_mm_and_salt_keys",
+    "rn2_kv_vllm_lora_name_path_hash"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_kvcache",
+   "topic": "kvcache.reuse_and_events",
+   "domain": "kvcache"
+  },
+  {
+   "id": "kvcache.reuse_and_events.cascade_prefix_and_nonprefix_blend",
+   "kind": "established",
+   "title": "同批共享前缀级联读取与非前缀知识块选择性重算融合",
+   "summary": "同批共享前缀采用两级注意力与 LSE 归并合并为单次显存读取；位置偏移或重排的非首位块施加相对旋转并仅稀疏重算约 15% 高偏差 token。",
+   "principles": [
+    "P01",
+    "P02",
+    "P04",
+    "P09",
+    "P11"
+   ],
+   "merged_from": [
+    "kvcache.prefix_reuse.cascade_shared_prefix",
+    "kvcache.nonprefix_reuse.selective_recompute_blend"
+   ],
+   "variants": [
+    {
+     "name": "共享前缀级联（Cascade）",
+     "when": "同批微批扇出 B_fanout>=4 共享长前缀且要求数值无损",
+     "note": "将多条查询拼成小矩阵单次读取公共 KV 并输出 base-2 FP32 LSE 无损归并，省去 (B_fanout - 1) 次重复读取。"
+    },
+    {
+     "name": "非前缀稀疏重算（CacheBlend）",
+     "when": "work:rag 精确前缀命中 <20%、文档块重复率 >=50%，且不含线性递推层",
+     "note": "存储独立文档块并做相对 RoPE 修正，首层筛出约 15% 高偏差 token 跨层稀疏更新并重叠下层 I/O。"
+    }
+   ],
+   "idea": {
+    "problem": "常规分页注意力在同一解码 batch 内多条请求共享长前缀时会重复从 HBM 读取公共 KV；而在多文档检索重排打破严格前缀顺序时，前缀树又会从首个差异块起整段重算。",
+    "insight": "利用对数和指数（LSE）的结合律，把同批共享同一前缀的 B_fanout 条查询拼成矩阵单次读取公共 KV，再与私有后缀归并，可省去 (B_fanout - 1) · L_shared · B_KV 的 HBM 读取量；对于位置偏移的非首位文档块，大部分 token 的表示主要由块内上下文决定，先做相对位置旋转再仅挑选约 15% 高偏差 token 跨层稀疏重算并重叠下层读取，可省去约 85% 的重算算力。",
+    "how": [
+     "在树形基数缓存中筛选同批扇出 B_fanout>=4 且长度超过阈值的共享节点，分两阶段计算公共前缀与私有后缀并用 merge_states 归并 base-2 FP32 LSE。",
+     "检索增强（RAG）场景按固定分隔符预编码文档块，保存 Pre-RoPE（或带原始位置下标的 Post-RoPE）Key 以固定分块边界。",
+     "拼接重排文档块时按新旧位置差 Δp = p_new - p_old 施加相对 RoPE 旋转，首层对比键值偏差筛选前 r 比例（默认 0.15，滑窗层超窗部分置 0）的高偏差 token。",
+     "后续层仅对筛选出的 r 比例查询做稀疏注意力更新并与下一层 KV 读取流水重叠，上线前通过长文多跳客观题门禁校验。"
+    ],
+    "when_to_think": "解码注意力耗时占比 >=35% 且同批共享长前缀并发扇出 >=4，或检索增强（work:rag）文档块重复率高但精确前缀命中率 <20% 时。"
+   },
+   "physics": "ΔT_casc=(B_fanout−1)·L_shared·B_KV/BW_HBM−T_merge_ovh；非前缀计算理论下界≈r·T_full(L_blend)+T_rot+T_select。",
+   "gain_sources": [
+    {
+     "source": "公共前缀 HBM 读取并作 1 次",
+     "why": "共享片上键值页点积，base-2 LSE 归并",
+     "typical": "B_fanout>=4~8 且共享>80% 时流量降为 1/B_fanout",
+     "evidence": [
+      "rn_ka_fi_cascade_merge"
+     ]
+    },
+    {
+     "source": "省非首位块约 85% 预填并重叠拉取",
+     "why": "仅算 15% 词且独立流隐藏 I/O",
+     "typical": "原理上限：按比例 r（默认 0.15）仅稀疏重算高偏差词并重叠拉取，非首位重复块预填乘加上限缩减约 (1−r)",
+     "evidence": [
+      "rn_kv_cacheblend_eurosys25"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "低扇出请求强开级联变慢，或两阶段 LSE 对数底数不一致",
+     "symptom": "单请求 B_fanout=1 时解码反而变慢，或归并后出现数值溢出与乱码",
+     "cause": "低扇出无共享收益却多付双核启动与归并开销；混用了自然对数 base-e 与 base-2 的 LSE 状态",
+     "mitigation": "设置动态启用门槛 B_fanout>=4；强制两阶段注意力核统一输出 base-2 FP32 LSE",
+     "evidence": [
+      "rn_ka_khub_attention_contract"
+     ]
+    },
+    {
+     "issue": "拼接块漏做相对旋转、重算比 r 偏低掉点或误用于含线性递推层的模型",
+     "symptom": "生成文本语义错乱，长文多跳问答准确率下跌超过 2%",
+     "cause": "位置改变后 RoPE 相位失配、稀疏重算比 r 过低漏掉跨块依赖，或线性递推状态无法跨位置偏移拼接",
+     "mitigation": "开启相对 RoPE 修正并在多跳题上标定 r=0.15~0.25；含线性递推层的混合模型仅启用精确前缀复用",
+     "evidence": [
+      "rn_kv_cacheblend_eurosys25"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TTFT",
+    "low_pct": 20,
+    "high_pct": 65,
+    "assumption": "原理上限：非首位重复块占比高且按 r=0.15~0.25 稀疏重算（扣旋转与选词开销）；B_fanout>=4 级联将共享前缀访存降为 1/B_fanout",
+    "basis": "supported",
+    "evidence": [
+     "rn_ka_fi_cascade_merge",
+     "rn_kv_lmcache_blend_mp",
+     "rn_kv_cacheblend_eurosys25"
+    ]
+   },
+   "evidence_tier": "supported",
+   "implementations": [
+    {
+     "name": "FlashInfer CascadeAttention",
+     "where": "flashinfer/cascade.py",
+     "verified_platforms_dtypes": "SM90/SM100/SM120；kvq:{bf16,fp16,fp8}，base-2 FP32 LSE",
+     "verified_models": "MHA 与 GQA",
+     "perf_and_pitfalls": "支持多级归并，须同池分页；B_fanout<2 慢于单趟核。",
+     "status": "DOC_CLAIM",
+     "refnotes": [
+      "rn_ka_fi_cascade_merge",
+      "rn_ka_khub_attention_contract"
+     ]
+    },
+    {
+     "name": "LMCache MP Blend",
+     "where": "LMCache MP (--engine-type blend, r=0.15)",
+     "verified_platforms_dtypes": "SM90/SM100/SM120；wq:{bf16,fp8,w4a16}×kvq:{bf16,fp16}",
+     "verified_models": "MHA 与 GQA",
+     "perf_and_pitfalls": "按块分隔符预编码并执行相对旋转与比例 r 稀疏重算；须配分隔符并过长文多跳精度门禁。",
+     "status": "DOC_CLAIM",
+     "refnotes": [
+      "rn_kv_cacheblend_eurosys25",
+      "rn_kv_lmcache_blend_mp"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kv_blend_q",
+     "title": "LMCache MP 开块分隔符与 blend 做 64 题冒烟",
+     "track": "quick_cherry_pick",
+     "trigger": "vLLM+LMCache 跑 work:rag，块重复>=50% 且前缀命中<20%",
+     "expected_gain": "按非首位重复块占比与 (1−r) 原理上限削减重算耗时且过精度门禁",
+     "gain_estimate": {
+      "low_pct": 20,
+      "high_pct": 60,
+      "metric": "TTFT",
+      "basis": "supported"
+     },
+     "effort": "低",
+     "owner_role": "kvcache",
+     "handoffs": [
+      "audit"
+     ],
+     "evidence": [
+      "rn_kv_lmcache_blend_mp"
+     ]
+    },
+    {
+     "id": "op_kv_casc_l",
+     "title": "按门限接级联注意力，或补在线 RoPE 与稀疏更新核",
+     "track": "long_term",
+     "trigger": "同批>=4 条共享>=4K 词且注意力>=35%，或缺融合",
+     "expected_gain": "共享前缀 HBM 读取降为 1/B_fanout，或按 (1−r) 削减非首位块重算",
+     "gain_estimate": {
+      "low_pct": 15,
+      "high_pct": 65,
+      "metric": "TTFT",
+      "basis": "supported"
+     },
+     "effort": "高",
+     "owner_role": "kvcache",
+     "handoffs": [
+      "kernels",
+      "audit"
+     ],
+     "evidence": [
+      "rn_ka_fi_cascade_merge"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "kernels",
+     "target": "kernels.attention_dense.cascade_and_pod_fusion",
+     "ask": "base-2 FP32 LSE 核与 merge_states",
+     "contract": "开销<20µs"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "漏配分隔符或含线性层强拼非首位块",
+     "type": "ACCURACY_TRAP",
+     "detail": "缺分隔符致切点漂移；线性状态不可跨偏移叠加。",
+     "evidence": [
+      "rn_kv_lmcache_blend_mp",
+      "rn_kv_vllm_hybrid_prefix_intersect"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_ka_fi_cascade_merge",
+    "rn_kv_cacheblend_eurosys25",
+    "rn_kv_lmcache_blend_mp"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_kvcache",
+   "topic": "kvcache.reuse_and_events",
+   "domain": "kvcache"
+  },
+  {
+   "id": "kvcache.reuse_and_events.cache_event_sync_and_flush_audit",
+   "kind": "established",
+   "title": "分层块事件增量同步、源头去重与全层驻留清空核验",
+   "summary": "多实例通过异步增量事件、缺口重放及双写读回抑制同步缓存位置；换臂与诊断时采集全部子池可淘汰水位并越过空闲刷新延迟核验全层归零。",
+   "principles": [
+    "P09",
+    "P12"
+   ],
+   "merged_from": [
+    "kvcache.cache_events.event_stream_dedup",
+    "kvcache.cache_events.metrics_and_flush_invariant"
+   ],
+   "variants": [
+    {
+     "name": "ZMQ 分层事件与缺口重放",
+     "when": "副本数 >=2 或 dp_size>1 且 prefix_hit>=0.3（单实例关闭）",
+     "note": "异步推送 L1/L2/L3 块事件并配默认 10,000 步重放缓冲修复丢包；网关对在途冷前缀暂记防并发打散。"
+    },
+    {
+     "name": "双写读回抑制与免装箱编码",
+     "when": "write_through 模式下主线程 take() 耗时占比 >0.5% 或事件率 >300K tok/s",
+     "note": "跳过主机层已存活块读回显存时的重复事件并省去 PyLong 逐词装箱，减少 85%~90% 事件流量。"
+    },
+    {
+     "name": "可淘汰态全采集与全层清存核验",
+     "when": "同容器多臂 ABBA 对比或排查多池异常早淘汰",
+     "note": "暂停探针清空 L1+L2+L3 全层，并轮询 >=35s 越过 17.4~29.8s 的空闲指标刷新延迟。"
+    }
+   ],
+   "idea": {
+    "problem": "多副本盲目分发会把共享前缀打散到不同节点，而高频发送全量缓存事件又会卡住引擎主线程；此外请求结束后缓存页转为引用归零的可淘汰态且指标刷新滞后近 30 秒，仅看活跃使用率会导致同容器多臂对比严重污染。",
+    "insight": "由引擎异步推送块级增量事件可免去路由前同步查询 RPC，结合 write_through 下主机层已持久保活块索引的性质跳过 L2→L1 读回重发、省略纯哈希网关的 token_ids 逐词装箱，可削减 85%~90% 事件报文与主线程 GIL 停顿。全栈缓存驻留包含活跃锁定态与各层可淘汰态，多臂切换前排空在途请求、清零本地与远端全层并暂停健康探针等待越过异步刷新延迟，才能确保各臂起点一致。",
+    "how": [
+     "实例数 >=2 或 dp_size>1 时开启 ZMQ 增量缓存事件、存储介质层级标记与重放端点 replay_endpoint；单实例部署时显式关闭事件发布。",
+     "在 write_through 模式下抑制主机已存活块读回显存时的重复事件发送，网关纯按块哈希路由时关闭 token_ids 列表序列化装箱。",
+     "监控时同时采集 *_evictable_tokens、hicache_host_* 与预取未满足原因计数器，准确定位最先饱和淘汰的短板池。",
+     "多臂压测清场时先暂停 /health 探针等运行请求归零，确认 /flush_cache 返回 HTTP 200，同步清理外部 L3 并轮询 >=35s 直至全部可淘汰与主存驻留指标归零。"
+    ],
+    "when_to_think": "多副本前缀命中率明显低于单机、事件序列化占步时比 >0.5% 或网关报 batches_lost>0，以及同容器开展 ABBA 多臂基准对比时。"
+   },
+   "physics": "T_ev=N_chg(1+R_dup)(t_emit+I_tok·P·t_box)；N_res=N_pinned+N_evict_L1+N_host_L2+N_remote_L3，滞后 τ_obs∈[0,29.8s]。",
+   "gain_sources": [
+    {
+     "source": "增量事件消多副本盲分发重算",
+     "why": "凭影子树导向驻留实例",
+     "typical": "双副本命中 98.76%，热 TTFT 降 70%~90%，吞吐升 10%~35%",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_srv_local_t12_lpm_preempt_dual_router"
+     ]
+    },
+    {
+     "source": "读回抑制压停顿，清存防偏差",
+     "why": "省重发与 PyLong；轮询堵漏检",
+     "typical": "报文 391KB->371B，take() 2360µs->3.5µs，ABBA +0.92%/+1.08%",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_kv_exp_glm53f_kvev_compact"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "突发淘汰溢出重放环形窗口，或网关与引擎聊天模板分词不一致",
+     "symptom": "网关报 batches_lost>0 预测命中率失准，或亲和路由出现系统性零匹配",
+     "cause": "大批量换入淘汰超出重放缓冲步数导致影子树失步；两端渲染模板微差使块哈希从分叉点起全部失配",
+     "mitigation": "配齐 replay_endpoint 调大缓冲并开启读回事件抑制；让网关统一调用引擎侧一致的分词渲染接口",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_srv_sgl_router_kv_replay_peer"
+     ]
+    },
+    {
+     "issue": "清缓存期间未停 /health 探针，或未等 30 秒刷新及漏清外部 L3 造成暗命中",
+     "symptom": "调用清缓存后下一臂首轮压测仍命中数千个历史缓存 token",
+     "cause": "并发 /health 探针触发 1-token 预填令 /flush_cache 返回 400 失败，且空闲指标滞后近 30s、本地清存接口不会清理外部 L3 池",
+     "mitigation": "清场期间暂停健康探针并校验 /flush_cache 返回 200，额外清空外部 L3 存储后轮询指标 >=35s 确认全归零",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_kv_dsv41_flush_verify_traps"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 1,
+    "high_pct": 35,
+    "assumption": ">=2 副本提吞吐 10%~35%；紧凑事件另增约 1%",
+    "basis": "verified",
+    "evidence": [
+     "rn_srv_local_t12_lpm_preempt_dual_router"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "SGLang / Dynamo / vLLM 事件与清存",
+     "where": "sglang events.py; Dynamo v1.5.0; vllm bench",
+     "verified_platforms_dtypes": "SM90/SM100/SM120，全精度正交",
+     "verified_models": "SGLang / vLLM / Dynamo",
+     "perf_and_pitfalls": "命中 98.76%（见于 DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)）；解码不留块加 --no-router-assume-kv-reuse，vLLM 热身注 cache_salt。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn_kv_sgl_events_recorder",
+      "rn_kv_dynamo_tiered_events",
+      "rn_ea_preflight_vllm_cache_salt"
+     ]
+    },
+    {
+     "name": "Rust 前缀树读回事件抑制与免装箱紧凑编码",
+     "where": "LEGACY_BRANCH (071d3b3e): unified_tree_core.rs",
+     "verified_platforms_dtypes": "SM120（定制分支）；nvfp4×bf16",
+     "verified_models": "GLM-5.3-Flash-NVFP4",
+     "perf_and_pitfalls": "双写下跳过读回重发并免逐词装箱，take() 2.36ms->3.5µs（见于 GLM-5.3-Flash@RTX PRO 6000D(SM120)）；上游主线需移植树层过滤逻辑。",
+     "status": "LEGACY_BRANCH",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn2_kv_exp_glm53f_kvev_compact"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kv_ev_flush",
+     "title": "多副本开事件重放（单实例关），换臂清全层轮询>=35s",
+     "track": "quick_cherry_pick",
+     "trigger": "副本>=2 且 prefix_hit>=0.3，或同容器多臂清场",
+     "expected_gain": "恢复 95%+ 命中并消跨臂及 L3 污染",
+     "gain_estimate": {
+      "low_pct": 10,
+      "high_pct": 35,
+      "metric": "吞吐",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "kvcache",
+     "handoffs": [
+      "serving",
+      "e2e"
+     ],
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_kv_dsv41_flush_verify_traps"
+     ]
+    },
+    {
+     "id": "op_kv_loadback",
+     "title": "迁移 write_through 读回抑制与免装箱编码",
+     "track": "long_term",
+     "trigger": "take()>0.8% 或事件率>300K tok/s",
+     "expected_gain": "事件减 85%~90%，吞吐增约 1%",
+     "gain_estimate": {
+      "low_pct": 0.8,
+      "high_pct": 1.5,
+      "metric": "吞吐",
+      "basis": "verified"
+     },
+     "effort": "中",
+     "owner_role": "kvcache",
+     "handoffs": [
+      "serving"
+     ],
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_kv_exp_glm53f_kvev_compact"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "e2e",
+     "target": "e2e.deploy_and_benchmark.preflight_prewarm_and_cache_flush",
+     "ask": "停探针清全层并轮询越过 T_idle",
+     "contract": "可淘汰与 L3 探针为 0"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "单查 token_usage==0 漏检可淘汰树与 L3",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "空闲恒 0 且 /flush_cache 不清 L3（仍中 2048 词）。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_kv_dsv41_flush_verify_traps"
+     ]
+    },
+    {
+     "title": "双写模式未过滤读回事件致主线程 GIL 停顿",
+     "type": "CONFIG_TRAP",
+     "detail": "write_through 下主存读回已知块若重复广播全量词号，报文膨胀近 7 倍并拉高 take() 耗时。",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_kv_exp_glm53f_kvev_compact"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_kv_sgl_events_recorder",
+    "rn_kv_dynamo_tiered_events",
+    "rn2_kv_exp_glm53f_kvev_compact",
+    "rn_kv_dsv41_flush_verify_traps"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_kvcache",
+   "topic": "kvcache.reuse_and_events",
+   "domain": "kvcache"
+  },
+  {
+   "id": "kvcache.reuse_and_events.inflight_leader_follower_coalescing",
+   "kind": "proposal",
+   "title": "并发冷前缀请求的主从分块合并预填",
+   "summary": "在基数树中登记在途冷前缀节点，令同窗同源请求由主请求计算公共块、从请求绑定就绪页引用并仅合批并行预填私有后缀。",
+   "principles": [
+    "P02",
+    "P08",
+    "P09"
+   ],
+   "merged_from": [
+    "kvcache.prefix_reuse.inflight_leader_follower_coalescing"
+   ],
+   "variants": [
+    {
+     "name": "分块解锁与后缀合批",
+     "when": "短时间窗内到达 k>=4 条共享 >=4K 冷前缀的并发请求",
+     "note": "主请求逐块置 READY，末块完成后将全部从请求的私有短后缀合并到同一预填批并行处理。"
+    },
+    {
+     "name": "混合状态快照移交与断连接管",
+     "when": "模型含线性递推状态层（attn:hybrid_linear）或存在客户端中途断连风险",
+     "note": "公共前缀末块同步写入递推状态快照供从请求续算；主请求取消时自动提升首条活跃从请求接管写锁。"
+    }
+   ],
+   "idea": {
+    "problem": "多并发同源请求在首条请求尚未完成冷前缀预填并写入前缀树前同时涌入，后续同伴请求会全部判定未命中而各自重复冷算，或整段干等拉高尾延迟。",
+    "insight": "在基数树节点引入在途预约状态（IN_FLIGHT）并让主从请求共同持有物理页引用，可将 k_cold 条并发请求的公共段预填计算与页占用从 k_cold · L_shared 压缩至单份 L_shared；主请求每算完一个分块立即向从请求解锁，末块就绪后下一步将多条短私有后缀合批并行预填，显著压低排队尾延迟。",
+    "how": [
+     "在基数树节点扩展 IN_FLIGHT 状态与等待队列，首条到达的主请求预分配公共前缀物理页并在树上登记在途路径。",
+     "时间窗内命中 IN_FLIGHT 路径且剩余未算长度 >=256 token 的同伴请求挂为从请求，仅递增公共页引用计数而不提前分配私有后缀页。",
+     "主请求每完成一个预填 chunk 就将该块状态置为 READY；待公共段全部就绪后，下一步为从请求分配后缀页并合批计算各自的 L_unique。",
+     "当主请求超时或客户端断连取消时，原子地将未完成块的写入权移交给等待队列中的首条活跃从请求继续推进。"
+    ],
+    "when_to_think": "Agent 并行子任务或高扇出压测首轮突发涌入、预填算力满载且大量同伴请求重复冷算同一长前缀拉高 TTFT p99 时。"
+   },
+   "physics": "窗口 Δt<T_pf(L_shared) 内预填词从 k_cold(L_shared+L_unique) 降至 L_shared+k_cold·L_unique。",
+   "gain_sources": [
+    {
+     "source": "消在途窗重复冷算与重复页（理论）",
+     "why": "共持物理页免重复乘加",
+     "typical": "k_cold=4~8 且公共>=80% 时词数减 60%~85%",
+     "evidence": [
+      "rn_pf_src_inbatch_prefix_threshold"
+     ]
+    },
+    {
+     "source": "缩短后缀等待尾延迟（理论）",
+     "why": "末块就绪即合批预填后缀",
+     "typical": "从请求 TTFT p99 预计降 15%~35%",
+     "evidence": [
+      "rn_pf_src_inbatch_prefix_threshold"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "主请求中途断连引发从请求无限等待（潜在风险）",
+     "symptom": "主请求被客户端取消后，挂在同一路径上的所有从请求停滞超时",
+     "cause": "在途物理页写入权独占绑定在主请求上，缺乏异常退出时的写锁移交机制",
+     "mitigation": "主从请求共同持有物理页引用计数，并在主请求取消时原子提升首条活跃从请求接管后续分块写入"
+    },
+    {
+     "issue": "从请求在挂起等待期过早分配私有后缀页挤占解码显存（潜在风险）",
+     "symptom": "大扇出等待期间 KV 水位飙升，意外触发在途解码请求被抢占重算",
+     "cause": "从请求一入队就提前锁定了尚未进入计算的私有后缀与输出物理页",
+     "mitigation": "等待期仅保留公共在途块引用，等公共块全部置 READY 进入下一调度步前再分配私有后缀页"
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TTFT",
+    "low_pct": 20,
+    "high_pct": 65,
+    "assumption": "同窗 k>=4 条共享>=4K 冷前缀",
+    "basis": "theory",
+    "evidence": [
+     "rn_pf_src_inbatch_prefix_threshold"
+    ]
+   },
+   "evidence_tier": "theory",
+   "implementations": [],
+   "opt_points": [
+    {
+     "id": "op_kv_inflight",
+     "title": "扩展基数树在途预约与主从接管合并冷预填",
+     "track": "long_term",
+     "trigger": "0 卡时轨迹<=2s 窗冷重叠词>=15%",
+     "expected_gain": "减 60%~85% 重复冷预填并压 TTFT p99",
+     "gain_estimate": {
+      "low_pct": 20,
+      "high_pct": 65,
+      "metric": "TTFT",
+      "basis": "theory"
+     },
+     "effort": "高",
+     "owner_role": "kvcache",
+     "handoffs": [
+      "prefill",
+      "serving"
+     ],
+     "evidence": [
+      "rn_pf_src_inbatch_prefix_threshold"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "prefill",
+     "target": "prefill.scheduling_and_execution.chunked_budget_and_pacing",
+     "ask": "分块就绪回调与后缀合批",
+     "contract": "输出与独立冷算一致"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "稀疏独立流量盲加预约锁",
+     "type": "CONFIG_TRAP",
+     "detail": "重叠近 0% 只增调度开销。",
+     "evidence": [
+      "rn_pf_src_inbatch_prefix_threshold"
+     ]
+    }
+   ],
+   "validation_plan": {
+    "minimal_experiment": "0 卡时统计 2s 窗>=1024 词冷重叠率；8 卡（SM90/SM100/SM120）测 k=4,8（16K+512）对比默认、延后与主从合并。",
+    "success_criteria": "k>=4 预填词减>=60%，TTFT p99 降>=20%，断连 100% 无损。",
+    "kill_criteria": "重叠<5%，或单步 CPU 增>0.5ms 且 TTFT 改善<3%。",
+    "effort": "高"
+   },
+   "risks": [
+    "断连移交不当易致页泄漏",
+    "混合线性模型需块边界克隆状态快照"
+   ],
+   "refnotes": [
+    "rn_pf_src_inbatch_prefix_threshold",
+    "rn_kv_hicache_tier_scope"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_kvcache",
+   "topic": "kvcache.reuse_and_events",
+   "domain": "kvcache"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "kvcache.prefix_reuse.lca_adaptive_cascade_graph",
+   "why": "重复：并入 cascade_prefix_and_nonprefix_blend。"
+  },
+  {
+   "v2_method": "kvcache.nonprefix_reuse.mla_decoupled_rope_sparse_blend",
+   "why": "重复：并入 cascade_prefix_and_nonprefix_blend。"
+  },
+  {
+   "v2_method": "kvcache.nonprefix_reuse.sink_anchored_parallel_block",
+   "why": "价值低：仅适用零跨块依赖窄场景。"
+  },
+  {
+   "v2_method": "kvcache.cache_events.delta_bloom_epoch_digest",
+   "why": "价值低：读回抑制已压开销至<=0.1%。"
+  },
+  {
+   "v2_method": "kvcache.cache_events.shared_mem_zero_gil_ring",
+   "why": "价值低：紧凑事件已达微秒级。"
+  },
+  {
+   "v2_method": "kvcache.cache_events.hybrid_state_horizon_events",
+   "why": "重复：归口 kvcache.hybrid_state。"
+  }
+ ],
+ "domain": "kvcache"
+}

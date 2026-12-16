@@ -1,0 +1,983 @@
+{
+ "id": "comm.moe_a2a",
+ "category": "comm_and_overlap",
+ "owner_role": "comm",
+ "title": "MoE 专家并行稀疏派发与合并传输（DeepEP / GIN / MNNVL / IBGDA）",
+ "summary": "解决稀疏专家并行跨卡跨机 token 派发（Dispatch）与合并（Combine）的延迟和带宽瓶颈，借助固定槽位或统一地址 FIFO 免除主机同步捕获 CUDA Graph，并按拓扑选配单边直写与低比特压缩。",
+ "principles": [
+  "P03",
+  "P06",
+  "P07",
+  "P11"
+ ],
+ "core_idea": "建立稀疏专家并行（EP）每层 token 派发与合并的线上字节、负载偏斜、主机同步与暴露步时账本：围绕固定槽单边稀疏 All-to-All、小 EP 前置量化 AllGather、片上低比特载荷、跨机节点级去重预归约及热点专家副本分流五个旋钮，权衡跨卡流量、慢卡等待、CUDA Graph 捕获与显存。",
+ "model": {
+  "objective": "在满足 TPOT 与 TTFT SLA、可被 CUDA Graph 捕获、固定槽与冗余显存不挤占 KV 并发且不伤精度的前提下，最小化每层派发合并暴露时间。",
+  "equations": [
+   "全收集与稀疏派发合并字节：记 EP 卡数 P_ep（N_node 节点）、专家内 TP 度 P_etp、每卡 token 数 M_loc、隐藏维 H、收发字节 b_disp 与 b_comb；全收集归约 V_agrs≈P_ep·M_loc·H·(b_disp+b_comb/P_etp)，平铺稀疏 All-to-All 最忙卡 V_a2a=s_skew·U_rank·M_loc·H·(b_disp+b_comb)（U_rank<=min(k,P_ep-1) 为单 token 远端卡数，s_skew>=1 为偏斜比），按远端节点去重预归约后跨机字节降至 U_node·M_loc·H·(b_disp+b_comb)（U_node<=min(k,N_node-1)）。",
+   "暴露耗时与静态图同步：单层暴露 T_exp=max(0, 2α_1way+V_comm/(η_q·BW_link)+T_quant+2T_d2h_sync+T_gap-T_ovl)，固定槽令计数驻留 HBM 可消除主机同步（T_d2h_sync=0）捕获 CUDA Graph，通信占 SM_comm 时计算放慢约 SM_total/(SM_total-SM_comm)；热点专家配 r_hot 份副本将偏斜压至 max(1,s_skew/r_hot)，低比特合并端用单级 FP32 求和。"
+  ],
+  "tradeoffs": [
+   "稀疏 All-to-All vs 前置量化 AllGather：s_skew·U_rank<P_ep 时稀疏直写省字节，但需预留固定槽显存；P_ep<=k 或 P_etp>1 使 U_rank 逼近全卡时，前置量化单组 AllGather 反省稀疏打包开销。",
+   "跨机节点去重预归约 vs 单跳平铺直写：同 token 多专家落同远端节点时，两级方案将跨机份数从 U_rank 压至 U_node 省网卡带宽，但多一跳机内转发 α_hop+V_fwd/BW_intra；极小 batch 受跳延迟主导时单跳直写更快。",
+   "内联持久化单核 vs 独立核配双微批重叠：小 batch 把单边读写与专家矩阵乘内联进持久化单核可消除空隙 T_gap 与栅栏，但独占全卡 SM 与双微批互斥，大 M_loc 下受寄存器限制。",
+   "扩大跨机 EP 与冗余专家 vs 显存与偏斜损耗：跨机拉宽 EP 分摊权重，但无均衡时慢网字节与偏斜等待 (s_skew-1)·T_expert 上升；加冗余副本能削平 s_skew，却占 HBM 挤压 KV 容量。"
+  ],
+  "breaks_when": [
+   "线上路由突发集中使最忙卡接收 token 超出固定槽上限越界，或 s_skew 远超离线均值。",
+   "主模型与异构专家数草稿头共用单一键值缓冲越界，或虚拟内存动态扩展使 RDMA 连续页注册失败。",
+   "非跨机统一地址硬件调用全局指针 FIFO 算子死锁，或单队列争锁与连接过多撑爆网卡缓存。"
+  ]
+ },
+ "physics": "全收集与稀疏派发合并字节：记 EP 卡数 P_ep（N_node 节点）、专家内 TP 度 P_etp、每卡 token 数 M_loc、隐藏维 H、收发字节 b_disp 与 b_comb；全收集归约 V_agrs≈P_ep·M_loc·H·(b_disp+b_comb/P_etp)，平铺稀疏 All-to-All 最忙卡 V_a2a=s_skew·U_rank·M_loc·H·(b_disp+b_comb)（U_rank<=min(k,P_ep-1) 为单 token 远端卡数，s_skew>=1 为偏斜比），按远端节点去重预归约后跨机字节降至 U_node·M_loc·H·(b_disp+b_comb)（U_node<=min(k,N_node-1)）。；暴露耗时与静态图同步：单层暴露 T_exp=max(0, 2α_1way+V_comm/(η_q·BW_link)+T_quant+2T_d2h_sync+T_gap-T_ovl)，固定槽令计数驻留 HBM 可消除主机同步（T_d2h_sync=0）捕获 CUDA Graph，通信占 SM_comm 时计算放慢约 SM_total/(SM_total-SM_comm)；热点专家配 r_hot 份副本将偏斜压至 max(1,s_skew/r_hot)，低比特合并端用单级 FP32 求和。",
+ "glossary": [
+  {
+   "term": "Slotted A2A",
+   "plain": "预建固定槽并留词数在显存供专家核直读，免同步捕图。"
+  },
+  {
+   "term": "Rank-major 缓冲",
+   "plain": "按源卡建槽，同词命中多专家只传单份激活。"
+  },
+  {
+   "term": "IBGDA / NCCL GIN",
+   "plain": "GPU 直写门铃或对称窗多上下文队列发起 RDMA 单边传输。"
+  },
+  {
+   "term": "LSA / MNNVL",
+   "plain": "机内对称内存（LSA）与机柜统一地址 NVLink 域（MNNVL）。"
+  },
+  {
+   "term": "Sentinel / EPLB",
+   "plain": "Sentinel 轮询哨兵字省栅栏；EPLB 复制重排热专家降偏斜。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "NVSwitch 或 MNNVL 宽 EP",
+   "requires_traits": [
+    "moe:fine"
+   ],
+   "num": {
+    "nvlink_domain_gpus": ">=8",
+    "experts": ">=64"
+   },
+   "first_methods": [
+    "comm.moe_a2a.nvswitch_and_mnnvl_onesided_a2a",
+    "comm.moe_a2a.quantized_payload_and_locality_a2a"
+   ]
+  },
+  {
+   "when": "纯 PCIe 多机配 DMA-BUF RDMA 宽 EP",
+   "requires_traits": [
+    "moe:fine",
+    "gdr:dmabuf"
+   ],
+   "num": {
+    "nodes": ">=2",
+    "experts": ">=64"
+   },
+   "first_methods": [
+    "comm.moe_a2a.mooncake_ep",
+    "comm.moe_a2a.quantized_payload_and_locality_a2a"
+   ]
+  },
+  {
+   "when": "NVSwitch 配跨机 IB/RoCE/EFA 宽 EP 或高并发偏斜",
+   "requires_traits": [
+    "moe:fine",
+    "intra:nvswitch"
+   ],
+   "num": {
+    "nodes": ">=2",
+    "experts": ">=64"
+   },
+   "first_methods": [
+    "comm.moe_a2a.deepep_and_nccl_gin_slotted_a2a",
+    "comm.moe_a2a.quantized_payload_and_locality_a2a",
+    "comm.moe_a2a.hierarchical_dedup_combine"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "comm.moe_a2a.deepep_and_nccl_gin_slotted_a2a",
+   "kind": "established",
+   "title": "NVLink+RDMA 双模与多上下文固定槽异步派发合并（DeepEP / NCCL-EP / NIXL-EP）",
+   "summary": "预填阶段先在机内 NVLink 去重再发跨机 RDMA，解码阶段经 IBGDA、多上下文 GIN 或 NIXL 单边直写固定槽位，免除主机动态长度同步以捕获 CUDA Graph 并与计算重叠。",
+   "principles": [
+    "P03",
+    "P06",
+    "P07"
+   ],
+   "idea": {
+    "problem": "多机宽 EP 预填重复跨机发送相同 token 浪费网卡带宽，而解码阶段回读主机动态路由长度会引入每层两次流同步并打断 CUDA Graph。",
+    "insight": "预填高吞吐核先经机内 NVLink 去重再发跨机网卡；解码低延迟固定槽（LL / V2 或 *_v_slotted）将实际接收 token 计数留在显存（do_cpu_sync=False），免除主机同步以完整捕获 CUDA Graph；配置多 ginContextCount 或 NIXL 消除单队列锁争用，并与共享专家或双微批重叠。",
+    "how": [
+     "核验 NVLink + GPUDirect RDMA（IB / RoCE）或 EFA 直通生效，确认满足 H % 256 == 0、top_k <= 32 且单 token 命中专家 ID 唯一。",
+     "预填开启 DeepEP HT 高吞吐核；解码开启 DeepEP LL / V2 或 NCCL_EP *_v_slotted / NixlEP 固定槽路径捕获 CUDA Graph。",
+     "配置多 ginContextCount 绑定同轨网卡，重叠共享专家或双微批并在主计算侧扣除通信占用的 SM_comm（EFA 环境保持 EP<=8 卡）。"
+    ],
+    "when_to_think": "NVLink + RDMA / EFA 多机宽 EP（ep_size > top_k）通信占步时 >15%，或解码因动态长度同步打断静态图时。"
+   },
+   "requires_traits": [
+    "moe:fine"
+   ],
+   "physics": "HT 压跨网至 U_node*M_loc*H*(b_disp+b_comb)；固定槽 T_d2h_sync=0，多 GIN 提 eta(Q_pe)，占 SM_comm。",
+   "ceiling": "近线速零同步捕图；受 SM_comm、T_launch_gap 及 EFA 50 GB/s/GPU 限制。",
+   "gain_sources": [
+    {
+     "source": "固定槽捕图与量化派发",
+     "why": "免 CPU 回传保静态图，支持 FP8/NVFP4 派发。",
+     "typical": "派发字节减 50%–72%",
+     "observed_in": [],
+     "evidence": [
+      "rn_cm_khub_nccl_slotted_contract"
+     ]
+    },
+    {
+     "source": "NVLink 去重与重叠",
+     "why": "预填减跨网字节；多 GIN 消串行隐藏共享专家。",
+     "typical": "叠节点去重缩流量",
+     "observed_in": [],
+     "evidence": [
+      "rn_cm_deepep_v2_gin_refactor"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "误调精确变长 *_v 接口打断静态图，或旧版 V1 静态绑定 NVSHMEM 缺符号",
+     "symptom": "捕获 CUDA Graph 报流同步违规，或新架构加载时报缺失设备符号",
+     "cause": "精确变长接口回读主机计数；DeepEP V1 绑定静态预编译 NVSHMEM",
+     "mitigation": "解码改用固定槽 *_v_slotted，或升级至 DeepEP V2（GIN + DeepJIT）/ NCCL_EP",
+     "observed_in": [],
+     "evidence": [
+      "rn_cm_deepep_v2_gin_refactor"
+     ]
+    },
+    {
+     "issue": "并发通信争抢计算 SM、单 GIN 上下文锁竞争或慢网盲目拉宽 EP",
+     "symptom": "开启重叠后单步反而变慢，或在 EFA 多机扩宽 EP 后吞吐暴跌",
+     "cause": "通信核抢占满波 SM；单 GIN 上下文串行加锁；EFA 单卡约 50 GB/s 带宽受限",
+     "mitigation": "在计算侧扣除 SM_comm 或用零 SM 钩子；配置多 GIN 上下文；EFA 限制单机 EP<=8 卡",
+     "observed_in": [],
+     "evidence": [
+      "rn_cm_nccl_gin_contexts"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 10,
+    "high_pct": 35,
+    "assumption": "NVLink+RDMA 多机 ep_size>=16>top_k，替 AG+RS 或同步 A2A 并捕图重叠",
+    "basis": "supported",
+    "evidence": [
+     "rn_cm_deepep_v25_v26_features"
+    ]
+   },
+   "evidence_tier": "supported",
+   "variants": [
+    {
+     "name": "DeepEP HT / LL / V2 GIN",
+     "when": "预填大包与 SM90+ 低延迟解码",
+     "note": "V2 改走 NCCL GIN + DeepJIT 动态编译并支持异步预取。"
+    },
+    {
+     "name": "NCCL-EP Slotted & NIXL-EP",
+     "when": "免除 NVSHMEM 依赖或跨 IB / RoCE / EFA 多后端",
+     "note": "*_v_slotted 支持低比特量化派发；NIXL 可统一对接 UCX 与 Libfabric。"
+    }
+   ],
+   "merged_from": [
+    "comm.moe_a2a.deepep",
+    "comm.moe_a2a.nixl_nccl_ep"
+   ],
+   "preconditions": [
+    "NVLink + GDR（IB/RoCE）或 EFA",
+    "V2 需 SM90+、CUDA>=13.1、NCCL>=2.32.3；NCCL_EP >=2.28.7"
+   ],
+   "implementations": [
+    {
+     "name": "DeepEP V2+、NCCL_EP 0.2 & vLLM NixlEP",
+     "where": "deepseek-ai/DeepEP；nv-nccl/contracts.py:104-153；vLLM/TRT-LLM/SGLang",
+     "verified_platforms_dtypes": "SM90/100；wq:{bf16,fp8,nvfp4}×aq:{bf16,fp8,nvfp4}",
+     "verified_models": "DeepSeek-V3/R1, Qwen3-MoE",
+     "perf_and_pitfalls": "支持捕图、量化派发与重叠；禁 exact *_v，DeepEP 占 SM。",
+     "status": "DOC_CLAIM",
+     "observed_in": [],
+     "refnotes": [
+      "rn_cm_deepep_v2_gin_refactor",
+      "rn2_cm_trtllm_nccl_ep_quant_dispatch"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_comm_moe_a2a_deepep_nccl_slotted",
+     "title": "开 DeepEP HT/LL 或 NCCL_EP 固定槽并重叠共享专家",
+     "track": "quick_cherry_pick",
+     "trigger": "NVLink+RDMA ep_size>top_k 通信 >15%",
+     "expected_gain": "捕静态图隐藏共享专家",
+     "gain_estimate": {
+      "low_pct": 10,
+      "high_pct": 30,
+      "metric": "单步时间",
+      "basis": "supported"
+     },
+     "effort": "低",
+     "owner_role": "comm",
+     "handoffs": [
+      "decode"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn_cm_deepep_v25_v26_features"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "decode",
+     "target": "decode.execution_paradigm.moe_microbatch_and_afd_overlap",
+     "ask": "接异步句柄开重叠并扣 SM_comm",
+     "contract": "20 步 SM 与净收益"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "AWS EFA 约 50 GB/s/GPU 限制跨机宽 EP",
+     "type": "PHYSICAL_WALL",
+     "detail": "EFA 约 NVLink 的 1/18，限制跨机高频 A2A。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_cm_aws_efa_bw_asymmetry_ep"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_cm_deepep_v2_gin_refactor",
+    "rn_cm_deepep_v25_v26_features",
+    "rn_cm_khub_nccl_slotted_contract",
+    "rn2_cm_trtllm_nccl_ep_quant_dispatch",
+    "rn_cm_vllm_all2all_backends",
+    "rn_cm_nccl_gin_contexts",
+    "rn2_cm_aws_efa_bw_asymmetry_ep"
+   ],
+   "group": "G_comm",
+   "topic": "comm.moe_a2a",
+   "domain": "comm"
+  },
+  {
+   "id": "comm.moe_a2a.mooncake_ep",
+   "kind": "established",
+   "title": "无 NVLink 节点 GPU 直驱网卡门铃固定槽稀疏派发合并（Mooncake-EP IBGDA）",
+   "summary": "通过 MLX5 DevX 与 gpu-dmabuf 由 GPU 直写同根桥亲和网卡门铃，无需机内 NVLink 即可在纯 PCIe+RDMA 多机集群上捕获 CUDA Graph 执行稀疏专家 All-to-All。",
+   "principles": [
+    "P03",
+    "P06",
+    "P07"
+   ],
+   "idea": {
+    "problem": "无 NVLink 的纯 PCIe 多机集群若跑稠密集合通信或经主机代理转发，会受全卡广播膨胀、跨根桥争抢与 CPU 唤醒门铃延迟严重限制。",
+    "insight": "借助 MLX5 DevX 与 64 KiB 对齐 gpu-dmabuf 零拷贝注册，GPU 核内直接敲响同根桥网卡的多队列门铃，单边直写远端固定槽位；按 top_k / ep_size 比例削减传输字节、绕开主机跨桥拷贝，并将路由计数留在显存以完整捕获 CUDA Graph，同时结合负载均衡控制跨卡偏斜 s_skew。",
+    "how": [
+     "配置 ConnectX-5 及以上 IB / RoCEv2 网卡，容器开启 --ipc=host、挂载 /dev/infiniband、设置 IPC_LOCK 与 memlock=-1，并关闭 expandable_segments:True。",
+     "开启 NCCL_CUMEM_ENABLE=1，在分配 KV 池之前预建 64 KiB 对齐的静态 EPBuffer 并完成 gpu-dmabuf 注册。",
+     "微测选定延迟最低的载荷格式捕获 CUDA Graph；主模型与异构专家数的草稿头共存时按 (num_experts, max_tok) 组合键建立隔离双缓冲。"
+    ],
+    "when_to_think": "纯 PCIe + IB / RoCEv2 多机宽 EP（ep_size >= 8 > top_k）且专家通信占步时超过 20% 时。"
+   },
+   "requires_traits": [
+    "moe:fine"
+   ],
+   "physics": "多队列 DevX 令 T_d2h_sync=0；V_a2a=s_skew*U_rank*M_loc*H*(b_disp+b_comb) 按 top_k/ep_size 缩减。",
+   "ceiling": "1:1 400G RoCEv2/IB 近线速且 100% 捕图；受槽显存与最忙卡等待限制。",
+   "gain_sources": [
+    {
+     "source": "压字节并 GPU 直驱捕图",
+     "why": "省去全卡广播与主机代理，双机扩 EP 使每卡读取专家权重减半。",
+     "typical": "DEP16 200K b=128 达 546.88 tok/s/GPU @ 14.629 ms（+41.83%）",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，DEP16"
+     ],
+     "evidence": [
+      "rn2_dec_factory_t14_dep16"
+     ]
+    },
+    {
+     "source": "同根 PCIe 直通零拷贝",
+     "why": "DMA-BUF 免跨 NUMA 中转。",
+     "typical": "多 NIC 聚合直发",
+     "observed_in": [],
+     "evidence": [
+      "rn_cm_mooncake_ibgda_devx_transport"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "主模型与异构草稿头共用单一全局 EPBuffer 触发显存越界",
+     "symptom": "开启投机解码草稿头后运行期报非法显存访问",
+     "cause": "mooncake.py:69 早期实现采用单键缓存，未区分不同专家总数的模型分支",
+     "mitigation": "将缓冲区缓存键改为按 (num_experts, max_tok) 隔离分配独立双缓冲",
+     "observed_in": [],
+     "evidence": [
+      "rn_cm_mooncake_ep_state_code_anchor"
+     ]
+    },
+    {
+     "issue": "未配负载均衡盲目扩卡引发热点偏斜等待与缓冲显存溢出",
+     "symptom": "从 16 卡扩至 32 卡后每卡吞吐反降，或较大 batch（如 b=20）下触发 OOM",
+     "cause": "热点专家偏斜 s_skew 导致其余卡空等，且大 EP 固定槽缓冲挤占 KV 池容量",
+     "mitigation": "提前核算固定槽显存并配合 EPLB 负载均衡，无净收益时收敛回 DEP16",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，DEP32 1008.3 vs DEP16 1026.7"
+     ],
+     "evidence": [
+      "rn2_cm_glm53_dep32_lab_record"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 20,
+    "high_pct": 45,
+    "assumption": "纯 PCIe + 1:1 400G RoCEv2/IB 多机 MoE，TP8 切双机 DEP16 Mooncake-EP 捕图",
+    "basis": "verified",
+    "evidence": [
+     "rn2_dec_factory_t14_dep16"
+    ]
+   },
+   "evidence_tier": "verified",
+   "variants": [
+    {
+     "name": "静态 DMA-BUF 固定槽缓冲",
+     "when": "纯 PCIe + RDMA 多机宽 EP",
+     "note": "在分配 KV 池前预建 64 KiB 对齐静态缓冲以兼容 CUDA Graph 捕获。"
+    },
+    {
+     "name": "异构专家草稿头隔离双缓冲",
+     "when": "主模型与草稿头专家数不同且同进程共驻",
+     "note": "按 (num_experts, max_tok) 分键管理 EPBuffer，防止共用单缓冲越界。"
+    }
+   ],
+   "merged_from": [
+    "comm.moe_a2a.mooncake_ep"
+   ],
+   "preconditions": [
+    "ConnectX-5+ IB/RoCEv2，IPC_LOCK/memlock=-1 禁 expandable_segments",
+    "KV 前预建 EPBuffer"
+   ],
+   "implementations": [
+    {
+     "name": "SGLang Mooncake-EP Dispatcher",
+     "where": "sglang/srt/layers/moe/token_dispatcher/mooncake.py:60-100",
+     "verified_platforms_dtypes": "SM120（PCIe Gen5+8×400G RoCEv2）及 SM90/100；wq:{nvfp4,mxfp4,fp8,bf16}×aq:{nvfp4,mxfp8,fp8,bf16}",
+     "verified_models": "DeepSeek-V4.1-Flash, GLM-5.3-Flash",
+     "perf_and_pitfalls": "DEP16 +41.83%；mooncake.py:69 异构草稿需分键。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，546.88 tok/s/GPU"
+     ],
+     "refnotes": [
+      "rn2_dec_factory_t14_dep16",
+      "rn_cm_mooncake_ep_state_code_anchor"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_comm_moe_a2a_mooncake_bf16_dmabuf",
+     "title": "无 NVLink 多机启用 Mooncake-EP IBGDA",
+     "track": "quick_cherry_pick",
+     "trigger": "纯 PCIe+RDMA 宽 EP 通信慢",
+     "expected_gain": "GPU 直驱 RDMA 捕图提吞吐",
+     "gain_estimate": {
+      "low_pct": 20,
+      "high_pct": 42,
+      "metric": "吞吐",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "comm",
+     "handoffs": [
+      "decode"
+     ],
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，+41.83%"
+     ],
+     "evidence": [
+      "rn2_dec_factory_t14_dep16"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "decode",
+     "target": "decode.parallelism.wide_ep_and_mnnvl_hybrid",
+     "ask": "EPBuffer 纳入 KV 预算并评估 EPLB",
+     "contract": "显存偏差 <=0.5 GiB"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "expandable_segments 或缺 memlock 破坏注册",
+     "type": "CONFIG_TRAP",
+     "detail": "破坏连续页与 DMA-BUF 注册。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_cm_dsv41_t34_pd_mooncake_env"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_dec_factory_t14_dep16",
+    "rn_cm_mooncake_ep_state_code_anchor",
+    "rn_cm_mooncake_ibgda_devx_transport",
+    "rn2_cm_dsv41_t34_pd_mooncake_env",
+    "rn2_cm_glm53_dep32_lab_record"
+   ],
+   "group": "G_comm",
+   "topic": "comm.moe_a2a",
+   "domain": "comm"
+  },
+  {
+   "id": "comm.moe_a2a.nvswitch_and_mnnvl_onesided_a2a",
+   "kind": "established",
+   "title": "对称内存（NVSwitch / MNNVL）单边直写、P2P FIFO 与哨兵免栅栏派发合并",
+   "summary": "在 NVSwitch 或机柜级 MNNVL 统一地址域内，用对称单边读写、LL128 FIFO、按源卡（rank-major）去重与轮询哨兵省去双边握手和系统栅栏，并在小 batch 下衔接持久化融合单核。",
+   "principles": [
+    "P06",
+    "P07",
+    "P11"
+   ],
+   "idea": {
+    "problem": "在 NVSwitch 或 MNNVL 高速域内，常规双边通信或稠密 AllGather 仍存在双边握手拷贝、动态长度同步、同源重复传输及重型系统栅栏延迟。",
+    "insight": "借助对称虚拟内存（LSA / MNNVL FIFO）从显存直读动态长度并做单边直写，省去双边握手与主机同步以捕获完整 CUDA Graph；按源卡 rank-major 布局消除同卡多专家重复传输，小 batch 用轮询哨兵（sentinel）省去系统栅栏，大 batch 叠加 NVFP4 压缩回传字节，极小 batch 内联进持久化单核消除核启动空隙。",
+    "how": [
+     "核验处于同一 NVSwitch 或 MNNVL 统一地址域（普通跨机 RDMA 严禁调用纯 MNNVL FIFO），且满足 ep_size > top_k 与 moe_tp_size == 1。",
+     "注册 16 字节对齐的对称窗口与 FIFO，开启 NVLINK_ONE_SIDED 配合 rank-major 去重：小 batch 用 sentinel 轮询，大 batch 叠加 NVFP4 低比特合并。",
+     "M_loc <= 224 小 batch 下固化 SELF / LSA / GIN 路由表接入持久化融合单核，并将外部独立通信层设为 NONE。"
+    ],
+    "when_to_think": "NVSwitch 或 NVL72（intra:mnnvl）宽 EP（EP8–72）仍走稠密 AllGather 或重栅栏通信导致 TPOT 偏高、静态图被打断时。"
+   },
+   "requires_traits": [
+    "moe:fine"
+   ],
+   "physics": "V_a2a/V_agrs≈top_k/ep_size（EP72,k=8 省 ~9x）；直读 T_d2h_sync=0，sentinel 压 alpha_1way，单核 T_launch_gap=0。",
+   "ceiling": "NVSwitch 与 NVL72（130 TB/s）近单跳下限且 100% 捕图；极小批上限需内联单核。",
+   "gain_sources": [
+    {
+     "source": "直读配 rank-major、sentinel 与 NVFP4",
+     "why": "保静态图，免握手、重传与栅栏，压回传。",
+     "typical": "减字节 ~top_k/ep_size，NVFP4 ~3.55x",
+     "observed_in": [],
+     "evidence": [
+      "rn2_cm_trtllm_nvlink_onesided_a2a"
+     ]
+    },
+    {
+     "source": "持久化单核免栅栏底座",
+     "why": "epoch 直写省独立 A2A 与屏障。",
+     "typical": "40 卡（6×PP4+1×DEP16）达 707.85 tok/s/GPU @ 14.04 ms",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，MegaMoE"
+     ],
+     "evidence": []
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "非 MNNVL 跨机集群误调统一地址 FIFO 核引发死锁",
+     "symptom": "在普通 PCIe + RDMA 多机节点上启动后 GPU 核无限等待卡死",
+     "cause": "缺乏跨节点统一 NVLink 物理地址映射，远端虚拟指针读写失效",
+     "mitigation": "普通跨机集群改用 DeepEP / Mooncake-EP / NCCL-EP，或显式指派 GIN 跨网通道",
+     "observed_in": [],
+     "evidence": [
+      "rn_cm_flashinfer_dcp_a2a_mnnvl"
+     ]
+    },
+    {
+     "issue": "持久化单核与双微批重叠争抢 SM，或专家内 TP>1 触发单边路径回退",
+     "symptom": "同时开启持久化单核与双微批（DBO）后吞吐倒退，或 moe_tp_size!=1 时单边优化未生效",
+     "cause": "持久化单核常驻占满全卡 SM；当前单边核仅支持 moe_tp_size==1，否则退回稠密 AllGather",
+     "mitigation": "启用持久化单核时关闭 DBO 并将外部通信置 NONE；保持 moe_tp_size==1",
+     "observed_in": [],
+     "evidence": [
+      "rn2_cm_trtllm_megamoe_comm_none"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TPOT",
+    "low_pct": 10,
+    "high_pct": 30,
+    "assumption": "NVSwitch 或 MNNVL 域 ep_size>=16>top_k 且 moe_tp==1 解码，切单边 + sentinel/FIFO",
+    "basis": "supported",
+    "evidence": [
+     "rn2_cm_trtllm_nvlink_onesided_a2a"
+    ]
+   },
+   "evidence_tier": "supported",
+   "variants": [
+    {
+     "name": "NVSwitch 单边直写 + Sentinel",
+     "when": "单机 8 卡 SM90/100/103 中小 batch 解码",
+     "note": "用槽内世代哨兵免除系统栅栏；大 batch 切换至 fence 或双边路径。"
+    },
+    {
+     "name": "MNNVL P2P FIFO 算子",
+     "when": "NVL72 机柜 EP16–72 非持久化单核路径",
+     "note": "核内直读动态计数完整捕获 CUDA Graph，合并段可叠加 NVFP4 压缩。"
+    },
+    {
+     "name": "SELF / LSA / GIN 内联持久化单核",
+     "when": "M_loc <= 224 低延迟解码需消除核间空隙",
+     "note": "在持久化单核内部直接完成单边读写，外部独立通信配置为 NONE。"
+    }
+   ],
+   "merged_from": [
+    "comm.moe_a2a.nvlink_one_sided",
+    "comm.moe_a2a.nvl72_mnnvl_wide_ep"
+   ],
+   "preconditions": [
+    "同 NVSwitch 或 MNNVL 域（跨机走 GIN），ep_size>top_k 且 moe_tp_size==1",
+    "16B 对齐对称窗"
+   ],
+   "implementations": [
+    {
+     "name": "TRT-LLM NVLINK_ONE_SIDED & FlashInfer MNNVL/Cake/nosync",
+     "where": "TRT-LLM Blog04/14/18；flashinfer/comm/mnnvl.py & mega/kernel/sm120/",
+     "verified_platforms_dtypes": "SM90/100/103（nvswitch/mnnvl）；SM120（Cake/nosync<=224）；wq:{bf16,fp8,nvfp4,mxfp4}×aq:{bf16,fp8,mxfp8,nvfp4}",
+     "verified_models": "DeepSeek-V3/R1/V4-Flash, Kimi-K2, GLM-5.3-Flash",
+     "perf_and_pitfalls": "FIFO 捕图配 rank-major；NVFP4 限单字段；MegaMoE 置 NONE。",
+     "status": "DOC_CLAIM",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，707.85 tok/s/GPU"
+     ],
+     "refnotes": [
+      "rn2_cm_trtllm_nvlink_onesided_a2a",
+      "rn_kc_fi_mega_sm120_nosync"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_comm_moe_a2a_lsa_onesided_and_mega",
+     "title": "切单边 sentinel/FIFO，小批接持久化单核",
+     "track": "long_term",
+     "trigger": "ep_size>top_k 走 AG/重栅栏，或 M_loc<=224 间隙 >20%",
+     "expected_gain": "压字节捕图消间隙；止损：算力饱和或需 DBO 停单核",
+     "gain_estimate": {
+      "low_pct": 10,
+      "high_pct": 35,
+      "metric": "吞吐",
+      "basis": "verified"
+     },
+     "effort": "中",
+     "owner_role": "comm",
+     "handoffs": [
+      "kernels",
+      "decode"
+     ],
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，707.85 tok/s/GPU"
+     ],
+     "evidence": []
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "kernels",
+     "target": "kernels.moe.persistent_megamoe",
+     "ask": "单核融合 SELF/LSA/GIN 收发与 GEMM",
+     "contract": "真题达标，置 NONE 关 DBO"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "持久化单核占满 SM 与双微批重叠互斥",
+     "type": "PHYSICAL_WALL",
+     "detail": "单核占满 SM，同开 DBO 致无 SM 调度并争缓冲。",
+     "observed_in": [],
+     "evidence": [
+      "rn_kc_fi_moe_ep_modes"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_cm_trtllm_nvlink_onesided_a2a",
+    "rn2_cm_trtllm_nvl72_mnnvl_ll128_fifo",
+    "rn2_cm_trtllm_megamoe_comm_none",
+    "rn_cm_flashinfer_dcp_a2a_mnnvl",
+    "rn_kc_fi_moe_ep_modes",
+    "rn_kc_fi_mega_sm120_nosync"
+   ],
+   "group": "G_comm",
+   "topic": "comm.moe_a2a",
+   "domain": "comm"
+  },
+  {
+   "id": "comm.moe_a2a.quantized_payload_and_locality_a2a",
+   "kind": "established",
+   "title": "片上低比特载荷压缩（FP8 / MXFP8 / NVFP4）、前置量化全收集与冗余就近分流",
+   "summary": "宽 EP 下在通信核片上完成块缩放低比特量化派发与单级 FP32 合并归约；小 EP 或混合专家 TP 下改用前置量化单组 AllGather；热点专家偏斜时开启冗余副本就近本机分流与后台双槽预取。",
+   "principles": [
+    "P03",
+    "P06",
+    "P07",
+    "P11"
+   ],
+   "idea": {
+    "problem": "高并发或跨机慢网传输 16-bit 原始激活受链路带宽限制，而宽 EP 下热点专家负载偏斜（s_skew > 1）及在线重排权重会引发跨卡空等与步间卡顿。",
+    "insight": "宽 EP 在通信核片上将载荷按块量化为 NVFP4 / FP8 / MXFP8，并在接收合并端做单次 FP32 加权求和守住精度；小 EP 或混合专家 TP 改在前置量化后单次打包发送四张量 AllGather 以省去稀疏打包开销；负载偏斜时用冗余专家本机优先路由与后台双槽异步预取削平 s_skew。",
+    "how": [
+     "当 ep_size <= top_k 或 moe_tp_size > 1 时采用前置量化单组 AllGather（在本地完成缩放因子交错重排）；宽 EP 稀疏区改走单边 All-to-All。",
+     "稀疏带宽受限区开启片上融合 NVFP4 / FP8 载荷压缩，微测确认省下带宽时间大于量化开销，并强制合并端 FP32 累加通过真题门禁。",
+     "宽 EP（>=16 卡）最慢卡偏斜超过 30% 且 KV 显存充裕时，开启 EPLB 冗余专家本机就近路由与后台双槽权重预取。"
+    ],
+    "when_to_think": "高并发下 16-bit 专家通信逼近链路带宽上限、小 EP / 混合 TP 跑低比特 MoE，或跨机宽 EP 因热点专家偏斜倒退时。"
+   },
+   "requires_traits": [
+    "moe:fine"
+   ],
+   "physics": "2B 压至 NVFP4 0.5625B（省 71.9%）或 FP8/MXFP8 ~1.02–1.03B（省 48%–49%），省时 >T_quant 净赚；量化 AG 省 48%–71%；r_hot 压偏斜至 max(1,s_skew/r_hot)。",
+   "ceiling": "带宽段耗时降 48%–72%，s_skew 压近 1.05–1.15；受跳延迟、单字段、精度与显存制约。",
+   "gain_sources": [
+    {
+     "source": "片上低比特压 A2A 或单组 AG",
+     "why": "片上直编或单 group 发四张量，零额外往返。",
+     "typical": "字节减 48%–72%",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8+EP2"
+     ],
+     "evidence": [
+      "rn2_cm_trtllm_nvfp4_combine_a2a",
+      "rn2_cm_vllm_quantized_ag_nvfp4_mxfp8"
+     ]
+    },
+    {
+     "source": "冗余本机优先与预取",
+     "why": "消化热点压 s_skew，后台拉权重免停顿。",
+     "typical": "消扩卡回退（DEP32 1008.3 vs DEP16 1026.7）",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_cm_glm53_dep32_lab_record"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "独立量化小核启动倒挂、缩放因子布局不匹配或低精度逐次累加掉点",
+     "symptom": "开启低比特传输后小 batch 反慢、下游 GEMM 报错或长上下文精度下滑",
+     "cause": "分核量化增加启动与显存往返；下游算子要求交错重排（swizzled）缩放因子；多路半精度累加放大误差",
+     "mitigation": "仅用片上融合量化核并微测拐点；本地重排缩放因子；合并端强制单级 FP32 累加",
+     "observed_in": [],
+     "evidence": [
+      "rn2_cm_trtllm_nvfp4_combine_limitations"
+     ]
+    },
+    {
+     "issue": "大 EP 误留全收集路径引发流量膨胀，或冗余专家副本挤占 KV 池",
+     "symptom": "扩卡后通信字节线性暴涨，或开启冗余专家与双槽缓冲后最大并发下降",
+     "cause": "AllGather 字节随 ep_size 线性增长；冗余权重与双槽缓冲占用常驻 HBM",
+     "mitigation": "ep_size > top_k 时切回稀疏 All-to-All；上线前精确核算剩余 KV 池并发余量",
+     "observed_in": [],
+     "evidence": [
+      "rn2_cm_trtllm_a2a_vs_ag_crossover"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 8,
+    "high_pct": 25,
+    "assumption": "高并发带宽受限（通信 >=25%）片上量化，或宽 EP（>=16，s_skew>=1.4）配冗余副本",
+    "basis": "supported",
+    "evidence": [
+     "rn2_cm_trtllm_nvfp4_combine_a2a",
+     "rn_cm_deepep_v25_v26_features"
+    ]
+   },
+   "evidence_tier": "supported",
+   "variants": [
+    {
+     "name": "稀疏片上块缩放低比特 A2A",
+     "when": "ep_size > top_k 且 moe_tp_size == 1 的带宽受限区",
+     "note": "片上直出 NVFP4 / MXFP8 / FP8 并在合并端做单级 FP32 求和（仅限单激活字段）。"
+    },
+    {
+     "name": "前置量化单组 AllGather + ReduceScatter",
+     "when": "ep_size <= top_k 或 moe_tp_size > 1",
+     "note": "单次集合通信合并发送激活、缩放因子与路由元数据，较 BF16 省字节 48%–71%。"
+    },
+    {
+     "name": "冗余专家本机就近分流与双槽预取",
+     "when": "宽 EP 下 s_skew > 1 且单卡 HBM 有富余",
+     "note": "热点副本本机优先命中省跨机流量，配合 lb_prefetch_weights 后台双槽无停顿切表。"
+    }
+   ],
+   "merged_from": [
+    "comm.moe_a2a.low_precision_combine",
+    "comm.moe_a2a.quantized_ag_rs_moe",
+    "comm.moe_a2a.redundant_locality_dispatch_prefetch"
+   ],
+   "preconditions": [
+    "带宽区且块缩放加 FP32 累加",
+    "扣 KV 后有冗余显存"
+   ],
+   "implementations": [
+    {
+     "name": "TRT-LLM NVFP4 Combine、vLLM Quantized AG & DeepEP EPLB",
+     "where": "TRT-LLM PR #7155/#7898；vLLM moe_ep_quantized_all_gather.md；DeepEP V2.5+",
+     "verified_platforms_dtypes": "SM90/100/120；wq:{bf16,fp8,nvfp4,mxfp4}×aq:{bf16,fp8,nvfp4,mxfp8}",
+     "verified_models": "DeepSeek-V3/R1, Qwen3-MoE, NVFP4/MXFP8 MoE",
+     "perf_and_pitfalls": "Combine 省 ~3.55x（限单字段），AG 省 48%–71%（大 EP 切 A2A），防挤 KV。",
+     "status": "DOC_CLAIM",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8+EP2"
+     ],
+     "refnotes": [
+      "rn_cm_trtllm_nvfp4_combine",
+      "rn2_cm_vllm_quantized_ag_nvfp4_mxfp8"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_comm_moe_a2a_eplb_and_quant_payload",
+     "title": "开片上低比特传输，偏斜时接本机优先冗余预取",
+     "track": "long_term",
+     "trigger": "16-bit 近线速、小 EP 传 BF16，或偏斜 >30%",
+     "expected_gain": "压字节 48%–72% 并消偏斜；止损：并发降 >10% 或掉点 >0.5% 回退",
+     "gain_estimate": {
+      "low_pct": 8,
+      "high_pct": 25,
+      "metric": "单步时间",
+      "basis": "supported"
+     },
+     "effort": "中",
+     "owner_role": "comm",
+     "handoffs": [
+      "audit",
+      "kernels"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn2_cm_trtllm_nvfp4_combine_a2a"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "auditor",
+     "target": "audit.stats_and_accuracy_gates.paired_full_eval_and_nondeterminism",
+     "ask": "低比特 Combine 跑关 ignore_eos 真题与接受率门禁",
+     "contract": "主集 >=base*98% 且接受率无损"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "独立核倒挂与低比特直接累加掉点",
+     "type": "ACCURACY_TRAP",
+     "detail": "显存量化核中小批慢；不转 FP32 累加跨层放大误差。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_cm_trtllm_nvfp4_combine_limitations"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_cm_trtllm_nvfp4_combine",
+    "rn2_cm_trtllm_nvfp4_combine_a2a",
+    "rn2_cm_trtllm_nvfp4_combine_limitations",
+    "rn_cm_deepep_v25_v26_features",
+    "rn2_cm_vllm_quantized_ag_nvfp4_mxfp8",
+    "rn2_cm_trtllm_a2a_vs_ag_crossover",
+    "rn2_cm_dsv41_t43_ep2_with_carv2",
+    "rn2_cm_glm53_dep32_lab_record"
+   ],
+   "group": "G_comm",
+   "topic": "comm.moe_a2a",
+   "domain": "comm"
+  },
+  {
+   "id": "comm.moe_a2a.hierarchical_dedup_combine",
+   "kind": "proposal",
+   "title": "跨机同轨节点级去重派发与远端机内预归约两级单边 A2A",
+   "summary": "设想方案：针对跨机解码固定槽平铺 All-to-All 在同一远端节点命中多个专家时的重复跨网传输，通过同轨 RDMA 对每个命中的远端节点只发一份激活并在远端机内预做 FP32 部分和后再单次写回。",
+   "principles": [
+    "P06",
+    "P07",
+    "P11"
+   ],
+   "idea": {
+    "problem": "跨机解码固定槽平铺 All-to-All 按目标专家所在卡逐一发送，当同一 token 命中的多个专家位于同一远端节点时，会跨网卡重复收发多份相同载荷。",
+    "insight": "利用 Dispatch 输入可按节点去重、Combine 加权和满足结合律的代数性质：同轨网卡对每个命中的远端节点至多单边写入 1 份激活加专家位图权重，远端节点经机内高速 LSA / P2P 分发算完后再预累加为单个 FP32 部分和单次写回源卡。双机 top_k=8 场景下每 token 跨机传输可由 3.3–4.0 份压至 <=1.0 份（节省 65%–75% 跨网字节），且全程固定槽配哨兵可捕获 CUDA Graph。",
+    "how": [
+     "按 [nodes-1, max_loc_tokens, H] 维度分配同轨节点级静态槽与位图权重缓冲，较按全卡平铺节省缓冲显存约 G 倍（G 为每节点卡数）。",
+     "Dispatch 阶段经 GIN RAIL 或 IBGDA 向目标节点的同轨代理卡单边直写 1 份激活与目标专家位图。",
+     "远端节点内各专家卡经 LSA 读取激活完成 GEMM，把加权结果累加至同轨代理卡的 FP32 部分和槽位，再带世代哨兵单次跨网写回源卡。"
+    ],
+    "when_to_think": "2–8 节点宽 EP（top_k >= 6）、机内互联带宽远高于跨机网卡带宽且解码路径需捕获 CUDA Graph 时。"
+   },
+   "requires_traits": [
+    "moe:fine"
+   ],
+   "physics": "U_node<=min(top_k,nodes-1)；耗时 U_node*M_loc*H*(b_disp+b_comb)/B_inter+2*alpha_intra+V_intra/B_intra，T_d2h_sync=0。",
+   "ceiling": "双机 top_k=8 省 65%–75% 跨机字节与 G 倍槽显存（4 机省 45%–54%）；受多一跳延迟（1–3 us）限制。",
+   "gain_sources": [
+    {
+     "source": "理论：消同远端节点重复收发",
+     "why": "去重与机内 FP32 预归约压跨机份数至 <=U_node。",
+     "typical": "top_k=8 双机减 65%–75%，4 机减 45%–54%",
+     "observed_in": [],
+     "evidence": [
+      "rn2_cm_trtllm_a2a_vs_ag_crossover"
+     ]
+    },
+    {
+     "source": "理论：纯同轨并减缓冲显存",
+     "why": "同轨免跳转，槽按节点数分配。",
+     "typical": "缓冲减约 G 倍，契合 GIN RAIL",
+     "observed_in": [],
+     "evidence": [
+      "rn_cm_nccl_gin_contexts"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "极小 batch 下多出的一跳机内转发延迟抵消省带宽收益",
+     "symptom": "M_loc <= 4 且每卡独享高速网卡未饱和时，两级核略慢于单跳平铺核",
+     "cause": "极小包耗时由固定跳延迟主导而非跨机字节主导",
+     "mitigation": "按微测标定阈值 M*，当 M_loc < M* 时静态图分桶自动切回单跳平铺直写核",
+     "observed_in": [],
+     "evidence": [
+      "rn_cm_gin_paper_dual_backend"
+     ]
+    },
+    {
+     "issue": "两级预归约改变浮点加法结合顺序引起微小尾差",
+     "symptom": "与单跳平铺核逐位对比非严格 bit-exact",
+     "cause": "先算节点内部分和再跨节点相加改变了浮点累加树顺序",
+     "mitigation": "远端部分和与源卡最终合并全程使用 FP32 累加，并通过满并发千题客观门禁",
+     "observed_in": [],
+     "evidence": [
+      "rn_cm_deepep_v25_v26_features"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 10,
+    "high_pct": 30,
+    "assumption": "2–4 机宽 EP（top_k=6..8）跨机 RDMA 受限（通信 >=30%）且机内配 NVSwitch 或 PCIe PXB",
+    "basis": "theory",
+    "evidence": [
+     "rn2_cm_trtllm_a2a_vs_ag_crossover"
+    ]
+   },
+   "evidence_tier": "theory",
+   "variants": [
+    {
+     "name": "NVSwitch LSA + 同轨 GIN 两级核",
+     "when": "机内 NVSwitch 配较窄跨机网络的 2–8 节点宽 EP",
+     "note": "借机内数百 GB/s 带宽做去重转发与预归约，仅增加约 1–2 us 机内一跳延迟。"
+    },
+    {
+     "name": "同根桥 PCIe PXB + 多卡共享单网卡",
+     "when": "同子树多张 GPU 共享同一张跨机网卡",
+     "note": "由代理卡合并跨网收发，同时缓解网卡门铃争用与跨机链路瓶颈。"
+    }
+   ],
+   "merged_from": [
+    "comm.moe_a2a.hierarchical_dedup_combine"
+   ],
+   "preconditions": [
+    "2 <= nodes <= top_k+2 且 B_intra >= 3*B_inter",
+    "机内 LSA/P2P 与同轨 GIN RAIL 或 IBGDA"
+   ],
+   "implementations": [],
+   "validation_plan": {
+    "minimal_experiment": "1）0 卡统计真实路由 U_node；2）用 GIN RAIL+LSA 写单层两级静态槽核，扫 M_loc=4..256 对比平铺核。",
+    "success_criteria": "M_loc>=32（共享网卡 >=16）单层净降 >=20%，捕图且 FP32 误差 <1e-5。",
+    "kill_criteria": "同节点重复率 <20% 或净收益 <3%。",
+    "effort": "高"
+   },
+   "risks": [
+    "M_loc<=8 独享网卡未满时多一跳或负收益，须设回退阈值。",
+    "代理卡预归约占 SM 或轻微挤压本地 GEMM。"
+   ],
+   "opt_points": [
+    {
+     "id": "op_comm_moe_a2a_hier_rail_dedup_proto",
+     "title": "原型验证同轨节点去重与机内 FP32 预归约静态槽 A2A",
+     "track": "long_term",
+     "trigger": "2–4 机宽 EP（top_k>=6）跨机带宽受限",
+     "expected_gain": "跨网字节减 45%–75%；止损：微测净降 <10% 终止",
+     "gain_estimate": {
+      "low_pct": 10,
+      "high_pct": 30,
+      "metric": "单步时间",
+      "basis": "theory"
+     },
+     "effort": "高",
+     "owner_role": "comm",
+     "handoffs": [
+      "kernels"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn2_cm_trtllm_a2a_vs_ag_crossover"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "kernels",
+     "target": "kernels.moe.routing_topk_eplb",
+     "ask": "Top-K 尾部输出远端节点位图",
+     "contract": "零额外启动输出 uint32 位图"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "未设批阈值致极小批延迟升高",
+     "type": "CONFIG_TRAP",
+     "detail": "M_loc<=4 未饱和时多一跳增延迟，须设回退阈值。",
+     "observed_in": [],
+     "evidence": [
+      "rn_cm_gin_paper_dual_backend"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_cm_trtllm_a2a_vs_ag_crossover",
+    "rn_cm_nccl_gin_contexts",
+    "rn_cm_gin_paper_dual_backend",
+    "rn_cm_deepep_v25_v26_features"
+   ],
+   "group": "G_comm",
+   "topic": "comm.moe_a2a",
+   "domain": "comm"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "comm.moe_a2a.amd_mori_ep",
+   "why": "非NV"
+  },
+  {
+   "v2_method": "comm.moe_a2a.importance_adaptive_precision_a2a",
+   "why": "价值低：限留 1 个设想，双档打包开销高，单档量化够用。"
+  }
+ ],
+ "domain": "comm"
+}

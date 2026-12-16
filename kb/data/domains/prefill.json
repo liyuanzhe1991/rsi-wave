@@ -1,0 +1,220 @@
+{
+ "id": "prefill",
+ "title": "预填",
+ "owner_role": "prefill",
+ "mission": "给定计算架构与各精度算力、显存容量与片上缓存、机内与机间互联带宽、主机内存与外部存储、软件栈版本、模型结构与量化组合（权重 × 激活 × KV）以及负载特征与延迟目标，确定预填阶段的跨卡并行方式、单步分块预算与等待队列调度策略、静态图预热与计算通信存储重叠方案，以及算术等价的无损冗余裁剪，在满足 TTFT 分位数与混部 TPOT 约束的前提下提高每张物理 GPU 的有效现算预填吞吐。",
+ "routing_rules": [
+  {
+   "when": "单机 NVSwitch 稠密 GQA 或追求极低 TTFT（不保证全面）",
+   "traits_all": [
+    "intra:nvswitch",
+    "moe:dense"
+   ],
+   "traits_any": [],
+   "numeric": "nodes>=1 && nvlink_gbps>=200",
+   "then_topics": [
+    "prefill.parallelism"
+   ],
+   "first_methods": [
+    "prefill.parallelism.tp_and_sequence_norm_sp",
+    "prefill.parallelism.dp_and_chunked_pp"
+   ]
+  },
+  {
+   "when": "细粒度 MoE 部署于 NVSwitch、1:1 GDR 或纯 PCIe（不保证全面）",
+   "traits_all": [
+    "moe:fine"
+   ],
+   "traits_any": [],
+   "numeric": "experts>=64 && concurrency>=8",
+   "then_topics": [
+    "prefill.parallelism"
+   ],
+   "first_methods": [
+    "prefill.parallelism.dep_wide_ep_and_dwdp",
+    "prefill.parallelism.dp_and_chunked_pp"
+   ]
+  },
+  {
+   "when": "64K+ 冷单超 TTFT、单卡 KV 不足或重尾（不保证全面）",
+   "traits_all": [
+    "work:longctx"
+   ],
+   "traits_any": [],
+   "numeric": "isl_p99>=65536",
+   "then_topics": [
+    "prefill.parallelism"
+   ],
+   "first_methods": [
+    "prefill.parallelism.context_parallel_pcp_usp",
+    "prefill.parallelism.elastic_length_sp"
+   ]
+  },
+  {
+   "when": "高命中混入长冷输入（不保证全面）",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "prefix_hit>=0.5 && isl_p99>=16384",
+   "then_topics": [
+    "prefill.scheduling_and_execution"
+   ],
+   "first_methods": [
+    "prefill.scheduling_and_execution.lpm_preempt_and_fair_order",
+    "prefill.scheduling_and_execution.chunked_budget_and_pacing"
+   ]
+  },
+  {
+   "when": "跨层共享 KV + 滑窗长输入（不保证全面）",
+   "traits_all": [
+    "attn:swa",
+    "xlayer:kv_share"
+   ],
+   "traits_any": [],
+   "numeric": "isl_p50>=2048",
+   "then_topics": [
+    "prefill.scheduling_and_execution"
+   ],
+   "first_methods": [
+    "prefill.scheduling_and_execution.ragged_unpad_and_chunk_trim",
+    "prefill.scheduling_and_execution.piecewise_cudagraph_and_prewarm"
+   ]
+  },
+  {
+   "when": "混合线性变长/多轮预填（不保证全面）",
+   "traits_all": [
+    "attn:hybrid_linear"
+   ],
+   "traits_any": [],
+   "numeric": "isl_p50>=1024",
+   "then_topics": [
+    "prefill.scheduling_and_execution"
+   ],
+   "first_methods": [
+    "prefill.scheduling_and_execution.piecewise_cudagraph_and_prewarm",
+    "prefill.scheduling_and_execution.ragged_unpad_and_chunk_trim"
+   ]
+  },
+  {
+   "when": "高并发长文含通信、跨池或外存 I/O（不保证全面；末项为设想）",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "isl_p50>=8192 && concurrency>=16",
+   "then_topics": [
+    "prefill.scheduling_and_execution"
+   ],
+   "first_methods": [
+    "prefill.scheduling_and_execution.chunked_budget_and_pacing",
+    "prefill.scheduling_and_execution.prefill_io_and_stage_overlap",
+    "prefill.scheduling_and_execution.last_layer_final_token_slice"
+   ]
+  }
+ ],
+ "routing_disclaimer": "本领域路由候选按证据等级分为四层（verified 已验证 → supported 有明确支持 → theory 理论推导 → proposal 设想方案，设想方案需先做最小可行验证），每层内结合单实例耗时拆解按预估收益从高到低排序。本路由规则仅覆盖目前已知的常见方向，不保证全面；当画像包含未覆盖的新硬件、新量化格式或新模型结构、候选预估收益均偏低，或主要耗时不在候选覆盖范围内时，必须回到源码与一手资料做全面搜索与第一性原理分析。",
+ "north_star_metrics": [
+  "每卡有效现算预填吞吐（effective_prefill_tok/s/GPU = 扣除前缀缓存命中后的实际前向计算词数 ÷ 墙钟时间 ÷ 承担预填的物理 GPU 总数）",
+  "首字延迟分位数 TTFT p50 / p90 / p99（单位：秒，分别统计无缓存冷突发请求与命中前缀缓存的热续接请求）",
+  "混部场景解码步时放大比（TPOT_colocated / TPOT_isolated，衡量预填分块混入批次后对并发解码延迟的影响，一阶近似为 1 / (1 - 预填占空比)）",
+  "单步非计算等待时间占比（(T_step - T_compute) / T_step，包含未掩盖的跨卡通信、存储读取等待、CPU 调度准备及分块填充浪费）",
+  "实例唯一前缀可驻留容量（单位：tokens，扣除张量并行重复存放的权重与重复 KV 缓存后，单实例池可容纳的不重复上下文总词数）"
+ ],
+ "owns": [
+  "预填阶段跨卡并行方式选型与非均匀层切分（数据并行 DP、非均匀流水线并行 PP、张量并行 TP、注意力数据并行加专家并行 DEP、预填上下文并行 PCP、分布式权重预取 DWDP、归一化序列并行 LayerNorm-SP）",
+  "单步分块词数预算（Chunked Prefill）与等待队列排序、防饥饿老化及分块边界抢占策略（固定与动态分块、最长前缀匹配子块抢占、最短未命中优先 SPF、高响应比 HRRN / UniBoost、Prefill Delayer）",
+  "预填执行图组织（分段或可打断静态图 Piecewise / Breakable CUDA 或 HIP Graph、尾图显存池管控）、全长度桶启动预热，以及计算与跨卡通信、分层 KV 预取、分离架构末块流式推送和多模态编码传输的时序重叠",
+  "算术等价的预填无损冗余裁剪（跨层共享 KV 源层之后的滑窗尾段有界回放、多块预填跳过中间分块词表投影与草稿头、等待队列冷前缀去重与批内共享前缀级联读取编排）"
+ ],
+ "not_owns": [
+  {
+   "what": "机内与跨节点集合通信原语、PCIe/NVLink/xGMI 拓扑调优、GPUDirect RDMA/IBGDA 运行时、MoE All-to-All 传输层与跨实例 KV 传输底座",
+   "handoff_to": "comm"
+  },
+  {
+   "what": "稠密/MLA/稀疏注意力与索引器核、线性注意力与状态空间核、各精度（BF16/FP8/INT8/W4A16/W4A8/FP6/NVFP4/MXFP4/MXFP8）矩阵乘核及归一化融合核实现",
+   "handoff_to": "kernels"
+  },
+  {
+   "what": "混部与 P-D / E-P-D 分离的顶层部署形态决策、全局前缀感知与 DP 负载均衡路由、跨阶段槽位预留策略、HTTP/分词前端与多 LoRA 底座编排",
+   "handoff_to": "serving"
+  },
+  {
+   "what": "L1/L2/L3 多级 KV 与混合线性状态存储池管理、写穿/写回驱逐机制、KV 低比特压缩及缓存变动事件流协议",
+   "handoff_to": "kvcache"
+  },
+  {
+   "what": "压测轨迹零卡时回放、受控单实例标定与回代误差门禁、五项容量上限核算、整数 P:D 卡数配比及离散事件排队仿真",
+   "handoff_to": "sizing"
+  },
+  {
+   "what": "解码阶段并行拓扑、单词/多词静态图波次上限、步间异步执行范式与采样语法约束",
+   "handoff_to": "decode"
+  },
+  {
+   "what": "投机解码草稿机制选型、接受率标定与验证步长控制",
+   "handoff_to": "specdec"
+  },
+  {
+   "what": "集群 GPU/RDMA 健康检查、可复现部署封装、性能剖析工具采集规范与统计/精度独立盲审",
+   "handoff_to": "e2e"
+  }
+ ],
+ "input_axes": [
+  {
+   "axis": "hardware",
+   "why": "单卡显存容量决定容纳权重与瞬态激活所需的最小卡数；各精度峰值算力决定预填算术强度拐点与低比特张量核加速上限；L2 容量与 SM 数量决定单步分块高效率区间以及通信重叠时是否争抢计算单元。",
+   "routes_to": [
+    "prefill.parallelism",
+    "prefill.scheduling_and_execution"
+   ]
+  },
+  {
+   "axis": "network",
+   "routes_to": [
+    "prefill.parallelism",
+    "prefill.scheduling_and_execution"
+   ]
+  },
+  {
+   "axis": "storage",
+   "signal": "host:{numa1,numa2,grace_c2c}、host_dram_gb、c2c_gbps、store:{nvme,pfs,object,remote_dram}、nvme_gbps、pfs_gbps",
+   "why": "主机内存（含高带宽 Grace C2C）与外部存储带宽决定 L2/L3 前缀缓存命中时异步预取加载 KV 能否快于重新现算，并限制混合线性状态快照异步拷回主机的带宽。",
+   "routes_to": [
+    "prefill.scheduling_and_execution"
+   ]
+  },
+  {
+   "axis": "software",
+   "why": "特定引擎版本可能对部分模型结构设有并行参数检查（如限制 pp_size==1）、默认关闭分段静态图或缺少目标架构预编译内核，据此区分调参即可生效的快速项与需补接代码的长期项。",
+   "routes_to": [
+    "prefill.parallelism",
+    "prefill.scheduling_and_execution"
+   ]
+  },
+  {
+   "axis": "model",
+   "signal": "attn:{mha,gqa,mla,dsa,swa,kda,gdn,mamba,hybrid_linear}、moe:{dense,fine,coarse}、wq/aq/kvq 与 qscale、draft:*、xlayer:{kv_share,indexer_share,none}、extra:{engram,vit,lora} 及 params_b、layers、heads_kv、kv_bytes_per_tok",
+   "why": "MLA 或少 KV 头限制按头切分的 TP 度；MoE 结构决定专家并行与微批重叠方式；全量索引层与草稿头决定 PP 非均匀切点；跨层 KV 共享加滑窗解锁后半网有界回放；W4A16 预填大矩阵受 16 位激活算力限制；视觉塔与混合线性层引入解耦传输和页对齐要求。",
+   "routes_to": [
+    "prefill.parallelism",
+    "prefill.scheduling_and_execution"
+   ]
+  },
+  {
+   "axis": "task",
+   "signal": "work:{agentic_multiturn,chat,rag,code,longctx,batch_offline}、arrival:{closed_loop,open_qps} 及 isl_p50/p99、osl_p50、prefix_hit、lcp_tokens、concurrency",
+   "why": "输入长度与前缀命中率决定实际现算词数 ISL*(1-prefix_hit)；长短混合与高命中负载中少数超长冷请求易阻塞大批热续接短请求，决定分块粒度、子块抢占与共享前缀去重策略。",
+   "routes_to": [
+    "prefill.scheduling_and_execution",
+    "prefill.parallelism"
+   ]
+  },
+  {
+   "axis": "sla",
+   "signal": "ttft_p50_s、ttft_p99_s、tpot_ms、acc_gate:{strict,relaxed}",
+   "why": "严格的 TTFT p99 上限要求长序列跨卡上下文切分与等待队列防阻塞抢占；混部严格的 TPOT 上限约束单步预填分块预算与同 SM 配额；严格精度门禁排除有损的激活或稀疏近似。",
+   "routes_to": [
+    "prefill.scheduling_and_execution",
+    "prefill.parallelism"
+   ]
+  }
+ ]
+}

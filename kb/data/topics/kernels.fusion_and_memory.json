@@ -1,0 +1,1008 @@
+{
+ "id": "kernels.fusion_and_memory",
+ "category": "compute_and_kernels",
+ "owner_role": "kernels",
+ "title": "算子融合损益边界、访存链融合与 L2 分块驻留",
+ "summary": "胶水算子耗时由读写字节和启动次数决定：何时合进矩阵乘收尾或单个访存核，何时因寄存器超限拆开并按 L2 分块，以及编译器融合。",
+ "principles": [
+  "P01",
+  "P02",
+  "P04",
+  "P06",
+  "P11"
+ ],
+ "core_idea": "围绕访存受限胶水算子链与 GEMM 收尾（Epilogue）建立 HBM 往返流量、核启动开销、SM 寄存器与 SRAM 驻留度及 L2 缓存容量的耦合账本：调节合并算子数 K、行分块尺寸 M_c 与 L2 持久化窗口配合 PDL 的衔接边界。",
+ "model": {
+  "objective": "在零寄存器溢出、主计算核占用率不明显退化且舍入误差通过精度门禁的前提下，最小化每步中间激活读写与核启动暴露耗时。",
+  "equations": [
+   "算子链融合净收益与驻留约束：M 行 token 经 K 个相邻访存算子分开执行需读写 HBM 字节 B_0 并启动 K 次，融合或内联进 GEMM 收尾后仅读写首尾字节 B_f 并启动 1 次，节省 ΔT_save = (B_0 - B_f)/BW_HBM + (K - 1)·t_launch；但融合推高线程寄存器 R_thr 与块共享内存 S_CTA，使每 SM 驻留 CTA 数受限于 k_res = min(k_hw, ⌊R_SM/(R_thr·N_thr)⌋, ⌊S_SM/S_CTA⌋)，引发的减速或溢出损失 ΔT_occ(M) 与 ΔT_save 相等处即临界行数 M*。",
+   "L2 行分块驻留判据：无法融合且单次存活工作集 M·B_row 超出可用 L2 容量 C_L2 时，沿行维切成 M_c ≤ C_L2/B_row 的子块可使中间字节 B_mid 留驻 L2，总耗时 T_chunk ≈ ⌈M/M_c⌉·K·t_launch + M·B_io/BW_HBM + M·B_mid/BW_L2；当 M·B_mid·(1/BW_HBM - 1/BW_L2) 大于 (⌈M/M_c⌉ - 1)·K·t_launch 时分块净收益为正。"
+  ],
+  "tradeoffs": [
+   "扩大融合链 K 或内联收尾 vs 占用率退化：合并归一化、位置编码、激活、动态量化与写缓存能省去中间 HBM 往返和 (K - 1) 次启动，但辅助加载与复杂收尾会挤占 SRAM 流水级数并推高 R_thr；当 M > M* 使 ΔT_occ(M) 超过节省项时，拆回独立核更快。",
+   "切细行分块 M_c 保 L2 命中 vs 启动次数放大：缩小 M_c 可把超出 L2 的宽残差或长序列中间张量压回片上 L2，但启动次数按 ⌈M/M_c⌉ 倍增长；未捕获进 CUDA Graph 时 t_launch 较高，分块过细会被发射空隙抵消带宽收益。",
+   "L2 持久化窗口配合 PDL 双核衔接 vs 邻核缓存挤占：重度量化不宜塞进 GEMM 收尾时，让主核输出留驻 L2 持久化窗口并用 PDL 提前拉起后继量化核，既保住主核流水又免除 HBM 落盘；但窗口过大或未释放会挤占后续算子的权重与 KV 缓存行。",
+   "图编译器自动融合 vs 形状固化与舍入变化：图编译器内联胶水算子并配合模式替换能低成本削减核数，但需预热固化各 batch 桶形状以实现计分期零编译，且 FMA 合并与归约重排会改变浮点舍入，需经精度门禁核验。"
+  ],
+  "breaks_when": [
+   "小 batch 解码下中间张量原本常驻热 L2，单算子清 L2 冷微测会把片上读写误算作 HBM 往返而高估端到端收益。",
+   "待融合算子位于已被主流计算或通信完全掩盖的并发侧流上，缩短侧流耗时不会改变单步关键路径长度。",
+   "多流并发争用压低实际可用 L2 容量 C_L2，或输入头数与隐藏维不满足融合核对齐约束而静默回退至未融合路径。"
+  ]
+ },
+ "physics": "算子链融合净收益与驻留约束：M 行 token 经 K 个相邻访存算子分开执行需读写 HBM 字节 B_0 并启动 K 次，融合或内联进 GEMM 收尾后仅读写首尾字节 B_f 并启动 1 次，节省 ΔT_save = (B_0 - B_f)/BW_HBM + (K - 1)·t_launch；但融合推高线程寄存器 R_thr 与块共享内存 S_CTA，使每 SM 驻留 CTA 数受限于 k_res = min(k_hw, ⌊R_SM/(R_thr·N_thr)⌋, ⌊S_SM/S_CTA⌋)，引发的减速或溢出损失 ΔT_occ(M) 与 ΔT_save 相等处即临界行数 M*。；L2 行分块驻留判据：无法融合且单次存活工作集 M·B_row 超出可用 L2 容量 C_L2 时，沿行维切成 M_c ≤ C_L2/B_row 的子块可使中间字节 B_mid 留驻 L2，总耗时 T_chunk ≈ ⌈M/M_c⌉·K·t_launch + M·B_io/BW_HBM + M·B_mid/BW_L2；当 M·B_mid·(1/BW_HBM - 1/BW_L2) 大于 (⌈M/M_c⌉ - 1)·K·t_launch 时分块净收益为正。",
+ "glossary": [
+  {
+   "term": "收尾（Epilogue）/ prologue",
+   "plain": "矩阵乘写回前 / 读入前的阶段，可顺带做转换与量化。"
+  },
+  {
+   "term": "EVT",
+   "plain": "CUTLASS 用计算图描述收尾融合的机制。"
+  },
+  {
+   "term": "TMEM",
+   "plain": "SM100/SM103 每 SM 256 KB 的张量内存，存累加结果。"
+  },
+  {
+   "term": "PDL",
+   "plain": "后一个核提前启动，用 griddepcontrol.wait 等前驱数据。"
+  },
+  {
+   "term": "L2 持久化窗口",
+   "plain": "流属性 accessPolicyWindow，让指定地址优先留在 L2。"
+  },
+  {
+   "term": "DSMEM",
+   "plain": "线程块簇内可互访的共享内存。"
+  },
+  {
+   "term": "UE8M0 / 交错缩放",
+   "plain": "只有指数的 8 位缩放因子，按 Tensor Core 读取顺序交错存放。"
+  },
+  {
+   "term": "mHC",
+   "plain": "多流超连接残差：每层保留 hc_mult 路残差流。"
+  },
+  {
+   "term": "Sinkhorn 迭代",
+   "plain": "交替按行、列归一化，使行和、列和都为 1。"
+  },
+  {
+   "term": "bf16x3 / tf32x3",
+   "plain": "用 3 次低精度矩阵乘补出接近 FP32 的结果。"
+  },
+  {
+   "term": "Gumbel-Max 采样",
+   "plain": "logits 加噪声后取最大值，等价按概率采样。"
+  },
+  {
+   "term": "ncu range replay",
+   "plain": "按区间重放多个核，保留核间 L2 状态。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "激活在线量化为 FP8",
+   "requires_traits": [
+    "aq:fp8"
+   ],
+   "num": {},
+   "first_methods": [
+    "kernels.fusion_and_memory.norm_rope_quant_and_view_fusion",
+    "kernels.fusion_and_memory.epilogue_and_sublayer_fusion_boundary"
+   ]
+  },
+  {
+   "when": "激活为 NVFP4，量化要直写交错缩放",
+   "requires_traits": [
+    "aq:nvfp4"
+   ],
+   "num": {},
+   "first_methods": [
+    "kernels.fusion_and_memory.norm_rope_quant_and_view_fusion",
+    "kernels.fusion_and_memory.epilogue_and_sublayer_fusion_boundary"
+   ]
+  },
+  {
+   "when": "长输入预填或离线大批，层间状态宽",
+   "requires_traits": [],
+   "num": {
+    "isl_p50": ">=4096"
+   },
+   "first_methods": [
+    "kernels.fusion_and_memory.l2_chunk_residency_and_wide_residual",
+    "kernels.fusion_and_memory.norm_rope_quant_and_view_fusion"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "kernels.fusion_and_memory.epilogue_and_sublayer_fusion_boundary",
+   "kind": "established",
+   "title": "矩阵乘收尾内联与子层内融合的拆合边界",
+   "summary": "将共享同一输入且量化格式一致的并列投影合并为单次矩阵乘，把逐元素后处理放进矩阵乘收尾阶段，子层内部优先选用复合核；当寄存器或共享内存超预算拉低占用率时，在输入行数越过拐点后拆回双核执行。",
+   "principles": [
+    "P02",
+    "P06",
+    "P01",
+    "P11"
+   ],
+   "idea": {
+    "problem": "矩阵乘与子层先把高维输出写回显存，紧接的后处理小算子又立即将其重读一遍，浪费显存带宽与核启动时间；但把全部后处理强行塞进主计算核，又会挤占线程寄存器与共享内存，拉低并行占用率甚至引发寄存器溢出。",
+    "insight": "累加结果仍在寄存器或张量内存（TMEM）时顺带做逐元素后处理几乎不增加计算耗时，却能省去一次 M×N 输出张量的显存往返和一次核启动。其代价是额外消耗线程寄存器、块共享内存与收尾流水级数，超出硬件预算就会拉低占用率或溢出到本地显存。因此应将轻量逐元素变换紧贴累加器内联融合，在跨维归约或复杂重排的轻量边界处拆核；输入行数 M 较小时优先合并，越过盈亏拐点 M* 后拆回双核以保住主核峰值算力。",
+    "how": [
+     "将共享同一输入且权重量化一致的 Q/K/V 或 gate/up 并列投影沿输出维水平拼接为单次矩阵乘，下游用 torch.narrow 零拷贝切分各自列区间。",
+     "将激活函数、缩放乘法、块内绝对值最大值统计与低比特量化放进矩阵乘收尾阶段（SM90 用 cuBLASLt 或 CUTLASS EVT，SM100 另可选 DeepGEMM），而把输入转置与类型转换留在上游算子顺带完成。",
+     "注意力、混合专家与线性状态子层优先选用片上复合核；解码批量 B≤64 且无需返回全词表对数概率时把 Gumbel-Max 采样并入词表投影收尾；若融合核发生寄存器溢出则按临界行数自动分流。"
+    ],
+    "when_to_think": "剖析发现共享同一输入的并列投影被分开发射、矩阵乘后紧跟读写完整输出的独立后处理小核，或现有融合核出现寄存器溢出与大批吞吐退化时采用。"
+   },
+   "variants": [
+    {
+     "name": "矩阵乘收尾内联",
+     "when": "目标硬件为支持可编程收尾的 SM90 或 SM100 架构，且矩阵乘后紧跟轻量激活、缩放、量化或小批量采样时适用。",
+     "note": "SM90 与 SM100 可用 cuBLASLt 或 CUTLASS EVT 组合逐元素收尾；DeepGEMM 自定义收尾仅支持 SM100 架构，且单次调用只能选择单一收尾模式。"
+    },
+    {
+     "name": "子层复合融合",
+     "when": "注意力子层或混合专家子层合计占单步耗时的 40% 及以上，且子层内部存在高频片外读写或超越函数阻塞时适用。",
+     "note": "注意力核将 Softmax 指数归约与张量核矩阵乘异步交错以隐藏延迟；多头潜在注意力可将前后处理合入单核但需离线重排权重；混合专家子层则将路由收集、激活与动态量化合为一核。"
+    },
+    {
+     "name": "线性状态层",
+     "when": "模型采用键值增量注意力、门控增量网络或选择性状态空间等线性循环状态子层时适用。",
+     "note": "解码阶段可将状态读取、衰减更新、输出投影与状态写回四算子合进单核；长序列分块预填若单核全融合会突破每线程 255 寄存器上限而溢出，拆成两核执行反而提速 15% 以上。"
+    }
+   ],
+   "merged_from": [
+    "kernels.operator_fusion.gemm_epilogue_prologue",
+    "kernels.operator_fusion.attention_moe_internal",
+    "kernels.operator_fusion.recurrent_state_fusion_boundary"
+   ],
+   "gain_sources": [
+    {
+     "source": "收尾内联与融合采样省去输出张量显存往返",
+     "why": "后处理在累加结果仍驻留片上寄存器或张量内存时直接完成，免除了把输出或全词表 logits 写回显存再重读的流量与启动开销。",
+     "typical": "CUTLASS EVT 每处边界省去 1 次核启动与输出往返；B200 上 B≤64 时词表投影收尾融合采样相比独立 FlashInfer 采样最高提速至 1.74 倍。",
+     "evidence": [
+      "rn3_fu_cutlass_evt_graph",
+      "rn3_fu_flashsampling_lmhead_fused"
+     ]
+    },
+    {
+     "source": "复合核流水隐藏超越函数，超限拆核消除寄存器溢出",
+     "why": "注意力复合核让张量核矩阵乘与指数运算异步交错重叠，线性状态预填将超限大核在轻量边界拆开则消除了本地显存溢出读写。",
+     "typical": "H100 上异步张量核与指数重叠提速 1.5–2.0 倍；线性状态层预填拆核提速 15% 以上，配合切换高效核与输入打包端到端提升 4.69%。",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，2×PP4"
+     ],
+     "evidence": [
+      "rn3_fu_fa3_async_softmax_gemm",
+      "rn_ka_flashkda_chunk16_split",
+      "rn2_ka_exp_glm53_kda_fi_pack"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "收尾阶段加载过多辅助张量挤占共享内存",
+     "symptom": "开启矩阵乘收尾融合后，主矩阵乘核的实测算力（TFLOPS）相比未融合基线明显下降。",
+     "cause": "偏置或逐通道缩放等辅助张量占用了块共享内存，迫使主循环软件流水级数缩减并暴露显存延迟。",
+     "mitigation": "收尾只保留轻量逐元素操作，将需要额外辅助表或复杂重排的量化拆到下游独立核执行。",
+     "evidence": [
+      "rn3_fu_cutlass_evt_smem_reg_tradeoff"
+     ]
+    },
+    {
+     "issue": "现成融合核受限于特定头数与头维白名单",
+     "symptom": "分组查询注意力（GQA）模型无法命中现成的融合 QKV 投影加位置编码核，触发断言报错或回退慢速路径。",
+     "cause": "FlashInfer 的 FP8 QKV 投影加 QK-Norm 与 RoPE 融合核在实现中固定要求查询头与键值头数量相等且单头维度为 128。",
+     "mitigation": "分组查询注意力场景下改走合并投影加独立归一化旋转核的双核路径，高占比时再按实际头分组比定制算子。",
+     "evidence": [
+      "rn3_fu_fi_fp8_gemm_qknorm_rope"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 2,
+    "high_pct": 10,
+    "assumption": "尚未合并的同源投影、独立后处理小核或未换用复合核的子层合计占单步耗时 10% 及以上。",
+    "basis": "verified",
+    "evidence": [
+     "rn3_fu_flashsampling_lmhead_fused",
+     "rn_ka_flashkda_chunk16_split"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "CUTLASS EVT、cuBLASLt、DeepGEMM 收尾融合",
+     "where": "CUTLASS 3.x/4.x；cuBLASLt；DeepGEMM",
+     "verified_platforms_dtypes": "arch:{sm90,sm100} · bf16/fp8/nvfp4",
+     "verified_models": "通用线性层",
+     "perf_and_pitfalls": "DeepGEMM 不在读入前置阶段（prologue）做转置或类型转换，需由上游算子提前排好连续布局。",
+     "status": "DOC_CLAIM",
+     "refnotes": [
+      "rn3_fu_cublaslt_aux_scale_fusion",
+      "rn3_fu_deepgemm_epilogue_noncompose",
+      "rn3_fu_deepgemm_prologue_boundary"
+     ]
+    },
+    {
+     "name": "FlashSampling、FA3、FlashMLA、KDA 融合解码",
+     "where": "arXiv:2603.15854；FA3；FlashMLA；FlashInfer",
+     "verified_platforms_dtypes": "sm90/sm100/sm103；KDA 另有 SM120 版",
+     "verified_models": "大词表、GQA、MLA、KDA",
+     "perf_and_pitfalls": "各复合核对注意力头分组比与单头维度均有白名单限制，接入前需核对对应算子专题。",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn3_fu_flashsampling_lmhead_fused",
+      "rn3_fu_flashmla_fused_norm_rope_attn",
+      "rn_ka_src_fi_kda_fused_decode"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_fusion_and_memory_epilogue_merge",
+     "title": "合并同源并列投影并开启矩阵乘收尾激活、缩放与采样融合",
+     "track": "quick_cherry_pick",
+     "trigger": "同源投影仍分开发射，或解码 B≤64 时仍把完整词表 logits 写回显存再单独采样。",
+     "gain_estimate": {
+      "low_pct": 2,
+      "high_pct": 8,
+      "metric": "TPOT",
+      "basis": "verified"
+     },
+     "effort": "低"
+    },
+    {
+     "id": "op_kernels_fusion_and_memory_gqa_qkv_epilogue",
+     "title": "为分组查询注意力定制融合 QK-Norm、RoPE 与写分页 KV 的 QKV 收尾",
+     "track": "long_term",
+     "trigger": "现成融合核仅支持等头数结构，而独立的归一化、旋转与写 KV 合计占单步耗时 4% 及以上。",
+     "gain_estimate": {
+      "low_pct": 1.5,
+      "high_pct": 4.5,
+      "metric": "单步时间",
+      "basis": "theory"
+     },
+     "effort": "高"
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "kernels",
+     "target": "kernels.gemm_quant.weight_only_dequant_gemm",
+     "ask": "评估小批量下能否采用 4/6 位仅权重量化的主循环在线反量化矩阵乘核",
+     "contract": "输入行数较小时在主循环内联权重反量化，避免先反量化落显存再做矩阵乘"
+    },
+    {
+     "to_role": "kernels",
+     "target": "kernels.moe.permute_act_finalize_fusion",
+     "ask": "协同启用混合专家子层内的路由收集、激活与动态量化融合核",
+     "contract": "按实际令牌分布对比融合核与拆分核延迟并选用实测最快实现"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "线程寄存器上限与共享内存容量是不可逾越的硬件硬件上限",
+     "type": "PHYSICAL_WALL",
+     "detail": "硬件限制单线程最多使用 255 个寄存器且每 SM 共享内存固定；多头潜在注意力 576/512 维宽头在 H100 上融合时分块被迫限制为 CTA_TILE_Q≤64、KV≤64，强行扩块会编译失败或触发溢出。",
+     "evidence": [
+      "rn3_fu_fi_mla_absorb_head_group"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn3_fu_cutlass_evt_graph",
+    "rn3_fu_flashsampling_lmhead_fused",
+    "rn3_fu_fa3_async_softmax_gemm",
+    "rn_ka_flashkda_chunk16_split",
+    "rn2_ka_exp_glm53_kda_fi_pack",
+    "rn3_fu_cutlass_evt_smem_reg_tradeoff",
+    "rn3_fu_fi_fp8_gemm_qknorm_rope",
+    "rn3_fu_cublaslt_aux_scale_fusion",
+    "rn3_fu_deepgemm_epilogue_noncompose",
+    "rn3_fu_deepgemm_prologue_boundary",
+    "rn3_fu_flashmla_fused_norm_rope_attn",
+    "rn_ka_src_fi_kda_fused_decode",
+    "rn3_fu_fi_mla_absorb_head_group",
+    "rn3_fu_vllm_moe_act_quant_fusion"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.fusion_and_memory",
+   "domain": "kernels"
+  },
+  {
+   "id": "kernels.fusion_and_memory.norm_rope_quant_and_view_fusion",
+   "kind": "established",
+   "title": "访存链单核融合与去拷贝",
+   "summary": "将归一化、旋转位置编码、门控激活、动态量化与分页键值写入合进单个向量化访存核并直写下游所需的交错缩放布局；对纯内存拷贝则改用非连续步幅视图、原位直写或零维分支短路直接消除。",
+   "principles": [
+    "P01",
+    "P02",
+    "P06",
+    "P11"
+   ],
+   "idea": {
+    "problem": "相邻的残差相加、RMSNorm、RoPE、门控激活、动态量化、分页 KV 写入以及 cat/contiguous 拷贝各自占一个独立核函数，每个核都把完整 BF16 激活从显存读入再写回一遍，造成大量带宽浪费与启动间隙。",
+    "insight": "这类胶水算子每读写一字节仅做常数次运算（纯拷贝运算量为零），耗时完全取决于读写字节除以带宽外加核启动开销。合并成单个核函数后数据只从显存读入一次，在寄存器内连续完成归一化、位置旋转、门控激活与动态量化，核尾直接写出低比特激活和下游要求的交错缩放布局，把 K 次往返压成一读一写。纯布局拷贝可通过下游步幅寻址或上游原位直写消除；省去中间 BF16 落盘还能少一次浮点舍入误差。",
+    "how": [
+     "在剖析时间线上筛查有效带宽低于峰值 75% 的独立归一化核、量化核、缩放因子重排核与纯拷贝核，统计其累计耗时占比。",
+     "优先启用框架现成融合核；自研算子可采用 128 位向量化读写，超宽维归约借助线程块簇分布式共享内存（Cluster DSMEM），并在核尾按偏移公式直写交错 UE8M0 缩放因子。",
+     "用 narrow 切片替代物理拆分并让下游核按真实步幅寻址，或让上游原位写入预分配连续缓冲；对零长度分支直接短路返回，并将分页 KV 块大小对齐注意力核原生尺寸。"
+    ],
+    "when_to_think": "当分散的归一化、位置编码、激活、量化与拷贝小核合计占单步耗时超过 3%，或动态量化核后还跟着独立的缩放因子重排核时优先采用。"
+   },
+   "variants": [
+    {
+     "name": "归一化/激活+动态量化",
+     "when": "推理中需将激活张量在线动态量化为 FP8、MXFP8 或 NVFP4 格式送入下游矩阵乘时适用。",
+     "note": "NVFP4 量化需 SM100 及更新架构并在核尾直写交错块缩放因子；门控激活（silu_and_mul）融合 FP8 量化在隐藏维 D>4096 时需沿列分块以控制寄存器占用。"
+    },
+    {
+     "name": "QK-Norm+RoPE+KV 追加",
+     "when": "模型采用分组查询注意力或多头潜在注意力，每步均需执行查询键归一化、旋转编码并追加写入分页键值缓存时适用。",
+     "note": "单核内连续完成头归一化、旋转编码、低比特量化与按页表写缓存；其中高度特化的 cake 版实现仅支持 SM90a、SM100a 与 SM103a 架构。"
+    },
+    {
+     "name": "零拷贝视图",
+     "when": "计算图中存在张量拼接（cat）、强制连续化（contiguous）、拆页转换或输入长度为零的空分支时适用。",
+     "note": "靠步幅寻址、原位直写或空分支短路消除物理搬移，数值结果与原实现保持逐比特无损一致。"
+    }
+   ],
+   "merged_from": [
+    "kernels.operator_fusion.memory_bound_chains",
+    "kernels.fusion_memory.norm_rope_quant_fusion",
+    "kernels.fusion_memory.zero_copy_strided_view_elim"
+   ],
+   "gain_sources": [
+    {
+     "source": "省去中间显存往返、独立缩放重排核与多余舍入",
+     "why": "激活读入寄存器后一次性完成归一化或激活与量化并直写目标缩放布局，免除了中间张量落盘和单独重排缩放表的访存。",
+     "typical": "RMSNorm 与动态量化融合通常带来约 2% 端到端吞吐提升；40 层模型每步可直接减少 40 次核启动与中间往返。",
+     "evidence": [
+      "rn3_fu_vllm_rms_quant_gain",
+      "rn3_fu_vllm_silu_fp8_token_quant"
+     ]
+    },
+    {
+     "source": "用步幅视图、零维短路与页块对齐消除纯拷贝核",
+     "why": "下游直接按步幅读取非连续切片、空分支提前短路返回、分页块尺寸与注意力核原生对齐，省去了多余拼接与拆页转换。",
+     "typical": "跳过冗余拼接后每步减少 11 次 cat 调用；分页块对齐直通使冷启动端到端吞吐提升 1.522%（统计显著性 4.93σ）。",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)",
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8+EP8"
+     ],
+     "evidence": [
+      "rn2_ka_exp_glm53_skip_ropecat",
+      "rn2_kc_reanchor_pbs256_mla"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "融合核写出的缩放因子布局与下游矩阵乘不匹配",
+     "symptom": "将动态量化合入上游核后，下游低比特矩阵乘在运行时抛出维度或布局不合法的 ValueError 异常。",
+     "cause": "FlashInfer 0.7.6+ 的 mm_mxfp8 接口仅接收一维 128×4 交错重排的 UE8M0 缩放因子，不接受朴素二维行主序缩放表。",
+     "mitigation": "在融合量化核尾部直接按 128×4 交错偏移公式一步写出目标布局，不要退回先写二维表再单独重排的路径。",
+     "evidence": [
+      "rn_kc_fi_mm_mxfp8_scales"
+     ]
+    },
+    {
+     "issue": "用刷空缓存的冷微测收益线性外推热 L2 线上表现",
+     "symptom": "单算子冷微测显示带宽耗时大幅下降，但上线后在并发 8 解码压测中端到端吞吐几乎不变。",
+     "cause": "小并发解码单步激活体积很小，未融合时的中间张量原本就常驻片上热 L2 缓存，并未真正触发显存往返。",
+     "mitigation": "按目标并发工作集在 L2 中的实际驻留比例折算预期收益，并以保留核间缓存状态的端到端压测为准。",
+     "evidence": [
+      "rn2_kc_reanchor_l2_micro_vs_e2e"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 2,
+    "high_pct": 6,
+    "assumption": "未融合的相邻访存链与拷贝核合计占单步耗时 5%–15%；小并发热 L2 工况下收益接近下限。",
+    "basis": "verified",
+    "evidence": [
+     "rn3_fu_vllm_rms_quant_gain"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "vLLM / TRT-LLM 归一化与激活量化融合",
+     "where": "vLLM RMSNormQuantFusionPass；TRT-LLM",
+     "verified_platforms_dtypes": "arch:{sm90,sm100} · fp8；NVFP4 需 SM100+",
+     "verified_models": "FP8/NVFP4 结构",
+     "perf_and_pitfalls": "开启归一化与量化融合通常带来约 2% 端到端吞吐提升，需确保缩放布局对齐下游矩阵乘。",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn3_fu_vllm_rms_nvfp4_swizzled"
+     ]
+    },
+    {
+     "name": "FlashInfer RoPE+量化+分页 KV 追加",
+     "where": "FlashInfer 0.7.5/0.7.6",
+     "verified_platforms_dtypes": "arch:{sm90,sm100,sm103}",
+     "verified_models": "GQA、MLA",
+     "perf_and_pitfalls": "预构建的 launch_plan 支持直接捕获进 CUDA Graph，启用前需核对头分组比支持列表。",
+     "status": "DOC_CLAIM",
+     "refnotes": [
+      "rn3_fu_fi_rope_quant_kv_append"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_fusion_and_memory_norm_quant_chain",
+     "title": "启用归一化或激活加动态量化融合及 QK-Norm+RoPE+KV 追加融合",
+     "track": "quick_cherry_pick",
+     "trigger": "相邻归一化、激活、位置编码与动态量化写页仍分开发射且占单步耗时超过 3%。",
+     "gain_estimate": {
+      "low_pct": 2,
+      "high_pct": 5,
+      "metric": "单步时间",
+      "basis": "verified"
+     },
+     "effort": "低"
+    },
+    {
+     "id": "op_kernels_fusion_and_memory_elim_copies",
+     "title": "用零维分支短路、narrow 步幅视图与页块对齐消除纯拷贝核",
+     "track": "quick_cherry_pick",
+     "trigger": "张量拼接、连续化或拆页转换等拷贝核合计占单步耗时 1.5% 及以上。",
+     "gain_estimate": {
+      "low_pct": 1,
+      "high_pct": 3,
+      "metric": "单步时间",
+      "basis": "verified"
+     },
+     "effort": "低"
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "comm",
+     "target": "comm.collectives.ar_finalize_norm_quant_fusion",
+     "ask": "将全归约（AllReduce）尾部的残差相加、层归一化与动态量化并入通信融合核",
+     "contract": "由通信收尾核直接写出下游所需的低比特激活与缩放因子"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "把 narrow 列切片当成连续内存寻址导致静默读错",
+     "type": "ACCURACY_TRAP",
+     "detail": "narrow 切出的列视图满足 stride(0)>D_sub，下游核若仍按 row·D_sub 线性偏移读取就会从第 1 行起跨列读串数据且不报错；核入口必须接收真实步幅并断言 16 字节对齐。",
+     "evidence": [
+      "rn3_fu_trtllm_autodeploy_gemm_merge"
+     ]
+    },
+    {
+     "title": "cake 版融合写页核存在严格的注意力头配置白名单",
+     "type": "VERSION_TRAP",
+     "detail": "FlashInfer 0.7.5/0.7.6 的 cake 版 QK-Norm+RoPE+KV 追加核仅支持 (8, 1) 与 (64, 8) 两种头数配置，其余头分组比下无法调用。",
+     "evidence": [
+      "rn3_fu_fi_cake_qk_rope_append"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn3_fu_vllm_rms_quant_gain",
+    "rn3_fu_vllm_silu_fp8_token_quant",
+    "rn2_ka_exp_glm53_skip_ropecat",
+    "rn2_kc_reanchor_pbs256_mla",
+    "rn_kc_fi_mm_mxfp8_scales",
+    "rn2_kc_reanchor_l2_micro_vs_e2e",
+    "rn3_fu_vllm_rms_nvfp4_swizzled",
+    "rn3_fu_fi_rope_quant_kv_append",
+    "rn3_fu_trtllm_autodeploy_gemm_merge",
+    "rn3_fu_fi_cake_qk_rope_append"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.fusion_and_memory",
+   "domain": "kernels"
+  },
+  {
+   "id": "kernels.fusion_and_memory.l2_chunk_residency_and_wide_residual",
+   "kind": "established",
+   "title": "按可用 L2 切行分块与多流宽残差合核",
+   "summary": "当相邻访存核无法合并且长序列中间张量超出可用 L2 缓存时，沿行维切分子块使中间态留驻 L2 连续流转；若模型采用多流宽残差结构，则优先将慢速高精度回退投影替换为低精度多路补偿与归一化融合核。",
+   "principles": [
+    "P02",
+    "P06",
+    "P11",
+    "P03"
+   ],
+   "idea": {
+    "problem": "相邻算子因同步屏障或闭源边界无法合并时，大预填块的中间张量体积会超出片上 L2 容量，被挤回显存再重读；多流宽残差结构还将每行状态宽度放大 hc_mult 倍，且常在新架构上退回到极慢的软件补偿投影。",
+    "insight": "片上 L2 带宽远高于显存，但实际可用容量仅有数十至百余 MiB。沿互不依赖的令牌行维把输入切成存活工作集小于 α·L2_usable 的子块，让每个子块连续跑完相邻算子，中间张量就能留在 L2 中被直接读走。但分块会成倍增加核启动次数，预填未纳入图捕获时会抵消大半收益。此外，宽残差的真正耗时大头常是慢速 tf32x3 回退投影，换成 bf16x3 并与 Sinkhorn 归一化合核收益更大，但须过精度门禁；被主流完全掩盖的解码侧流不在关键路径上。",
+    "how": [
+     "通过设备查询与微基准测出真实可用容量 L2_usable，取安全系数 α=0.75–0.85，累加分块段内全部同时存活张量的每行读写字节 B_row_rw。",
+     "按 M_chunk=floor(α·L2_usable/(B_row_rw·128))·128 计算 128 行对齐的分块粒度，在 512–4096 行间实测择优，并将分块循环纳入预填分段 CUDA Graph。",
+     "多流宽残差在 SM90/SM100 上启用 DeepGEMM 融合 prenorm，其他架构换用 bf16x3+Sinkhorn 融合核，以端到端 TTFT 与精度门禁联合验收。"
+    ],
+    "when_to_think": "当单次预填块达到 2048 行及以上、每行存活状态达到 32 KiB 及以上且交界段耗时超线性上涨，或采用多流宽残差（hc_mult>1）出现慢速回退投影时采用。"
+   },
+   "variants": [
+    {
+     "name": "层内行分块",
+     "when": "同层相邻算子无法合核，且大批量预填下中间激活总字节超出片上可用 L2 容量时适用。",
+     "note": "分块行数需按 128 对齐以保障访存效率；分块过细会使核启动开销反超 L2 带宽收益。"
+    },
+    {
+     "name": "跨层子块流水",
+     "when": "相邻层之间无全局跨令牌依赖，但整块激活在层间交界处因超出 L2 容量反复落回显存时适用。",
+     "note": "挂载跨层模块引用时必须使用 object.__setattr__ 或 weakref 绕开子模块注册，防止共享权重在初始化时被重复处理。"
+    },
+    {
+     "name": "解码侧流",
+     "when": "宽残差系数或辅助统计核放在独立并发侧流上与主流计算并行执行时适用。",
+     "note": "先在时间线上确认侧流是否撑开跨流等待；若已被主流计算完全掩盖，融合侧流算子的端到端收益上限仅约 1%。"
+    }
+   ],
+   "merged_from": [
+    "kernels.fusion_memory.l2_chunking",
+    "kernels.fusion_memory.mhc_fusion"
+   ],
+   "physics": "W=M·B_row_rw，B_row_rw∝hc_mult·D；分块后 T≈ceil(M/M_chunk)·K·t_launch+M·B_io/BW_dram+M·B_mid/BW_l2。",
+   "gain_sources": [
+    {
+     "source": "按行分块消除跨核中间张量的 L2 驱逐",
+     "why": "子块存活工作集被压回实测可用 L2 容量以内，前驱写出的数据无需掉回显存即可在 L2 中被后继核命中读取。",
+     "typical": "切成 1024 行子块后工作集约 100 MiB（低于约 112 MiB 可用 L2），8192 行边界段耗时由 967 降至 823 us；冷预填 TTFT 在 32K/64K 再降约 0.9%，128K 持平。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8+EP8"
+     ],
+     "evidence": [
+      "rn_kc_local_t26_mhc_ab"
+     ]
+    },
+    {
+     "source": "宽残差融合核替掉慢速 tf32x3 回退投影",
+     "why": "采用硬件高速支持的 BF16 三路补偿矩阵乘并与 Sinkhorn 双随机归一化合核，消除了未适配架构上的慢速回退路径。",
+     "typical": "原装 tf32x3 占 8K 预填步耗时的 12.7%；替换后投影由 963 降至 317 us，TTFT 单项降 3.8%–4.0%，叠加行分块合计降 3.58%–4.82%。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8+EP8"
+     ],
+     "evidence": [
+      "rn2_kc_reanchor_mhc_l2_dsv41"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "按芯片标称容量估算 L2 或漏算并行存活副本",
+     "symptom": "按公式切分块上线后跨核 L2 命中率仍旧偏低，交界段耗时没有下降。",
+     "cause": "单流实际可用 L2 小于芯片宣传标称值（如 RTX PRO 6000D 实测约 112 MiB），加上漏算残差与输出副本导致工作集依然超出缓存。",
+     "mitigation": "将分块区间内所有同时存活张量全量计入每行字节账本，并在候选分块档位上跑微基准实测固定。",
+     "evidence": [
+      "rn2_kc_reanchor_mhc_l2_dsv41"
+     ]
+    },
+    {
+     "issue": "只看 GPU 核内时间线而高估端到端收益",
+     "symptom": "剖析中分块段或侧流算子的设备端耗时缩短了，但端到端首字延迟或解码吞吐几乎不变。",
+     "cause": "切成 8 块使核启动放大 8 倍（未捕图时每次发射耗费 15–22 us）；而解码侧流已被主流掩盖，每步实际只裸露 0.04–0.06 ms。",
+     "mitigation": "将预填分块循环纳入分段 CUDA Graph 消除主机发射空隙，优化侧流前先核实其是否处于关键路径。",
+     "evidence": [
+      "rn_kc_local_t26_mhc_ab",
+      "rn2_kc_reanchor_side_stream_cta"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TTFT",
+    "low_pct": 0,
+    "high_pct": 5,
+    "assumption": "接近 5% 的上限需同时换掉慢速回退投影；若只做 L2 行分块且预填未捕图，首字延迟改善约 0%–1%。",
+    "basis": "verified",
+    "evidence": [
+     "rn_kc_local_t26_mhc_ab"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "SGLang bf16x3+Sinkhorn 与 1024 行分块（本地分支）",
+     "where": "SGLang c2816246 / f79347af",
+     "verified_platforms_dtypes": "arch:sm120 · nvfp4/mxfp8",
+     "verified_models": "hc_mult=4 宽残差",
+     "perf_and_pitfalls": "64 道客观真题冒烟中有 21 道题逐字一致，整体顺利通过端到端精度门禁。",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn_kc_local_t26_mhc_ab"
+     ]
+    },
+    {
+     "name": "DeepGEMM tf32_hc_prenorm_gemm",
+     "where": "DeepGEMM 0.2.8+",
+     "verified_platforms_dtypes": "arch:{sm90,sm100}",
+     "verified_models": "多流超连接残差",
+     "perf_and_pitfalls": "编译与运行要求 CUDA 12.9 及以上版本，仅覆盖 SM90 与 SM100 架构。",
+     "status": "DOC_CLAIM",
+     "refnotes": [
+      "rn_kc_deepgemm_mhc_fusion"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_fusion_and_memory_wide_residual_fused",
+     "title": "启用或移植宽残差融合补偿投影与 Sinkhorn 归一化核",
+     "track": "long_term",
+     "trigger": "模型采用多流宽残差（hc_mult>1）且在目标硬件上回退到了慢速 tf32x3 投影。",
+     "gain_estimate": {
+      "low_pct": 3.5,
+      "high_pct": 4.8,
+      "metric": "TTFT",
+      "basis": "verified"
+     },
+     "effort": "低"
+    },
+    {
+     "id": "op_kernels_fusion_and_memory_l2_row_tiling",
+     "title": "按实测可用 L2 容量标定并对齐行分块尺寸 M_chunk",
+     "track": "quick_cherry_pick",
+     "trigger": "单次预填块达到 4096 行及以上，且相邻算子存活工作集超出可用 L2 容量。",
+     "gain_estimate": {
+      "low_pct": 0,
+      "high_pct": 1,
+      "metric": "TTFT",
+      "basis": "verified"
+     },
+     "effort": "低"
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "prefill",
+     "target": "prefill.scheduling_and_execution.piecewise_cudagraph_and_prewarm",
+     "ask": "将层内行分块循环整体纳入分段预填 CUDA Graph 捕获范围",
+     "contract": "正式运行期由单次图重放驱动整段分块循环，不再经主机逐块启动核函数"
+    },
+    {
+     "to_role": "comm",
+     "target": "comm.compute_comm_overlap.wave_aware_cta_throttling",
+     "ask": "协同核定并发侧流辅助算子的线程块（CTA）占用预算",
+     "contract": "将侧流限制在空闲硬件槽位内并发完成，不在汇合点拖出额外尾波"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "特定引擎版本在 SM120 架构下强制关闭融合 prenorm",
+     "type": "VERSION_TRAP",
+     "detail": "SGLang 提交 25c1c439 的钩子代码（model_hook.py 第 500–501 行）在检测到 SM120 架构时直接将超连接融合预归一化配置开关置零关闭，导致预填阶段静默退回慢速 tf32x3 路径。",
+     "evidence": [
+      "rn_kc_local_t26_mhc_ab"
+     ]
+    },
+    {
+     "title": "将跨层引用直接赋给 nn.Module 普通属性导致权重二次转置",
+     "type": "CONFIG_TRAP",
+     "detail": "直接赋值会被自动注册进 _modules 子模块表，导致权重加载后置逻辑对共享权重执行二次转置，推理输出乱码且不报任何异常。",
+     "observed_in": [
+      "GLM-5.3@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_kc_reanchor_nn_module_ref"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_kc_local_t26_mhc_ab",
+    "rn2_kc_reanchor_mhc_l2_dsv41",
+    "rn2_kc_reanchor_side_stream_cta",
+    "rn_kc_deepgemm_mhc_fusion",
+    "rn2_kc_reanchor_nn_module_ref"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.fusion_and_memory",
+   "domain": "kernels"
+  },
+  {
+   "id": "kernels.fusion_and_memory.compiler_auto_fusion",
+   "kind": "established",
+   "title": "编译器自动融合与模式替换",
+   "summary": "利用图编译器将大批胶水算子自动内联为融合核，对自定义归一化量化链注册子图模式替换并配合 CUDA Graph 整图重放；落地时须守住组合核寄存器阈值、动态维度调优键完整性与浮点舍入精度。",
+   "principles": [
+    "P06",
+    "P02",
+    "P11"
+   ],
+   "idea": {
+    "problem": "单步前向常包含上百个细碎胶水算子，靠人工逐个手写融合核难以覆盖全面；但盲目开启自动编译合核又容易混入重寄存器子核拉低占用率，并引发慢速重编译与浮点结果漂移。",
+    "insight": "图编译器把相邻算子降级为按索引求值的表达式，让下游消费者在寄存器内直接内联计算上游结果，中间张量不再落回显存；通常每 3–15 个算子合为一核，胶水核数缩减 3–10 倍，再配合 CUDA Graph 可将单核等效启动耗时从约 11 us 压到约 1.2 us。工程上必须守住三点：水平组合核按最重子核分配寄存器；自动调优缓存键（autotune key）必须覆盖全部动态维；自动乘加合并（FMA）会改变浮点舍入。",
+    "how": [
+     "开启 torch.compile 等分段图编译并挂载磁盘编译缓存（冷编译 31–63 s，热缓存加载仅 3–5 s），在服务预热期跑齐全部批量分桶。",
+     "为编译器无法自动跨越的自定义算子链（如 rms_norm+quant）注册子图模式替换 Pass，并将水平组合核寄存器压力阈值设为 0.2 以剔除重核。",
+     "核查所有自动调优装饰器确保 key 写全 M/N/K 等动态维度；在数值敏感路径显式禁用自动 FMA 合并，并通过端到端精度门禁验收。"
+    ],
+    "when_to_think": "当单步胶水小算子超过 100 个，或开启图编译后出现特定输入形状变慢、线上意外重编译及输出数值漂移时采用。"
+   },
+   "variants": [],
+   "merged_from": [
+    "kernels.operator_fusion.compiler_auto_fusion"
+   ],
+   "gain_sources": [
+    {
+     "source": "表达式内联与子图模式替换省去中间显存读写",
+     "why": "相邻胶水算子在寄存器内直接传递结果，自定义归一化量化链被模式替换为单次访存融合核，中间张量不再落显存。",
+     "typical": "胶水核启动数缩减 3–10 倍；叠加 RMSNorm 与量化模式替换 Pass 后端到端吞吐提升约 2%。",
+     "evidence": [
+      "rn3_fu_inductor_loop_fusion",
+      "rn3_fu_vllm_rms_quant_gain"
+     ]
+    },
+    {
+     "source": "压缩计算图节点后配合 CUDA Graph 压降启动开销",
+     "why": "编译器收拢碎核后再由 CUDA Graph 整图一次性提交驱动执行，消除了逐算子主机调度间隙。",
+     "typical": "单核等效启动开销由逐算子发射时的 10.4–11.4 us 降至图重放下的 1.15–1.37 us。",
+     "evidence": [
+      "rn3_fu_compile_time_vs_cudagraph"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "水平组合核混入高寄存器子核拉低整体占用率",
+     "symptom": "把多个无依赖小算子横向打包成组合核后，实测总耗时反而比拆分单独执行更慢。",
+     "cause": "组合核按最重子核分配每线程寄存器，混入单个 216 寄存器子核就会把整核所有线程块的驻留率拉低。",
+     "mitigation": "启用寄存器压力守卫（如将恶化阈值设为 0.2），把高寄存器子核从组合核中剥离出来单独发射。",
+     "evidence": [
+      "rn3_fu_combo_register_occupancy_drop"
+     ]
+    },
+    {
+     "issue": "自动乘加指令合并与归约重排导致浮点舍入漂移",
+     "symptom": "开启图编译融合后，模型输出数值与未编译 eager 模式出现偏差，部分边界样本采样令牌改变。",
+     "cause": "融合改变了并行归约累加顺序并将乘加合并为单次舍入的 FMA 指令，导致逾两成元素的尾数不同。",
+     "mitigation": "在数值敏感路径显式关闭编译器自动 FMA 合并选项，合入前必须通过客观真题精度门禁核验。",
+     "evidence": [
+      "rn3_fu_fma_rounding_divergence"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 2,
+    "high_pct": 10,
+    "assumption": "相对未开启图编译的逐算子基线测算，且已挂载持久化编译缓存并配合 CUDA Graph 运行。",
+    "basis": "verified",
+    "evidence": [
+     "rn3_fu_vllm_rms_quant_gain"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "PyTorch Inductor、vLLM 融合 Pass、OpenXLA、TVM Relax",
+     "where": "PyTorch 2.x；vLLM；XLA；TVM",
+     "verified_platforms_dtypes": "arch:{sm90,sm100}",
+     "verified_models": "通用计算图",
+     "perf_and_pitfalls": "Inductor 采用成对贪心融合并在溢出时自动拒绝合核；开启 max-autotune 会使冷编译变慢 3–20 倍。",
+     "status": "DOC_CLAIM",
+     "refnotes": [
+      "rn3_fu_xla_priority_multioutput",
+      "rn3_fu_tvm_relax_fusion"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_fusion_and_memory_compile_guard",
+     "title": "开启图自动融合与子图模式替换 Pass，并核查组合核寄存器守卫与调优键",
+     "track": "quick_cherry_pick",
+     "trigger": "单步前向中细碎胶水算子数量超过 100 个。",
+     "gain_estimate": {
+      "low_pct": 2,
+      "high_pct": 6,
+      "metric": "单步时间",
+      "basis": "verified"
+     },
+     "effort": "低"
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "decode",
+     "target": "decode.batching_and_graph.cudagraph_buckets_and_special_models",
+     "ask": "对齐分段图编译范围与解码 CUDA Graph 批量分桶列表",
+     "contract": "在服务预热期跑齐全部目标分桶，确保线上计分期零重编译"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "autotune 装饰器漏写动态维度键导致跨形状静默复用劣质配置",
+     "type": "CONFIG_TRAP",
+     "detail": "Triton 算子 autotune 的 key 列表若漏写随批量或序列长度变化的动态维度，首次预热选出的分块配置会被静默复用于后续全部形状，造成严重降速且无任何告警。",
+     "evidence": [
+      "rn3_fu_triton_autotune_overhead"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn3_fu_inductor_loop_fusion",
+    "rn3_fu_vllm_rms_quant_gain",
+    "rn3_fu_compile_time_vs_cudagraph",
+    "rn3_fu_combo_register_occupancy_drop",
+    "rn3_fu_fma_rounding_divergence",
+    "rn3_fu_xla_priority_multioutput",
+    "rn3_fu_tvm_relax_fusion",
+    "rn3_fu_triton_autotune_overhead"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.fusion_and_memory",
+   "domain": "kernels"
+  },
+  {
+   "id": "kernels.fusion_and_memory.pdl_l2_window_epilogue_chain",
+   "kind": "proposal",
+   "title": "用 L2 持久化窗口与 PDL 衔接主核和量化核",
+   "summary": "当旋转变换与交错块缩放等复杂量化因寄存器超限无法塞进主核收尾时，用流级 L2 持久化窗口把前驱输出留在片上缓存，再借可编程依赖启动（PDL）提前拉起后继量化核直接从 L2 读入并写出低比特结果。",
+   "principles": [
+    "P02",
+    "P06",
+    "P04"
+   ],
+   "idea": {
+    "problem": "将 Hadamard 旋转与交错块缩放量化强行塞进前驱主核收尾会撑爆寄存器并拖慢主核；但直接拆成前后两个普通核又会让宽幅 BF16 中间张量掉回显存再被重读一遍。",
+    "insight": "利用 CUDA 流属性 accessPolicyWindow 将前驱输出地址段标为优先驻留（persisting，不超过 0.4·L2_usable），可让中间张量留在片上 L2；同时用可编程依赖启动（PDL）让后继量化核在前驱尾波阶段提前启动并做完指针初始化，执行 griddepcontrol.wait 同步后直接从热 L2 读入并写出低比特格式。这样主核寄存器零增加，中间 BF16 的一写一读转移到 L2，核间发射空隙也被部分隐藏。",
+    "how": [
+     "先确认目标硬件无现成不降速的单核融合方案，且该前驱写回加独立量化边界占单步耗时达到 2% 及以上再立项。",
+     "为中间缓冲绑定固定地址与 L2 持久化窗口，超窗时配合行分块；后继核在 wait 屏障前只做无关初始化，消费完毕立即把流上 hitRatio 置 0。",
+     "将属性设置、前后双核与窗口重置整体捕入 CUDA Graph，并用 ncu range replay 区间重放实测核对显存读写字节。"
+    ],
+    "when_to_think": "当硬件支持可编程依赖启动，且前驱矩阵乘或仅输出高精度结果的通信融合核后面紧跟无法内联的独立复杂量化核时考虑采用。"
+   },
+   "merged_from": [
+    "kernels.fusion_memory.pdl_l2_window_epilogue_chain"
+   ],
+   "requires_traits": [
+    "cap:pdl"
+   ],
+   "physics": "双核显存流量≈4·M·D+M·D·b_lo，截留后剩 M·D·b_lo；T≈T_prev+max(0,T_q−t_pdl)；窗口 ≤0.25–0.40·L2_usable。",
+   "gain_sources": [
+    {
+     "source": "主核寄存器零增加并将中间张量截留在片上 L2",
+     "why": "前驱主核保持原有收尾流水不变，持久化窗口截留加后继核紧接读取直接省去了 4·M·D 字节的片外显存读写流量。",
+     "typical": "完整链路尚无公开实测值（按带宽推导：当 M≥512、D≥4096 时单处交接边界预计可节省数十至数百 us 传输耗时）。",
+     "evidence": [
+      "rn_cm_fi_allreduce_fusion_cake"
+     ]
+    },
+    {
+     "source": "利用可编程依赖启动重叠前驱尾波与后继核初始化",
+     "why": "后继核无需等前驱线程块彻底排空即可提前装入流多处理器完成初始化，压缩了双核衔接气泡。",
+     "typical": "同类机制实测参考：BS=1 解码下为 AllReduce 融合核开启 PDL 后，吞吐由 109 提升至 111.20 tok/s。",
+     "observed_in": [
+      "DeepSeek-V3.2@B200(SM100)，NVFP4 TP4 EP4"
+     ],
+     "evidence": [
+      "rn3_fu_sglang_ar_pdl_hazard"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "持久化窗口划定过大或用完未重置流属性",
+     "symptom": "当前交接边界耗时缩短，但紧邻的后续矩阵乘或注意力算子反而明显变慢。",
+     "cause": "被锁定的持久化缓存行长期占用大量 L2 空间，挤占了相邻算子复用权重与键值缓存的正常容量。",
+     "mitigation": "将持久化窗口严格限制在可用 L2 的 40% 以内，并在后继核消费完毕后立即把 hitRatio 重置为 0。"
+    },
+    {
+     "issue": "后继核漏写 griddepcontrol.wait 屏障导致偶发算错",
+     "symptom": "高并发压测下偶发出现数值错乱或精度抽检失败，单步慢速执行时难以复现。",
+     "cause": "开启 PDL 后后继核提前启动，因缺失全网格依赖等待屏障而在前驱写完前读到了旧缓存值。",
+     "mitigation": "反汇编核对生成的 PTX 指令，确认所有前驱输出读取均严格位于 griddepcontrol.wait 屏障之后。",
+     "evidence": [
+      "rn3_fu_sglang_ar_pdl_hazard"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 1.5,
+    "high_pct": 4.5,
+    "assumption": "硬件支持可编程依赖启动、单步输入行数 M≥512，且每层存在未融合的 BF16 落显存再量化边界。",
+    "basis": "theory",
+    "evidence": [
+     "rn_cm_fi_allreduce_fusion_cake"
+    ]
+   },
+   "evidence_tier": "theory",
+   "implementations": [],
+   "validation_plan": {
+    "minimal_experiment": "先统计高精度中间态落显存再量化的字节与耗时占比；达到 2% 及以上时在单卡搭建前驱核+L2 窗口+PDL 量化核原型并捕图，用区间重放对比 M=512/2048/8192 的显存字节与延迟。",
+    "success_criteria": "交接边界片外显存读写字节下降 60% 及以上，双核总耗时下降 20% 及以上，且相邻矩阵乘不降速。",
+    "kill_criteria": "相邻矩阵乘 L2 未命中增加抵消当前边界收益，或双核总耗时改善不足 5% 时终止方案。",
+    "effort": "高"
+   },
+   "risks": [
+    "多流并发执行时，其他流读取键值缓存可能与 L2 持久化窗口争用容量并削弱命中率。",
+    "若闭源前驱核未暴露可编程依赖启动信号，则无法提前拉起后继核，只能获取 L2 驻留收益。"
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_fusion_and_memory_pdl_l2_quant_proto",
+     "title": "在前驱融合核后用 L2 持久化窗口配合 PDL 衔接独立量化核",
+     "track": "long_term",
+     "trigger": "无法并入前驱收尾的独立动态量化核占单步耗时超过 3%。",
+     "gain_estimate": {
+      "low_pct": 1.5,
+      "high_pct": 4.5,
+      "metric": "单步时间",
+      "basis": "theory"
+     },
+     "effort": "高"
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "comm",
+     "target": "comm.collectives.ar_finalize_norm_quant_fusion",
+     "ask": "评估通信融合核能否在核尾直接输出目标低比特量化格式",
+     "contract": "若通信核能单核无损吸收量化则优先单核融合，仅在寄存器超限或格式不支持时走本双核方案"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "流上的 L2 持久化属性未重置拖慢后续算子",
+     "type": "CONFIG_TRAP",
+     "detail": "accessPolicyWindow 在 CUDA 流上跨核持续生效；若用完不清零 hitRatio，该流后续发射的大张量算子会持续与持久化缓存行争用容量而降速。",
+     "evidence": [
+      "rn2_tl_ncu_09"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_cm_fi_allreduce_fusion_cake",
+    "rn3_fu_sglang_ar_pdl_hazard",
+    "rn2_tl_ncu_09"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.fusion_and_memory",
+   "domain": "kernels"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "kernels.operator_fusion.profile_guided_crossover_dispatch",
+   "why": "重复：拐点拆合规则已并入 epilogue_and_sublayer_fusion_boundary。"
+  },
+  {
+   "v2_method": "kernels.fusion_memory.masked_act_transform_requant_fusion",
+   "why": "重复/非NV：归 kernels.moe。"
+  }
+ ],
+ "domain": "kernels"
+}

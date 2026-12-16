@@ -1,0 +1,35 @@
+2026-12-15 18:21:32.686 - PhaseOrchestrator_7bfc8c53 - INFO - Initialized 2 phase(s): ['Warmup', 'Profiling']
+2026-12-15 18:21:33.540 - PhaseRunner - NOTICE - Phase agentic.warmup (warmup) started | target: 9 requests
+2026-12-15 18:21:34.558 - system_controller - INFO - All services started profiling successfully
+2026-12-15 18:22:03.543 - PhaseRunner - INFO - Phase warmup progress | returned=2/9 | sent=2 | in_flight=0 | errors=0 | elapsed=30.0s
+2026-12-15 18:22:33.544 - PhaseRunner - INFO - Phase warmup progress | returned=4/9 | sent=4 | in_flight=0 | errors=0 | elapsed=60.0s
+2026-12-15 18:23:03.546 - PhaseRunner - INFO - Phase warmup progress | returned=6/9 | sent=6 | in_flight=0 | errors=0 | elapsed=90.0s
+2026-12-15 18:23:33.549 - PhaseRunner - INFO - Phase warmup progress | returned=7/9 | sent=8 | in_flight=1 | errors=0 | elapsed=120.0s
+2026-12-15 18:23:45.404 - PhaseRunner - NOTICE - Phase agentic.warmup (warmup) sending complete | sent=9, completed=8, in_flight=1 | sessions: sent=6, completed=0
+2026-12-15 18:24:03.551 - PhaseRunner - INFO - Phase warmup progress | returned=8/9 | sent=9 | in_flight=1 | errors=0 | elapsed=150.0s
+2026-12-15 18:24:27.745 - PhaseRunner - NOTICE - Phase agentic.warmup (warmup) complete | completed=9, cancelled=0, errors=0 | sessions: completed=0, cancelled=0 | elapsed=174.21s
+2026-12-15 18:24:27.745 - aiperf.timing.branch_orchestrator - INFO - BranchOrchestrator stats: spawned=0 completed=0 errored=0 suspended=0 resumed=0 parents_failed_due_to_child_error=0 joins_suppressed=0 delayed=0
+2026-12-15 18:24:27.746 - PhaseRunner - INFO - Session-tree slots for phase warmup: peak_open=0 (target concurrency 8); released 0 still-open at teardown; late_events=0
+2026-12-15 18:24:27.777 - server_metrics_manager - INFO - Server Metrics: Warmup complete, capturing final warmup metrics...
+2026-12-15 18:24:27.877 - PhaseRunner - NOTICE - Phase profiling (profiling) started | phase_index=0 | profiling_index=0 | target: 600.0s duration
+2026-12-15 18:24:27.880 - PhaseRunner - INFO - Waiting for event 'profiling phase sending' with timeout of 599.997724881s
+2026-12-15 18:34:27.878 - PhaseRunner - INFO - Timeout of 599.997724881s elapsed for event 'profiling phase sending'
+2026-12-15 18:34:27.879 - PhaseRunner - NOTICE - Phase profiling (profiling) sending complete | sent=53, completed=52, in_flight=1 | sessions: sent=4, completed=1 | timeout_triggered=True
+2026-12-15 18:34:27.879 - PhaseRunner - INFO - Waiting for event 'profiling phase credits returned' with timeout of 179.99869850200002s
+2026-12-15 18:34:27.879 - records_manager - INFO - Sent 53 requests. Waiting for all to complete...
+2026-12-15 18:37:27.877 - PhaseRunner - INFO - Timeout of 179.99869850200002s elapsed for event 'profiling phase credits returned'
+2026-12-15 18:37:27.877 - PhaseRunner - WARNING - Phase profiling timed out, cancelling all credits. Stats: sent=53, completed=53, cancelled=0, in_flight=0
+2026-12-15 18:37:27.878 - PhaseRunner - INFO - Waiting for all cancelled credits to be returned for phase profiling. Need 0 more credits.
+2026-12-15 18:37:27.878 - PhaseRunner - INFO - All credits already returned after cancel for phase profiling. Skipping drain wait.
+2026-12-15 18:37:27.878 - PhaseRunner - INFO - All cancelled credits returned for phase profiling
+2026-12-15 18:37:27.878 - PhaseRunner - NOTICE - Phase profiling (profiling) complete | completed=53, cancelled=0, errors=0 | sessions: completed=1, cancelled=0 | elapsed=780.00s | grace_period_timeout=True
+2026-12-15 18:37:27.878 - aiperf.timing.branch_orchestrator - INFO - BranchOrchestrator stats: spawned=25 completed=4 errored=0 suspended=2 resumed=2 parents_failed_due_to_child_error=0 joins_suppressed=0 delayed=2
+2026-12-15 18:37:27.878 - PhaseRunner - INFO - Session-tree slots for phase profiling: peak_open=5 (target concurrency 8); released 5 still-open at teardown; late_events=0
+2026-12-15 18:37:27.878 - records_manager - INFO - Received CREDIT_PHASE_COMPLETE message, Phase complete: PhaseRecordsStats(phase=CreditPhase.PROFILING, phase_index=0, profiling_index=0, phase_name='profiling', phase_kind='profiling', start_ns=1797359067877918887, sent_end_ns=1797359667879015298, requests_end_ns=1797359847878171744, baseline_start_ns=1797359067877892087, baseline_end_ns=1797359847878183332, total_expected_requests=None, expected_duration_sec=None, expected_num_sessions=None, expected_grace_period_sec=None, final_requests_sent=None, final_requests_completed=53, final_requests_cancelled=0, final_request_errors=0, final_sent_sessions=None, final_completed_sessions=None, final_cancelled_sessions=None, timeout_triggered=True, grace_period_timeout_triggered=True, was_cancelled=False, records_end_ns=None, success_records=53, error_records=0)
+2026-12-15 18:37:27.878 - PhaseOrchestrator_7bfc8c53 - NOTICE - All credits completed
+2026-12-15 18:37:27.878 - records_manager - NOTICE - All requests have completed, please wait for the results to be processed (currently 53 of 53 records processed)...
+2026-12-15 18:37:27.878 - records_manager - INFO - All credits complete, please wait for the results to be processed...
+2026-12-15 18:37:27.879 - system_controller - INFO - Received credits complete from 'timing_manager'
+2026-12-15 18:37:27.879 - gpu_telemetry_manager - INFO - GPU Telemetry: Profiling complete, capturing final metrics...
+2026-12-15 18:37:29.877 - server_metrics_manager - INFO - Server Metrics: Profiling complete, capturing final metrics...
+2026-12-15 18:37:38.793 - records_manager - INFO - _finalize_and_process_results completed

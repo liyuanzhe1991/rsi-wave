@@ -1,0 +1,218 @@
+{
+ "id": "tools",
+ "title": "工具使用经验",
+ "owner_role": "e2e",
+ "mission": "GPU 健康、机内拓扑与 RDMA/NCCL 测速诊断工具；时间线与单核剖析、在线压测工具及越界挂死排障工具",
+ "routing_rules": [
+  {
+   "when": "NVIDIA 节点（SM90–SM120）验机、锁频及清卡",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "mem_gb>=24",
+   "then_topics": [
+    "tools.health_and_comm_probes"
+   ],
+   "first_methods": [
+    "tools.health_and_comm_probes.nvidia_smi_and_dcgm_diagnostics"
+   ]
+  },
+  {
+   "when": "NVSwitch/MNNVL（nvlink_domain_gpus>=8）或 PCIe 节点验拓扑与并发 P2P",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "pcie_gen>=4",
+   "then_topics": [
+    "tools.health_and_comm_probes"
+   ],
+   "first_methods": [
+    "tools.health_and_comm_probes.nvlink_pcie_numa_and_p2p_probes",
+    "tools.health_and_comm_probes.nvidia_smi_and_dcgm_diagnostics"
+   ]
+  },
+  {
+   "when": "跨机 IB/RoCE/EFA（nics_per_node>=1）测零拷贝、集合与日志",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "nics_per_node>=1 && nic_gbps>=100",
+   "then_topics": [
+    "tools.health_and_comm_probes"
+   ],
+   "first_methods": [
+    "tools.health_and_comm_probes.perftest_nccl_tests_and_debug_log",
+    "tools.health_and_comm_probes.nvlink_pcie_numa_and_p2p_probes",
+    "tools.health_and_comm_probes.auto_fabric_certifier_and_telemetry"
+   ]
+  },
+  {
+   "when": "高并发压测与精度验证",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "concurrency>=32 && qps>100",
+   "then_topics": [
+    "tools.profiling_bench_and_debug"
+   ],
+   "first_methods": [
+    "tools.profiling_bench_and_debug.aiperf_engine_bench_and_eval_cli"
+   ]
+  },
+  {
+   "when": "PDL 平台拆解或长上下文",
+   "traits_all": [
+    "cap:pdl"
+   ],
+   "traits_any": [],
+   "numeric": "isl_p99>=8192",
+   "then_topics": [
+    "tools.profiling_bench_and_debug"
+   ],
+   "first_methods": [
+    "tools.profiling_bench_and_debug.nsys_kineto_and_window_trigger"
+   ]
+  },
+  {
+   "when": "低比特张量核算子占比高",
+   "traits_all": [
+    "cap:fp8_tc"
+   ],
+   "traits_any": [],
+   "numeric": "step_bottleneck_share>=0.15",
+   "then_topics": [
+    "tools.profiling_bench_and_debug"
+   ],
+   "first_methods": [
+    "tools.profiling_bench_and_debug.ncu_roofline_and_sass_inspect"
+   ]
+  },
+  {
+   "when": "低比特或自定义核出错",
+   "traits_all": [
+    "acc_gate:strict"
+   ],
+   "traits_any": [],
+   "numeric": "",
+   "then_topics": [
+    "tools.profiling_bench_and_debug"
+   ],
+   "first_methods": [
+    "tools.profiling_bench_and_debug.sanitizer_dsa_and_nan_diff"
+   ]
+  },
+  {
+   "when": "多卡吞吐停滞或通信超时",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "gpus_per_node>=4",
+   "then_topics": [
+    "tools.profiling_bench_and_debug"
+   ],
+   "first_methods": [
+    "tools.profiling_bench_and_debug.pyspy_and_nccl_flight_recorder",
+    "tools.profiling_bench_and_debug.cross_layer_hang_blackbox"
+   ]
+  }
+ ],
+ "routing_disclaimer": "路由按 verified → supported → theory（含待验证设想工具，上线前须单机最小开销验证）分层、层内按预期影响排序，不保证覆盖全部工具与工况。",
+ "north_star_metrics": [
+  "测量与跑分零污染（计分运行 100% 关 Profiler、插桩与通信 TRACE；在线栈采样损耗 <= 5%）",
+  "读数保真度（同流 PDL 重叠剥离误差 == 0 ms；冷显存带宽不超峰值；跨机 RDMA 单口线速与 GID 核验率 100%）",
+  "体检与清场合规率（跑前 GPU 显存 0 MiB、零未纠错 ECC/Xid、交换就绪率 100%；跑后先存日志再清零显存率 100%）",
+  "排障卡时效率（按“秒级快照/在线采样 → 10–20 步时间线 → 单核重放/单卡单步插桩”收敛，禁全并发盲挂重度工具超时）"
+ ],
+ "owns": [
+  "时间线剖析（tools.timeline_profiling：nsys、Kineto 与 PDL 去重、NVTX/ROCTX、rocprofv3/rocprof-sys，含 %h_%p、CUDA Graph 图/节点级追踪与短窗采集）",
+  "单核计数器与 Roofline（tools.kernel_analysis：ncu、rocprof-compute 与 rocprofv3 --att，含核名过滤、重放锁频/清缓存辨析与容器权限）",
+  "服务压测与回放（tools.serving_benchmarks：AIPerf、GenAI-Perf 兼容、SGLang/vLLM/TRT-LLM bench 与并发精度器，含调度优先级、Keep-Alive、:9400 遥测与停止符）",
+  "正确性与 GIL 排障（tools.debug_correctness：compute-sanitizer、CUDA_LAUNCH_BLOCKING 与 DSA、py-spy --gil、FlightRecorder 及容器 .so 遮蔽与 SIGTERM 清场）"
+ ],
+ "not_owns": [
+  {
+   "what": "MoE、低比特矩阵乘、融合核、注意力/稀疏/线性核开发与屋脊线优化",
+   "handoff_to": "kernels"
+  },
+  {
+   "what": "NCCL/RCCL 算法调优、对称内存 LSA/GIN、DeepEP 及 Mooncake/NIXL 传输实现",
+   "handoff_to": "comm"
+  },
+  {
+   "what": "混部与 P-D/EPD 选型、缓存路由、准入槽位及前端分词/SSE 合批编排",
+   "handoff_to": "serving"
+  },
+  {
+   "what": "轨迹 0 卡时回放、单压 <=15% 回代校验、P:D 配比与重尾排队规划",
+   "handoff_to": "sizing"
+  },
+  {
+   "what": "预填并行拓扑（DP/PP/TP/DEP/PCP）、分块抢占调度与中间块冗余裁剪",
+   "handoff_to": "prefill"
+  },
+  {
+   "what": "解码并行拓扑、CUDA Graph 档位与单波 SM 并发上限、重叠及结构化输出",
+   "handoff_to": "decode"
+  },
+  {
+   "what": "多级 KV 与混合状态卸载、前缀/非前缀复用、低比特压缩与缓存清空实现",
+   "handoff_to": "kvcache"
+  },
+  {
+   "what": "投机解码草稿选型、步长控制及自然终止双口径接受率损益测算",
+   "handoff_to": "specdec"
+  },
+  {
+   "what": "单分支可复现部署、压测前五步核验执行、长窗分块归因与测量制度管理",
+   "handoff_to": "e2e"
+  },
+  {
+   "what": "四臂 ABBA 统计裁决、千题客观精度复算、防作弊扫描与 audit_receipt.json 签发",
+   "handoff_to": "audit"
+  }
+ ],
+ "input_axes": [
+  {
+   "axis": "hardware",
+   "routes_to": [
+    "tools.health_and_comm_probes",
+    "tools.profiling_bench_and_debug"
+   ]
+  },
+  {
+   "axis": "network",
+   "routes_to": [
+    "tools.health_and_comm_probes",
+    "tools.profiling_bench_and_debug"
+   ]
+  },
+  {
+   "axis": "software",
+   "signal": "engine:sglang/vllm/trtllm/lmdeploy/tgi, 版本, 静态图模式, 容器权限与挂载",
+   "why": "静态图下 nsys 分 graph/node 追踪；NCCL 2.32 前后日志等级不同；挂载须验未遮蔽预编译 .so",
+   "routes_to": [
+    "tools.profiling_bench_and_debug"
+   ]
+  },
+  {
+   "axis": "model",
+   "signal": "wq:* × aq:* × kvq:* × qscale:*, moe:*, attn:*, extra:*, draft:*",
+   "why": "低比特与稀疏/线性核用长文 Kineto、ncu/rocprof-compute 与同步断言查慢路径或越界；评测核对停止符",
+   "routes_to": [
+    "tools.profiling_bench_and_debug"
+   ]
+  },
+  {
+   "axis": "task",
+   "signal": "work:*, arrival:*, isl_p50, think_gap_s",
+   "why": "长文须在真实长度采 20 步防短文掩盖尾部膨胀；多轮对齐 Keep-Alive；高流式吐率用 py-spy --gil 查前端",
+   "routes_to": [
+    "tools.profiling_bench_and_debug"
+   ]
+  },
+  {
+   "axis": "sla",
+   "signal": "ttft_p50_s, ttft_p99_s, tpot_ms, acc_gate:strict/relaxed",
+   "why": "严苛分位需开时间分片与分段 HTTP 计时剔除冷启和客户端排队；精度门禁必传停止序列并验词数 >= 2",
+   "routes_to": [
+    "tools.profiling_bench_and_debug",
+    "tools.health_and_comm_probes"
+   ]
+  }
+ ]
+}

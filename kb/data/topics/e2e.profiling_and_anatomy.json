@@ -1,0 +1,1095 @@
+{
+ "id": "e2e.profiling_and_anatomy",
+ "category": "profiling_bench_and_audit",
+ "owner_role": "e2e",
+ "title": "持续态屋脊线建模、多流关键路径去重与运行期切片对账",
+ "summary": "标定供电热稳态与片上缓存对齐的分层屋脊线，剥离同流重叠与多卡同步等待提取真实关键路径，并对长稳压测做时间切片归因与四项残差对账。",
+ "principles": [
+  "P01",
+  "P02",
+  "P03",
+  "P04",
+  "P05",
+  "P12"
+ ],
+ "core_idea": "建立持续态硬件 Roofline 下界、多流排他关键路径占比与全窗口吞吐残差的归因账本：围绕满载冷态基准标定、同流与跨流重叠剥离、跨卡同步偏斜分离及时间切片残差对账四个环节，把端到端耗时无重不漏地拆解为各子项可兑现的省时上限。",
+ "model": {
+  "objective": "在剖析探针扰动受控、单步去重汇总与无剖析裸跑步长相对闭合误差极小的前提下，使单步归因误差与长窗吞吐预测残差均低于目标收益，按排他关键路径上的真实可兑现空间排列优化次序。",
+  "equations": [
+   "热稳态分层 Roofline 下界与波次阶跃：子项 i 在真实非零输入与满载稳态频率下的耗时下界 T_min,i = max(V_hbm / BW_hbm, V_l2 / BW_l2, F_i / P_sust)，达标率 η_i = T_min,i / T_excl,i；当 CTA 总数越过单波驻留容量 k_res · N_SM 的整数倍时，波次数 W = ceil(N_CTA / (k_res · N_SM)) 阶梯跳升并引入尾波空转。",
+   "多流关键路径去重、跨卡偏斜与全窗残差：同流剥离提前发射排队重叠后的净耗时 T_excl,i = max(0, e_i - max(s_i, max_{j<i} e_j))，按跨流依赖图最长路径算得关键路径占比 f_crit,i 后，单子项可兑现省时率不高于 f_crit,i · (1 - η_i)；第 r 卡集合通信耗时 t_coll(r) 中跨卡最小值对应净传输，其余为上游计算不均造成的到达偏斜；长窗预测与实测吞吐之差分解为尾部排空、缓存状态未命中重算、单步超时与队头等待四项可加残差。"
+  ],
+  "tradeoffs": [
+   "探针追踪粒度 vs 时间线闭合保真度：开启主机调用栈或 CUDA Graph 内部节点追踪可定位源码分发分支，但额外的主机发射开销会拉宽算子间隙；一旦去重汇总与裸跑步长的闭合误差超过目标省时比例，剖析扰动就会扭曲瓶颈排序。",
+   "冲刷缓存冷态微测 vs 线上片上缓存驻留折算：轮转远超 L2 容量的大缓冲区能测准纯净 HBM 带宽下界，但若线上活跃工作集部分常驻 L2，冷测访存收益在线上需乘实际 L2 穿透率折减；不清缓存的短微测则会因热 L2 与突发高频而高估硬件峰值。",
+   "短序列常规采样 vs 多长度分桶全覆盖剖析：仅采短上下文稳态步省时省空间，但注意力与状态读写耗时随序列长度超线性增长，漏采长上下文分桶与跨波次 batch 点会遗漏长文主导子层与选核交叉点错位。",
+   "打通算子库未接线门控 vs 手写底层核：当 η_i 偏低而容器算子库已有当前 GPU 架构的编译符号时，差距主要源于分发门控未命中或张量排布未对齐，桥接门控比重写底层核大幅节省开发周期；仅当 η_i 逼近 1 或芯片确无对应单元时才受物理屋脊限制。"
+  ],
+  "breaks_when": [
+   "CUDA Graph 整图重放隐藏了图内跨流同步事件边，或容器缺少底层硬件时间戳权限只剩主机记录，导致多流关键路径无法准确闭合。",
+   "通信侧流与主流计算核同时争抢 HBM 带宽、L2 容量与 SM 流水线，使两流并发放慢率超出按 SM 数量比例静态扣减的估算值。",
+   "稀疏专家路由或动态序列长度使单步跨卡负载极差逐拍随机波动，用长窗口平均通信耗时替代单步跨卡最大值会低估每步同步栅栏等待。"
+  ]
+ },
+ "physics": "热稳态分层 Roofline 下界与波次阶跃：子项 i 在真实非零输入与满载稳态频率下的耗时下界 T_min,i = max(V_hbm / BW_hbm, V_l2 / BW_l2, F_i / P_sust)，达标率 η_i = T_min,i / T_excl,i；当 CTA 总数越过单波驻留容量 k_res · N_SM 的整数倍时，波次数 W = ceil(N_CTA / (k_res · N_SM)) 阶梯跳升并引入尾波空转。；多流关键路径去重、跨卡偏斜与全窗残差：同流剥离提前发射排队重叠后的净耗时 T_excl,i = max(0, e_i - max(s_i, max_{j<i} e_j))，按跨流依赖图最长路径算得关键路径占比 f_crit,i 后，单子项可兑现省时率不高于 f_crit,i · (1 - η_i)；第 r 卡集合通信耗时 t_coll(r) 中跨卡最小值对应净传输，其余为上游计算不均造成的到达偏斜；长窗预测与实测吞吐之差分解为尾部排空、缓存状态未命中重算、单步超时与队头等待四项可加残差。",
+ "glossary": [
+  {
+   "term": "Roofline",
+   "plain": "以带宽斜坡与算力峰值交界刻画算子速度上限。"
+  },
+  {
+   "term": "PDL",
+   "plain": "Hopper+ 后继核在前驱收尾期提前同流入队并按硬件栅栏同步。"
+  },
+  {
+   "term": "CUPTI / Kineto / Nsight",
+   "plain": "NVIDIA 硬件计数接口、PyTorch 时间线组件及剖析器（nsys/ncu）。"
+  },
+  {
+   "term": "TMEM / tcgen05",
+   "plain": "SM100/103 每 SM 256KB 张量内存与第五代张量核指令（SM120 无）。"
+  },
+  {
+   "term": "busbw",
+   "plain": "乘集合拓扑系数（环形 AR 为 2(N-1)/N）的单卡有效总线带宽。"
+  },
+  {
+   "term": "Goodput",
+   "plain": "同时满足 TTFT/TPOT 门槛且分母含错单的有效吞吐。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "首轮稳态屋脊标定与未接线清点（不保证全面）",
+   "num": {
+    "gpus_per_node": ">=1"
+   },
+   "first_methods": [
+    "e2e.profiling_and_anatomy.sustained_roofline_thermal_and_l2",
+    "e2e.profiling_and_anatomy.runtime_lib_scout",
+    "e2e.profiling_and_anatomy.critical_path_dedup_skew_and_waves"
+   ]
+  },
+  {
+   "when": "PDL 或长文多卡去重与排偏斜（不保证全面）",
+   "requires_traits": [
+    "cap:pdl"
+   ],
+   "num": {
+    "isl_p99": ">=16384"
+   },
+   "first_methods": [
+    "e2e.profiling_and_anatomy.critical_path_dedup_skew_and_waves",
+    "e2e.profiling_and_anatomy.sustained_roofline_thermal_and_l2"
+   ]
+  },
+  {
+   "when": "高并发拆解队列、未命中与残差（不保证全面）",
+   "num": {
+    "concurrency": ">=32"
+   },
+   "first_methods": [
+    "e2e.profiling_and_anatomy.timeslice_anatomy_and_miss_reconcile",
+    "e2e.profiling_and_anatomy.critical_path_dedup_skew_and_waves"
+   ]
+  },
+  {
+   "when": "多卡细粒度 MoE 多流传导预测（设想，不保证全面）",
+   "requires_traits": [
+    "moe:fine"
+   ],
+   "num": {
+    "gpus_per_node": ">=4"
+   },
+   "first_methods": [
+    "e2e.profiling_and_anatomy.critical_path_skew_dag_twin",
+    "e2e.profiling_and_anatomy.critical_path_dedup_skew_and_waves"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "e2e.profiling_and_anatomy.sustained_roofline_thermal_and_l2",
+   "kind": "established",
+   "title": "标定热电稳态分层屋脊线、工作集 L2 驻留比与片上占用边界",
+   "summary": "使用非零实数张量连续预烧稳住供电与热稳态时钟，结合环形缓冲清零 L2、线上缓存穿透率折算与编译期片上资源审计，准确区分硬件物理上限、寄存器溢出与固定启动底噪。",
+   "principles": [
+    "P01",
+    "P02",
+    "P04",
+    "P05",
+    "P12"
+   ],
+   "idea": {
+    "problem": "算子微基准若在空载瞬态睿频、单缓冲热 L2 命中下计时，或忽略寄存器溢出与微秒级启动底噪，会测出线上长稳运行无法复现的虚高吞吐并误导重写投入。",
+    "insight": "满载触及 TDP 或 85°C 时硬件强制降频高于手动锁频；跨层读大权重必冲刷 L2，微测须轮转 >= 2.5 倍 L2 缓冲才能测准冷显存带宽，含批内共享页的算子外推端到端还需乘线上穿透率 gamma_L2。若波次充足仍慢，瓶颈多在寄存器溢出、Bank 冲突或 2–8 us 启动底噪。",
+    "how": [
+     "在整机 0 MiB 独占下用非零正态张量无 sleep 连续满载 >= 3.0 秒，同流记 Event 并配 nvidia-smi dmon 采集稳态频率。",
+     "按 SM90–120（含主机-设备高带宽互连）与实际量化字节定分层屋脊，轮转 >= max(512 MiB, 2.5 * C_L2) 环形缓冲清零 L2。",
+     "持续态达标率 >= 85% 直接复用；冷测外推端到端前乘穿透率 gamma_L2；< 60% 时比对 2–8 us 启动底噪（受限改融合）并查 ptxas/Triton 确认 spill=0 与 16B 向量化。"
+    ],
+    "when_to_think": "动手改写算子前，或微测带宽反常超峰值、单点提速合流大幅缩水、大批原生核持续态达标率 < 60% 时。"
+   },
+   "physics": "f_sust=min(f_lock,f_TDP,f_therm(<85C))；T_kern=T_fixed+max(alpha_traffic*B_min/BW_dram_sust,B_l2/BW_l2_sust,F_alg/(P_tc_sust*eta_tile*eta_wave*eta_pipe))；dT_e2e=dT_cold*gamma_L2。",
+   "variants": [
+    {
+     "name": "3s 预烧冷存标定",
+     "when": "评估跨层依次读取大权重、线上几乎无跨步缓存复用的算子（50–128 MB L2）时",
+     "note": "连续预烧 3 秒以上并按多槽环形缓冲轮转输入，取多轮稳态中位数与截尾均值。"
+    },
+    {
+     "name": "L2 穿透率复核",
+     "when": "评估含批内高频共享前缀页或紧凑分块可驻留 L2 的算子时",
+     "note": "用 ncu 关闭自动锁频与自动清缓存控制，配合 range replay 实测步内 L2 命中率与穿透率。"
+    },
+    {
+     "name": "溢出与底噪审计",
+     "when": "持续态达标率 < 60%，或从大容量片上存储架构迁移至 SM120（99 KB 共享内存）时",
+     "note": "静态核查编译产物确认局部内存溢出为零（spill=0）；若耗时恒为 3–8 us 则判定受启动底噪限制。"
+    }
+   ],
+   "merged_from": [
+    "kernels.profiling_roofline.sustained_roofline",
+    "e2e.measurement_physics.sustained_clock_l2flush",
+    "kernels.profiling_roofline.onchip_occupancy_and_stall_bound"
+   ],
+   "gain_sources": [
+    {
+     "source": "满载持续态预烧与环形清 L2 门禁剔除瞬态睿频及热缓存假收益",
+     "why": "将微基准对齐到线上真实热电稳态时钟与冷显存穿透流量，省去对已达上限 >= 85% 算子的无效重写。",
+     "typical": "清场独占消除 17% 争抢减速与 30 倍方差；拦截 1s 突发虚高 16%–56%（1239 vs 537 TFLOP/s）与热 L2 虚高 1.67 倍（2136 vs 1278 GB/s）",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8+EP8"
+     ],
+     "evidence": [
+      "rn_ea_health_gpu_contention_30x",
+      "rn2_sz_t01_sustained_vs_burst_clock",
+      "rn2_tl_kineto_07"
+     ]
+    },
+    {
+     "source": "按片上预算消除寄存器溢出、共享内存超限与 Bank 冲突",
+     "why": "让累加器留驻寄存器避免溢出放大显存流量，配合紧凑分块驻留 L2 与 128-bit 向量化跑满有效带宽。",
+     "typical": "消除溢出挽回 1.5x–3.0x 减速；按 1024 行分块驻留 112 MB L2 使单核快 1.64x、冷预填 TTFT 降 3.58%–4.82%",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8+EP8"
+     ],
+     "evidence": [
+      "rn_kc_quack_membound_sol",
+      "rn2_kc_reanchor_mhc_l2_dsv41"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "误信 nvidia-smi -lgc 能阻止满载降频，或用全零输入与 sleep 掩盖功耗限制",
+     "symptom": "锁频后跑大矩阵乘实际频率仍下滑，且短时微测算力明显高于线上长稳压测。",
+     "cause": "硬件 TDP 与 85°C 保护高于锁频；全零张量减少翻转率、试次间 sleep 拉低均功，掩盖了稳态供电降频。",
+     "mitigation": "使用非零实数张量无间隔连续预烧 >= 3 秒，并同步采集 dmon 实测频率标定屋脊线。",
+     "evidence": [
+      "rn_ea_phys_power_cap_overrides_lgc",
+      "rn_ea_phys_idle_gap_and_zero_input"
+     ]
+    },
+    {
+     "issue": "拿冷缓存微测直接外推热驻留小算子，或跨微架构照搬大 SMEM/TMEM 分块",
+     "symptom": "清 L2 微测提速显著但端到端近 0%，或迁至 SM120 时报共享内存超限。",
+     "cause": "线上批内高频小页原本已常驻 L2，冷测高估了显存流量；SM120 仅 99 KB SMEM 且物理不含 TMEM。",
+     "mitigation": "外推前乘实测穿透率 gamma_L2；跨代迁移按目标卡 smem_kb_per_sm 与寄存器上限重设分块。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8"
+     ],
+     "evidence": [
+      "rn2_kc_reanchor_l2_micro_vs_e2e",
+      "rn_kc_khub_flashinfer_topk_smem"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 0,
+    "high_pct": 35,
+    "assumption": "基准标定自身增益为 0%；清理后台争抢或修复寄存器溢出与 L2 分块可缩短 5%–35% 步耗。",
+    "basis": "verified",
+    "evidence": [
+     "rn_ea_health_gpu_contention_30x",
+     "rn2_kc_reanchor_mhc_l2_dsv41"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "3s 预烧清 L2 模板",
+     "where": "tools/domain_scripts/kernels/l2_flush_cudagraph_bench_template.py:10-70",
+     "verified_platforms_dtypes": "SM90–120 全精度",
+     "verified_models": "通用（DeepSeek-V4.1-Flash）",
+     "perf_and_pitfalls": "采用同流 CUDA Event 连续计时，严禁在预烧与采样循环间插入 sleep。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8"
+     ],
+     "refnotes": [
+      "rn2_tl_kineto_07",
+      "rn_ea_phys_stream_sync_and_trimmed"
+     ]
+    },
+    {
+     "name": "Nsight Compute 与 QuACK",
+     "where": "docs.nvidia.com/nsight-compute/ & Dao-AILab/quack",
+     "verified_platforms_dtypes": "SM90–120 全精度",
+     "verified_models": "通用核",
+     "perf_and_pitfalls": "静态审计编译产物 spill=0、分层屋脊达标率与 16B 向量化访存。",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn2_tl_ncu_02",
+      "rn2_tl_ncu_05",
+      "rn_kc_quack_membound_sol"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_e2e_profiling_and_anatomy_sustained_onchip_gate",
+     "title": "重写算子前执行 3 秒连续预烧清 L2、gamma_L2 穿透率折算与 spill=0 编译审计",
+     "track": "practice",
+     "trigger": "算子重写立项、微测接近或超出理论峰值，或持续态达标率 eta_sust < 60% 时",
+     "expected_gain": "剔除瞬态睿频与热 L2 假收益，并精准拦截寄存器溢出导致的减速",
+     "gain_estimate": {
+      "low_pct": 0,
+      "high_pct": 35,
+      "metric": "单步时间",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "e2e",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_sz_t01_sustained_vs_burst_clock",
+      "rn2_tl_ncu_05"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "kernels",
+     "target": "kernels.fusion_and_memory.norm_rope_quant_and_view_fusion",
+     "ask": "对受限于 2–8 us 固定启动底噪的连续小算子做纵向算子融合",
+     "contract": "交付持续态去重净耗时与 L2 穿透率标定表"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "硬件功耗与 85°C 保护覆盖手动锁频，及强压寄存器溢出与未融合 W4A8 外推陷阱",
+     "type": "PHYSICAL_WALL",
+     "detail": "触及 TDP 或 85°C 时硬件必然强制降频；强压 maxrregcount 会致累加器溢出变慢，而缺寄存器内融合解量化的部分 W4A8 核在 M >= 128 时反慢近 2 倍。",
+     "evidence": [
+      "rn_ea_phys_power_cap_overrides_lgc",
+      "rn2_tl_ncu_05",
+      "rn2_sz_w4a8_roofline_gap_liquidgemm"
+     ]
+    }
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_e2e",
+   "topic": "e2e.profiling_and_anatomy",
+   "domain": "e2e"
+  },
+  {
+   "id": "e2e.profiling_and_anatomy.runtime_lib_scout",
+   "kind": "established",
+   "title": "清点容器底层算子库区分软件未接线限制与硬件物理上限",
+   "summary": "扫描容器内底层算子库已编译符号与原语并对照持续态屋脊线，区分芯片缺失硬件单元的物理上限与引擎白名单过窄或数据排布未桥接的软件限制。",
+   "principles": [
+    "P01",
+    "P02",
+    "P03",
+    "P12"
+   ],
+   "idea": {
+    "problem": "在新微架构或新型稀疏、块缩放混合专家结构上，引擎 Python 派发层常滞后于容器底层算子库，把现成高速原语拦在保守白名单之外。",
+    "insight": "子层持续态达标率极低时，多数退回慢核并非芯片缺硬件单元，而是上层白名单漏写编译目标名（如 sm_120f），或尚未转换权重与缩放排布去桥接底层融合核（省去解包与显存往返）。核对底层二进制符号表与硬件指令集，才能准确分开物理上限与软件版本守卫。",
+    "how": [
+     "对持续态达标率 eta_sust < 30% 的子层查清引擎派发源码（定位具体 file:line），记录触发回退的架构判断或形状断言。",
+     "扫描容器内 FlashInfer、DeepGEMM、CUTLASS 与 NCCL 设备端通信库符号表，核实当前架构与精度是否有现成原语。",
+     "芯片确缺硬件单元（如 SM120 无 TMEM/tcgen05、SM90 无原生 FP4）标 PHYSICAL_WALL 走本代指令；其余标 VERSION_TRAP，纯门控过严走短线放开，需转缩放排布且可省 >= 15% 步耗的立长线桥接。"
+    ],
+    "when_to_think": "首轮侦察解剖阶段，或在 SM100/103/120 新卡及稀疏、线性混合状态、块缩放 MoE 上看到核心子层落入慢速回退核时。"
+   },
+   "physics": "Delta_unwired=(T_excl_cur-T_lib_est)/T_step；硬件单元缺失 <=> PHYSICAL_WALL，门控/排布未桥接 <=> VERSION_TRAP。",
+   "variants": [
+    {
+     "name": "门控白名单快放",
+     "when": "底层算子库已含兼容原语，仅因上层架构名判断过严（如漏放 sm_120f/121a）回退时",
+     "note": "放宽架构前缀白名单后，立即补跑持续态微测与 64 题成对精度冒烟验证。"
+    },
+    {
+     "name": "缩放排布长线桥接",
+     "when": "底层库含持久化融合 MoE 或对称内存核，但缺 gran-16 权重交错或 128×4 缩放转置（可省 >= 15%）时",
+     "note": "按权重加载预重排、单核数值对齐与静态图兼容捕获分步推进。"
+    }
+   ],
+   "merged_from": [
+    "kernels.profiling_roofline.runtime_lib_scout"
+   ],
+   "gain_sources": [
+    {
+     "source": "放开上层保守架构门控直接调用容器内已编译原生核",
+     "why": "跳过通用回退路径中的逐元素软件解包与全序列扫描，直接启用匹配当前微架构的特化原语。",
+     "typical": "解除 SM120 稀疏索引回退后，5 层微测从 1.259 ms 降至 0.367 ms（快 3.43 倍），262k 单步总耗时降 6.43%",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8+EP8"
+     ],
+     "evidence": [
+      "rn2_ea_reanchor_unwired_vs_wall"
+     ]
+    },
+    {
+     "source": "转换权重与缩放排布桥接底层块缩放及对称内存融合核",
+     "why": "对齐底层融合原语所需的交错权重与转置缩放布局，省去独立量化转换与跨层显存往返。",
+     "typical": "8 卡接入原生稀疏与块缩放从 18.47 升至 83.34 tok/s/GPU；40 卡桥接 MegaMoE 融合核达 707.85 tok/s/GPU",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8+EP8",
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，6×PP4+1×DEP16"
+     ],
+     "evidence": [
+      "rn_kc_local_dsv41_v3_r1_unified"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "混淆芯片物理缺失硬件单元与软件架构白名单过窄",
+     "symptom": "在 SM120 上强编 tcgen05 内核报错，或 sm_120f 目标被写死 sm_120a 的分支误拒。",
+     "cause": "SM120 物理不含 TMEM 与 tcgen05（改走寄存器 block_scale mma 指令），而 120a/120f 共享同一套块缩放指令。",
+     "mitigation": "缺 TMEM 时切至底层库 SM120 block_scale 目录；仅目标名过窄时放宽架构前缀匹配。",
+     "evidence": [
+      "rn_kc_cutlass_sm100_tcgen05",
+      "rn_kc_colfax_sm12x_ptx_mma"
+     ]
+    },
+    {
+     "issue": "在线 JIT 编译锁冲突挂起，或放开门控但未转缩放排布导致输出乱码",
+     "symptom": "多卡并发起服卡死，或直接放行底层融合核后生成结果数值崩溃。",
+     "cause": "多进程并发编译触发 JIT 文件锁争用；底层块缩放核要求 gran-16 权重交错或 128×4 swizzle 缩放排布。",
+     "mitigation": "排障可用 VLLM_USE_DEEP_GEMM=0 隔离 JIT 锁；接线时严格对齐缩放 layout 并过 64 题冒烟。",
+     "evidence": [
+      "rn2_kc_vllm_deepgemm_hang_workaround",
+      "rn_kc_local_dg_mega_mma_types"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 6,
+    "high_pct": 60,
+    "assumption": "上层版本守卫导致达标率 < 30% 且容器底层库已有对应原语时成立；已在跑原生特化核时为 0%。",
+    "basis": "verified",
+    "evidence": [
+     "rn2_ea_reanchor_unwired_vs_wall",
+     "rn_kc_local_dsv41_v3_r1_unified"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "FlashInfer MegaMoE 与融合通信",
+     "where": "flashinfer/moe_ep/backends/mega/ & cake_gemm_allreduce.py",
+     "verified_platforms_dtypes": "SM90(bf16/fp8), SM100/103/120(fp4/mxfp8)",
+     "verified_models": "EP MoE 与 TP 模型",
+     "perf_and_pitfalls": "支持 SM120 nosync 免屏障路径（<= 224 词元）与 SM100/103 融合 cake AllReduce（小批量快 1.1x–1.3x）。",
+     "status": "DOC_CLAIM",
+     "refnotes": [
+      "rn_kc_fi_mega_sm120_cake",
+      "rn_kc_fi_mega_sm120_nosync",
+      "rn_cm_cake_gemm_allreduce_crossover"
+     ]
+    },
+    {
+     "name": "DeepGEMM / NCCL GIN 原语盘点",
+     "where": "deep_gemm/mega/, nccl/src/device/ & rsi/flow_spec.py",
+     "verified_platforms_dtypes": "SM90/100/120(FP8/FP4/GIN)",
+     "verified_models": "DeepSeek-V4.1-Flash",
+     "perf_and_pitfalls": "接入 FP4 融合原语时须严格对齐 gran-16 权重交错与缩放因子转置布局。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8+EP8"
+     ],
+     "refnotes": [
+      "rn_kc_local_dg_mega_mma_types",
+      "rn_cm_nccl_gin_contexts",
+      "rn_meta_fs_s1_scout"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_e2e_profiling_and_anatomy_unwired_unlock_bridge",
+     "title": "清点低达标率子层底层库符号：纯门控过严走短线放开，排布未对齐立长线桥接",
+     "track": "quick_cherry_pick",
+     "trigger": "子层持续态达标率 eta_sust < 30% 且容器底层算子库已含当前架构原语时",
+     "expected_gain": "回退子层提速 1.5x–3.4x，单步总耗时下降 6%–60%",
+     "gain_estimate": {
+      "low_pct": 6,
+      "high_pct": 60,
+      "metric": "单步时间",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "e2e",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8+EP8"
+     ],
+     "evidence": [
+      "rn2_ea_reanchor_unwired_vs_wall",
+      "rn_kc_local_dsv41_v3_r1_unified"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "kernels",
+     "target": "kernels.toolchain_and_agents.anatomy_roi_budgeted_dispatch",
+     "ask": "放宽过窄的架构白名单或实现权重与缩放因子排布转换桥接",
+     "contract": "交付引擎回退分支源码位置（file:line）与底层库符号函数签名"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "见引擎抛 ValueError 即直判硬件不支持，或在 SM120 上强迁 tcgen05 内核",
+     "type": "VERSION_TRAP",
+     "detail": "Python 派发常滞后于底层库，清点符号表前严禁直接标为物理上限；而 SM120 物理无 TMEM，须选用原生 block_scale 核。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8+EP8"
+     ],
+     "evidence": [
+      "rn_meta_orch_anti_lazy",
+      "rn_kc_colfax_sm12x_ptx_mma"
+     ]
+    }
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_e2e",
+   "topic": "e2e.profiling_and_anatomy",
+   "domain": "e2e"
+  },
+  {
+   "id": "e2e.profiling_and_anatomy.critical_path_dedup_skew_and_waves",
+   "kind": "established",
+   "title": "剥离同流依赖重叠、核算分块波次交叉点与分离多卡同步偏斜",
+   "summary": "按同流时间线剥离 PDL 提前发射重叠并在短长双上下文桶闭合关键路径，结合分块填充率与 SM 波次阶梯求解选核交叉点，对比全秩轨迹分离同步偏斜与净传输带宽。",
+   "principles": [
+    "P01",
+    "P03",
+    "P04",
+    "P05",
+    "P12"
+   ],
+   "idea": {
+    "problem": "直接累加轨迹原始 dur 会将 PDL 后继核栅栏等待双计二十余倍；只看短文或单看 Rank 0 会漏掉长上下文瓶颈并误判网络慢；连续屋脊线也解释不了窄维补零与跨 SM 整波的阶梯跳变。",
+    "insight": "定位真实关键路径需消除三层失真：PDL 后继核提前入队等栅栏，须按同流升序算净耗时 exclusive_ms 并单测长文桶；张量核按固定 Tile 与整数 SM 波次执行，窄列切分、专家补零或跨 SM 整数倍会引入空算与尾波，改变轻重核交叉点；通信耗时等于到达差加净传输，仅最晚慢卡反映真带宽，且高 CTA 侧流会抢占主流 SM。",
+    "how": [
+     "关闭栈追踪在短文（P50）与长文（P95+，128k–200k）各抓 10–20 步轨迹（静态图开 node 级，跑分关剖析器），算同流 exclusive_ms 并验裸跑闭合误差 <= 2%。",
+     "检查侧流 CTA 争抢；按切分后局部维度 (M, N, K) 与块大小算填充率和波次数，解出选核拐点 M_ridge 与整波并发上限。",
+     "全秩按 %h_%p 落盘，取同通信原语全卡最短耗时估净传输 t_xfer、差值记偏斜 t_skew；KB 小包看延迟、MB 大包看 busbw 逐口筛慢口，跑分设 NCCL_DEBUG=WARN。"
+    ],
+    "when_to_think": "首轮单实例解剖与合流复盘，或原始 dur 和远超墙钟、并发微增 1–2 延迟跳升、TP8 小批变慢及 Rank 0 通信高而线速正常时。"
+   },
+   "physics": "同流 s_1<=..<=s_n 时 T_excl(i)=max(0,e_i-max(s_i,max_{j<i} e_j))；M_ridge=(b_w/2)*P_sust/BW_sust，T_disc=T_fixed+max(B_eff/BW_sust,2*ceil(M/T_M)*T_M*ceil(N/T_N)*T_N*K/(P_sust*eta_wave))；t_coll(r)=(max_j t_in(j)-t_in(r))+t_xfer=t_skew(r)+t_xfer，AR busbw=2(N-1)/N*(S_msg/t_xfer)。",
+   "variants": [
+    {
+     "name": "PDL 去重与短长双桶",
+     "when": "开启 PDL 特性（SM90+）或负载含 p99 >= 32768 长上下文与双流重叠时",
+     "note": "按同流剥离提前入队重叠，并对比短长双桶拆解表抓出长文下占比过半的超线性子层。"
+    },
+    {
+     "name": "分块与波次交叉点",
+     "when": "TP8 窄列（N <= 512）、细粒度 MoE 小桶（M <= 8）或单步块数刚越过 sm_count 倍数时",
+     "note": "在实测拐点两侧切换轻量 Triton 核与重型张量核，或收紧最大并发槽位至整波边界以内。"
+    },
+    {
+     "name": "全秩偏斜与包长校准",
+     "when": "集合通信表面占比 > 15%、扩大专家并行吞吐反降，或节点混插多速率网卡时",
+     "note": "对比全秩同原语 min/max 分离计算偏斜与净传输；NVLS/SHARP 多播下 busbw 仅作算法横向对比。"
+    }
+   ],
+   "merged_from": [
+    "kernels.profiling_roofline.pdl_critical_path",
+    "kernels.profiling_roofline.tile_wave_crossover",
+    "e2e.measurement_physics.collective_skew_and_busbw_calibration"
+   ],
+   "gain_sources": [
+    {
+     "source": "剥离 PDL 重叠伪热点、单列长上下文核并按交叉点与整波边界选核",
+     "why": "还原提前发射核真实净耗时避免误优假热点，并消除窄维分块补零与跨 SM 尾波空转。",
+     "typical": "避免 0.13ms 规约被误算为 3.00ms；优化 200k 稀疏索引使步长 -44.83%（吞吐 +80.98%）；TP8 小批切 Triton 快 1.12x；156 SM 并发 27->26 省 5.98ms",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8+EP8",
+      "DeepSeek-V3@H100 SXM(SM90)，FP8 block128",
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，DEP16"
+     ],
+     "evidence": [
+      "rn2_tl_kineto_04",
+      "rn2_ea_reanchor_anatomy_bucket",
+      "rn2_kc_h100_deepgemm_tp_crossover",
+      "rn2_ea_reanchor_cap27_wave"
+     ]
+    },
+    {
+     "source": "分离跨卡同步偏斜与净传输耗时，逐端口筛除慢速网卡绕行",
+     "why": "止损受专家负载偏斜主导的盲目扩卡，并排除慢管理口让集合通信跑满 GPUDirect RDMA。",
+     "typical": "识别 DEP32（1008.3）因偏斜慢于 DEP16（1026.7）；剔除 200G 慢口并锁定 8×400G GDR 后 84MB AllReduce 从 4.28ms 降至 3.09ms（-28%）",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，DEP32 RoCE",
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，8×400G RoCE GDR"
+     ],
+     "evidence": [
+      "rn2_cm_glm53_dep32_lab_record",
+      "rn2_cm_dsv41_t23_roce_loopback"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "容器缺 CUPTI 静默丢失 GPU 事件，或带调用栈追踪与 INFO 日志跑分",
+     "symptom": "轨迹 JSON 仅剩 CPU 事件而无 GPU 核耗时，或开启剖析/日志后核发射间隙显著拉大。",
+     "cause": "缺 libcupti 时剖析器退回仅记 CPU；with_stack 与通信 INFO/TRACE 写盘严重阻塞主机发射线程。",
+     "mitigation": "剖析前断言 GPU 事件非空，仅关栈抓 10–20 步，正式跑分关闭剖析器并设通信日志为 WARN。",
+     "evidence": [
+      "rn2_tl_kineto_01",
+      "rn2_tl_kineto_03",
+      "rn2_tl_nccldbg_03"
+     ]
+    },
+    {
+     "issue": "跨 TP 照搬选核阈值、缺激活核静默退回 W*A16，或只看 Rank 0 误判网慢",
+     "symptom": "TP8 下小批变慢、大批算力未翻倍，或 Rank 0 通信极长而单口网卡测速正常。",
+     "cause": "窄列切分拉低大 Tile 填充率；缺对应激活核时静默退回 W*A16；快卡先算完在栅栏等慢卡。",
+     "mitigation": "按局部维度重算选核拐点，核查期设 VLLM_STRICT_QUANT_SCHEME=1，并对比全秩通信 min/max。",
+     "observed_in": [
+      "DeepSeek-V3@H100 SXM(SM90)，TP8 FP8"
+     ],
+     "evidence": [
+      "rn2_kc_vllm_strict_quant_trap",
+      "rn2_tl_nsys_06"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 3,
+    "high_pct": 45,
+    "assumption": "存在长文回退慢核、跨 SM 尾波空转、窄维选核错配或慢速网卡绕行时可缩短 3%–45% 步耗。",
+    "basis": "verified",
+    "evidence": [
+     "rn2_ea_reanchor_anatomy_bucket",
+     "rn2_ea_reanchor_cap27_wave"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "timeline_clean_pdl.py 与 nsys stats",
+     "where": "tools/timeline_clean_pdl.py:1-95 & nsys stats",
+     "verified_platforms_dtypes": "SM90–120 全精度",
+     "verified_models": "开图与 PDL 模型",
+     "perf_and_pitfalls": "同时输出 raw_ms 与去重净耗时 exclusive_ms；跨流重叠需结合并发侧流 CTA 占用联合判读。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn2_tl_kineto_05",
+      "rn2_tl_nsys_08"
+     ]
+    },
+    {
+     "name": "分段选核器与 nccl-tests/perftest",
+     "where": "vllm triton_cutlass_moe.py, nccl-tests & perftest",
+     "verified_platforms_dtypes": "SM90–120 全精度/互联",
+     "verified_models": "DeepSeek-V3/V4.1-Flash",
+     "perf_and_pitfalls": "静态图捕获时各秩选核分支须一致；使用 ib_write_bw 逐端口测速筛除慢速网卡。",
+     "status": "MEASURED_EXTERNAL",
+     "observed_in": [
+      "DeepSeek-V3@H100 SXM(SM90)，FP8 block128"
+     ],
+     "refnotes": [
+      "rn2_kc_vllm_moe_backend_matrix",
+      "rn2_tl_nccl_01",
+      "rn2_tl_perftest_03"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_e2e_profiling_and_anatomy_pdl_wave_skew",
+     "title": "执行短长双桶 PDL 去重与全秩偏斜拆解，按局部维度拐点选核并收紧整波并发上限",
+     "track": "quick_cherry_pick",
+     "trigger": "开启 PDL、含长上下文请求、集合通信占比 > 15% 或单步块数越过 sm_count 倍数时",
+     "expected_gain": "锁定长文真瓶颈，窄维小批提速 12%–50%，收整波省 2%–9% 步长，剔慢口快 28%",
+     "gain_estimate": {
+      "low_pct": 3,
+      "high_pct": 45,
+      "metric": "单步时间",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "e2e",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8+EP8"
+     ],
+     "evidence": [
+      "rn2_ea_reanchor_anatomy_bucket",
+      "rn2_ea_reanchor_cap27_wave"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "decode",
+     "target": "decode.batching_and_graph.wave_aligned_concurrency_cap",
+     "ask": "在单步总块数刚越过 sm_count 整数倍引发尾波空转时收紧最大并发上限",
+     "contract": "交付并发槽位对应的波次数与跨波步长跳变毫秒差"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "累加 PDL 原始 dur、忽视侧流抢占主流 SM，及拿 KB 小包或多播 busbw 判线速",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "PDL 含等栅栏使 dur 虚高 23 倍；未限 CTA 的侧流核会抢主流 SM；KB 小包受微秒延迟支配，NVLS/SHARP 多播下 busbw 仅用于横向对比。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_tl_kineto_04",
+      "rn2_kc_reanchor_side_stream_cta",
+      "rn2_tl_nccl_03",
+      "rn2_tl_nccl_04"
+     ]
+    }
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_e2e",
+   "topic": "e2e.profiling_and_anatomy",
+   "domain": "e2e"
+  },
+  {
+   "id": "e2e.profiling_and_anatomy.timeslice_anatomy_and_miss_reconcile",
+   "kind": "established",
+   "title": "长稳时间切片遥测对齐、缓存状态未命中分类与预测四项残差对账",
+   "summary": "按热身与固定时间切片对齐多进程客户端计时、前端流式块率与全节点 DCGM 遥测，拆分路由失配、容量淘汰与缺混合状态重算词元，并以固定缩放系数 1.0 完成四项残差对账。",
+   "principles": [
+    "P02",
+    "P03",
+    "P04",
+    "P12"
+   ],
+   "idea": {
+    "problem": "只看长窗全局均值与总缓存命中率，会把冷启动、热降频、前端单核 GIL 积压、有 KV 但缺线性/滑窗状态重算及冷请求队头阻塞混在一起，导致误判 GPU 过载而盲砍并发。",
+    "insight": "流式吞吐受客户端、网关、SSE、缓存、队列与 GPU 最慢环节限制，且未命中直接放大预填字节。按切片对齐出词率与远端频率可抓出每块 80–200 us 的单核 GIL 排队；零阻塞细分未命中成因，并固定事前预测 scale=1.0 核算排空、未命中、步耗与 FCFS 队头等待四项残差，即可定向修复而不丢并发。",
+    "how": [
+     "多进程 aiperf 开启 --slice-duration 60 切片计时，显式传入全部计算节点的 node:9400 DCGM 地址，并在清卡前先拉回引擎日志。",
+     "按 10 秒热身与稳态切片比对引擎 ZMQ 出词率与 HTTP SSE 块率（单核上限 3.4k–4.4k 块/秒），拆清冷启动、热降频与前端 GIL 积压。",
+     "结合块事件流、429/503 背压分离与混合状态记录拆清路由打散、淘汰、缺状态重算与超时重发；跑前固定 scale=1.0 核算四项残差（误差 > 15% 重标定）。"
+    ],
+    "when_to_think": "长窗压测吞吐低于单压预期、GPU 未满但首包飙升、实测预填词数超回放预期 > 10%，或吞吐达标但少数慢请求拖垮 TTFT p99 时。"
+   },
+   "physics": "R_chunk_cli=N_proc/t_GIL（单进程 3.4k–4.4k 块/s）；L_miss_act=L_cold+dL_router+dL_evict+dL_nostate+dL_retry；Y_win=sum_k N_tok,k/(G*(K*dt+T_drain))，Y_pred-Y_act=dY_drain+dY_miss+dY_step+dY_queue（err_pct<=15%）。",
+   "variants": [
+    {
+     "name": "切片队列与 DCGM 对齐",
+     "when": "高吐字率流式输出（近 3,000 块/秒）及 >= 600 秒多机长稳压测时",
+     "note": "比对解码完成与流式块发出时差，剥离前端 SSE 单核积压、客户端限速与后段热降频。"
+    },
+    {
+     "name": "多级与混合状态未命中账",
+     "when": "多副本前缀路由、主存/远端卸载或线性/滑窗混合注意力下重算超回放 > 10% 时",
+     "note": "通过标准事件流区分路由切走、池淘汰、命中 KV 缺状态检查点重算与 180 秒网关空闲断流。"
+    },
+    {
+     "name": "scale=1.0 四项残差对账",
+     "when": "事前预测偏差 err_pct > 5%，或平均吞吐达标但少数慢请求拖垮 TTFT p99 时",
+     "note": "固定 scale=1.0 拆解四项残差，定位同队列前序长冷请求阻塞并引导开启子块抢占。"
+    }
+   ],
+   "merged_from": [
+    "e2e.monitor_anatomy.block_anatomy",
+    "e2e.monitor_anatomy.cache_state_miss_attribution",
+    "e2e.monitor_anatomy.prediction_reconcile"
+   ],
+   "gain_sources": [
+    {
+     "source": "识别并解除客户端与引擎前端反分词/SSE 的单核 GIL 排队积压",
+     "why": "通过切片时差抓出每块 80–200 us 的事件循环排队，改用流式多词合批与多进程前端恢复吞吐。",
+     "typical": "--stream-interval 20 配多进程使 40 卡从 398.9 升至 593.1 tok/s/GPU（+48.7%）、TTFT p90 从 55.05s 降至 7.75s；1000 QPS 多进程快 7.2x",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，NVFP4 40×GPU 6P1D"
+     ],
+     "evidence": [
+      "rn_ea_deploy_frontend_gil_bottleneck",
+      "rn2_ea_bench_client_gil_7x"
+     ]
+    },
+    {
+     "source": "精确拆分缺混合状态重算、缓存淘汰与 FCFS 冷请求队头阻塞",
+     "why": "免于盲调路由或误砍并发，定向加密混合状态检查点并为热请求开启子块级流式抢占。",
+     "typical": "定位 1,282 条缺状态重算 1.305 亿词元及 67% 淘汰；C=44 下查明 15 条冷请求队头阻塞，保住 15%–25% 吞吐",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，NVFP4 40×GPU 6P1D",
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，NVFP4 8×GPU TP8+EP8"
+     ],
+     "evidence": [
+      "rn2_ea_reanchor_miss_diag_probe",
+      "rn_ea_monitor_reconciliation_tol"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "多机压测漏传远端 DCGM 地址误采空载本机，或停容器前漏拉日志",
+     "symptom": "监控显示 GPU 利用率全程为 0%，或异常退出后自动销毁容器导致无日志可查。",
+     "cause": "脚本默认连 localhost:9400 未指远端计算节点；退出清理顺序颠倒先停了容器。",
+     "mitigation": "显式传入全节点 node:9400 端点，并在 EXIT 钩子中先拉回非空日志再清零 0 MiB。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，NVFP4 16×GPU"
+     ],
+     "evidence": [
+      "rn_ea_monitor_dcgm_client_only",
+      "rn2_ea_reanchor_preflight_gates"
+     ]
+    },
+    {
+     "issue": "网关 180 秒默认空闲超时掐断长冷预填，或拿 Offline 乘固定系数估 Server",
+     "symptom": "百K长冷请求首包前断连重发致预填翻倍；跨模型固定折算在线 Goodput 误差 > 15%。",
+     "cause": "默认 180 秒超时小于约 198 秒的超长冷预填；不同模型 Server/Offline 比横跨 85.36%–97.87%。",
+     "mitigation": "调高网关流式空闲超时并分离 429/503 背压；按目标到达模式配 --goodput 实测标定。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，NVFP4 sgl-router 0.1.0",
+      "DeepSeek-R1@DGX B300(SM103)，NVFP4 8×GPU"
+     ],
+     "evidence": [
+      "rn2_srv_reanchor_router_180s_idle",
+      "rn2_ea_mlperf_server_offline_gap"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 0,
+    "high_pct": 48.7,
+    "assumption": "切片遥测自身开销 <= 0.1%；定位并修复前端 GIL、缺状态重算或队头阻塞可恢复 15%–48.7% 吞吐。",
+    "basis": "verified",
+    "evidence": [
+     "rn_ea_deploy_frontend_gil_bottleneck",
+     "rn_ea_monitor_reconciliation_tol"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "AIPerf 切片、DCGM 与事件流",
+     "where": "aiperf, sglang events.py & Dynamo v1.5.0",
+     "verified_platforms_dtypes": "SM90–120 及 C2C",
+     "verified_models": "GLM-5.3-Flash、DeepSeek-V4.1-Flash",
+     "perf_and_pitfalls": "10 进程客户端消除单核 GIL 积压；主线引擎无历史私有未命中日志开关，统一由 events.py 采集。",
+     "status": "MEASURED_EXTERNAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，NVFP4 16×GPU"
+     ],
+     "refnotes": [
+      "rn_ea_monitor_timeslice_warmup",
+      "rn_kv_sgl_events_recorder",
+      "rn2_ea_reanchor_miss_diag_probe"
+     ]
+    },
+    {
+     "name": "prediction_reconciliation 与 Goodput",
+     "where": "prediction_reconciliation.json, vllm --goodput & LLMServingSim2.0",
+     "verified_platforms_dtypes": "SM90–120 全精度",
+     "verified_models": "DeepSeek-V4.1-Flash、GLM-5.3-Flash、DeepSeek-R1",
+     "perf_and_pitfalls": "固定事前预测 scale=1.0 核验闭合误差 err_pct <= 15%，闭环离线回放对账误差低至 0.97%。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，NVFP4 8×GPU TP8+EP8"
+     ],
+     "refnotes": [
+      "rn_sz_fact_v3_reconcile_r1",
+      "rn2_sz_llmservingsim2_power_and_offload",
+      "rn2_ea_vllm_goodput_slo"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_e2e_profiling_and_anatomy_slice_reconcile",
+     "title": "执行时间切片遥测对齐与排空/未命中/步耗/队头等待四项残差对账",
+     "track": "practice",
+     "trigger": ">= 600 秒长窗压测、预测偏差 err_pct > 5% 或整体吞吐达标但 TTFT p99 超标时",
+     "expected_gain": "定位前端 GIL 积压（恢复 +48.7%）、缺状态重算或冷请求队头阻塞（保住 15%–25% 吞吐）",
+     "gain_estimate": {
+      "low_pct": 0,
+      "high_pct": 48.7,
+      "metric": "吞吐",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "e2e",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，NVFP4 40×GPU 6P1D"
+     ],
+     "evidence": [
+      "rn_ea_deploy_frontend_gil_bottleneck",
+      "rn_ea_monitor_reconciliation_tol"
+     ]
+    },
+    {
+     "id": "op_e2e_profiling_and_anatomy_mainline_miss_counter",
+     "title": "在主线前缀树匹配出口接入零阻塞原子分类计数，导出缺状态/淘汰/无前缀词元指标",
+     "track": "long_term",
+     "trigger": "优化混合线性/滑窗状态或多级卸载模型且原装主线仅暴露总前缀命中率时",
+     "expected_gain": "以 < 0.1% 开销输出在线未命中分类账本，指导加密状态检查点降低 10%–20% 重复预填",
+     "gain_estimate": {
+      "low_pct": 0,
+      "high_pct": 20,
+      "metric": "TTFT",
+      "basis": "supported"
+     },
+     "effort": "中",
+     "owner_role": "e2e",
+     "evidence": [
+      "rn2_ea_reanchor_miss_diag_probe",
+      "rn_kv_sgl_events_recorder"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "serving",
+     "target": "serving.frontend.streaming_coalesce_and_grpc",
+     "ask": "当解码已完成但阻塞在单进程前端（近 3.4k–4.4k 块/秒）时开启流式合批与多进程前端",
+     "contract": "交付各时间切片块率对比与引擎出词至客户端首包的时差表"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "看全局均值误判 GPU 过载盲砍并发，或依赖未合入主线的私有调试日志开关",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "不拆前后端块时差与慢请求队列就盲目砍并发会白丢 15%–48% 吞吐；历史定制分支的私有未命中环境变量在主线会被静默忽略，须改用主线 events.py 标准事件流并核验输出非空。",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，NVFP4 40×GPU 6P1D"
+     ],
+     "evidence": [
+      "rn_ea_deploy_frontend_gil_bottleneck",
+      "rn2_ea_reanchor_miss_diag_probe"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_srv_local_t28_engine_loss_vs_router",
+    "rn_kv_dynamo_tiered_events"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_e2e",
+   "topic": "e2e.profiling_and_anatomy",
+   "domain": "e2e"
+  },
+  {
+   "id": "e2e.profiling_and_anatomy.critical_path_skew_dag_twin",
+   "kind": "proposal",
+   "title": "跨流依赖有向图重建与跨卡偏斜及侧流 SM 争抢耦合的步长预测模型",
+   "summary": "设想方案：联合同流 PDL 去重净耗时、跨流同步边、单步跨秩负载偏斜系数与并发侧流 SM 占用构建单步有向无环图，在改码前预测单算子提速传导至多卡步长的净收益。",
+   "principles": [
+    "P03",
+    "P04",
+    "P05",
+    "P12"
+   ],
+   "idea": {
+    "problem": "多流重叠下把各流去重耗时相加会把被掩盖侧流重复计入步长；而单卡轨迹既看不见跨卡等慢卡偏斜，也量不出侧流抢占 SM 对主流波次的拖慢，易高估单核优化收益。",
+    "insight": "多流多卡单步是受共享 SM 容量调制的跨流有向无环图：仅松弛度 slack == 0 且落在当步最慢秩上的算子缩短才能压缩栅栏前墙钟；正松弛侧流若占用 SM_side 个 SM 会拉长主流离散波次。联立跨流同步边、单步最大偏斜比与重叠区 SM 扣减，可在改码前筛除零传导伪热点并寻优侧流 CTA 数。",
+    "how": [
+     "导出 10–20 步多流轨迹并保留 Event 同步边（静态图重放辅以捕图期 cudaGraphDebugDotPrint 导出的静态边）。",
+     "各流先剥离 PDL 重叠得净耗时 t_excl，再沿跨流有向图拓扑遍历求最长路径与各节点松弛度 slack(u)。",
+     "代入单步级跨秩最大比 rho_skew，重叠区按 SM_total - SM_side 重算主流波次，预测多卡净收益 >= 3%（短线）或 >= 15%（长线）才派单。"
+    ],
+    "when_to_think": "多卡细粒度混合专家或双微批重叠下，各流去重和超出裸跑步长 > 10%，或单卡微测收益合入多卡后缩水超一半时。"
+   },
+   "physics": "EF(u)=max_{v in pred(u)} EF(v)+t_excl(u;rho_skew,SM_total-SM_side)，T_s=max_u EF(u)+t_xfer,s，slack(u)=LF(u)-EF(u)；slack(u)>0 时非争抢缩短净省时=0，slack(u)=0 时 dT_s=min(dt,slack_alt)，拉长 dt 则增 max(0,dt-slack(u))。",
+   "variants": [
+    {
+     "name": "Event/DOT 重建归因",
+     "when": "已有双微批或多流并行 20 步轨迹，需区分紧致关键路径核与被掩盖侧流时",
+     "note": "结合 Event 或 DOT 静态边算松弛度，并对网格偏大的正松弛侧流标记潜在 SM 与带宽争抢。"
+    },
+    {
+     "name": "单步偏斜与 CTA 预测",
+     "when": "多提案竞争预算，需在改码前按多卡净回报排序或寻优侧流 CTA 配额时",
+     "note": "偏斜系数须采用每步跨秩最大值的 P50/P90 分位数，不可用长窗跨步均值代替。"
+    }
+   ],
+   "merged_from": [
+    "kernels.profiling_roofline.skew_aware_critical_path_twin",
+    "e2e.measurement_physics.multistream_critical_path_dag_reconstructor"
+   ],
+   "gain_sources": [
+    {
+     "source": "提前剔除正松弛被掩盖侧流与快卡非瓶颈伪热点（理论推导）",
+     "why": "改码前量化侧流掩盖余量与快卡栅栏空等裕度，省去零传导提案的开发与压测卡时。",
+     "typical": "暂无可靠数字（理论预计可拦截 20%–40% 多卡端到端净收益 < 1% 的伪热点提案）",
+     "evidence": [
+      "rn_ea_phys_pdl_dedup",
+      "rn2_tl_kineto_05"
+     ]
+    },
+    {
+     "source": "寻优侧流通信核 CTA 配额与主流离散波次平衡（理论推导）",
+     "why": "扫描侧流 SM_side 对通信耗时与主流波次阶梯的联合影响，最小化双流并发段总时长。",
+     "typical": "暂无可靠数字（理论预计重叠区可减少 3%–8% 因侧流高 CTA 争抢导致的波次膨胀损耗）",
+     "evidence": [
+      "rn2_kc_reanchor_side_stream_cta",
+      "rn2_ea_reanchor_cap27_wave"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "CUDA Graph 重放轨迹缺少图内部跨流 Event 记录（理论风险）",
+     "symptom": "重放导出的 JSON 仅见多流核并发执行，缺少流间等待依赖边。",
+     "cause": "静态图由 GPU 硬件直接按固化拓扑调度，不再逐节点触发宿主机侧运行时回调。",
+     "mitigation": "在捕图期通过 cudaGraphDebugDotPrint 导出静态依赖边，按内核拓扑序号映射对齐。",
+     "evidence": [
+      "rn2_tl_nsys_01",
+      "rn2_tl_nsys_02"
+     ]
+    },
+    {
+     "issue": "硬件流调度动态非线性，且长窗均值低估单步偏斜（理论风险）",
+     "symptom": "静态扣减 SM_side 预测存在台阶差，且用平均负载算出的同步等待远低于实测。",
+     "cause": "硬件块调度器按优先级动态交错分块，且每步栅栏受当步最慢卡支配，单步偏斜远超均值。",
+     "mitigation": "做 2–3 点微测标定流优先级折减，并强制使用单步级跨秩 P50/P90 最大比。",
+     "evidence": [
+      "rn2_kc_reanchor_side_stream_cta",
+      "rn2_ea_reanchor_cap27_wave"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 0,
+    "high_pct": 12,
+    "assumption": "理论推导：离线分析零运行时开销，多卡双流重叠下筛伪热点并调优侧流 SM 预计可省 3%–12% 步耗。",
+    "basis": "theory",
+    "evidence": [
+     "rn2_kc_reanchor_side_stream_cta",
+     "rn2_ea_reanchor_cap27_wave"
+    ]
+   },
+   "evidence_tier": "theory",
+   "implementations": [],
+   "validation_plan": {
+    "minimal_experiment": "零卡时取三组历史多卡轨迹离线运行跨流 DAG 与单步偏斜脚本，核验最长路径闭合误差与实测收益回代偏差。",
+    "success_criteria": "最长路径与裸跑步长闭合误差 <= 2%，三组历史改动收益方向全对且变化率绝对偏差 <= 3 个百分点。",
+    "kill_criteria": "静态跨流边无法稳定对齐，或带宽争抢使标定后回代相对误差仍 > 30% 时，退回跨秩最大值上界。",
+    "effort": "中"
+   },
+   "risks": [
+    "不同运行时版本 Event 字段存在差异，静态图需配合捕图期 DOT 拓扑导出",
+    "双流同时争抢显存带宽与 L2 时超出纯 SM 扣减模型，需辅以限幅 CTA 微测复核"
+   ],
+   "opt_points": [
+    {
+     "id": "op_e2e_profiling_and_anatomy_skew_dag_proto",
+     "title": "扩展 timeline_clean_pdl.py 支持跨流 Event 松弛度计算与单步 rho_skew 步长预测",
+     "track": "long_term",
+     "trigger": "各流去重耗时之和超出裸跑步长 > 10%，或单卡微测收益传导至多卡缩水超 50% 时",
+     "expected_gain": "单步闭合误差压至 <= 2%，改码前筛除零传导提案并优选侧流 CTA 配额",
+     "gain_estimate": {
+      "low_pct": 0,
+      "high_pct": 12,
+      "metric": "单步时间",
+      "basis": "theory"
+     },
+     "effort": "中",
+     "owner_role": "e2e",
+     "evidence": [
+      "rn_ea_phys_pdl_dedup",
+      "rn2_kc_reanchor_side_stream_cta"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "comm",
+     "target": "comm.compute_comm_overlap.wave_aware_cta_throttling",
+     "ask": "对存在争用减速的并发侧流通信核按主流离散波次边界限幅 CTA 数量",
+     "contract": "交付双流重叠区 SM_side 占用与主流波次耗时的耦合曲线"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "见侧流 slack > 0 即忽略其高 CTA 争抢，或拿长窗均值替代单步跨卡最大值",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "侧流在栅栏不阻塞不等于零争用，高网格侧流仍抢 SM 拖慢主流，须做限幅 CTA 验证；每步受当步最慢卡限制，单步最大值随卡数递增。",
+     "evidence": [
+      "rn_ea_health_gpu_contention_30x",
+      "rn2_kc_reanchor_side_stream_cta",
+      "rn2_ea_reanchor_cap27_wave"
+     ]
+    }
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_e2e",
+   "topic": "e2e.profiling_and_anatomy",
+   "domain": "e2e"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "e2e.measurement_physics.pdl_dedup_critical_path",
+   "why": "并入 critical_path_dedup_skew_and_waves"
+  },
+  {
+   "v2_method": "e2e.measurement_physics.working_set_matched_replay_microbench",
+   "why": "并入 sustained_roofline_thermal_and_l2"
+  },
+  {
+   "v2_method": "kernels.profiling_roofline.counter_calibrated_hierarchical_roofline",
+   "why": "并入 sustained_roofline_thermal_and_l2"
+  },
+  {
+   "v2_method": "e2e.monitor_anatomy.inflight_stage_watermark_ledger",
+   "why": "由切片遥测覆盖"
+  },
+  {
+   "v2_method": "e2e.monitor_anatomy.shadow_workpoint_micro_replay",
+   "why": "并入常规对账"
+  }
+ ],
+ "domain": "e2e"
+}

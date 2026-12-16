@@ -1,0 +1,126 @@
+[
+ {
+  "id": "comm",
+  "lvl": "L0",
+  "title": "跨 GPU 与跨节点通信及传输底座",
+  "sum": "统一承载机内集合通信、MoE A2A、KV 页传输与重叠底座，终结跨5域散落。",
+  "role": "comm",
+  "sha256": "a4f19c8203e7b114",
+  "path": "domains/comm/OVERVIEW.md",
+  "bytes": 268
+ },
+ {
+  "id": "kernels.mla_sparse",
+  "lvl": "L1",
+  "parent": "kernels",
+  "title": "MLA 吸收与动态稀疏注意力核",
+  "sum": "建立潜变量吸收、稀疏候选打分索引器与分页零拷贝直通的屋脊线模型与选型对比。",
+  "role": "kernels",
+  "sha256": "3b90e712d4a58c09",
+  "path": "domains/kernels/mla_sparse/TOPIC.md",
+  "bytes": 327
+ },
+ {
+  "id": "serving.routing.kv_cache_aware",
+  "lvl": "L2",
+  "parent": "serving.routing",
+  "title": "KV 前缀树感知亲和路由",
+  "sum": "联合匹配前缀收益与活跃队列负载选实例，消除多轮长文重复预填。",
+  "traits": [
+   "work:agentic_multiturn"
+  ],
+  "status": "MEASURED_LOCAL",
+  "role": "serving",
+  "sha256": "7d2c4f98e1036a5b",
+  "path": "domains/serving/routing/kv_cache_aware/GUIDE.md",
+  "bytes": 393
+ },
+ {
+  "id": "op_serving_router_cache_aware_calibrated",
+  "lvl": "op",
+  "parent": "serving.routing.kv_cache_aware",
+  "title": "开启 cache_aware 并标定公共头阈值",
+  "sum": "prefix_hit>0.5 时设 L_sys<阈值<L_cont 配 kv-events（1h）。",
+  "status": "MEASURED_LOCAL",
+  "role": "serving",
+  "track": "quick_cherry_pick",
+  "sha256": "c81e728d9d4c2f63",
+  "path": "domains/serving/routing/kv_cache_aware/GUIDE.md",
+  "bytes": 399
+ },
+ {
+  "id": "op_serving_explicit_ais_cost_router",
+  "lvl": "op",
+  "parent": "serving.routing.kv_cache_aware",
+  "title": "在途衰减与分层读取代价路由",
+  "sum": "长预填误踢亲和单时接分层衰减代价；p90改善<5%止损。",
+  "status": "DOC_CLAIM",
+  "role": "serving",
+  "track": "long_term",
+  "sha256": "e4da3b7fbbce2345",
+  "path": "domains/serving/routing/kv_cache_aware/GUIDE.md",
+  "bytes": 383
+ },
+ {
+  "id": "rn_ka_flashmla_b200_perf",
+  "lvl": "rn",
+  "parent": "ref_flashmla_readme",
+  "title": "FlashMLA#Performance",
+  "sum": "B200 CUDA13.3 稀疏 prefill 1350/decode 1024 TFLOPs；融合核 1460/950。",
+  "traits": [
+   "arch:sm100",
+   "attn:mla"
+  ],
+  "status": "MEASURED_EXTERNAL",
+  "topics": [
+   "kernels.mla_sparse"
+  ],
+  "sha256": "1679091c5a880faf",
+  "path": "refs/ref_flashmla_readme.json",
+  "bytes": 366
+ },
+ {
+  "id": "rn_meta_orch_full_overview",
+  "lvl": "rn",
+  "parent": "ref_local_orchestrator",
+  "title": "rsi/orchestrator.py:877",
+  "sum": "派单直接整篇嵌入 OVERVIEW.md（最高 9.3KB），挤占 12KB 派单硬预算。",
+  "status": "MEASURED_LOCAL",
+  "topics": [
+   "meta.file_layout"
+  ],
+  "sha256": "8f14e45fceea167a",
+  "path": "refs/ref_local_orchestrator.json",
+  "bytes": 348
+ },
+ {
+  "id": "opt_s-router-ca",
+  "lvl": "card",
+  "parent": "serving.routing.kv_cache_aware",
+  "title": "cache_aware 阈值与准入相图",
+  "sum": "阈值超公共头提命中至 88.7%，并列三模型参数准入边界。",
+  "traits": [
+   "work:agentic_multiturn"
+  ],
+  "status": "MEASURED_LOCAL",
+  "role": "serving",
+  "sha256": "eccbc87e4b5ce2fe",
+  "path": "domains/serving/routing/kv_cache_aware/cards/opt_s-router-ca.md",
+  "bytes": 399
+ },
+ {
+  "id": "opt_k-fa4-m32",
+  "lvl": "card",
+  "parent": "kernels.attention_dense.gqa_paged_decode_tile",
+  "title": "SM120 草稿 M=32 Tile",
+  "sum": "24 行迁 M=32 达 2 CTAs/SM，定制开关 SGLANG_X_FA4_DRAFT_M32。",
+  "traits": [
+   "arch:sm120"
+  ],
+  "status": "LEGACY_BRANCH",
+  "role": "kernels",
+  "sha256": "a87ff679a2f3e71d",
+  "path": "domains/kernels/attention_dense/gqa_paged_decode_tile/cards/opt_k-fa4-m32.md",
+  "bytes": 395
+ }
+]

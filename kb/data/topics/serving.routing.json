@@ -1,0 +1,1008 @@
+{
+ "id": "serving.routing",
+ "category": "arch_and_sizing",
+ "owner_role": "serving",
+ "title": "前缀感知选路与多级负载均衡",
+ "summary": "联合全局前缀缓存命中、数据并行秩级因果水位与在线延迟预测选路，平衡缓存复用省时与跨实例排队及传输延迟。",
+ "principles": [
+  "P03",
+  "P07",
+  "P08",
+  "P09"
+ ],
+ "core_idea": "建立网关将请求派往候选执行单元（独立副本、Attention-DP 秩或预填-解码配对）的首字延迟与状态水位代价账本：围绕可复用前缀长度、实时排队负载、服务时长方差与跨网 KV 传输拥塞四个维度，在缓存复用省下的预填耗时与热点单元排队放大之间动态寻优。",
+ "model": {
+  "objective": "在单请求预测 TTFT 与 TPOT 不超 SLA 上限且各执行单元状态显存不溢出的前提下，最小化全局首字等待延迟并均衡同步并行组内各分片的步时负载。",
+  "equations": [
+   "选路首字代价与排队传输放大：派往候选单元 u 的预计首字耗时 J(u) = T_route + W_q(u) + max(0, L_in - L_hit(u)) / R_pf(u) + Σ_k L_k · b_kv / BW_k + T_xfer(u)；其中排队等待 W_q(u) ∝ [ρ_u / (1 - ρ_u)] · [(C_v² + C_a²) / 2] · E[S] 随利用率 ρ_u 逼近饱和非线性陡增并随服务时长变异系数平方 C_v² 放大，跨网传输耗时 T_xfer = T_repack + (L_in · b_kv + max(Q_tx, Q_rx)) / BW 受收发网卡在途队列制约。",
+   "因果状态水位与同步组步时：有效状态水位 W_eff(u) = W_snap(u, s_ack) + Σ_{s > s_ack} L_kv(s)，凭单调递增序号保留快照确认后全部在途请求的预估状态占用；Attention-DP 同步组每步耗时 T_step = max_r(T_r) + T_sync 由负载最重的分片决定。"
+  ],
+  "tradeoffs": [
+   "前缀亲和聚流 vs 跨单元负载均衡：将同前缀请求派往热单元能增大 L_hit 省去重复预填，但推高 ρ_u 会使排队按 ρ_u / (1 - ρ_u) 急剧膨胀；当热单元多出的排队等待超过冷单元重算未命中前缀与跨层拉取 KV 耗时之和时，打破亲和改派冷单元反而缩短 TTFT，且亲和匹配阈值需高于公共系统提示词长度以免请求全部扎堆。",
+   "按输入长度分桶隔离 vs 全池共享调度：把超长请求与短请求拆入独立子池能压低短池服务时长方差 C_v²、消除长预填阻塞，代价是失去跨池算力互借弹性并引入整数分卡损耗。",
+   "细粒度块事件与延迟预测 vs 轻量免分词选路：网关实时分词、订阅块事件并运行在线延迟预测可准确评估 SLA 裕度与秩级水位，但增加了控制面分词与同步开销 T_route；命中率极低或单实例单队列时，重型选路开销可能反超复用收益。",
+   "预填-解码联合配对评分 vs 两阶段独立选路：联合权衡预填缓存命中与链路在途积压 max(Q_tx, Q_rx) 可避开网卡拥塞热点，但评估开销随两池规模乘积增长，且在途账本漏核销会导致水位虚高。"
+  ],
+  "breaks_when": [
+   "请求尚在排队或传输途中，目标单元因显存或滑窗不足提前驱逐了对应缓存块，使预期命中退化为全量冷启动预填。",
+   "负载指标轮询周期长于毫秒级突发间隔且缺少单调序号在途水位扣减，引发大批量并发请求瞬时涌向同一空闲节点。",
+   "网关与后端引擎的分词词表、对话模板或多模态哈希规则不一致，导致选路树计算的块哈希与引擎内部缓存键失配。"
+  ]
+ },
+ "physics": "选路首字代价与排队传输放大：派往候选单元 u 的预计首字耗时 J(u) = T_route + W_q(u) + max(0, L_in - L_hit(u)) / R_pf(u) + Σ_k L_k · b_kv / BW_k + T_xfer(u)；其中排队等待 W_q(u) ∝ [ρ_u / (1 - ρ_u)] · [(C_v² + C_a²) / 2] · E[S] 随利用率 ρ_u 逼近饱和非线性陡增并随服务时长变异系数平方 C_v² 放大，跨网传输耗时 T_xfer = T_repack + (L_in · b_kv + max(Q_tx, Q_rx)) / BW 受收发网卡在途队列制约。；因果状态水位与同步组步时：有效状态水位 W_eff(u) = W_snap(u, s_ack) + Σ_{s > s_ack} L_kv(s)，凭单调递增序号保留快照确认后全部在途请求的预估状态占用；Attention-DP 同步组每步耗时 T_step = max_r(T_r) + T_sync 由负载最重的分片决定。",
+ "glossary": [
+  {
+   "term": "KV Events / Pending Prefixes",
+   "plain": "缓存块存入或驱逐的增量事件流；网关临时登记已派发未落盘前缀以汇聚并发流。"
+  },
+  {
+   "term": "Attention DP",
+   "plain": "专家层跨卡切分、注意力层各秩独立维护 KV 池并各自处理请求。"
+  },
+  {
+   "term": "因果 KV 水位",
+   "plain": "凭单调序号保留未确认入账的在途词数，防旧快照抹零致溢出。"
+  },
+  {
+   "term": "SLO Headroom",
+   "plain": "延迟上限减去在线预测耗时的剩余预算，负值表示预计违约。"
+  },
+  {
+   "term": "Envoy ext_proc / GAIE",
+   "plain": "Envoy 外部处理钩子与 K8s 推理网关扩展，注入实例与 DP 秩请求头。"
+  },
+  {
+   "term": "router_hint / NIXL",
+   "plain": "改派时附原缓存位置提示，经 NIXL 跨显存、C2C 或 RDMA 拉取历史 KV。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "多实例或多 DP 秩前缀共享高",
+   "requires_traits": [],
+   "num": {
+    "prefix_hit": ">=0.4",
+    "lcp_tokens": ">=1024"
+   },
+   "first_methods": [
+    "serving.routing.prefix_and_dp_watermark_routing",
+    "serving.routing.predicted_latency_and_slo_routing"
+   ]
+  },
+  {
+   "when": "长输出或紧双端 SLO 同构多副本",
+   "requires_traits": [
+    "work:reasoning_long_out"
+   ],
+   "num": {
+    "osl_p50": ">=2048"
+   },
+   "first_methods": [
+    "serving.routing.predicted_latency_and_slo_routing",
+    "serving.routing.prefix_and_dp_watermark_routing"
+   ]
+  },
+  {
+   "when": "低前缀复用且长短输入双峰，或经 Envoy 网关",
+   "requires_traits": [],
+   "num": {
+    "prefix_hit": "<=0.3",
+    "isl_p99": ">=32768"
+   },
+   "first_methods": [
+    "serving.routing.gateway_extproc_and_bucket_routing",
+    "serving.routing.predicted_latency_and_slo_routing"
+   ]
+  },
+  {
+   "when": "多机分离且每词 KV 字节大",
+   "requires_traits": [],
+   "num": {
+    "nodes": ">=4",
+    "kv_bytes_per_tok": ">=32768",
+    "isl_p50": ">=8192"
+   },
+   "first_methods": [
+    "serving.routing.prefix_and_dp_watermark_routing",
+    "serving.routing.pd_joint_cost_couple"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "serving.routing.prefix_and_dp_watermark_routing",
+   "kind": "established",
+   "title": "全局前缀缓存感知与数据并行秩级因果水位选路",
+   "summary": "网关订阅各实例与 Attention-DP 秩的块级 KV 事件以维护全局前缀树和在途挂起前缀，凭单调序号核销已入账请求，联合未命中重算量与真实水位选路。",
+   "principles": [
+    "P09",
+    "P08",
+    "P03"
+   ],
+   "idea": {
+    "problem": "多实例部署或开启 Attention-DP 时，盲目轮询看不见各独立 KV 池内已驻留的前缀块；同时引擎异步上报的旧快照会把刚派出长请求的预留空间清零，引发重复冷预填与单秩显存溢出回退。",
+    "insight": "网关使用与引擎同版本的分词器切块，直接订阅细化到 Attention-DP 秩的块级 KV 事件以消除盲分带来的重复预填，并用挂起前缀表将尚未落盘的同前缀并发请求聚拢到同一秩；同时为每次派单赋予单调递增序号，收到快照时仅核销引擎已确认入账的请求，避免异步快照滞后抹平在途预留而触发单秩溢出阻塞。",
+    "how": [
+     "根据公共系统提示词长度 L_sys 与续接长度分布，将亲和匹配阈值设在 (L_sys, L_cont_p10) 区间内，开启挂起前缀表与过载逃逸（balanced 模式）。",
+     "在引擎侧开启 ZMQ 块级 KV 事件广播与缺口重放，网关加载同版本 tokenizer.json（多 LoRA 或多模态场景将版本化 lora_name 或 mm_hash 纳入缓存键）。",
+     "当 dp_size > 1 时开启 --dp-aware 直达目标秩；在 SGLang P-D 分离下同步解除预填端 bootstrap_room 对秩号的取模绑定。",
+     "选路器按“快照驻留量 + 未确认在途 token 数”挑选水位最轻的秩，快照回传时仅核销 seq_no ≤ max_ingested_seq 的已入账请求。"
+    ],
+    "when_to_think": "当多实例或开启 Attention-DP 的集群前缀缓存命中率远低于理论上限、跨秩负载严重偏斜，或突发长请求频繁触发显存回退时，应考虑采用该方法。"
+   },
+   "physics": "当 ΔO·(1/R_pf − b_s/BW_tier) > ΔW_q 且 L_sys < τ_match < L_cont_p10 时，前缀亲和选路可净省 TTFT；因果水位账本 W_eff(r) = W_snap(r, s_ack) + Σ_{s > s_ack} L_kv(s) 使在途状态统计误差归零。",
+   "ceiling": "跨实例与跨秩命中率可逼近全局单池上限（95%–99%），快照竞态引发的溢出回退率降至 0%；但无法消除单秩物理显存过小导致的内部驱逐。",
+   "variants": [
+    {
+     "name": "实例级前缀感知（cache_aware）",
+     "when": "多副本部署且副本内部未拆分独立 Attention-DP 状态池时",
+     "note": "在网关维护各实例前缀树与在途挂起前缀，并配置 balanced 负载逃逸防止热点过载。"
+    },
+    {
+     "name": "多 DP 秩直连选路（dp_aware / External LB）",
+     "when": "开启 attn_dp_size > 1（如 DEP8/16 或混合 DP+EP）时",
+     "note": "为每个 DP 秩建立独立事件流并通过专属端口或请求头直达，将超长冷请求隔离在单个秩内。"
+    },
+    {
+     "name": "单调因果序号水位账本",
+     "when": "多 DP 秩并发解码长度跨度超过 10 倍且单步耗时 ≥ 40 ms 时",
+     "note": "收到引擎快照时仅核销 seq_no ≤ max_ingested_seq 的请求，消除异步快照抹零在途预留。"
+    },
+    {
+     "name": "分层缓存加权与拉取提示（router_hint）",
+     "when": "挂载主机内存（含 Grace C2C）或远端共享 KV 池（Mooncake/NIXL）时",
+     "note": "按 L1/L2/L3 各存储层读取带宽折算命中权重，溢出改派时附带 router_hint 指导目标节点拉取历史 KV。"
+    }
+   ],
+   "merged_from": [
+    "serving.routing.kv_cache_aware",
+    "serving.routing.dp_rank_watermark"
+   ],
+   "gain_sources": [
+    {
+     "source": "消除多实例与子代理分支间的重复冷预填",
+     "why": "多轮续接及更换 session_id 的子分支请求均可按 token 前缀直达持有缓存块的实例，配合远端池实现跨机复用。",
+     "typical": "6xPP4 PD 命中 37.5%→88.7%、TTFT p50 −38.8%；双副本命中 98.76%；配 1TB 远端池 TTFT p50 −93.8%",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，NVFP4 6xPP4 PD / TP8+Mooncake",
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，NVFP4 双副本"
+     ],
+     "evidence": [
+      "rn2_srv_reanchor_router_ca_45layer",
+      "rn_srv_local_t09_mooncake_router_ca",
+      "rn_srv_local_t12_lpm_preempt_dual_router"
+     ]
+    },
+    {
+     "source": "恢复多 DP 秩缓存局部性并消除快照抹零回退",
+     "why": "按秩精准派单把慢速冷请求隔离在单秩内，因果序号账本完整保留未入账长请求的显存预留。",
+     "typical": "1P1D C=48 DEP8+HiCache TTFT p99 22.74→6.42 s（−71.8%）；DEP16 误清零 4,036→0 次、回退 4.66%→0%",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，NVFP4 1P1D DEP8+HiCache",
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，NVFP4 DEP16"
+     ],
+     "evidence": [
+      "rn2_srv_local_t34_dep8_hic_pd",
+      "rn2_srv_reanchor_dpkv_watermark",
+      "rn2_srv_sglang_dp_controller_56ms"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "将后端显存容量不足引发的驱逐误判为网关选路失误",
+     "symptom": "强制开启严格亲和（prefer）后，预填重算率依然居高不下。",
+     "cause": "请求虽已准确派回原 DP 秩，但后端因显存池或滑窗容量不足早已将该历史前缀块驱逐（cached_tokens = 0）。",
+     "mitigation": "联动核对网关路由日志与引擎侧 cached_tokens 指标；确认属容量驱逐后交由 kvcache 扩展分层缓存池。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，NVFP4 DEP8"
+     ],
+     "evidence": [
+      "rn2_srv_local_t28_engine_loss_vs_router"
+     ]
+    },
+    {
+     "issue": "大规模 DP 下单入口集中转发进程成为 CPU 瓶颈",
+     "symptom": "Attention-DP 扩至 16 或 32 秩后，单入口 API 进程 CPU 跑满且请求分发延迟升高。",
+     "cause": "单个前端入口需跨网转发全部完整请求体并高频汇总所有 DP 秩状态。",
+     "mitigation": "切换为多入口 Hybrid LB 模式，或让外部路由网关按每秩独立端口直连（External LB）。",
+     "evidence": [
+      "rn_srv_vllm_dp_lb_modes"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TTFT",
+    "low_pct": 30,
+    "high_pct": 93,
+    "assumption": "多实例或多 Attention DP 承载 prefix_hit>=0.5 负载，对比随机/会话路由或无秩感知分发",
+    "basis": "verified",
+    "evidence": [
+     "rn2_srv_reanchor_router_ca_45layer",
+     "rn2_srv_local_t34_dep8_hic_pd",
+     "rn_srv_local_t09_mooncake_router_ca"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "sgl-router cache_aware/--dp-aware、Dynamo KV Router 与 vLLM DP LB",
+     "where": "`sgl-router`；Dynamo v1.5–1.7；vLLM ZMQ KVEvents / `--data-parallel-external-lb`",
+     "verified_platforms_dtypes": "SM90/SM100/SM103/SM120 及 Grace C2C / NVL72",
+     "verified_models": "DeepSeek-V4.1-Flash、GLM-5.3-Flash、GLM-5.3 等",
+     "perf_and_pitfalls": "支持秩级前缀树、挂起前缀、分层 router_hint 与每秩独立端口直连；在 SGLang P-D 分离下指定 DP 秩时须解除预填端 follow_bootstrap_room 绑定。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，NVFP4 6xPP4 PD",
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，NVFP4 1P1D DEP8+HiCache"
+     ],
+     "refnotes": [
+      "rn2_srv_reanchor_router_ca_45layer",
+      "rn2_srv_local_t34_dep8_hic_pd",
+      "rn_srv_sgl_router_pending_prefix",
+      "rn_srv_dynamo_kv_cost_formula",
+      "rn_srv_vllm_dp_lb_modes"
+     ]
+    },
+    {
+     "name": "SGLang 定制因果序号水位账本",
+     "where": "`data_parallel_controller.py`（按每秩前缀水位派发）",
+     "verified_platforms_dtypes": "SM120 NVFP4",
+     "verified_models": "GLM-5.3-Flash",
+     "perf_and_pitfalls": "消除 56 ms 快照误清零，回退 4.66%→0%；原装需移植。",
+     "status": "LEGACY_BRANCH",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，NVFP4 DEP16"
+     ],
+     "refnotes": [
+      "rn2_srv_reanchor_dpkv_watermark",
+      "rn2_srv_sglang_dp_controller_56ms"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_serving_routing_cache_and_dp_aware",
+     "title": "启用 KV 事件与多 DP 秩感知选路并标定阈值",
+     "track": "quick_cherry_pick",
+     "trigger": "多实例或多 DP 下 prefix_hit>0.4 命中偏低或报 KVPoll.Failed",
+     "expected_gain": "命中率升至 88%–99%，TTFT 降 35%–93%",
+     "gain_estimate": {
+      "low_pct": 35,
+      "high_pct": 93,
+      "metric": "TTFT",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "handoffs": [
+      "kvcache",
+      "prefill",
+      "sizing"
+     ],
+     "evidence": [
+      "rn2_srv_reanchor_router_ca_45layer",
+      "rn2_srv_local_t34_dep8_hic_pd",
+      "rn_srv_sglang_follow_bootstrap_conflict"
+     ]
+    },
+    {
+     "id": "op_serving_routing_port_causal_kv_ledger",
+     "title": "向 DataParallelController 移植单调因果序号在途账本",
+     "track": "long_term",
+     "trigger": "多 DP 长度跨度 >10× 且步时 ≥40 ms 出现单秩回退",
+     "expected_gain": "回退清零，解码吞吐 +3%–8%",
+     "gain_estimate": {
+      "low_pct": 3,
+      "high_pct": 8,
+      "metric": "吞吐",
+      "basis": "verified"
+     },
+     "effort": "中",
+     "handoffs": [
+      "decode",
+      "sizing"
+     ],
+     "evidence": [
+      "rn2_srv_reanchor_dpkv_watermark",
+      "rn_srv_sglang_dp_controller_snapshot"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "kvcache",
+     "target": "kvcache.reuse_and_events.cache_event_sync_and_flush_audit",
+     "ask": "开启各秩块事件重放与 router_hint 拉取",
+     "contract": "零丢包且开销 <1%"
+    },
+    {
+     "to_role": "sizing",
+     "target": "sizing.workload_and_calibration.trace_replay_and_arrival_modeling",
+     "ask": "统计 L_sys、L_cont_p10 与最坏冷预填耗时",
+     "contract": "输出亲和阈值与挂起 TTL"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "亲和阈值越出 (L_sys, L_cont_p10) 致拆流或扎堆",
+     "type": "CONFIG_TRAP",
+     "detail": "设 65,536 致 28% 续接切冷机跌吞吐；<=L_sys 则新会话全挤单机。",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，NVFP4 PD"
+     ],
+     "evidence": [
+      "rn2_srv_reanchor_router_threshold_65k"
+     ]
+    },
+    {
+     "title": "SGLang 25c1c439 PD 默认 follow_bootstrap_room 拒外部秩头",
+     "type": "VERSION_TRAP",
+     "detail": "`serving_hook.py:232-246` 取模校验报 KVPoll.Failed，须设 `total_tokens` 与 `SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK=1`。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，NVFP4 PD DEP8"
+     ],
+     "evidence": [
+      "rn_srv_sglang_follow_bootstrap_conflict"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_srv_sgl_router_kv_replay_peer",
+    "rn_srv_dynamo_kv_assume_reuse",
+    "rn_kv_dynamo_tiered_events",
+    "rn2_kv_dynamo_kvcr_nixl_reuse",
+    "rn2_srv_llmd_precise_kv_render"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_serving",
+   "topic": "serving.routing",
+   "domain": "serving"
+  },
+  {
+   "id": "serving.routing.predicted_latency_and_slo_routing",
+   "kind": "established",
+   "title": "在线延迟预测、SLO 裕度门控与跨层自适应选路",
+   "summary": "根据排队未命中 token 数、活跃批大小与 KV 占用在线预测 TTFT 和 TPOT，按延迟裕度筛选副本并在热节点拥塞时打破亲和，联动混部引擎动态调整分块。",
+   "principles": [
+    "P08",
+    "P09",
+    "P03"
+   ],
+   "idea": {
+    "problem": "长输出与多轮长文混跑时，仅统计在途请求条数看不出显存带宽饱和与预填分块对解码的挤压，死守前缀亲和会导致热门副本排队激增、尾延迟违约。",
+    "insight": "网关联合等待未命中 token 数、活跃解码 batch 与 KV 占用在线预测各副本的 TTFT 和 TPOT，优先筛选两项指标均有正裕度的副本；当热副本排队代价超过冷副本重算耗时时果断打破亲和、向空闲冷副本播种前缀缓存，并在单池混部场景下向引擎透传 SLO 目标以按实时剩余 TPOT 裕度动态伸缩预填 chunk 大小。",
+    "how": [
+     "在同构实例池采集各副本等待 token 数、活跃 batch 与 KV 占用，用覆盖短中长上下文的样本热身在线预测模型或标定进程内线性衰减公式。",
+     "开启 SLO 裕度分层过滤（slo-headroom-tier-filter）优先派往双指标正裕度副本，同时对负裕度副本保留低频恢复探测流量。",
+     "配置 0.80 预测首字延迟比值门控与小概率冷副本探索；单池混部时向后端透传 TPOT 预算头，驱动引擎动态缩放单步预填分块。",
+     "在多卡 TP 各进程独立运行调度器的混部引擎内，动态预填分块与跨块投机验证间隔仅依赖全卡确定性一致的整数队列状态（在跑批大小、等待队列深度、已缓存词数）或主卡广播，严禁各进程独立读取本地墙钟（如 perf_counter）以防跨卡分块分叉死锁。"
+    ],
+    "when_to_think": "当同构多副本承载长思考链或多等级 SLO 混合流量，已开启前缀亲和但仍因局部热副本拥塞导致 TTFT p99 或 TPOT 违约时，应考虑采用该方法。"
+   },
+   "physics": "正裕度候选集 E_pos = {u | D_ttft ≥ TTFT_hat(u) 且 D_tpot ≥ TPOT_hat(u)}；当 min_v TTFT_hat(v) / TTFT_hat(u_warm) < 0.80 时打破亲和改派冷副本；混部动态分块上限 B_chunk(t) = floor(R_pf · max(0, min_d S_tpot(d, t)))。",
+   "ceiling": "在同构池突发流量下可将 TTFT p99 压降过半并显著提升双指标 SLA 达标率；上限受指标采样周期与跨进程预测调用（1–3 ms）开销制约。",
+   "variants": [
+    {
+     "name": "在线回归延迟预测与亲和门控（XGBoost）",
+     "when": "同构池内延迟受排队量、活跃 batch 与上下文长度非线性耦合显著时",
+     "note": "在线回归预测 TTFT 与 TPOT，配合 0.80 比值门控打破过热亲和并向冷副本探索播种。"
+    },
+    {
+     "name": "进程内线性负载衰减估算（AIS Load Decay）",
+     "when": "短请求高并发 QPS、对 1–3 ms 外部预测 RPC 开销敏感时",
+     "note": "在网关进程内按标定预填吞吐率随时间线性扣减已派在途 token 余量，零跨进程调用开销。"
+    },
+    {
+     "name": "跨层裕度选路与 TPOT 动态分块联动",
+     "when": "单池同构混部同时受紧 TTFT 与紧 TPOT 双重约束时",
+     "note": "网关挑选正裕度副本并注入请求级 SLO 头，引擎按在途解码批最小剩余 TPOT 裕度实时伸缩预填分块。"
+    }
+   ],
+   "merged_from": [
+    "serving.routing.predicted_latency_slo",
+    "serving.priority_slo.cross_layer_slo_adaptive"
+   ],
+   "gain_sources": [
+    {
+     "source": "在热副本排队超过冷算代价前及时破亲和并联动步内动态分块",
+     "why": "主动绕开带宽饱和副本；混部池在 TPOT 吃紧时自动缩分块保解码，宽裕时扩分块加速长文预填。",
+     "typical": "32 卡同构突发回放 P99 TTFT 410→185 ms（−54.9%），SLO 达标率 42%→95%",
+     "evidence": [
+      "rn2_srv_crossserve_slo",
+      "rn2_srv_crossserve_adaptive_chunk",
+      "rn2_srv_llmd_ttft_load_gate"
+     ]
+    },
+    {
+     "source": "空闲冷副本概率播种与负裕度节点低频探测恢复",
+     "why": "提前在空闲副本建立第二份热门前缀缓存以分担后续并发，低频探测则能刷新曾过载节点的最新延迟回执。",
+     "typical": "生产路由内置（门控 0.80），暂无独立拆分百分比",
+     "evidence": [
+      "rn2_srv_llmd_explore_exploit_kv",
+      "rn2_srv_llmd_slo_headroom_filter",
+      "rn2_srv_llmd_negative_slo_explore"
+     ]
+    },
+    {
+     "source": "零计时器确定性整数队列状态混部分块与投机步间隔节流",
+     "why": "空闲时放大分块减少启动轮次，低在解并发且裕度宽裕时保持安全混块并缩短跨块验证间隔，零时钟读取彻底消除跨 TP 秩分叉死锁。",
+     "typical": "TP8 投机混部下 B=3 叠加 131k 冷预填吞吐 +52.72%（TTFT 14.50s->9.50s），单点 P1 +4.00%（需权衡缩块保尾延迟对满载总吞吐的折中）",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8+EP8 单点 P1 +4.00% / 混部 +52.72%"
+     ],
+     "evidence": [
+      "rn_srv_tp8_zero_timer_queue_pacing_r3"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "负裕度节点被彻底断流后无法恢复，或起机缺少多长度热身样本",
+     "symptom": "曾短暂过载的副本排空后长期分不到流量，或在线模型对长上下文请求预测严重失准。",
+     "cause": "完全停止派单后没有新请求回执去更新负裕度状态；冷启动期只跑了短请求导致回归树缺乏长序列样本。",
+     "mitigation": "对负裕度档保留极小比例探测请求，并在预测器热身阶段注入覆盖短、中、长输入长度的校准请求。",
+     "evidence": [
+      "rn2_srv_llmd_negative_slo_explore",
+      "rn2_srv_llmd_xgboost_latency_pred"
+     ]
+    },
+    {
+     "issue": "秒级指标轮询滞后导致毫秒级突发流量扎堆涌入同一空闲节点",
+     "symptom": "突发波次到达瞬间，数十条请求同时看到同一副本队列为 0 而集中灌入触发拥塞。",
+     "cause": "后端指标抓取周期慢于请求到达间隔，且未将网关刚派出的在途未完成 token 计入负载。",
+     "mitigation": "在服务端上报水位之上立即累加网关本地已派出的在途 token 数，并按标定预填速率随时间线性衰减。",
+     "evidence": [
+      "rn_srv_dynamo_ais_prefill_decay"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TTFT",
+    "low_pct": 15,
+    "high_pct": 55,
+    "assumption": "同构多副本突发混合流量且受紧 TTFT/TPOT 约束，对比无延迟预测路由",
+    "basis": "verified",
+    "evidence": [
+     "rn2_srv_crossserve_slo",
+     "rn2_srv_llmd_xgboost_latency_pred"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "llm-d Request Scheduler 与 Dynamo AIS 负载估算",
+     "where": "`llm-d`（`latency-scorer`, `slo-headroom-tier-filter`）；Dynamo v1.7.1 `--router-prefill-load-model ais`",
+     "verified_platforms_dtypes": "同构 SM90/SM100/SM103/SM120 池",
+     "verified_models": "稠密与 MoE 模型",
+     "perf_and_pitfalls": "支持在线延迟打分、0.80 亲和门控及免 RPC 的进程内线性负载衰减估算；预测模型不含硬件规格特征，严禁在跨代异构池混用。",
+     "status": "DOC_CLAIM",
+     "refnotes": [
+      "rn2_srv_llmd_slo_headroom_filter",
+      "rn2_srv_llmd_ttft_load_gate",
+      "rn2_srv_llmd_xgboost_latency_pred",
+      "rn_srv_dynamo_ais_prefill_decay"
+     ]
+    },
+    {
+     "name": "CrossServe 跨层 SLO 选路与自适应微批",
+     "where": "ICPP 2026（`doi:10.1145/3832810.3832859`）",
+     "verified_platforms_dtypes": "32 卡同构集群",
+     "verified_models": "稠密注意力模型",
+     "perf_and_pitfalls": "全局裕度选路配合引擎步内 TPOT 自适应分块，实测突发混部 P99 TTFT 降低 54.9%、SLA 达标率由 42% 升至 95%。",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn2_srv_crossserve_slo",
+      "rn2_srv_crossserve_adaptive_chunk"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_serving_routing_affinity_ttft_gate",
+     "title": "同构池开启在线延迟评分、裕度分层与 0.80 亲和门控",
+     "track": "quick_cherry_pick",
+     "trigger": "热副本排队使 TTFT p99 > 4×p50",
+     "expected_gain": "在热副本排队代价超过冷重算前及时改派，并向空闲副本平滑播种缓存",
+     "gain_estimate": {
+      "low_pct": null,
+      "high_pct": null,
+      "metric": "TTFT",
+      "assumption": "视热点倾斜度而定，限同构池",
+      "basis": "supported"
+     },
+     "effort": "低",
+     "handoffs": [
+      "sizing",
+      "kvcache"
+     ],
+     "evidence": [
+      "rn2_srv_llmd_slo_headroom_filter",
+      "rn2_srv_llmd_ttft_load_gate",
+      "rn_srv_dynamo_ais_prefill_decay"
+     ]
+    },
+    {
+     "id": "op_serving_routing_adaptive_tpot_chunk_link",
+     "title": "打通网关 SLO 头与混部引擎实时 TPOT 裕度动态分块",
+     "track": "long_term",
+     "trigger": "单池混部下固定大分块拉爆 TPOT、固定小分块又拖慢长输入 TTFT",
+     "expected_gain": "突发混部 P99 TTFT 降 25%–55%",
+     "gain_estimate": {
+      "low_pct": 25,
+      "high_pct": 55,
+      "metric": "TTFT",
+      "basis": "verified"
+     },
+     "effort": "高",
+     "handoffs": [
+      "prefill",
+      "decode"
+     ],
+     "evidence": [
+      "rn2_srv_crossserve_slo",
+      "rn2_srv_crossserve_adaptive_chunk"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "sizing",
+     "target": "sizing.workload_and_calibration.controlled_pd_stress_calibration",
+     "ask": "提供不同并发度与未命中预填 token 数下的 TTFT/TPOT 实测标定曲线",
+     "contract": "模型回代预测误差 ≤ 15%"
+    },
+    {
+     "to_role": "prefill",
+     "target": "prefill.scheduling_and_execution.chunked_budget_and_pacing",
+     "ask": "支持按在途解码批最小剩余 TPOT 裕度动态调整预填分块并对齐 CUDA Graph 分桶",
+     "contract": "保障解码 TPOT 不超标且零捕图回退"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "默认在线回归模型缺少硬件算力与带宽特征，在异构混池下预测失准",
+     "type": "VERSION_TRAP",
+     "detail": "llm-d 默认 XGBoost 仅输入队列与 KV 水位而不区分卡型，异构 GPU 混池时会把大请求误派给慢卡，必须按卡型拆池独立预测。",
+     "evidence": [
+      "rn2_srv_llmd_xgboost_latency_pred"
+     ]
+    },
+    {
+     "title": "超短请求高 QPS 场景同步调用外部预测 sidecar 反而抬高首字延迟",
+     "type": "CONFIG_TRAP",
+     "detail": "每次选路走跨进程 RPC 需额外付出 1–3 ms，短请求预填本身极快难以抵消该开销，高 QPS 下宜改用网关进程内负载衰减估算。",
+     "evidence": [
+      "rn2_srv_llmd_xgboost_latency_pred"
+     ]
+    },
+    {
+     "title": "多卡 TP 独立调度器读取未同步本地墙钟驱动动态分块引发集合通信死锁",
+     "type": "CONFIG_TRAP",
+     "detail": "各 TP 秩独立执行 Python 调度循环时，读取本地 perf_counter 反推实时 TPOT 裕度会因微秒级系统抖动在阈值边界算出不同分块词数（如 4096 对 8192），导致跨卡集合通信永久死锁；须改用全卡确定性一致的整数队列状态或跨秩广播。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8+EP8"
+     ],
+     "evidence": [
+      "rn_srv_tp8_zero_timer_queue_pacing_r3"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_srv_tp8_zero_timer_queue_pacing_r3"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_serving",
+   "topic": "serving.routing",
+   "domain": "serving"
+  },
+  {
+   "id": "serving.routing.gateway_extproc_and_bucket_routing",
+   "kind": "established",
+   "title": "云原生网关外部处理集成与免分词长度分桶选路",
+   "summary": "在 K8s 入口经 Envoy ext_proc 单跳注入目标实例与 Attention-DP 秩请求头，或在无分词器网关按输入长度分桶物理隔离长短流量，并配置带过载逃逸的会话粘连。",
+   "principles": [
+    "P03",
+    "P08",
+    "P09"
+   ],
+   "idea": {
+    "problem": "在七层网关后串联独立推理代理会增加双跳网络与长 JSON 重复解析延迟；而在前缀复用低且网关无分词器的场景下，少量十万 token 级超长冷请求与短请求混池会严重阻塞短交互请求。",
+    "insight": "借助 Envoy ext_proc 外部处理机制，可在单层云原生网关内完成分词前缀匹配并直接写入目标 Pod 与 DP 秩请求头，省去二层代理跳转开销并恢复块级缓存命中；对于低复用双峰负载，由于排队等待随服务时长变异系数平方急剧放大，直接按原始请求体长度把超长请求与短请求分流到物理隔离的实例池，无需分词即可截断短请求池的服务时间方差、消除队头阻塞。",
+    "how": [
+     "在 K8s 部署推理池并挂载端点选择插件（EPP），通过 Envoy ext_proc 订阅引擎指标与块级 KV 事件，一次性写入目标实例及 DP 秩请求头并剥离外部客户端伪造的路由头。",
+     "当前缀命中率 ≤ 0.3 且输入长度呈长短双峰分布时，按算力消耗比例划分独立短池与长池，配置完整覆盖 [0, max_ctx] 的长度分桶路由（如 sgl-router --chat-routing reorg）。",
+     "在各分桶池内部按预计排队等待、未命中 token 数与在途请求数挑选最轻实例；对无分词器的纯线性单会话续接流量，开启带负载逃逸（balanced）的会话粘连。"
+    ],
+    "when_to_think": "当集群统一经由 Envoy 网关接入且需要 token 级缓存或 DP 秩级选路，或低前缀复用场景下混入少量十万 token 级冷长请求拖慢短交互延迟时，应考虑采用该方法。"
+   },
+   "physics": "ext_proc 单跳集成净省时间 ΔTTFT = (O_eff − O_rand) / R_pf − T_route（省去二层代理双跳）；按长度物理分池通过压低短池服务时长平方变异系数 Cv_short² 削减排队等待 W_q ∝ [ρ/(1−ρ)]·(Cv² + Ca²)·E[S]/2；纯会话粘连的跨会话公共前缀命中率上限仅为 1/N_inst。",
+   "ceiling": "ext_proc 方案可对齐原生路由器的块级缓存命中率；免分词长度分桶以零分词开销彻底消除跨量级队头阻塞，但静态分池间无法自动互借空闲算力。",
+   "variants": [
+    {
+     "name": "Envoy ext_proc 端点选择插件（GAIE / EPP）",
+     "when": "以 K8s Envoy 为统一流量入口，同时需要块级 KV 亲和、LoRA 亲和或 DP 秩直连选路时",
+     "note": "由 EPP 计算最优目标并注入 Pod 地址与 DP 秩请求头，Envoy 一步直达后端引擎。"
+    },
+    {
+     "name": "免分词输入长度分桶隔离（reorg buckets）",
+     "when": "前缀命中率 ≤ 0.3 且混有 ≥ 64K token 超长冷请求严重拖慢短交互请求时",
+     "note": "直接按请求字符或字节长度零分词分流，将短交互池与超长预填池物理隔离。"
+    },
+    {
+     "name": "带过载逃逸的会话粘连（session_aware balanced）",
+     "when": "单会话多轮线性续接为主、且网关未部署后端同款分词器时",
+     "note": "按 session_id 做 O(1) 哈希查表保持多轮亲和，同时开启 balanced 逃逸防止哈希热点偏斜。"
+    }
+   ],
+   "merged_from": [
+    "serving.routing.gaie_extproc_gateway",
+    "serving.routing.length_bucket_session"
+   ],
+   "gain_sources": [
+    {
+     "source": "物理隔离十万 token 级冷预填，消除短交互请求队头阻塞",
+     "why": "超长冷请求不再进入短交互实例池，直接截断短池服务时长方差 Cv²，保障短请求亚秒级首字响应。",
+     "typical": "回放证实前 1% 超长冷预填主导混合流 TTFT p99，暂无独立公开百分比",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，NVFP4"
+     ],
+     "evidence": [
+      "rn_srv_sgl_router_reorg_buckets",
+      "rn2_sz_kv_nic_wall_t02"
+     ]
+    },
+    {
+     "source": "单层 Envoy 集成块级智能选路，省去二层独立代理跳转",
+     "why": "在网关入口一步注入目标 Pod 与 DP 秩头，免除盲目轮询以及多层代理对大请求 JSON 的重复反序列化。",
+     "typical": "每跳省约 0.5–2 ms 代理解析与转发耗时",
+     "evidence": [
+      "rn2_srv_gaie_extproc_arch",
+      "rn2_srv_dynamo_gaie_token_router",
+      "rn2_srv_dynamo_gaie_headers"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "长度分桶配置未覆盖模型最大上下文导致合法超长请求被拒",
+     "symptom": "长度合规的超长上下文请求在网关层直接收到 HTTP 400 报错。",
+     "cause": "sgl-router 的分桶路由对未落入任何已声明长度区间的请求直接返回 400 错误。",
+     "mitigation": "确保最后一个分桶的上限大于等于模型最大上下文长度（context_length），上线前做边界长度冒烟测试。",
+     "evidence": [
+      "rn_srv_sgl_router_reorg_buckets"
+     ]
+    },
+    {
+     "issue": "无逃逸的强粘连叠加提前锁解码槽导致单慢节点拖垮全池",
+     "symptom": "单台预填实例积压近半数请求并长期占满后端解码槽，全池 TTFT p50 飙升至数十秒。",
+     "cause": "会话哈希自然偏斜叠加严格粘连（prefer）无法溢出，再配合预填前提前占槽（early）固定全局解码并发。",
+     "mitigation": "会话粘连必须启用带逃逸的 balanced 模式；若业务包含更换 session_id 的子代理分支，应改用块级 cache_aware 选路。",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，NVFP4 6xPP4 PD"
+     ],
+     "evidence": [
+      "rn2_srv_reanchor_early_slot_slow_p",
+      "rn_srv_sgl_router_affinity_modes"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TTFT",
+    "low_pct": null,
+    "high_pct": null,
+    "assumption": "视长短流量配比或前缀共享率及原网关是否为轮询；实例数>=2",
+    "basis": "supported",
+    "evidence": [
+     "rn2_srv_gaie_extproc_arch",
+     "rn_srv_sgl_router_reorg_buckets"
+    ]
+   },
+   "evidence_tier": "supported",
+   "implementations": [
+    {
+     "name": "K8s GAIE + llm-d / AIBrix / Dynamo EPP",
+     "where": "`gateway-api-inference-extension`、`llm-d`、AIBrix、Dynamo v1.2–1.4",
+     "verified_platforms_dtypes": "K8s Envoy 配 SM90/SM100/SM103/SM120 后端",
+     "verified_models": "稠密、MoE、多模态与多 LoRA",
+     "perf_and_pitfalls": "可同时写入目标实例与 dp-rank 请求头并内置 lora-affinity-scorer；注意 Dynamo v1.2.1 的 GAIE 插件暂不支持动态 LoRA。",
+     "status": "DOC_CLAIM",
+     "refnotes": [
+      "rn2_srv_gaie_extproc_arch",
+      "rn2_srv_llmd_precise_kv_render",
+      "rn2_srv_llmd_lora_affinity",
+      "rn2_srv_dynamo_gaie_token_router",
+      "rn2_srv_dynamo_gaie_headers"
+     ]
+    },
+    {
+     "name": "sgl-router `--chat-routing reorg` 与 `session_aware`",
+     "where": "`sgl-router/ARCHITECTURE.md` §1.1–1.4",
+     "verified_platforms_dtypes": "Rust 网关配 SM90/SM100/SM103/SM120",
+     "verified_models": "OpenAI 接口兼容模型",
+     "perf_and_pitfalls": "同分桶内按预计排队耗时、未命中 token 数与在途请求数择优；分桶区间若有遗漏会对未覆盖长度返回 HTTP 400。",
+     "status": "DOC_CLAIM",
+     "refnotes": [
+      "rn_srv_sgl_router_reorg_buckets",
+      "rn_srv_sgl_router_affinity_modes"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_serving_routing_gaie_and_bucket_quick",
+     "title": "在 K8s 网关接入块级 EPP 注入 DP 秩头，或对低复用双峰流量启用长度分桶隔离",
+     "track": "quick_cherry_pick",
+     "trigger": "K8s 默认轮询导致前缀命中率低，或 prefix_hit ≤ 0.3 且 ≥ 64K 长请求将短请求 TTFT p99 拖慢 3 倍以上",
+     "expected_gain": "恢复块级与 DP 秩级缓存命中，或彻底消除超长冷请求对短请求的队头阻塞",
+     "gain_estimate": {
+      "low_pct": null,
+      "high_pct": null,
+      "metric": "TTFT",
+      "assumption": "视共享度或长短配比",
+      "basis": "supported"
+     },
+     "effort": "低",
+     "handoffs": [
+      "sizing",
+      "kvcache",
+      "audit"
+     ],
+     "evidence": [
+      "rn2_srv_gaie_extproc_arch",
+      "rn2_srv_dynamo_gaie_token_router",
+      "rn_srv_sgl_router_reorg_buckets"
+     ]
+    },
+    {
+     "id": "op_serving_routing_extproc_prefix_window_and_lora",
+     "title": "实现超长请求体前窗口流式哈希截断与 GAIE 版本化 LoRA 路由键接线",
+     "track": "long_term",
+     "trigger": "十万 token 大请求体在 ext_proc 全量缓冲耗时明显，或需在 Dynamo GAIE 下运行动态多 LoRA",
+     "expected_gain": "预计超长请求尾 TTFT 降低 5%–20%",
+     "gain_estimate": {
+      "low_pct": 5,
+      "high_pct": 20,
+      "metric": "TTFT",
+      "basis": "theory"
+     },
+     "effort": "高",
+     "handoffs": [
+      "kvcache",
+      "audit"
+     ],
+     "evidence": [
+      "rn2_srv_dynamo_gaie_token_router",
+      "rn2_srv_llmd_lora_affinity"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "sizing",
+     "target": "sizing.capacity_and_pd_planning.pd_and_multistage_ratio_allocation",
+     "ask": "按长短请求流量分布核算短池与长池的算力需求比及分卡数量",
+     "contract": "长短两池稳态利用率偏差 < 15%"
+    },
+    {
+     "to_role": "auditor",
+     "target": "audit.stats_and_accuracy_gates.paired_full_eval_and_nondeterminism",
+     "ask": "核验网关 EPP 分词结果与引擎完全一致，且入口已剥离外部伪造的内部路由头",
+     "contract": "特殊控制词与多模态占位符切分 100% 一致"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "子代理派发新 session_id 时使用 session_aware 会丢失父会话前缀复用",
+     "type": "CONFIG_TRAP",
+     "detail": "多智能体工作流为子任务生成新 session_id 时，session_aware 无法识别共享的父级长上下文（实测命中率仅 37.5%，改用块级 cache_aware 后升至 88.7%）。",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，NVFP4 6xPP4 PD"
+     ],
+     "evidence": [
+      "rn2_srv_reanchor_router_ca_45layer"
+     ]
+    },
+    {
+     "title": "混淆 KV 事件通知与实际张量搬运，以及 GAIE v1.2.1 动态 LoRA 限制",
+     "type": "VERSION_TRAP",
+     "detail": "ZMQ KV 事件仅向网关通告缓存块驻留位置、并不跨机搬运 KV 张量；此外 Dynamo v1.2.1 的 GAIE 模式不支持同时启用动态 LoRA。",
+     "evidence": [
+      "rn2_srv_aibrix_kv_events_vs_offload",
+      "rn2_srv_dynamo_gaie_token_router"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_srv_aibrix_extproc_autoscale"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_serving",
+   "topic": "serving.routing",
+   "domain": "serving"
+  },
+  {
+   "id": "serving.routing.pd_joint_cost_couple",
+   "kind": "proposal",
+   "title": "预填缓存收益与跨网 KV 传输拥塞联合配对选路",
+   "summary": "设想方案：多机 P-D 分离网关对候选（预填，解码）实例配对进行联合代价评分，统筹未命中重算耗时、跨网在途传输排队与解码显存水位以最小化首字延迟。",
+   "principles": [
+    "P07",
+    "P09",
+    "P08",
+    "P03"
+   ],
+   "idea": {
+    "problem": "常规 P-D 分离网关先独立选预填节点、再独立选解码节点，忽略了特定（预填，解码）配对之间的网卡在途传输积压与跨机架收敛链路慢速开销。",
+    "insight": "在每 token KV 字节较大或共享网卡拓扑下，热门预填节点出口网卡积压多笔大 KV 传输所带来的排队等待，往往比改选同机架次优预填节点多算几千个未命中 token 更慢，还会延长解码缓冲槽的空置时间。网关维护各节点收发在途字节并对候选（p, d）配对联合计算总首字耗时，即可主动避开拥塞链路与慢速跨机架路径。",
+    "how": [
+     "在网关侧实时维护各预填实例出口在途字节 Q_tx(p)、各解码实例入口在途字节 Q_rx(d)，以及各配对间连接器的实测有效带宽 BW(p, d)。",
+     "每次派单时原子累加预计需传的增量 KV 字节 V_kv = (L_in − O_D)·B_kv，收到交接完成回执或请求取消/超时事件时原子核销。",
+     "选择使联合代价 C(p, d) = T_queue(p) + max(0, L_in − O_P)/R_pf + T_repack + (V_kv + max(Q_tx(p), Q_rx(d)))/BW(p, d) + α·W_eff(d) 最小的配对；大规模池先按前缀与负载剪枝为 Top-4 × Top-4 再精确评估。"
+    ],
+    "when_to_think": "当多机 P-D 分离集群服务 kv_bytes_per_tok ≥ 32 KB 的模型、采用多卡共享网卡或跨机架带宽收敛拓扑，且观测到预填完成后等待 KV 传输的 p99 耗时明显拉长时，可评估该设想方案。"
+   },
+   "physics": "联合首字代价 J(p, d) = T_route + T_queue(p) + max(0, L_in − O_P)/R_pf + T_repack + ((L_in − O_D)·B_kv + max(Q_tx(p), Q_rx(d)))/BW(p, d) + λ_mem·Φ(W_eff(d) + L_kv)；只要省下的传输等待 ΔT_xfer > ΔO_P/R_pf + ΔT_queue(p)，改选同机架次优预填配对即可净省 TTFT。",
+   "ceiling": "当共享网卡或跨机架链路成为瞬时瓶颈时可消除热门预填节点的出口传输长尾；若配备 1:1 400G RDMA 或 NVL72 且模型每 token KV 极小（传输占 TTFT < 3%），则理论增益接近 0。",
+   "variants": [
+    {
+     "name": "全矩阵 M_P × M_D 精确联合评分",
+     "when": "中小型 P-D 分离集群（规模 ≤ 16P × 16D）",
+     "note": "逐一遍历所有显存水位达标的（预填，解码）配对求全局最小首字代价，计算耗时在微秒级。"
+    },
+    {
+     "name": "Top-K 候选剪枝与滑动窗口带宽校准",
+     "when": "大规模实例池，或底层交换机与训练/存储共享存在外部背景流量时",
+     "note": "仅对初筛出的 Top-4 P × Top-4 D 做交叉评分，并根据近期真实传输耗时滑动修正有效带宽 BW(p, d)。"
+    }
+   ],
+   "merged_from": [
+    "serving.routing.pd_joint_cost_couple"
+   ],
+   "gain_sources": [
+    {
+     "source": "主动避开热门预填节点出口网卡积压与跨机架慢速链路（机制推导）",
+     "why": "将网卡在途字节与配对实测带宽纳入选路代价，防止多条长上下文大 KV 请求同时挤爆同一张共享网卡。",
+     "typical": "理论推导（待验证）",
+     "evidence": [
+      "rn2_sz_kv_nic_wall_t02",
+      "rn_srv_dynamo_kv_cost_formula"
+     ]
+    },
+    {
+     "source": "缩短慢传输期间解码侧缓冲槽的空置占用时长（机制推导）",
+     "why": "压低跨网传输排队等待可直接缩短解码端 extra_slots 的持槽空等窗口，提升槽位周转率。",
+     "typical": "理论推导（待验证）",
+     "evidence": [
+      "rn2_srv_reanchor_early_slot_slow_p"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "低 KV 字节模型搭配满配高速 RDMA/NVLink 时无实际收益",
+     "symptom": "开启联合配对选路后，选出的节点与独立选路几乎一致，TTFT 无可测改善。",
+     "cause": "低秩压缩 KV 模型在 8×400G RDMA 下跨池传输仅占总带宽不足 4%，网络并非瓶颈。",
+     "mitigation": "立项前先核算单次长请求传输耗时 L_in_p90 · kv_bytes_per_tok / BW_node，仅在单次传输超过 50 ms 时才投入开发。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，NVFP4"
+     ],
+     "evidence": [
+      "rn2_sz_kv_nic_wall_t02"
+     ]
+    },
+    {
+     "issue": "网关看不见集群外背景争抢流量，或请求异常断连漏核销在途字节",
+     "symptom": "外部任务抢占带宽导致预测偏乐观，或客户端中途断连后网关账面在途字节长期虚高。",
+     "cause": "网关仅累计自身派发的流量，且异常中断路径若未触发完成回调会导致在途计数泄漏。",
+     "mitigation": "利用每次交接实测耗时滑动修正有效带宽 BW(p, d)，并为每笔在途传输账目绑定超时自动核销（TTL）。",
+     "evidence": []
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TTFT",
+    "low_pct": 10,
+    "high_pct": 30,
+    "assumption": "多机 P-D 分离跑 kv_bytes_per_tok>=32768 或共享网卡，传输排队占 TTFT p99>=25% 时的理论估计",
+    "basis": "theory",
+    "evidence": [
+     "rn2_sz_kv_nic_wall_t02",
+     "rn_srv_dynamo_kv_cost_formula"
+    ]
+   },
+   "evidence_tier": "theory",
+   "opt_points": [
+    {
+     "id": "op_serving_routing_pd_joint_scorer_proto",
+     "title": "构建 Top-K P×D 联合缓存与传输代价选路原型并验证",
+     "track": "long_term",
+     "trigger": "监控显示预填计算完成后等待 KV 跨网传输完成的 p99 耗时超过 200 ms",
+     "expected_gain": "预计 TTFT p99 降 10%–30%",
+     "gain_estimate": {
+      "low_pct": 10,
+      "high_pct": 30,
+      "metric": "TTFT",
+      "basis": "theory"
+     },
+     "effort": "低",
+     "handoffs": [
+      "comm",
+      "sizing"
+     ],
+     "evidence": [
+      "rn2_sz_kv_nic_wall_t02",
+      "rn_srv_dynamo_kv_cost_formula"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "comm",
+     "target": "comm.kv_transfer.zero_copy_rdma_mnnvl_and_nixl",
+     "ask": "提供各（预填，解码）拓扑配对下的连接器端到端实测有效带宽与分片重排耗时 T_repack",
+     "contract": "传输耗时估算误差 ≤ 20%"
+    },
+    {
+     "to_role": "sizing",
+     "target": "sizing.capacity_and_pd_planning.five_ceilings_and_kv_capacity",
+     "ask": "在 0 卡时规划阶段核算目标模型与负载下的跨池 KV 网卡带宽占比",
+     "contract": "提前筛除网络传输占比 < 5% 的低收益场景"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "忽略非对称 TP/EP 分片重排开销，直接套用裸网卡线速高估 BW(p, d)",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "预填与解码采用非对称并行切分时需经暂存缓冲区重排 KV 布局，必须代入连接器端到端实测吞吐而非 ib_write_bw 裸测线速。",
+     "evidence": [
+      "rn2_cm_sglang_pd_hetero_staging_buffer"
+     ]
+    }
+   ],
+   "validation_plan": {
+    "minimal_experiment": "先用 0 卡时回放线上多机轨迹，对比独立选 P/D 与联合最小化 C(p, d) 的模拟 TTFT p99；模拟改善 ≥ 10% 后再在 2P2D 环境运行对称 ABBA 压测。",
+    "success_criteria": "2P2D 实测跨网传输等待 p99 降低 ≥ 25%，TTFT p99 保守净改善 ≥ 10%（> 2σ），且网关单核 CPU 增幅 < 0.5%。",
+    "kill_criteria": "0 卡时回放显示跨网传输排队占 TTFT p99 比例不足 5%，或 2P2D 上机实测改善不足 3%。",
+    "effort": "低"
+   },
+   "risks": [
+    "当模型每 token KV 字节很小且配备满速 RDMA 或 NVL72 时，传输占比过低导致实际收益接近 0。",
+    "若取消或超时异常分支漏做原子核销，会导致网关记录的在途字节持续虚高并扭曲选路。"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_serving",
+   "topic": "serving.routing",
+   "domain": "serving"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "serving.routing.fanout_aware_prefix_replication",
+   "why": "重复/设想限额：已由挂起前缀与延迟门控冷探索覆盖"
+  },
+  {
+   "v2_method": "serving.routing.live_decode_kv_migration",
+   "why": "侵入重且无实测：需改步边界同步并争抢 RDMA"
+  }
+ ],
+ "domain": "serving"
+}

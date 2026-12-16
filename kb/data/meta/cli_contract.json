@@ -1,0 +1,44 @@
+[
+ {
+  "cmd": "rsi kb index",
+  "args": "[--root <kb_dir>] [--out <kb_index.json>] [--check] [--json]",
+  "returns": "遍历知识库四级树（L0 `OVERVIEW.md`、L1 `TOPIC.md`、L2 `GUIDE.md`、L3 `cards/*.md`）、`refs/*.json`（拆出 `ref` 与每条 `refnote`）及 `domains/*/scripts/*` 工具，不写死领域名或卡片数（`rn_meta_b2_kb_decouple`），生成紧凑 `kb_index.json`（含 `format_version`、全局 `kb_fingerprint` 64-hex SHA256 及按 `id` 字典序排列的节点：`{id, lvl, parent, role, title, sum, requires_traits, track, status, path, sha256, bytes}`）。`--check` 为无副作用干跑，校验索引与磁盘源文件 SHA256 零漂移；stdout 返回 `{nodes_by_lvl, refs, refnotes, index_bytes, kb_fingerprint, stale}`。",
+  "budget": "stdout 统计 <= 1024B（1KB）；`kb_index.json` 单节点序列化硬上限 <= 400B（Agent 禁止直接整文件 Read `kb_index.json`，一律经 `find/route/show` 按需消费）。",
+  "example": "python3 -m rsi kb index --check --json && python3 -m rsi kb index --out kb_index.json"
+ },
+ {
+  "cmd": "rsi kb find",
+  "args": "[<query>] [--lvl L0|L1|L2|L3|op|rn|tool] [--role <owner_role>] [--topic <d.topic>] [--traits <k:v,...>] [--track quick_cherry_pick|long_term|practice] [--status <STATUS>] [--include-legacy] [--limit <N=12>] [--json]",
+  "returns": "只读查询 `kb_index.json`（默认过滤 `LEGACY_BRANCH`，按 `id` 命中×3 + `title`×2 + `sum/traits`×1 + `STATUS_RANK` 排序），返回 `{total_matched, returned, truncated_count, bytes_used, items:[{id, lvl, role, parent, title, sum, requires_traits, track, status, path, sha256}]}`（`rn_meta_pf_kb_cli`）。直接提供提案与学习回执所需的条目 `id + sha256`。",
+  "budget": "单次响应硬上限 <= 4096B（4KB）；逐条累加 `bytes` 超过 4096B 或达 `--limit` 立即截断并置 `truncated_count > 0`，提示追加 `--topic`/`--lvl`/`--traits` 收敛。",
+  "example": "python3 -m rsi kb find \"wide_ep\" --role decode --traits arch:sm120,attn:mla --track quick_cherry_pick --limit 8"
+ },
+ {
+  "cmd": "rsi kb show",
+  "args": "<id> [<id2> ...] --level summary|full [--with-cards] [--with-refnotes] [--max-bytes <B>] [--json]",
+  "returns": "分层按需读取条目内容与精确 `sha256`（`rn_meta_pf_kb_cli`）：① `--level summary`（默认）返回 `{id, lvl, path, sha256, title, summary, physics_or_ceiling, requires_traits, opt_points_brief:[{id,track,trigger,expected_gain}], pitfalls_brief:[{type,title}], handoffs, refnotes}`，不展开长表；② `--level full` 返回对应源文件全文（L0 `OVERVIEW.md` / L1 `TOPIC.md` / L2 `GUIDE.md` / L3 单卡 / `rn` 完整 `<=3` 条短引用与 `numbers` + 所属 `ref` 元数据），传 `--with-cards` 附带本方法下 L3 卡索引与 `sha256`。",
+  "budget": "`--level summary` 单条 <= 1200B、单次批量响应 <= 4096B（4KB）；`--level full` 受源文件层级预算约束（L0 <= 3KB、L1 <= 6KB、L2 <= 8KB、rn <= 600B），单次总输出默认 <= 12288B（对齐 `flow_spec` 12KB 上限，`rn_meta_fs_budgets`）。",
+  "example": "python3 -m rsi kb show decode.parallelism.wide_ep --level summary && python3 -m rsi kb show decode.parallelism.wide_ep --level full --with-refnotes"
+ },
+ {
+  "cmd": "rsi kb route",
+  "args": "--profile <cases/<id>/profile.json> [--anatomy <anatomy_report.json>] [--role <owner_role>] [--track quick_cherry_pick|long_term] [--explain-gated] [--limit <N=15>] [--json]",
+  "returns": "输入 Case 硬件/网络/存储/模型/负载/SLA 画像与可选解剖耗时桶（亦支持 `--traits <k:v,...> --num '<json>'` 无文件推演），执行 `requires_traits` 硬过滤 → L0 `routing_rules` 命中 → 证据权重与瓶颈缺口排序 → 预算截断（`rn_meta_kh_rfc0005_elig`），返回 `{profile_sha256, matched_rules, ranked_candidates:[{id, lvl, role, track, status, score, gap_ms, sum, path, sha256, handoffs}], gated_out:[{id, missing_traits}], truncated_count, bytes_used}`。",
+  "budget": "单次响应硬上限 <= 4096B（4KB）（`--explain-gated` 仅返回前 5 条被硬过滤淘汰的方法及缺失 trait，占用 <= 512B 计入 4KB 总额）。",
+  "example": "python3 -m rsi kb route --profile cases/dsv41f/profile.json --anatomy cases/dsv41f/anatomy_report.json --role kernels --explain-gated"
+ },
+ {
+  "cmd": "rsi kb fetch",
+  "args": "<rn_id> [--cache-only] [--max-bytes <B=6144>] [--summarize-via-light] [--json]",
+  "returns": "当 `refnote` 短引用（`<=600B`）不足以确认算子寄存器/API/PR 细节时，按 `rn_id` 绑定的 `ref.url` 与精确 `anchor`（章节/URL 片段/`file:line`/PR#/页码）定位原始小节（`rn_meta_pf_refnote_split`）：本地 `local_code|local_experiment` 直接按行切片只读提取；外部来源优先读取 `.rsi_cache/kb_fetch/<content_sha256>.md` 共享缓存，缓存未命中时若非 `light` 角色（`--cache-only`）则返回派发 `doc_summarizer` 的精确命令，严禁 `heavy/medium` 抓读整篇外部长文（`rn_meta_fs_light_guard`）。",
+  "budget": "原始锚点小节缓存切片 <= 6144B（6KB）；经 `--summarize-via-light` 提炼返回调用方的结构化摘要 <= 2048B（2KB）；`--help` 说明 <= 3072B（`rn_meta_fs_budgets`）。",
+  "example": "python3 -m rsi kb fetch rn_meta_llmstxt_links --cache-only --max-bytes 4096"
+ },
+ {
+  "cmd": "rsi kb lint",
+  "args": "[--root <kb_dir>] [--strict] [--check-privacy] [--json]",
+  "returns": "供 CI `checks/rsi_gate.py`、测试 `T18` 及 S4 `pr-sync` 前置调用的知识库静态契约校验器（`rn_meta_pf_kb_contract_t18`），返回 `{ok, checked_files, index_fresh, violations:[{code, severity, path, detail}]}`。核验：① L0<=3KB/L1<=6KB/L2<=8KB/ref<=1KB/refnote<=600B/index节点<=400B 及 `summary<=120` 字；② `requires_traits` 全属注册词表；③ 零悬空 `rn_*`/`handoff.target`/卡片映射且 ID 全局唯一；④ 开放世界合规（禁无物理理由平台限制，私有开关标 `LEGACY_BRANCH`，守卫标 `VERSION_TRAP`+`file:line`）；⑤ `--check-privacy` 拦截内网 IP/主机名/个人路径；⑥ `kb_index.json` SHA256 一致。",
+  "budget": "校验通过时 <= 512B；存在违规时最多输出前 25 条结构化错误明细，硬上限 <= 4096B（4KB）。",
+  "example": "python3 -m rsi kb lint --strict --check-privacy --json"
+ }
+]

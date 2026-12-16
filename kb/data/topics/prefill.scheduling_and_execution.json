@@ -1,0 +1,1065 @@
+{
+ "id": "prefill.scheduling_and_execution",
+ "category": "parallelism_and_execution",
+ "owner_role": "prefill",
+ "title": "预填分块调度、冗余计算裁剪与跨层执行重叠",
+ "summary": "分块预算与防饥饿排序、无损裁剪冗余计算、分段图预热与异步重叠，压低首字延迟。",
+ "principles": [
+  "P01",
+  "P02",
+  "P03",
+  "P04",
+  "P06",
+  "P08",
+  "P09"
+ ],
+ "core_idea": "建立预填阶段的首字延迟（TTFT）分解与单步执行模型：围绕请求排序策略、单步分块 token 数 M、无损冗余计算裁剪、分段 CUDA Graph 档位与异构流重叠五个旋钮，同时控制排队等待与单步执行耗时。",
+ "model": {
+  "objective": "在输出数值等价、峰值激活加静态图与 KV 不超显存预算、且同池混部时解码 ITL/TPOT 不违约的前提下，降低 TTFT 各分位延迟并保持每卡预填吞吐不下降。",
+  "equations": [
+   "延迟分解与排队等待：TTFT = T_queue + Σ_k T_step(M_k) + T_io_exp；开环均值排队 W_q ≈ ρ/(1 - ρ) · (C_a² + C_s²)/2 · E[S]，先来先服务下短请求最坏需等在途长请求剩余的 K_rem 步，在子块边界可抢占暂停时最坏等待降至单步 T_step。",
+   "单步分块上下界与混部关系：单步耗时 T_step(M) = t_fix + γ_trim · M · t_tok + T_comm_exp；分块下界 M_low 需同时越过 Roofline 算力拐点 M_ridge 并摊薄每步固定开销 t_fix，上界 M_high 受剩余激活显存与混部单步停顿预算 ITL_max - T_dec(b) 约束；混部平均解码放大比为 1/(1 - ρ_P)，只取决于预填占时比 ρ_P，改变 chunk 大小只削减单步峰值停顿而不改变平均放大比。",
+   "计算裁剪与重叠净收益：无损去填充、跨请求共享前缀合并、局部滑窗有界回放与末层仅算尾词将计算系数压至 γ_trim < 1；两阶段并发重叠仅当 (T_A + T_B) > max(T_A(1 + c_A), T_B(1 + c_B)) + t_exp 时才有净省时。"
+  ],
+  "tradeoffs": [
+   "缩小分块 M vs 增大分块 M：缩小 M 能缩短后到短请求的队头阻塞并压低混部单步 ITL 尖峰，但每步固定调度开销占比上升、矩阵变窄偏离算力峰值，反而拉高总忙时比 ρ_P。",
+   "短请求先算与子块级让位 vs 公平老化：按扣除缓存命中后的新增 token 数从小到大排序先算或子块级让位能显著压低热短请求的 TTFT，但会推迟长冷请求；调大老化权重可防止长请求饥饿，代价是拉高中位延迟。",
+   "分段 CUDA Graph 档位密度 vs 状态池容量：加密分块图档位能减少变长向上取整的无效填充计算，但每个档位的私有工作区都会扣减可用 KV 显存池。"
+  ],
+  "breaks_when": [
+   "开启占 SM 的异步通信核与已跑满算力的预填矩阵乘争抢硬件资源，导致争用放慢率 c_A 超过掩盖收益。",
+   "首次遇到未预热的分块档位触发运行期 JIT 编译阻塞主线程，或变长裁剪打断静态图退回逐算子动态发射。"
+  ]
+ },
+ "physics": "延迟分解与排队等待：TTFT = T_queue + Σ_k T_step(M_k) + T_io_exp；开环均值排队 W_q ≈ ρ/(1 - ρ) · (C_a² + C_s²)/2 · E[S]，先来先服务下短请求最坏需等在途长请求剩余的 K_rem 步，在子块边界可抢占暂停时最坏等待降至单步 T_step。；单步分块上下界与混部关系：单步耗时 T_step(M) = t_fix + γ_trim · M · t_tok + T_comm_exp；分块下界 M_low 需同时越过 Roofline 算力拐点 M_ridge 并摊薄每步固定开销 t_fix，上界 M_high 受剩余激活显存与混部单步停顿预算 ITL_max - T_dec(b) 约束；混部平均解码放大比为 1/(1 - ρ_P)，只取决于预填占时比 ρ_P，改变 chunk 大小只削减单步峰值停顿而不改变平均放大比。；计算裁剪与重叠净收益：无损去填充、跨请求共享前缀合并、局部滑窗有界回放与末层仅算尾词将计算系数压至 γ_trim < 1；两阶段并发重叠仅当 (T_A + T_B) > max(T_A(1 + c_A), T_B(1 + c_B)) + t_exp 时才有净省时。",
+ "glossary": [
+  {
+   "term": "LPM / HRRN / UniBoost",
+   "plain": "LPM 先调前缀命中最长者；HRRN 按等待量/待算词数升权；UniBoost 用有界偏移限插队。"
+  },
+  {
+   "term": "cu_seqlens",
+   "plain": "一维无补零拼接时标记各序列起止的前缀和数组。"
+  },
+  {
+   "term": "SWA Bounded Replay",
+   "plain": "源层后的滑窗层只算每请求末尾滑窗内的词。"
+  },
+  {
+   "term": "TBO / SBO / POD / PDL",
+   "plain": "TBO（双微批）、SBO（不切批）交错专家通信与计算；POD 同 SM 并发预填与解码注意力；PDL 重叠相邻核尾与头。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "高命中混入长冷输入（不保证全面）",
+   "num": {
+    "prefix_hit": ">=0.5",
+    "isl_p99": ">=16384"
+   },
+   "first_methods": [
+    "prefill.scheduling_and_execution.lpm_preempt_and_fair_order",
+    "prefill.scheduling_and_execution.chunked_budget_and_pacing"
+   ]
+  },
+  {
+   "when": "跨层共享 KV + 滑窗长输入（不保证全面）",
+   "requires_traits": [
+    "attn:swa",
+    "xlayer:kv_share"
+   ],
+   "num": {
+    "isl_p50": ">=2048"
+   },
+   "first_methods": [
+    "prefill.scheduling_and_execution.ragged_unpad_and_chunk_trim",
+    "prefill.scheduling_and_execution.piecewise_cudagraph_and_prewarm"
+   ]
+  },
+  {
+   "when": "混合线性变长/多轮预填（不保证全面）",
+   "requires_traits": [
+    "attn:hybrid_linear"
+   ],
+   "num": {
+    "isl_p50": ">=1024"
+   },
+   "first_methods": [
+    "prefill.scheduling_and_execution.piecewise_cudagraph_and_prewarm",
+    "prefill.scheduling_and_execution.ragged_unpad_and_chunk_trim"
+   ]
+  },
+  {
+   "when": "高并发长文含通信、跨池或外存 I/O（不保证全面；末项为设想）",
+   "num": {
+    "isl_p50": ">=8192",
+    "concurrency": ">=16"
+   },
+   "first_methods": [
+    "prefill.scheduling_and_execution.chunked_budget_and_pacing",
+    "prefill.scheduling_and_execution.prefill_io_and_stage_overlap",
+    "prefill.scheduling_and_execution.last_layer_final_token_slice"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "prefill.scheduling_and_execution.chunked_budget_and_pacing",
+   "kind": "established",
+   "title": "分块预算、动态分块与混部攒批",
+   "summary": "按每秩词数预算将长输入切块并对齐 KV 页大小，随队列水位动态切换大小分块，并在同池混部下对零碎短单做毫秒级攒批，兼顾预填算力利用率与解码低停顿。",
+   "principles": [
+    "P01",
+    "P02",
+    "P05",
+    "P08"
+   ],
+   "idea": {
+    "problem": "超长输入整条前向容易撑爆瞬态激活显存，并在同池混部下把在途解码阻塞数秒；反之分块过小或零碎短单来一单发一单，又会放大步间调度交接开销，使线性层矩阵乘退化到访存受限区。",
+    "insight": "因果注意力按序列切块分段计算与整条前向数值完全等价。按每个注意力秩的行数 M_rank 设定预算并对齐 KV 页大小，既能把峰值激活控制在显存内，又能维持矩阵乘算术强度；同池混部下缩小 M_rank 只削减单步峰值停顿 M_rank·t_tok，不改变由预填忙时比 rho_P 决定的平均解码放大倍数 1/(1-rho_P)；浅队列用小分块降等待、深队列切大分块摊薄交接开销，混部零碎短单短暂攒批则减少打断纯解码静态图的频率。",
+    "how": [
+     "按全局预算 C = M_rank × D_attn 换算每秩单步词数 M_rank，并取生效 KV 页大小（32/64/128）的整数倍，避免尾页碎片与非对齐访存。",
+     "同池混部按单步 ITL 余量将 M_rank 限在 512–2048（若平均 T_dec/(1-rho_P) 已超标则需降低 rho_P 或拆成预填解码分离池）；专有池在 2048–8192 逐档扫描，取不触发 OOM 与矩阵乘退化的最高吞吐档位。",
+     "脉冲流量或长文本流水线并行开启水位双档或动态分块，并在放流前预热全部档位；混部高频零碎短单开启 PrefillDelayer，将 max_delay_ms 收紧到 10–50 ms 并配饥饿上限。"
+    ],
+    "when_to_think": "长输入预填报激活显存溢出、混部解码词间延迟随预填步周期性跳升、步间交接耗时超过 8%，或脉冲流量下固定分块顾此失彼时。"
+   },
+   "physics": "M_rank=C/D_attn；混部峰值停顿≈M_rank*t_tok，平均 TPOT≈T_dec/(1-rho_P)（仅取决于预填忙时比 rho_P）。",
+   "gain_sources": [
+    {
+     "source": "增大每秩分块摊薄步间交接开销并维持矩阵乘算力利用率",
+     "why": "分块越过拐点使线性层脱离访存受限区，单步翻倍同时让固定的步间调度与跨段交接占比减半。",
+     "typical": "4 段流水线分块从 4096 扩至 8192 后，步间开销占比由 10.7% 降至 5.6%、吞吐提升 4.0%；H100 上 32 词极小块比 4096 词慢 1.75 倍。",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)",
+      "Llama-3-8B@H100(SM90)"
+     ],
+     "evidence": [
+      "rn2_prefill_reanchor_glm53f_chunk8k",
+      "rn2_prefill_medha_adaptive_chunk_spp"
+     ]
+    },
+    {
+     "source": "按水位动态切换分块并配合切块混批消除解码长停顿",
+     "why": "波谷小分块缩短在途残余等待，波峰大分块加速排空积压，切块交错混批则消除长输入造成的数秒停顿与流水气泡。",
+     "typical": "4096/8192 水位切换使排队深度下降 39.3%、并发 2 吞吐提升 4.84%；切块混批消除了长预填单步停顿与流水线气泡。",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_prefill_reanchor_glm53f_dynchunk",
+      "rn_pf_sarathi_chunked_stall_free"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "盲目扩块撑爆激活显存或触发大行数矩阵乘选核退化",
+     "symptom": "运行长输入报 OOM，或每秩扩到 8192 行及以上时单步耗时反常倍增。",
+     "cause": "瞬态激活随分块线性增长超限，或矩阵乘库在超大行数下误选了低效分块算子。",
+     "mitigation": "逐档单压实测 TFLOP/s，封顶在退化点之前（如 8 卡数据加专家并行封顶每秩 4096 词）并对齐 KV 页整数倍。",
+     "evidence": [
+      "rn2_prefill_reanchor_dsv41_dep8_chunk4k"
+     ]
+    },
+    {
+     "issue": "浅队列固定跑超大块或沿用 PrefillDelayer 默认 5000 ms 上限",
+     "symptom": "低并发短请求 TTFT 变慢 1–2 秒，或空闲时新请求停滞数秒才启动。",
+     "cause": "浅队列大块拉长后到短单等待在途块收尾的时间；默认 max_delay_ms=5000 ms 在未凑满词数前持续空等。",
+     "mitigation": "专有池关闭 PrefillDelayer，混部收紧至 10–50 ms；浅队列改用 2048–4096 分块或开启水位动态分块。",
+     "evidence": [
+      "rn_pf_src_prefill_delayer"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 4,
+    "high_pct": 15,
+    "assumption": "专有池标定每秩行数或开水位动态分块对比默认固定小块",
+    "basis": "verified",
+    "evidence": [
+     "rn2_prefill_reanchor_glm53f_chunk8k",
+     "rn2_prefill_reanchor_glm53f_dynchunk"
+    ]
+   },
+   "evidence_tier": "verified",
+   "variants": [
+    {
+     "name": "固定每秩分块预算",
+     "when": "流量平稳的专有预填池或严控停顿的混部",
+     "note": "专有池单压选定 2048–8192 内算力饱和档，混部按停顿余量限在 512–2048，统一对齐 KV 页整数倍。"
+    },
+    {
+     "name": "队列水位与流水动态分块",
+     "when": "脉冲流量或长文本流水线各段耗时不均",
+     "note": "浅队列跑小分块降短单等待，积压时切大分块加速排空，上线前预热全部离散档位。"
+    },
+    {
+     "name": "零碎短单短暂攒批",
+     "when": "开环高频零碎短预填与解码同池混部",
+     "note": "用 10–50 ms 窗口合并零碎短单以少打断解码静态图，并在预填饥饿超限时挂起长解码让出算力。"
+    }
+   ],
+   "merged_from": [
+    "prefill.scheduling.chunked_budget",
+    "prefill.scheduling.dynamic_chunk",
+    "prefill.scheduling.pacing_delayer"
+   ],
+   "implementations": [
+    {
+     "name": "SGLang --chunked-prefill-size、PP 动态分块、PrefillDelayer",
+     "where": "scheduler.py；PR #14985；prefill_delayer.py:76-96",
+     "verified_platforms_dtypes": "SM90/100/120 · bf16/fp8/int4/nvfp4",
+     "perf_and_pitfalls": "水位双档主干未默认内置；vLLM/TRT-LLM 同类参数（后者须为 tokens_per_block 整数倍）",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn_pf_sglang_pp_dynchunk_pr14985",
+      "rn_pf_vllm_scheduler_config",
+      "rn2_prefill_trtllm_chunk_block_align"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_prefill_sweep_per_rank_chunk",
+     "title": "扫每秩分块档位",
+     "track": "quick_cherry_pick",
+     "trigger": "步间开销 >6%",
+     "gain_estimate": {
+      "low_pct": 4,
+      "high_pct": 12,
+      "metric": "吞吐",
+      "assumption": "专有池对准算术强度拐点与显存上界",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "prefill",
+     "evidence": [
+      "rn2_prefill_reanchor_glm53f_chunk8k"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_pf_overview_tpot_stall_formula",
+    "rn2_prefill_reanchor_glm53f_chunk8k",
+    "rn2_prefill_reanchor_glm53f_dynchunk",
+    "rn_pf_sarathi_chunked_stall_free",
+    "rn2_prefill_medha_adaptive_chunk_spp",
+    "rn2_prefill_reanchor_dsv41_dep8_chunk4k",
+    "rn_pf_src_prefill_delayer"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_prefill",
+   "topic": "prefill.scheduling_and_execution",
+   "domain": "prefill"
+  },
+  {
+   "id": "prefill.scheduling_and_execution.lpm_preempt_and_fair_order",
+   "kind": "established",
+   "title": "前缀匹配、子块抢占与防饥饿排序",
+   "summary": "通过有界最长前缀匹配配合子块边界锁页抢占，消除在途长冷请求对高命中短请求的多步队头阻塞，并用响应比、有界凸升权或低斜率老化防止冷请求饥饿。",
+   "principles": [
+    "P08",
+    "P09"
+   ],
+   "idea": {
+    "problem": "仅在入批前排序打断不了正在切块执行的长冷请求，后到的高命中短单仍要苦等几十步；反之无保护地让短单或热单持续插队，又会把长冷请求饿死。",
+    "insight": "长请求每算完一个子块其 KV 已入缓存池，只要在子块边界锁定已写页引用计数并暂停该长请求，就能零重算地让新到短热请求插队跑完，把队头阻塞压到最多一步。面对悬殊混流，按扣除命中后的未算词数 L_new 用最高响应比（HRRN）或有界凸升权（UniBoost）排序，既保短热单快周转，又从数学上保证冷单等待有上界。",
+    "how": [
+     "开启有界窗口 LPM 并在子块边界重查队列：遇到可一步跑完的短热请求时锁定当前长冷请求已写 KV 页引用并挂起让位，同时限制单条长请求的最大让行次数。",
+     "扣除命中后的未算词数跨度达 20:1 及以上时，启用 --schedule-policy hrrn 或带自适应指数的 uniboost，免去手工微调老化斜率。",
+     "使用最短预填优先（SPF）时将 aging_factor 控制在 0.05–0.08；多卡 TP/PP 开启跨秩一致排序（rank-invariant），防止本地时钟微秒偏差引发批次分叉死锁。"
+    ],
+    "when_to_think": "多轮高命中负载热续接 TTFT p99 出现超过 10 秒平台期、仍用默认 FCFS，或开启纯 LPM 后长冷请求尾延迟超百秒时。"
+   },
+   "gain_sources": [
+    {
+     "source": "子块边界锁页让位消除在途长冷单对短热单的多步队头阻塞",
+     "why": "无损暂停长单后，短热单不必等待剩余 K-1 个分块，还能趁前缀仍在缓存池时立即命中复用。",
+     "typical": "98.97% 前缀热命中混入突发冷单测试中，热轮 TTFT p99 从 FCFS 的 32.53 秒、非抢占 LPM 的 12.25 秒降至 3.21 秒。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_prefill_local_dsv41_lpm_preempt"
+     ]
+    },
+    {
+     "source": "按未算词数防饥饿排序，兼顾短单周转与冷单尾延迟",
+     "why": "短热单先跑缩短平均周转时间，等待中的冷长单靠累计词数或有界凸函数稳步升权免于饥饿。",
+     "typical": "100 并发较 FCFS 将 TTFT p90 降低 81.07%（50.9 秒降至 9.6 秒）、吞吐提升 39.6%，p99 压在 55.5 秒（纯 LPM 为 213.3 秒）。",
+     "observed_in": [
+      "GLM-5.2@B200(SM100)"
+     ],
+     "evidence": [
+      "rn_pf_sglang_hrrn_pr32911"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "裸开无老化的纯 LPM 饿死冷单，或将 SPF 老化斜率设到 0.15 以上",
+     "symptom": "纯 LPM 下冷单 TTFT p99 超 200 秒；SPF aging_factor>=0.15 后短单 p50 反恶化 84.8%。",
+     "cause": "纯 LPM 无等待升权致热单无限插队；老化斜率过高则让长冷单仅等几步就反超新短单。",
+     "mitigation": "LPM 配置让行上限；SPF 将 aging_factor 限在 0.05–0.08，大跨度改用 HRRN 或 UniBoost。",
+     "evidence": [
+      "rn2_prefill_reanchor_glm53f_spf_aging"
+     ]
+    },
+    {
+     "issue": "挂起长单的已写 KV 页被淘汰，或多卡按本地时钟排序分叉",
+     "symptom": "恢复执行时被迫重算已完子块，或多卡高并发卡死在集合通信上。",
+     "cause": "挂起期未锁定基数树 KV 页引用被驱逐；各进程读本地时钟存在微秒偏差导致选单不一致。",
+     "mitigation": "挂起期锁定已写 KV 页引用计数；多卡 TP/PP 启用基于步计数器的 rank-invariant 一致排序。",
+     "evidence": [
+      "rn2_prefill_hybrid_linear_gdn_page64",
+      "rn_pf_sglang_uniboost_pr35637"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TTFT",
+    "low_pct": 50,
+    "high_pct": 90,
+    "assumption": "prefix_hit>=0.5 或跨度>=20:1 时 HRRN/UniBoost 或子块抢占的 p90/热轮 p99 降幅",
+    "basis": "verified",
+    "evidence": [
+     "rn2_prefill_local_dsv41_lpm_preempt",
+     "rn_pf_sglang_hrrn_pr32911"
+    ]
+   },
+   "evidence_tier": "verified",
+   "variants": [
+    {
+     "name": "有界 LPM 叠加子块抢占",
+     "when": "高命中多轮对话偶发混入超长冷单",
+     "note": "子块边界锁页挂起在途长单让短热单一步插队，并配最大让行次数防无限挂起。"
+    },
+    {
+     "name": "HRRN 与 UniBoost",
+     "when": "高并发下未算词数跨度 >=20:1 或命中率波动",
+     "note": "按已处理词数或有界凸函数自动升权，免调斜率防饥饿并支持跨秩一致排序。"
+    },
+    {
+     "name": "SPF 低斜率老化",
+     "when": "尚未合入 HRRN 的常规长短混流",
+     "note": "aging_factor 限 0.05–0.08；vLLM 中同步拉开总部分预填槽与长预填槽的差值给短单留槽。"
+    }
+   ],
+   "merged_from": [
+    "prefill.scheduling.lpm_preempt",
+    "prefill.scheduling.spf_aging",
+    "prefill.scheduling.hrrn_uniboost"
+   ],
+   "implementations": [
+    {
+     "name": "SGLang 有界 LPM+子块抢占补丁、HRRN/UniBoost、SPF",
+     "where": "schedule_policy.py:168-178、620-722；PR #32911/#35637",
+     "verified_platforms_dtypes": "SM90/100/120 · 与精度无关",
+     "perf_and_pitfalls": "抢占补丁本地实测，HRRN 外部实测；vLLM 需 max_num_partial_prefills>max_long_partial_prefills",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn_pf_exp_dsv41_lpm_preempt_t12",
+      "rn_pf_src_hrrn_formula",
+      "rn_pf_src_spf_chunk_limit",
+      "rn_pf_vllm_scheduler_config"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_prefill_enable_hrrn_or_spf",
+     "title": "改用 HRRN 或 SPF+0.05",
+     "track": "quick_cherry_pick",
+     "trigger": "未算跨度 >=10:1",
+     "gain_estimate": {
+      "low_pct": 30,
+      "high_pct": 81,
+      "metric": "TTFT",
+      "assumption": "重尾未算词数对比 FCFS",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "prefill",
+     "evidence": [
+      "rn_pf_sglang_hrrn_pr32911",
+      "rn2_prefill_reanchor_glm53f_spf_aging"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_pf_src_schedule_policy_modes",
+    "rn_pf_sglang_uniboost_rfc48519",
+    "rn2_prefill_reanchor_dsv41_t39_spf",
+    "rn2_prefill_local_dsv41_lpm_preempt",
+    "rn_pf_sglang_hrrn_pr32911"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_prefill",
+   "topic": "prefill.scheduling_and_execution",
+   "domain": "prefill"
+  },
+  {
+   "id": "prefill.scheduling_and_execution.ragged_unpad_and_chunk_trim",
+   "kind": "established",
+   "title": "去补零、跳非末块输出头与滑窗回放",
+   "summary": "用变长一维紧缩打包与大块静态图旁路消除补零计算，在非末尾分块跳过无需采样的词表头与滑窗外草稿写入，并在跨层共享 KV 源层之后仅截取滑窗尾段回放。",
+   "principles": [
+    "P01",
+    "P02",
+    "P03",
+    "P05"
+   ],
+   "idea": {
+    "problem": "变长请求补零或向上填充粗粒度图档位、多块预填的中间分块照算大词表与草稿头，以及跨层共享 KV 滑窗模型在后半网跑满数千词，都会白耗大量算力与通信。",
+    "insight": "不取提示词对数概率（return_logprob=False）时，预填只需保留持久化缓存状态与末尾采样词：一维紧缩配 cu_seqlens 让补零归零；纯中间块不采样，可直接跳过词表投影与必被后续覆盖的滑窗草稿写环；最后全序列 KV 源层 L_src 之后的滑窗层仅依赖其末尾 W_swa 词，裁到 W_swa 行即可零损省去后半网绝大部分计算与通信。",
+    "how": [
+     "文本、视觉窗口与混合线性层统一传一维紧缩张量与 cu_seqlens 直通；有效词数 M_valid>=4096 时旁路粗桶静态图回退 Eager。",
+     "非末尾分块在词表头直接返回空切片；局部滑窗草稿仅在可跳过比例 >=25% 时，只抽取距终点 <=R_keep 的行投影写环。",
+     "同时含 kv_source_layer_ids 与晚层滑窗时开启有界回放，在 L_src 后将每请求隐状态裁为末尾 min(L_chunk, W_swa) 行。",
+     "将滑窗前缀尾状态槽扩至 2048 及以上防多轮淘汰，并关闭纯预填节点的冗余尾图池。"
+    ],
+    "when_to_think": "模型同时含局部滑窗（attn:swa）与跨层 KV 共享（xlayer:kv_share）、多块预填挂大词表或草稿头，或剖析见线性层行数大于真实有效词数时。"
+   },
+   "gain_sources": [
+    {
+     "source": "源层后仅回放滑窗尾段，大幅削减后半网计算、通信与尾状态淘汰",
+     "why": "后半网输入从数千词缩至滑窗宽度 W_swa，扩容尾槽则避免多轮对话因尾状态耗尽而重算。",
+     "typical": "后 20 层 AllGather 从 3.52 ms 降至 0.17 ms/层；配 2048 尾槽使丢失复用率从 50% 降至 6.7%，TTFT p99 从 11.73 秒降至 3.39 秒。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_prefill_reanchor_dsv41_swa_replay",
+      "rn2_prefill_reanchor_dsv41_dep8_roce_gdr",
+      "rn_kv_dsv41_swa_tails_2048"
+     ]
+    },
+    {
+     "source": "一维紧缩消除补零浪费，并跳过中间分块无效词表与草稿计算",
+     "why": "算子只对真实有效词执行，省去中间分块必被丢弃的词表投影与草稿环形缓存写入。",
+     "typical": "混合线性紧缩打包吞吐提升 6.6%；跳过超过 82% 的中间块草稿行后同机 ABBA 吞吐净增 1.32%。",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_ka_exp_glm53_kda_fi_pack",
+      "rn2_sd_glm53f_skip_mid_draft"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "滑窗尾状态槽偏小致多轮重算，或流水线两端自判免回传引发死锁",
+     "symptom": "长跑后丢失复用率超 10%；开启 SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM=1 在混合微批第 43 批卡死。",
+     "cause": "1024 个尾槽在多轮并发下耗尽；流水线首末段独立推断跳过回传，在冷热混批下发生 send/recv 错位。",
+     "mitigation": "将尾状态槽扩至 2048 及以上；跨段跳过输出回传由首段（Rank 0）随元数据显式广播统一控制位。",
+     "evidence": [
+      "rn_kv_dsv41_swa_tails_1024_trap",
+      "rn2_prefill_reanchor_trap_skip_mid_chunk"
+     ]
+    },
+    {
+     "issue": "对设备端 cu_seqlens 调 .item() 触发同步，或可跳过行太少时强行收集草稿",
+     "symptom": "打断静态图捕获报错，或在短单占比高的混批下开启草稿过滤反而变慢。",
+     "cause": "标量 D2H 同步会排空计算流；可跳过行不足 25% 时非连续 gather 访存开销超过省下的小矩阵乘。",
+     "mitigation": "在 CPU 侧预计算 max_seqlen 或用设备端免同步解析；保留『可跳过占比 >=25% 才启用草稿过滤』护栏。",
+     "evidence": [
+      "rn3_ka_cake_gdn_hostfree"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 3,
+    "high_pct": 90,
+    "assumption": "跨层滑窗模型开回放 +40%–90%；常规模型紧缩与跳中间块头 +1%–15%",
+    "basis": "verified",
+    "evidence": [
+     "rn2_prefill_reanchor_dsv41_swa_replay",
+     "rn2_ka_exp_glm53_kda_fi_pack"
+    ]
+   },
+   "evidence_tier": "verified",
+   "variants": [
+    {
+     "name": "cu_seqlens 紧缩与大块图旁路",
+     "when": "文本、多模态视觉或混合线性层变长混批",
+     "note": "全程按有效词数紧缩计算免 QKV 拼接拷贝；词数 >=4096 绕开静态图桶回退 Eager 消除补齐浪费。"
+    },
+    {
+     "name": "非末块跳过词表头与滑窗外草稿",
+     "when": "无 logprob 的多块预填且挂大词表或滑窗草稿",
+     "note": "中间分块跳过 lm_head；草稿头仅在可跳过占比 >=25% 时过滤早于保留窗口的行。"
+    },
+    {
+     "name": "跨层源层后的晚层滑窗有界回放",
+     "when": "后半网由共享前序源层 KV 的滑窗层组成",
+     "note": "在最后全序列 KV 源层后将每请求截断至 W_swa 行，并扩尾状态槽 >=2048 保障多轮复用。"
+    }
+   ],
+   "merged_from": [
+    "prefill.redundancy_trim.varlen_unpad_and_bucket_trim",
+    "prefill.redundancy_trim.skip_mid_chunk_head",
+    "specdec.draft_memory.prefill_chunk_draft_skip",
+    "prefill.redundancy_trim.swa_bounded_replay"
+   ],
+   "implementations": [
+    {
+     "name": "SGLang --enable-decoder-swa-bounded-replay、中间块空采样；FlashInfer cu_seqlens 打包",
+     "where": "deepseek_v4.py:4117-4178；scheduler_pp_mixin.py:64-75",
+     "verified_platforms_dtypes": "SM90/100/103/120（回放 SM90+）· bf16/fp8/nvfp4",
+     "perf_and_pitfalls": "后半网 -90% 以上；原装 PP 免回传仅限单请求",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn_pf_src_pp_skip_output_comm_guard",
+      "rn2_ka_vit_varlen_noncausal",
+      "rn2_prefill_trtllm_gb200_fp8_fmha_qkv"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_prefill_enable_swa_bounded_replay",
+     "title": "开晚层滑窗回放并扩尾槽",
+     "track": "quick_cherry_pick",
+     "trigger": "swa+kv_share 未开回放",
+     "gain_estimate": {
+      "low_pct": 40,
+      "high_pct": 90,
+      "metric": "吞吐",
+      "assumption": "长输入晚层滑窗回放",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "prefill",
+     "evidence": [
+      "rn2_prefill_reanchor_dsv41_swa_replay",
+      "rn_kv_dsv41_swa_tails_2048"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_kv_dsv41_bounded_replay_t21",
+    "rn2_sd_glm53f_pp_relay",
+    "rn2_prefill_reanchor_dsv41_swa_replay"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_prefill",
+   "topic": "prefill.scheduling_and_execution",
+   "domain": "prefill"
+  },
+  {
+   "id": "prefill.scheduling_and_execution.piecewise_cudagraph_and_prewarm",
+   "kind": "established",
+   "title": "分段静态图、全桶预热与双缓冲",
+   "summary": "对中小分块的定宽层录制分段静态图并清零大块纯预填节点的冗余子图池，上线前在全并行阶段预热冷热分块档位，并将混合线性层对齐 64 页双缓冲。",
+   "principles": [
+    "P02",
+    "P04",
+    "P05",
+    "P06",
+    "P11"
+   ],
+   "idea": {
+    "problem": "中小分块或混合线性层逐算子下发时 CPU 启动空隙大；上线后首次遇到新分块尺寸会触发数秒即时编译（JIT）尖峰甚至跨流水线段死锁；绕过关图标志的子图池还会白占数 GiB 显存导致溢出。",
+    "insight": "将形状只取决于总词数的归一化、投影与前馈/专家层按细桶录成分段静态图（变长注意力保持 Eager），可把十余次算子下发合并为单次图回放；大块专职预填节点清零无效子图池可直接收回私有显存。上线前全阶段预热令线上编译耗时归零；混合线性层对齐 64 页并配 extra_buffer（循环状态保持 float32），即可无覆写冲突地开启步间异步重叠。",
+    "how": [
+     "放流前先做算子 AOT 编译，再在全部 TP/DP/PP 阶段发送覆盖冷热分块桶的金丝雀预热请求，跑完清空前缀缓存。",
+     "词数 M<=3072 开启分段静态图（piecewise/breakable），M>=4096 回退 Eager 免去补齐损耗；关图的纯预填节点将自定义子图池上限清零。",
+     "同池混部开启 overlap_scheduler，专职大块预填节点关闭以省双缓冲显存与一步滞后；混合线性模型设 --page-size 64、开启 extra_buffer 并保持循环状态为 float32。"
+    ],
+    "when_to_think": "首波请求出现超过 2 秒尖峰、流水线下游遇新分块卡死、中小分块启动空隙占比超过 5%，或已关图的纯预填节点仍因捕图报显存溢出时。"
+   },
+   "gain_sources": [
+    {
+     "source": "全阶段预热消除线上首次编译停顿，清零冗余尾图池收回显存",
+     "why": "放流前提前生成并加载算子 cubin 免去线上编译与锁争用；阻止纯预填节点录制无用尾图以释放私有工作区。",
+     "typical": "金丝雀预热将首单编译抖动从 +3.5–3.9 秒压至约 0.3 秒；8 卡数据加专家并行节点清零尾图后每卡收回 9.59 GiB 显存，消除 23.65 秒捕图停顿。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_pf_exp_dsv41_prewarm_jit_spike",
+      "rn2_prefill_reanchor_trap_replay_tail_oom"
+     ]
+    },
+    {
+     "source": "中小块分段静态图合并驱动下发，双缓冲开启步间重叠与异步备份",
+     "why": "单次静态图回放省去每层十余次独立内核启动；64 页双缓冲消除了跨步状态覆写同步与主循环查树阻塞。",
+     "typical": "M<=3072 开启分段静态图使单步耗时降低 3%–10%；异步主机状态备份每步省 1.9–4.0 ms，精确前缀查树记忆化每步省 5–41 ms。",
+     "observed_in": [
+      "Qwen3-Next@H100(SM90)",
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_pf_trtllm_piecewise_cg",
+      "rn2_prefill_hybrid_linear_gdn_page64",
+      "rn2_prefill_reanchor_glm53f_pp_prewarm"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "自定义尾图绕过全局关图参数偷占显存，或开启 RDMA 时误设可扩展显存段",
+     "symptom": "传入关图参数后节点仍打印录制尾图并报显存溢出；开启 expandable_segments 后跨机注册显存报 ibv_reg_mr EFAULT。",
+     "cause": "SGLang 25c1c439 的 deepseek_v4_replay_tail.py:159-176 漏检全局关图标志；CUDA 虚拟内存管理（VMM）与 nvidia_peermem 零拷贝注册冲突。",
+     "mitigation": "纯预填节点设置 SGLANG_DSV4_DECODER_TAIL_GRAPH_MAX_ROWS=0（TRT-LLM Context 设 cuda_graph_config:null）；RDMA 节点禁用 expandable_segments。",
+     "evidence": [
+      "rn_pf_src_dsv4_replay_tail_bug",
+      "rn2_prefill_reanchor_trap_expandable_rdma"
+     ]
+    },
+    {
+     "issue": "流水线仅预热首段导致下游卡死，或混合线性状态降为 16 位引发长文发散",
+     "symptom": "非首段进程首次遇到新分块行数时永久挂起；循环状态改为 16 位浮点后长上下文输出乱码崩塌。",
+     "cause": "下游运行期调用 cuLibraryLoadFromFile 拿上下文锁时与 ncclProxyService 轮询线程互等死锁；跨步递推累加放大了 16 位舍入误差。",
+     "mitigation": "上线前确保冷热各档分块流经全部流水线阶段完成预热；混合线性状态显式指定 --mamba-ssm-dtype float32。",
+     "evidence": [
+      "rn2_prefill_reanchor_glm53f_pp_prewarm",
+      "rn2_prefill_hybrid_linear_gdn_page64"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 3,
+    "high_pct": 25,
+    "assumption": "M<=3072 分段图或对齐 64 页步时 -3%–25%；大块纯预填消除 3.5–23.6s 停顿并收回 1.8–9.6 GiB",
+    "basis": "verified",
+    "evidence": [
+     "rn_pf_trtllm_piecewise_cg",
+     "rn_pf_exp_dsv41_prewarm_jit_spike"
+    ]
+   },
+   "evidence_tier": "verified",
+   "variants": [
+    {
+     "name": "分段静态图与冗余子图清零",
+     "when": "M<=3072 启动空隙重，或大块纯预填需省显存",
+     "note": "3072 词以内分段捕图合并下发，4096 词及以上回退 Eager，并将纯预填节点上漏检开关的尾段子图上限设为 0。"
+    },
+    {
+     "name": "全阶段预热与按角色开关异步重叠",
+     "when": "含 JIT 算子、PP>1 或预填解码分离部署",
+     "note": "预热覆盖全部流水线段与冷热分块桶以防线上加载算子与通信互锁；专职大块预填实例关闭 overlap_scheduler。"
+    },
+    {
+     "name": "混合线性 64 页双缓冲",
+     "when": "包含门控增量网络或状态空间等混合线性层",
+     "note": "页大小设为 64 对齐线性核块宽，配合 extra_buffer 与 float32 循环状态解锁步间重叠与多分支前缀复用。"
+    }
+   ],
+   "merged_from": [
+    "prefill.execution_overlap.piecewise_cg",
+    "prefill.execution_overlap.prewarm_async_prep",
+    "prefill.execution_overlap.hybrid_linear_prewarm"
+   ],
+   "implementations": [
+    {
+     "name": "SGLang AOT/预热/extra_buffer；TRT-LLM Piecewise CUDA Graph",
+     "where": "sglang.compile_deep_gemm；--mamba-radix-cache-strategy；prefill_cuda_graph_backend",
+     "verified_platforms_dtypes": "SM90/100/120 · bf16/fp8/nvfp4/int4",
+     "perf_and_pitfalls": "TRT-LLM 桶上限 3072、分离 Context 设 cuda_graph_config:null；全 PP 预热仅历史分支",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn2_prefill_deepgemm_compile_fp8",
+      "rn2_prefill_trtllm_glm53f_context_cfg",
+      "rn2_prefill_reanchor_trap_kda_direct2"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_prefill_aot_prewarm_and_guard_tail_cg",
+     "title": "全阶段预热并清零尾图池",
+     "track": "quick_cherry_pick",
+     "trigger": "JIT 核/PP>1 或关图仍捕图",
+     "gain_estimate": {
+      "low_pct": 10,
+      "high_pct": 30,
+      "metric": "TTFT",
+      "assumption": "消除线上首遇分块编译停顿与冗余尾图",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "prefill",
+     "evidence": [
+      "rn_pf_exp_dsv41_prewarm_jit_spike",
+      "rn_pf_src_dsv4_replay_tail_bug"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_pf_sglang_cp_breakable_cg",
+    "rn_pf_src_dsv4_cp_cg_guard",
+    "rn2_prefill_vllm_hybrid_triton_cpu",
+    "rn_pf_trtllm_piecewise_cg"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_prefill",
+   "topic": "prefill.scheduling_and_execution",
+   "domain": "prefill"
+  },
+  {
+   "id": "prefill.scheduling_and_execution.prefill_io_and_stage_overlap",
+   "kind": "established",
+   "title": "KV 异步传输、通信交错与混部重叠",
+   "summary": "用前向计算并发掩盖外存缓存预取、跨池逐层流式推 KV 与双微批专家通信，在同步流水线中推迟收包消除流多处理器争用，并在混部步内重叠算访互补算子。",
+   "principles": [
+    "P01",
+    "P04",
+    "P05",
+    "P07"
+   ],
+   "idea": {
+    "problem": "从外存读历史 KV、跨池传输 KV、专家全交换通信及混部注意力串行都会拉长首字延迟；但在 SM 已满载时盲目并发同样占 SM 的通信核，反而会抢占算力拖慢矩阵乘。",
+    "insight": "只有并发任务分占不同硬件单元时重叠才净赚：算第 l 层时用独立 DMA 或 RDMA 预取第 l+1 层外存 KV、或向解码池流式推送已算层 KV，可掩盖约 (L-1)/L 传输耗时；同步流水线将收包推迟到前向之后可避免通信自旋抢占计算 SM；零 SM 通信底座上按每专家行数选双微批（TBO）或单批重叠（SBO）掩盖专家通信；混部则利用预填受算力限、解码受带宽限的互补特性同 SM 并发。",
+    "how": [
+     "开启多级缓存准入预取、流水线首段（PP0）票据广播与逐层读写重叠，固定使用 write_through 直写并在 RDMA 节点禁用 expandable_segments。",
+     "预填解码分离下若传输占 TTFT 超过 15% 且解码槽宽裕，用 early 逐层流式推 KV；若传输低于 5% 且慢预填积压占槽，改用 prefill_complete 算完再占槽。",
+     "同步流水线设置 SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD=1 推迟收包；细粒度专家并行在大分块下开 TBO/DBO，切半后每专家不足 64 行时改用 SBO。",
+     "小规模混部可启用 POD-Attention 融合核，SM90 及以上开启 PDL 紧缩核间空隙；没有在途解码批次可互补的专职预填池不切分 nano-batch。"
+    ],
+    "when_to_think": "外存读取或跨池传 KV 明显拉长 TTFT、解码 prealloc 槽被慢预填占满、暴露通信超过单步 20%，或混部注意力串行占比超过 35% 时。"
+   },
+   "gain_sources": [
+    {
+     "source": "同步流水线推迟收包免抢 SM，微批交错与混部并发掩盖通信和访存等待",
+     "why": "前向计算独占全部 SM 不被打断，同时让张量核心、显存带宽与跨卡通信单元并行满负荷工作。",
+     "typical": "4 段流水线推迟收包使吞吐提升 7.3%；H100 混批融合注意力平均提速 28%、最高 59%，纳批流水最高达 1.91 倍吞吐。",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)",
+      "Llama-3-8B/70B@H100(SM90)"
+     ],
+     "evidence": [
+      "rn2_prefill_reanchor_glm53f_2xpp4",
+      "rn_pf_podattention_intra_sm",
+      "rn_pf_nanoflow_nanobatch"
+     ]
+    },
+    {
+     "source": "外存预取与逐层推 KV 掩盖传输，推迟占槽消除解码预留槽饥饿",
+     "why": "DMA/RDMA 将传输藏在计算背后；算完占槽避免慢速长预填长时间空占有限的解码预分配槽位。",
+     "typical": "消除单条慢冷预填占住 29/32 个解码槽的饥饿后，TTFT p50 从 56.6 秒恢复至 0.38 秒；write_through 直写仅占单步 0.143%。",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)",
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_srv_reanchor_early_slot_slow_p",
+      "rn2_prefill_reanchor_trap_wb_shtp1"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "在 SM 利用率超 90% 时开启占 SM 的异步通信，或对小批次强拆双微批 TBO",
+     "symptom": "开启 --pp-async-batch-depth 1 单步拉长 10.8%、吞吐降 0.55%；小分块开 TBO 后专家层耗时翻倍。",
+     "cause": "NCCL 常驻抢占 8–16 个 SM 破坏满载矩阵乘波次；小批拆半后每专家不足 64 行触发张量核心指令补零浪费。",
+     "mitigation": "同步流水线保持 depth=0 并配推迟收包；小分块改用不切批的 SBO，并配合 IBGDA 或拷贝引擎等零 SM 通信。",
+     "evidence": [
+      "rn2_prefill_reanchor_trap_pp_async_sm",
+      "rn2_prefill_sglang_sbo_9660"
+     ]
+    },
+    {
+     "issue": "提前占槽配合 write_back 回写阻塞数秒，或触发引擎版本组合守卫报错",
+     "symptom": "一级缓存池满时停滞数秒；TP>1 开启 prefill_complete 或特定模型开 TBO 时启动抛 ValueError。",
+     "cause": "write_back 在满池时退化为同步下刷；SGLang 25c1c439 在 pd_disaggregation_hook.py:209-251 与 deepseek_v4_hook.py:428 对未隔离组合设限。",
+     "mitigation": "固定采用 write_through 直写并保证二级池大于一级池；按当前引擎源码支持的并行组合选型，或补齐双缓冲隔离后再放开。",
+     "evidence": [
+      "rn_srv_sglang_prefill_complete_guards",
+      "rn_pf_src_dsv4_pp_tbo_guard"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 7,
+    "high_pct": 50,
+    "assumption": "PP 推迟收包 +5%–7.3%；零 SM TBO/SBO 或混部 POD/NanoFlow +15%–50%（预取或消占槽饥饿 TTFT -15%–80%）",
+    "basis": "verified",
+    "evidence": [
+     "rn2_prefill_reanchor_glm53f_2xpp4",
+     "rn_pf_podattention_intra_sm"
+    ]
+   },
+   "evidence_tier": "verified",
+   "variants": [
+    {
+     "name": "分层预取与逐层读写重叠",
+     "when": "挂载主机内存（L2）或远端存储（L3）且外存读 KV 较重",
+     "note": "准入期异步预取并按层流水拉取下一层 KV，流水线并行下由首段统一广播预取票据保证各段一致。"
+    },
+    {
+     "name": "逐层流式推 KV 与算完占槽切换",
+     "when": "无共享远端缓存的预填与解码分离（P-D）架构",
+     "note": "传输占比高且槽位宽裕时逐层推送 KV 降延迟；慢冷预填积压挤占解码预留槽时改用 prefill_complete 消除空占。"
+    },
+    {
+     "name": "同步流水线推迟收包与 TBO / SBO",
+     "when": "算力饱和的同步流水线并行或跨卡专家通信较重",
+     "note": "前向后收包避免通信抢 SM；专家并行在大分块用双微批 TBO，每专家不足 64 行用不切批的 SBO 免补零惩罚。"
+    },
+    {
+     "name": "混部异构同跑（POD / NanoFlow）与 PDL",
+     "when": "小规模同池混部或在 SM90+ 上缩减核间空隙",
+     "note": "混部将算力受限预填与带宽受限解码同 SM 并发执行；专职预填池只开硬件 PDL，不拆混合微批。"
+    }
+   ],
+   "merged_from": [
+    "prefill.execution_overlap.kv_prefetch_overlap",
+    "prefill.execution_overlap.chunk_kv_streaming",
+    "prefill.execution_overlap.pp_stage_overlap",
+    "prefill.execution_overlap.pod_attention"
+   ],
+   "implementations": [
+    {
+     "name": "SGLang Recv-After-Forward、TBO/SBO、HiCache、prefill_complete；FlashInfer POD",
+     "where": "scheduler_pp_mixin.py:1758-1772；PR #9660/#36700/#9741；flashinfer.pod",
+     "verified_platforms_dtypes": "SM90/100/120 · bf16/fp8/nvfp4",
+     "perf_and_pitfalls": "vLLM DBO、LMCache、TRT-LLM NIXL/PDL 同理；POD 为外部实测",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn_pf_src_pp_recv_after_forward",
+      "rn2_prefill_sglang_tbo_yield",
+      "rn_dec_vllm_dbo_schedule",
+      "rn2_prefill_sglang_hicache_prefetch",
+      "rn2_prefill_sglang_pp_prefetch_ticket",
+      "rn2_prefill_lmcache_layerwise_overlap",
+      "rn_srv_sglang_prefill_complete",
+      "rn_ka_fi_pod_attention",
+      "rn2_prefill_trtllm_gb200_fp8_fmha_qkv"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_prefill_pp_recv_after_and_sbo_tbo",
+     "title": "PP 推迟收包，按行数选 TBO/SBO",
+     "track": "quick_cherry_pick",
+     "trigger": "PP>1 饱和或通信 >20%",
+     "gain_estimate": {
+      "low_pct": 5,
+      "high_pct": 45,
+      "metric": "吞吐",
+      "assumption": "同步 PP 或零 SM 通信宽专家并行",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "prefill",
+     "evidence": [
+      "rn2_cm_glm53_pp4_recv_after",
+      "rn_dec_sglang_tbo_sbo"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_cm_glm53_pp4_recv_after",
+    "rn_dec_sglang_tbo_sbo"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_prefill",
+   "topic": "prefill.scheduling_and_execution",
+   "domain": "prefill"
+  },
+  {
+   "id": "prefill.scheduling_and_execution.last_layer_final_token_slice",
+   "kind": "proposal",
+   "title": "末层写完 KV 后只算采样末尾词",
+   "summary": "设想方案：在最后一层将整块 KV 缓存完整写入缓存池后，立即切片出本步需输出采样的请求末尾词，跳过其余非末尾词的末层后半段计算与跨卡集合通信。",
+   "principles": [
+    "P02",
+    "P03",
+    "P07"
+   ],
+   "idea": {
+    "problem": "无晚层滑窗的常规模型做长输入分块预填时，最后一层仍对整块数千词完整跑完注意力、输出投影（o_proj）及前馈或专家层计算与跨卡通信，但非末尾词的输出既不写缓存也不参与采样。",
+    "insight": "最后一层非末尾词唯一会被后续步骤读取的产物就是写入缓存池的 KV 向量；整块 KV 写完后再无下一层消费非末尾隐状态，因此末层后半段、前馈/专家层与跨卡通信只需对本块到达请求末尾的 B_end 个采样词执行（中间分块为 0 行），输出结果在算术上逐位一致。",
+    "how": [
+     "在末层入口确认无需返回提示词对数概率（return_logprob==False），且投机草稿头不读取主模型末层的非末尾隐状态。",
+     "整块照常完成输入归一化与 K/V（含多头潜注意力潜向量及稀疏索引）投影并完整写入缓存池，随后切出末尾采样行 idx_out（长 B_end）执行后续注意力、o_proj 与前馈或专家层。",
+     "在数据加专家并行（DEP/EP）下，B_end=0 的秩仍传 0 行空张量进入集合通信包装器以保证全秩调用次数一致，仅在全组 sum(B_end)==0 时整组跳过。"
+    ],
+    "when_to_think": "优化不含晚层局部滑窗的 24–64 层常规全局注意力模型长输入分块预填，且单层写完 KV 后的耗时占整网预填比例不低于 1.2% 时。"
+   },
+   "physics": "alpha_post=末层写完 KV 后耗时占该层比(0.70–0.88)；M_chunk>>B_end 时省时比≈alpha_post/L：24–32 层 2.2%–3.6%，40–64 层 1.1%–2.1%。",
+   "gain_sources": [
+    {
+     "source": "理论推导：省去最后一层非采样词的前馈层或专家网络计算",
+     "why": "非末尾词隐状态在进入词表头前即被丢弃，写完 KV 后切片可零损免除该部分矩阵乘。",
+     "typical": "长分块下理论可省去约整网 1/L 的前馈或专家层预填浮点计算量（尚待实测验证）。",
+     "evidence": [
+      "rn_pf_src_pp_skip_output_comm_guard"
+     ]
+    },
+    {
+     "source": "理论推导：将最后一层跨卡集合通信从数千行压缩到 B_end 行",
+     "why": "末层约占整网跨卡通信的 1/L，切片后中间分块载荷归零，末尾分块仅剩极少数采样词。",
+     "typical": "长分块下理论可省去约整网 1/L 的跨卡激活传输字节量（尚待实测验证）。",
+     "evidence": [
+      "rn2_prefill_reanchor_dsv41_roofline"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "理论推导：部分投机草稿头在预填期需读取主模型末层全序列隐状态",
+     "symptom": "挂载特定 EAGLE 变体草稿模型时，预填报张量行数失配或首轮接受率下跌。",
+     "cause": "该类草稿结构会将主模型末层全序列隐状态拼入词嵌入做草稿预填，提前裁切会导致草稿输入缺失。",
+     "mitigation": "仅在未开投机解码（draft:none），或已核实草稿头只读中间层或末尾采样词时开启末层切片。",
+     "evidence": [
+      "rn_pf_src_pp_skip_output_comm_guard"
+     ]
+    },
+    {
+     "issue": "理论推导：专家并行各秩 B_end 有 0 有非 0 时单边跳过专家层引发死锁",
+     "symptom": "部分秩跳过末层通信直接进下一步，其余秩永久挂起在集合通信原语上。",
+     "cause": "集合通信要求通信组内全体秩调用顺序和次数完全一致，单秩不能私自跳过。",
+     "mitigation": "本地 B_end=0 的秩传入 0 行空张量走空负载通信分支；仅当全组 sum(B_end)==0 时才整组跳过。",
+     "evidence": [
+      "rn2_prefill_reanchor_dsv41_roofline"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 1.0,
+    "high_pct": 3.5,
+    "assumption": "层数 24–64、M_chunk>=2048、return_logprob=False 且草稿不读末层全序列",
+    "basis": "theory",
+    "evidence": [
+     "rn_pf_src_pp_skip_output_comm_guard"
+    ]
+   },
+   "evidence_tier": "theory",
+   "variants": [
+    {
+     "name": "写完末层 KV 后立即切片",
+     "when": "变长预填注意力接口支持查询行数（B_end）与整块键值行数不等长的 qo_indptr",
+     "note": "写完 KV 后仅对末尾 B_end 行执行 Query 投影、注意力、o_proj 与前馈/专家层通信，理论省时最彻底。"
+    },
+    {
+     "name": "在 o_proj 入口切片",
+     "when": "底层注意力内核要求本块 Query 与新增 KV 等长且暂不改内核",
+     "note": "不改动注意力内核，跑完末层注意力后在 o_proj 前切出末尾 B_end 行，照样省掉 o_proj 与整层前馈/专家层及通信。"
+    }
+   ],
+   "merged_from": [
+    "prefill.redundancy_trim.last_layer_final_token_slice"
+   ],
+   "implementations": [],
+   "validation_plan": {
+    "minimal_experiment": "统计 alpha_post/L 做 0 卡时核算；加约 40 行切片原型，跑 M_chunk=4096 同机 ABBA 与 64 题贪婪逐位对比。",
+    "success_criteria": "token 100% 逐位一致且 ABBA 保守净收益 >=0.8%（>2 sigma）。",
+    "kill_criteria": "L>=80 使上限 <0.7%，或净收益 <0.5%。",
+    "effort": "中"
+   },
+   "risks": [
+    "超深模型收益易落入噪声",
+    "o_proj 切片少省末层注意力"
+   ],
+   "opt_points": [
+    {
+     "id": "op_prefill_last_layer_post_kv_slice_proto",
+     "title": "原型验证末层写完 KV 后切片",
+     "track": "long_term",
+     "trigger": "无晚层滑窗且 alpha_post/L>=1.2%",
+     "gain_estimate": {
+      "low_pct": 1.0,
+      "high_pct": 3.5,
+      "metric": "吞吐",
+      "assumption": "非末块与长分块零损跳过末层后半段",
+      "basis": "theory"
+     },
+     "effort": "中",
+     "owner_role": "prefill",
+     "evidence": [
+      "rn_pf_src_pp_skip_output_comm_guard"
+     ]
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "在末层 KV 完整写入缓存池前提前切片会导致后续解码读到未初始化脏数据",
+     "type": "ACCURACY_TRAP",
+     "detail": "后续分块与解码每步都要读取完整提示词的末层历史 KV（含潜向量与稀疏索引），切片位置必须严格位于整块 KV 写缓存完成之后。",
+     "evidence": [
+      "rn_pf_src_pp_skip_output_comm_guard"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_pf_src_pp_skip_output_comm_guard",
+    "rn2_prefill_reanchor_dsv41_roofline"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_prefill",
+   "topic": "prefill.scheduling_and_execution",
+   "domain": "prefill"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "prefill.scheduling.sla_slack_chunk_preempt",
+   "why": "设想；已被 HRRN 覆盖"
+  },
+  {
+   "v2_method": "prefill.scheduling.dp_cost_balanced_chunk_pack",
+   "why": "设想；与水位选路重叠"
+  },
+  {
+   "v2_method": "prefill.redundancy_trim.inbatch_prefix_dedup",
+   "why": "重复：见 kvcache.reuse_and_events"
+  },
+  {
+   "v2_method": "prefill.redundancy_trim.cascade_attention",
+   "why": "重复：见 kernels.attention_dense、kvcache.reuse_and_events"
+  },
+  {
+   "v2_method": "prefill.redundancy_trim.inbatch_shared_prefix_tree_pack",
+   "why": "设想；适用面窄"
+  },
+  {
+   "v2_method": "prefill.execution_overlap.tail_window_slot_kv_stream",
+   "why": "设想；serving.admission_and_slo 已覆盖"
+  },
+  {
+   "v2_method": "prefill.execution_overlap.adaptive_overlap_dispatch",
+   "why": "设想；同 decode.execution_paradigm"
+  }
+ ],
+ "domain": "prefill"
+}

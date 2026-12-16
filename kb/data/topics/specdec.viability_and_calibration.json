@@ -1,0 +1,1009 @@
+{
+ "id": "specdec.viability_and_calibration",
+ "category": "specdec",
+ "owner_role": "specdec",
+ "title": "投机解码损益判据、波次预算与接受率标定",
+ "summary": "按算力拐点、单波容量与分布对齐，核算不同并发、序列长度和拓扑下的投机净收益与验证宽度，规范自然终止双口径、防重复与改精度重标定。",
+ "principles": [
+  "P01",
+  "P02",
+  "P03",
+  "P05",
+  "P10",
+  "P11",
+  "P12"
+ ],
+ "core_idea": "建立投机解码的端到端损益与接受长度标定模型：围绕在线并发批大小 B、每请求验证词数 q、历史上下文长度 L、预填池物理卡占比 f_P 与真实自然接受长度 Ω 五个核心量，判断何时开启投机能净提速以及如何无偏测量接受率。",
+ "model": {
+  "objective": "在尾延迟上限与目标输出分布严格无损（或经契约批准的容差）约束下，最大化计入全部参战物理 GPU 后的每卡有效吞吐。",
+  "equations": [
+   "解码加速比与全池稀释：单步期望产出词数 Ω(q) = 1 + Σ_{k=1..q-1} Π_{j≤k} α_j；纯解码净加速比 S_dec = Ω(q) / (ρ_verify(B·q, L) + c_draft(B))，预填与解码分池部署时全集群每卡加速比被预填卡占比稀释为 S_sys = 1 / (f_P + (1 - f_P)/S_dec)。",
+   "验证步膨胀比与双拐点：线性层验证总行数为 B·q，当 B·q 低于算力拐点 M_ridge = (b_w/2)·P_TC/BW_mem 且未跨过单波 SM 容量 k_res·N_SM 时，多验几行几乎不增加读权重时间（ρ_verify ≈ 1）；一旦越过拐点或单波边界，验证耗时呈线性或整波阶梯跳升；长上下文下 q 个候选词共享读取同一遍历史 KV，使注意力访存被摊薄。",
+   "自然接受长度无偏标定：每条请求先扣除预填产出的首词 D_i = O_i - 1，按总词数比 τ_tok = ΣD_i / ΣV_i 核算吞吐，按请求中位数 τ_p50 = median(D_i/V_i) 核算 TPOT 分位；若存在比例为 p_rep 的尾部死循环复读，观测接受长度会被虚抬至 (1 - p_rep)·τ_true + p_rep·q。"
+  ],
+  "tradeoffs": [
+   "增大验证宽度 q vs 验证膨胀：q 越大单步期望产出 Ω 越高，但高阶位置的连乘接受概率边际递减，同时 B·q 越过 M_ridge 或单波上限后分母迅速膨胀，因此最优 q 随并发 B 升高而单调收窄直至为 1（关闭投机）。",
+   "低比特权重量化 vs 投机可用并发窗口：将目标模型权重压低位宽（减小 b_w）不仅缩短单步基线耗时，还会按同比例压低算力拐点 M_ridge，使投机解码正收益的并发上限随之收窄。",
+   "阶段物理隔离 vs 混部抢占与状态复制：分池隔离消除了长预填打断投机流水及状态跨卡复制 R_dup(s) = P_a/(min(P_a, G_s)·C_seq) 对显存池的挤压，但系统总收益上限受 1/f_P 封顶。"
+  ],
+  "breaks_when": [
+   "评测开启忽略终止符（ignore_eos）、未扣除预填首词，或用零温贪心测得的接受率直接外推高温度采样工况。",
+   "修改量化精度、跨卡归约路径或变长裁剪逻辑后未重新标定自然接受率，导致隐性分布偏移压低真实 Ω。"
+  ]
+ },
+ "physics": "解码加速比与全池稀释：单步期望产出词数 Ω(q) = 1 + Σ_{k=1..q-1} Π_{j≤k} α_j；纯解码净加速比 S_dec = Ω(q) / (ρ_verify(B·q, L) + c_draft(B))，预填与解码分池部署时全集群每卡加速比被预填卡占比稀释为 S_sys = 1 / (f_P + (1 - f_P)/S_dec)。；验证步膨胀比与双拐点：线性层验证总行数为 B·q，当 B·q 低于算力拐点 M_ridge = (b_w/2)·P_TC/BW_mem 且未跨过单波 SM 容量 k_res·N_SM 时，多验几行几乎不增加读权重时间（ρ_verify ≈ 1）；一旦越过拐点或单波边界，验证耗时呈线性或整波阶梯跳升；长上下文下 q 个候选词共享读取同一遍历史 KV，使注意力访存被摊薄。；自然接受长度无偏标定：每条请求先扣除预填产出的首词 D_i = O_i - 1，按总词数比 τ_tok = ΣD_i / ΣV_i 核算吞吐，按请求中位数 τ_p50 = median(D_i/V_i) 核算 TPOT 分位；若存在比例为 p_rep 的尾部死循环复读，观测接受长度会被虚抬至 (1 - p_rep)·τ_true + p_rep·q。",
+ "glossary": [
+  {
+   "term": "TPOT / ITL",
+   "plain": "每词耗时；块间隔，未插零 ITL 为 TPOT 数倍。"
+  },
+  {
+   "term": "token_mean / req_p50",
+   "plain": "步均值算吞吐（τ_tok），中位数验 TPOT p50（τ_p50）。"
+  },
+  {
+   "term": "B_ridge / CAP_1wave",
+   "plain": "算力受限临界行；单波最大请求数 ⌊k_cta·sm_count/q⌋。"
+  },
+  {
+   "term": "MTP / EAGLE-3 / DSpark / DFlash",
+   "plain": "多词头、特征融合头、置信度块草稿及块扩散草稿。"
+  },
+  {
+   "term": "STS / cap-accept",
+   "plain": "按位温度缩放；定宽验证仅采纳保留位测误裁 Δτ。"
+  },
+  {
+   "term": "Relaxed Acceptance",
+   "plain": "思考段目标概率≥最高概率−δ 即接收的有损策略。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "首开标定、改量化/图或接受率异常（不保证全面）",
+   "requires_traits": [],
+   "num": {
+    "tpot_ms": "<=50"
+   },
+   "first_methods": [
+    "specdec.viability_and_calibration.natural_eos_and_recalibration_gate",
+    "specdec.viability_and_calibration.breakeven_and_topology_viability"
+   ]
+  },
+  {
+   "when": "细粒度 MoE 评开关与宽度（不保证全面）",
+   "requires_traits": [
+    "moe:fine"
+   ],
+   "num": {
+    "tpot_ms": "<=25",
+    "nodes": ">=1"
+   },
+   "first_methods": [
+    "specdec.viability_and_calibration.breakeven_and_topology_viability",
+    "specdec.viability_and_calibration.wave_budget_and_longctx_viability"
+   ]
+  },
+  {
+   "when": "长文或多步宽、置信度头评视野与裁剪（不保证全面）",
+   "requires_traits": [],
+   "num": {
+    "isl_p50": ">=32768",
+    "tpot_ms": "<=25"
+   },
+   "first_methods": [
+    "specdec.viability_and_calibration.wave_budget_and_longctx_viability",
+    "specdec.viability_and_calibration.stratified_and_confidence_calibration"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "specdec.viability_and_calibration.breakeven_and_topology_viability",
+   "kind": "established",
+   "title": "投机损益平衡、并行拓扑饱和与分离部署总卡核算",
+   "summary": "结合自然接受率、算力饱和拐点与预填卡占比，核算单池混部、预填-解码分离及张量并行与宽专家并行下的净收益，决定开启投机或回退自回归。",
+   "principles": [
+    "P01",
+    "P10",
+    "P12"
+   ],
+   "merged_from": [
+    "specdec.viability.breakeven_nospec",
+    "specdec.viability.disagg_and_topology_viability"
+   ],
+   "variants": [
+    {
+     "name": "单池混部关停回退",
+     "when": "单池混部、小参数主模型、W4A16 量化或高并发满载",
+     "note": "当总验证行数越过算力饱和点 B_ridge 或解码净加速比 S_dec≤1.03 时，直接关闭投机或将推测步数置 0 以释放 KV 显存。"
+    },
+    {
+     "name": "分离部署与 TP/Wide-EP 适配",
+     "when": "预填-解码分离部署、无多播 PCIe 张量并行或 Attention-DP + 宽专家并行（Wide-EP）",
+     "note": "仅在解码池开启投机并按预填卡占比 f_P 折算总卡收益；PCIe 纯 TP 配合分片词表归约减通信，Wide-EP 按每专家平均行数 m_exp 核查是否提前饱和。"
+    }
+   ],
+   "idea": {
+    "problem": "在所有负载下常开投机解码，会在高并发算力饱和区造成吞吐倒退，在单池混部时挤占主 KV 缓存并阻塞首字延迟（TTFT），或在分离部署中忽略预填卡分母稀释而高估整群省卡收益。",
+    "insight": "投机提速的前提是解码步受读权重带宽限制，一次多验 q 个候选词几乎不拉长步时，从而省掉后续多步重读权重的时间；一旦验证总行数跨过算力拐点 B_ridge（W4A16 仅压缩权重使拐点缩小约 4 倍；Wide-EP 将全组候选词汇聚到单卡少量专家而更早饱和），或小模型本身极快导致草稿与被拒词开销占比过高，步时就会显著拉长。改用预填-解码分离可消除混部首字阻塞，但全集群每卡加速比受预填卡占比 f_P 制约。",
+    "how": [
+     "使用真实业务子集开启 --no-ignore-eos 扣除预填首词测算自然接受指标 τ_tok 与 τ_p50，并在稳态并发下实测投机与无投机单步耗时。",
+     "结合权重位宽与专家拓扑估算饱和点 B_ridge 及每专家平均行数 m_exp；若解码净加速比 S_dec≤1.03 且无紧延迟刚需，立即关闭投机或将步数置 0。",
+     "单池混部出现 TTFT 超标时切换为预填-解码分离部署，按预填卡占比 f_P 折算全池总卡收益，并核查多 DP 下草稿与采样图的版本守卫。"
+    ],
+    "when_to_think": "新模型、新量化或新 SLA 首次评估是否开启投机时，以及遇到高并发吞吐倒退、混部首字延迟超标或核算分离部署与宽专家并行省卡比例时。"
+   },
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "S_dec=τ_tok·T_nospec/(T_verify+T_draft)；m_exp≈(∑B_r)q·topk/E_total；S_sys=1/(f_P+(1−f_P)/S_dec)。",
+   "ceiling": "低并发访存受限区解码提速可达 2x~3.5x；饱和区及时关停可避免吞吐倒挂。",
+   "gain_sources": [
+    {
+     "source": "低中并发摊销权重读取并在分离部署中缩减解码池卡数",
+     "why": "单次批量验证摊薄多次主模型权重读取，同时预填-解码分离消除验证长步对首字预填的排队阻塞与缓存挤占。",
+     "typical": "TPOT −25%~−72%；分离总卡 +15%~+45%",
+     "observed_in": [
+      "Llama-3.3-70B+1B@H200(SM90)，3.55x",
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，707.85 tok/s/GPU"
+     ],
+     "evidence": [
+      "rn2_sd_trtllm_h200_fp8_draft_target",
+      "rn2_dec_glm53f_repro_dep16"
+     ]
+    },
+    {
+     "source": "算力饱和区关停止损并配合 PCIe 分片归约削减通信",
+     "why": "越过拐点后关闭投机省去草稿开销与被拒词无效算力，无多播 PCIe 链路用分片极值归约消除多候选词表汇总膨胀。",
+     "typical": "免倒挂；PCIe 分片 −3.3%~−11.7%",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，b=24 +1.3%",
+      "GLM-5.3@RTX PRO 6000D(SM120)，DP4 −6.05%"
+     ],
+     "evidence": [
+      "rn2_sd_dsv41f_factory_t03_batch_crossover",
+      "rn2_sd_glm53_t16_sharded_verify"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "用单并发 b=1 或纯解码池加速比直接外推满载并发与全集群总卡收益",
+     "symptom": "单流测试提速近一倍但满载吞吐持平甚至倒退，或解码池吞吐涨 80% 而全集群每卡吞吐仅涨 15%。",
+     "cause": "高并发下验证总行数跨过算力拐点 B_ridge 使步时随候选词线性膨胀，且分离部署的总卡收益被较高的预填卡占比 f_P 稀释。",
+     "mitigation": "在目标稳态并发下实测单步耗时，并将预填池与独立草稿占用的全部物理 GPU 计入分母核算净收益。",
+     "observed_in": [],
+     "evidence": [
+      "rn_sd_exp_factory_t03_batch_crossover",
+      "rn_sz_fact_v3_r2_128gpu_pareto"
+     ]
+    },
+    {
+     "issue": "单池混部时草稿挤占主 KV 缓存恶化 TTFT，或挂载过重草稿抵消验证省时",
+     "symptom": "开启投机后混部 TTFT p99 恶化 29.8%，或 70B 主模型配 8B 独立草稿反而慢于配 1B 草稿。",
+     "cause": "额外草稿权重与草稿 KV 压缩了主缓存池容量导致前缀命中率下降，过大草稿的串行访存耗时超过了多接受词省下的验证时间。",
+     "mitigation": "混部首字超标时切分预填与解码池或开启草稿环形 KV 压缩；外挂独立草稿选用 0.5B~1.7B 小模型并同开 FP8。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_sd_dsv41f_t35_agentx_tpot_ttft",
+      "rn2_sd_trtllm_h200_fp8_draft_target"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 15,
+    "high_pct": 150,
+    "assumption": "紧 TPOT 权重访存受限区开启，或在饱和区及时关停",
+    "basis": "verified",
+    "evidence": [
+     "rn2_sd_trtllm_h200_fp8_draft_target",
+     "rn_sd_exp_devin1_t05_bs5_abba"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "已完成真实业务子集自然接受率 τ_tok/τ_p50 标定及预填卡占比 f_P 估算"
+   ],
+   "implementations": [
+    {
+     "name": "SGLang / vLLM / TRT-LLM 开关与分离",
+     "where": "SGLang --speculative-algorithm；vLLM speculative_config；TRT-LLM One-Model + draft_len_schedule",
+     "verified_platforms_dtypes": "SM90..SM120（NVL72）；wq:{bf16,fp8,int4,mxfp4,nvfp4}×aq:{bf16,fp8,mxfp8,nvfp4}×kvq:{bf16,fp8}",
+     "verified_models": "Llama-3.3-70B/3.1-8B、DeepSeek-R1/V3/V4.1-Flash、GLM-5.3-Flash",
+     "perf_and_pitfalls": "H100 上 8B 模型可达 2.36x；SGLang 原装 STANDALONE 模式禁 attn_dp>1、DFLASH 限 pp_size==1、分离部署解码端不支持 FR-Spec 热词表。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [],
+     "refnotes": [
+      "rn2_sd_trtllm_eagle3_h200_b200",
+      "rn2_sd_sglang_llama31_8b_eagle3",
+      "rn2_sd_trtllm_batch_draft_len_schedule",
+      "rn2_sd_sglang_dflash_dp_pp_constraints"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_specdec_breakeven",
+     "title": "稳态并发投机损益与全集群总卡收益核查",
+     "track": "quick_cherry_pick",
+     "trigger": "首次评估开启投机，或单池混部开启投机后 TTFT 恶化超过 10%",
+     "expected_gain": "吞吐 +15%~+150%",
+     "gain_estimate": {
+      "low_pct": 15,
+      "high_pct": 150,
+      "metric": "吞吐",
+      "assumption": "访存受限区开启或饱和区关停",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "specdec",
+     "handoffs": [
+      "sizing"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn_sd_exp_factory_t03_batch_crossover"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "sizing",
+     "target": "sizing.capacity_and_pd_planning.pd_and_multistage_ratio_allocation",
+     "ask": "按解码净加速比与预填卡占比重算全池最优卡数配比",
+     "contract": "输出总物理 GPU 分母下的卡均吞吐最优配比"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "单流物理延迟下限已超紧 TPOT 门槛，或把未接线守卫误判为硬件上限",
+     "type": "PHYSICAL_WALL",
+     "detail": "当 b=1 最小图单步耗时除以自然接受中位数 τ_p50 仍高于目标 TPOT（如 9 ms > 5 ms）时，属于当前拓扑与算子栈的物理延迟下限；而 SGLang 中 STANDALONE 禁 attn_dp>1、DCP 仅切分主模型 KV 不切草稿 KV 属于源码守卫限制，不应误判为硬件上限。",
+     "observed_in": [],
+     "evidence": [
+      "rn_sd_exp_glm53f_free_accept_3tiers",
+      "rn2_sd_sglang_standalone_dp_limit",
+      "rn_dec_sglang_dcp_spec_pd"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_sd_leviathan_walltime_formula",
+    "rn2_sd_trtllm_dflash_shared_kv"
+   ],
+   "group": "G_specdec",
+   "topic": "specdec.viability_and_calibration",
+   "domain": "specdec"
+  },
+  {
+   "id": "specdec.viability_and_calibration.wave_budget_and_longctx_viability",
+   "kind": "established",
+   "title": "单波计算单元预算、验证宽度选型与长上下文视野核查",
+   "summary": "按单波计算单元容量上限与边际接受率选定验证宽度并补齐静态图档位，长上下文下利用主 KV 共享读取拐点与草稿有效视野释放大并发收益。",
+   "principles": [
+    "P01",
+    "P05",
+    "P10"
+   ],
+   "merged_from": [
+    "specdec.viability.wave_budget_block_sizing",
+    "specdec.viability.longctx_kv_and_proximity"
+   ],
+   "variants": [
+    {
+     "name": "单波对齐宽度与图档",
+     "when": "紧 TPOT 约束下的中高并发解码",
+     "note": "收窄每请求验证词数 q，将稳态并发控制在单波上限 CAP_1wave 以内，并把 CAP_1wave 显式加入 CUDA Graph 捕获档位。"
+    },
+    {
+     "name": "长上下文 KV 摊销与远距召回",
+     "when": "序列长度超过 KV 带宽拐点 S_inf（通常 ≥32K）",
+     "note": "让同请求多个候选词共享读取一遍主模型历史 KV，草稿侧改用定长环形缓冲，证据距离 d_ret 超出有效视野 R 时接入短工作集召回。"
+    }
+   ],
+   "idea": {
+    "problem": "固化过宽的推测步数会在低接受率尾位白算验证行并提前跨入第 2 波执行；而在长上下文场景中，直接保留全长草稿 KV 会挤占显存池，草稿滑窗过窄又会导致远距检索时接受率大幅下跌。",
+    "insight": "注意力与稀疏索引核通常按查询行分配线程块，一旦总验证行数 B·q 越过单波驻留容量 k_cta·sm_count 跨入第 2 波，少量尾块仍需重读显存导致步时阶梯跳升，收窄 q 可裁掉低效尾行并成倍扩大单波并发上限。当上下文长度 S 越过拐点 S_inf 后主模型转为受历史 KV 带宽限制，多候选共享读取一遍主 KV 可将每产出词的 KV 访存摊薄 Ω 倍；只要把草稿 KV 压成定长预算且证据距离 d_ret 落在草稿有效视野 R 内，大并发下也能重获显著加速。",
+    "how": [
+     "按目标 GPU 的物理 SM 数（SM90=132/78、SM100/103=148、SM120=156/170）扫描验证宽度 q，将单波并发上限 CAP_1wave 加入静态图捕获列表。",
+     "在输入中位长度 isl_p50>=32768 时为草稿开启定长环形缓冲或稀疏工作集（控制在 2K~4K 词以内），避免全长草稿 KV 挤占主缓存池。",
+     "取草稿训练长度与内部最窄注意力滑窗的最小值确定有效视野 R；若远距任务（d_ret>R）自然接受率下跌超过 30%，接入主模型注意力引导的工作集召回。"
+    ],
+    "when_to_think": "紧 TPOT 场景下选定推测步宽与静态图档位，或在输入中位长度 isl_p50>=32768 的长文档、代码库与多轮任务中评估大并发收益及排查接受率下跌时。"
+   },
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "T_verify≈f(B·q)，CAP_1wave=⌊k_cta·sm_count/q⌋；S>S_inf 且草稿定长、d_ret≤R 时加速≈Ω/(1+c_draft)。",
+   "ceiling": "单波边界对齐可提速 8%~18%；长上下文大并发（bs=40..64）在 KV 带宽主导区可达 1.6x~2.5x。",
+   "gain_sources": [
+    {
+     "source": "裁剪低效尾位对齐单波容量上限并节省多档图显存",
+     "why": "缩减每请求验证行数可将单波可容纳并发扩大 50%~100%，避免尾块触发第 2 波显存重读并缩减静态图缓冲。",
+     "typical": "15 ms +11%~+13%，省 0.77~1 GB/GPU",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)",
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，CAP=26"
+     ],
+     "evidence": [
+      "rn2_sd_dsv41f_t37_block_sweep",
+      "rn2_dec_glm53f_repro_dep16"
+     ]
+    },
+    {
+     "source": "长上下文多候选共享主 KV 读取并把远距关键证据召回短工作集",
+     "why": "主模型对同请求候选词只读一遍全长历史 KV，草稿仅在约 2K 词工作集内计算注意力并恢复远距命中率。",
+     "typical": "100K bs=41 2.51x；32K/128K 快 1.2x~2.3x",
+     "observed_in": [
+      "Llama-3.1-8B@8×H100(SM90)",
+      "Qwen3-4B/3.5-9B@Hopper/Blackwell(SM90+)"
+     ],
+     "evidence": [
+      "rn_sd_magicdec_kv_inflection",
+      "rn_sd_freelong_working_set"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "直接沿用草稿训练最大块宽，或漏将单波上限 CAP_1wave 加入静态图档位",
+     "symptom": "中高并发下吞吐反输窄步宽，或活跃并发未超理论上限却因图档位向上对齐提前跳入第 2 波。",
+     "cause": "默认粗粒度图档位把活跃批次向上填充越过了 sm_count 整数倍，且深层尾词边际接受率过低。",
+     "mitigation": "实测扫描收窄验证宽度 q，并将对应的 CAP_1wave 精确加入 cuda_graph_bs 列表（每增 1 档仅多占约 0.12 GB 显存）。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_sd_dsv41f_t37_block_sweep",
+      "rn2_dec_t20_cg_buckets"
+     ]
+    },
+    {
+     "issue": "忽略草稿内部窄滑窗物理视野 R，或未压缩全注意力草稿 KV",
+     "symptom": "证据距离超 4K 后接受词数从 6.5 跌至 2.75，或长文本下 GQA 草稿 KV 占去总缓存池 77% 显存。",
+     "cause": "草稿内部 4K 滑窗层将有效视野限制在 R=4K，且全注意力草稿每词 KV 字节数远大于采用压缩注意力的主模型。",
+     "mitigation": "核查草稿各层窗口定准 R 并在超限时接入工作集召回；对长文草稿开启定长环形 KV 缓冲（实测主缓存池可扩容 4.15x）。",
+     "observed_in": [],
+     "evidence": [
+      "rn_sd_proximity_law_effective_range",
+      "rn2_sd_glm53f_kv_ring"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 8,
+    "high_pct": 150,
+    "assumption": "单波 +8%~+18%；长文 +20%~+150%",
+    "basis": "verified",
+    "evidence": [
+     "rn2_sd_dsv41f_t37_block_sweep",
+     "rn_sd_magicdec_kv_inflection"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "已明确目标卡物理 SM 数量及草稿各层注意力窗口配置"
+   ],
+   "implementations": [
+    {
+     "name": "单波图档及 MagicDec / FreeLong",
+     "where": "SGLang --cuda-graph-bs；MagicDec；FreeLong",
+     "verified_platforms_dtypes": "SM90..SM120；wq:{bf16,fp16,fp8,mxfp4,nvfp4}×aq:{bf16,fp16,fp8,mxfp8,nvfp4}×kvq:{bf16,fp8}",
+     "verified_models": "DeepSeek-V4.1-Flash、GLM-5.3-Flash、Llama-3.1-8B、Qwen3-4B/3.5-9B",
+     "perf_and_pitfalls": "配置时须核对框架参数含义是草稿词数 γ 还是总验证词数 q；8×H100 100K 上下文实测达 2.51x，严禁对长文草稿保留全长未压缩 KV。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [],
+     "refnotes": [
+      "rn_sd_local_dspark_gamma_config",
+      "rn_sd_magicdec_kv_inflection",
+      "rn_sd_freelong_working_set"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_specdec_wave_recall",
+     "title": "对齐单波上限 CAP_1wave 补齐图档，长上下文接入工作集召回",
+     "track": "quick_cherry_pick",
+     "trigger": "稳态并发接近 sm_count/6，或 isl_p50>=32768 长文自然接受率明显下跌",
+     "expected_gain": "单波 +8%~+18%；召回 +20%~+130%",
+     "gain_estimate": {
+      "low_pct": 8,
+      "high_pct": 130,
+      "metric": "吞吐",
+      "assumption": "单波对齐或远距证据 d_ret>R 场景",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "specdec",
+     "handoffs": [
+      "decode"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn2_sd_dsv41f_t37_block_sweep",
+      "rn_sd_freelong_working_set"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "decode",
+     "target": "decode.batching_and_graph.wave_aligned_concurrency_cap",
+     "ask": "将单波并发上限 CAP_1wave 加入静态图捕获档位并限制跨波运行批次",
+     "contract": "静态图档位乘每请求验证行数 q 不超过 k_cta·sm_count"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "验证总行数越过物理 SM 整数倍触发跨波跳变，或证据距离超出草稿最窄滑窗",
+     "type": "PHYSICAL_WALL",
+     "detail": "例如在 156 SM 卡上跑 27×6=162 行会因多出 6 行被迫串行跑第 2 波；而草稿有效视野 R=min(训练长度, 内部滑窗)，超出 4K 滑窗且未做召回的前文信息对草稿完全不可见。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_dec_glm53f_repro_dep16",
+      "rn_sd_proximity_law_effective_range"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_sd_dsv41f_t37_block_sweep",
+    "rn_sd_magicdec_kv_inflection"
+   ],
+   "group": "G_specdec",
+   "topic": "specdec.viability_and_calibration",
+   "domain": "specdec"
+  },
+  {
+   "id": "specdec.viability_and_calibration.natural_eos_and_recalibration_gate",
+   "kind": "established",
+   "title": "自然终止双口径接受率标定、防重复与改精度重测门禁",
+   "summary": "在真实语料上开启自然终止，扣除预填首词后分别统计词均与请求中位数接受长度，统一流式延迟口径并绑定防复读检查及改精度、温度、多模态后的重标定门禁。",
+   "principles": [
+    "P10",
+    "P11",
+    "P12"
+   ],
+   "merged_from": [
+    "specdec.acceptance_calibration.dual_metric_natural_calib",
+    "specdec.acceptance_calibration.anti_repetition_and_recalib"
+   ],
+   "variants": [
+    {
+     "name": "双口径分离与流式延迟对齐",
+     "when": "单实例基线解剖及向容量规划交付标定参数前",
+     "note": "扣除预填首词后分别计算吞吐口径 token_mean 与延迟口径 req_p50，流式压测显式传入 include_usage 以严格区分块间隔 ITL 与每词延迟 TPOT。"
+    },
+    {
+     "name": "防复读检查与改精度双温重标定",
+     "when": "修改权重量化、KV 精度、静态图或接入多模态输入后",
+     "note": "禁用随机词表输入，核验长输出 zlib 压缩率不低于 0.15 且零单词截断回答，并在贪心与非零温度下重新实测自然接受率。"
+    }
+   ],
+   "idea": {
+    "problem": "未扣除预填首词、混用全局词均值替代请求中位数，或用随机词输入诱发死循环复读，会把表观接受率虚抬 17%~43%；而修改量化、静态图或接入多模态后，接受率又常在非零温度或图文请求下隐蔽跌近 1.0。",
+    "insight": "预填阶段会直接产出第 1 个输出词，只有剩余的 O_i−1 个词才由投机验证生成；同时长回复及复读样本会拉高全局词均值，在步时随并发变化平缓的区间内用均值反解并发上限会导致 30%~50% 的严重超调。随机词输入或劣质量化诱发的局部复读会让草稿近乎全中而虚抬接受率，采样图缺陷或视觉词位置错位则会让真实接受长度静默退化到 1.0。",
+    "how": [
+     "使用真实业务语料同时开启 --no-ignore-eos 与 include_usage，仅保留输出词数 completion_tokens>=2 的有效样本，严禁使用 random-ids 标定。",
+     "从服务端计数器读取验证步数 spec_verify_ct（流式 SSE 则减首块），分别计算词均值与请求中位数 req_p50，并按 (E2EL−TTFT)/(O_i−1) 核算 TPOT。",
+     "对 200 字节以上输出核验 zlib 压缩率不低于 0.15 且单解码词掩盖率为 0；凡改动量化、静态图或多模态配置后，均须在 T=0 与目标采样温度下重测。"
+    ],
+    "when_to_think": "首次采集投机接受率、修改量化或静态图配置后，或观察到异常高接受长度（>4.0）、开启非零温度后吞吐骤降、多模态场景投机无提速时。"
+   },
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "O_i≤10 漏扣高估 11%~25%；斜率平缓致 30%~50% 超调；重复 τ_obs→q，错位 τ_obs→1。",
+   "ceiling": "消除 11%~43% 的接受率虚高与容量超调误差，及时拦截非零温度采样图缺陷与多模态全拒退化。",
+   "gain_sources": [
+    {
+     "source": "分离词均与请求中位数双口径消除容量规划并发超调",
+     "why": "用请求级中位数 req_p50 反解延迟约束下的并发上限，避免长尾高接受率样本掩盖普通请求延迟并消除流式 ITL 口径混淆。",
+     "typical": "消 30%~50% 超调及 ITL 混淆",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)（3.32 vs 3.05）"
+     ],
+     "evidence": [
+      "rn2_sd_dual_acceptance_script",
+      "rn_sz_solver_spec_anti_cheat"
+     ]
+    },
+    {
+     "source": "双温重测与复读门禁及时拦截采样图污染及多模态错位",
+     "why": "多 DP 采样接受图缺陷与视觉特征层偏移往往在贪心解码或纯文本测试中潜伏，双温与真题门禁可在合流前暴露退化。",
+     "typical": "T=0.6 1.16→3.28；多模态 AL 2.53",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)",
+      "Llama-4-Maverick@H200(SM90)"
+     ],
+     "evidence": [
+      "rn2_sd_dsv41f_factory_t15_dp_accept_trap",
+      "rn2_sd_vllm_mm_llama4_eagle3_aux_layers"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "流式压测漏传 include_usage、混淆 ITL 与 TPOT，或拿全局词均接受率反推延迟并发",
+     "symptom": "压测报告显示的 TPOT 偏低，但块间延迟 ITL 高出 2~3 倍，按标定并发上线后大面积超出 TPOT SLA。",
+     "cause": "未传 include_usage 时部分工具误拿请求最大输出长度做分母，且投机单步产出多词时流式块间隔 ITL 未均摊单步词数，叠加全局均值高于请求中位数导致超调。",
+     "mitigation": "流式测试统一开启 include_usage 按服务端真实完成词数扣首词算 TPOT，并强制向容量规划器交付 req_p50 选定并发。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_ea_bench_sglang_oai_usage_trap",
+      "rn2_ea_vllm_itl_vs_tpot_specdec"
+     ]
+    },
+    {
+     "issue": "多 DP 采样图缺陷导致非零温度下接受率跌近 1，或多模态视觉词错位引发静默全拒",
+     "symptom": "T=0 下接受率正常但切到 T=0.6 后骤跌至 1.16；图文混合请求不报错但接受长度仅 1.04，吞吐反输无投机。",
+     "cause": "存在缺陷的采样接受子图在非零温度下复用状态出错，而视觉词展开未对齐辅助隐藏层索引或三维旋转位置编码（M-RoPE）。",
+     "mitigation": "改动静态图后必测 T>0 自然接受率并关闭缺陷采样子图；多模态场景配准辅助层索引并保持三维 M-RoPE 位置连续递增。",
+     "observed_in": [
+      "Qwen2.5-VL-7B@H100(SM90)"
+     ],
+     "evidence": [
+      "rn2_sd_dsv41f_factory_t15_dp_accept_trap",
+      "rn2_sd_sglang_vlm_eagle3_accept1_trap"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TPOT",
+    "low_pct": null,
+    "high_pct": null,
+    "assumption": "暂无可靠估计（消偏差，挽回退化）",
+    "basis": "verified",
+    "evidence": [
+     "rn2_sd_dual_acceptance_script",
+     "rn2_sd_dsv41f_factory_t15_dp_accept_trap"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "真实业务样本不少于 50 条，固定随机种子与目标采样温度"
+   ],
+   "implementations": [
+    {
+     "name": "双口径标定、门禁、评测与多模态对齐",
+     "where": "calibrate_dual_acceptance.py；sizing_solver.py；openai_accuracy_harness.py；SGLang unquant；vLLM aux_layers",
+     "verified_platforms_dtypes": "SM90..SM120；wq:{bf16,fp16,fp8,int4,mxfp4,nvfp4}×aq:{bf16,fp16,fp8,mxfp8,nvfp4}×kvq:{bf16,fp8}",
+     "verified_models": "DeepSeek-V4.1-Flash、GLM-5.3/5.3-Flash、Llama-4-Maverick、Qwen2.5-VL-7B",
+     "perf_and_pitfalls": "脚本自动拦截缺失 req_p50、单解码词回答与 zlib 压缩率低于 0.15 的异常样本；草稿设置 unquant 保留 BF16 可快速隔离量化掉点。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [],
+     "refnotes": [
+      "rn2_sd_dual_acceptance_script",
+      "rn_ea_acc_no_1token_masking",
+      "rn2_sd_sglang_draft_quant_flag",
+      "rn2_sd_vllm_mm_llama4_eagle3_aux_layers"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_specdec_dual_calib",
+     "title": "执行双温双口径自然接受率标定与 zlib 防复读核验",
+     "track": "practice",
+     "trigger": "向容量规划交付参数前，或修改量化精度、静态图与多模态链路后",
+     "expected_gain": "将容量回代误差控制在 15% 以内并拦截隐性退化",
+     "gain_estimate": {
+      "low_pct": null,
+      "high_pct": null,
+      "metric": "TPOT",
+      "assumption": "暂无可靠估计",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "specdec",
+     "handoffs": [
+      "sizing"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn2_sd_dual_acceptance_script",
+      "rn2_sd_dsv41f_t14_zlib_natural_calib"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "sizing",
+     "target": "sizing.workload_and_calibration.backsub_error_gate",
+     "ask": "使用请求级中位数 req_p50 核验单实例回代预测误差不超过 15%",
+     "contract": "严禁用全局词均值替代请求中位数计算延迟并发上限"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "使用 random-ids 诱发复读虚高、单解码词掩盖尾延迟，或熔断阈值与动态缩步混配误关停",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "随机词输入会诱发死循环复读将表观接受长度虚抬 17%~43%；预填-解码分离下若请求只生成 1 个词则完全不进解码验证步，压测须保证至少生成 2 个解码词；TRT-LLM 中若同时开启接受率熔断与按批缩步表，分母仍按最大预留步宽计算，会在高并发缩步时误触发永久关停。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_sd_dsv41f_t14_zlib_natural_calib",
+      "rn_ea_acc_no_1token_masking",
+      "rn2_sd_trtllm_acceptance_cutoff_trap"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_sd_glm53f_natural_3tier_acc",
+    "rn2_sd_glm53_t08_mtp_acc"
+   ],
+   "group": "G_specdec",
+   "topic": "specdec.viability_and_calibration",
+   "domain": "specdec"
+  },
+  {
+   "id": "specdec.viability_and_calibration.stratified_and_confidence_calibration",
+   "kind": "established",
+   "title": "任务与检索距离分层生存率标定及置信度裁剪核验",
+   "summary": "按同源业务语料与检索距离分桶采集宽步长逐位生存率以离线反解最优步宽，并在启用变长紧缩验证前通过顺序温度缩放与截断采纳实测拦截误裁负收益。",
+   "principles": [
+    "P05",
+    "P10",
+    "P11",
+    "P12"
+   ],
+   "merged_from": [
+    "specdec.acceptance_calibration.workload_distance_stratified_calib",
+    "specdec.acceptance_calibration.confidence_and_cap_accept_calib"
+   ],
+   "variants": [
+    {
+     "name": "同域距离分桶与生存率反推",
+     "when": "多轮工具调用、代码生成或长上下文场景需在多个候选步宽间选型时",
+     "note": "按前文检索距离 d_ret≤R 与 d_ret>R 分桶跑一次最大步宽 γ_max，采集逐位生存率在 CPU 侧直接反推各短步宽的期望产出。"
+    },
+    {
+     "name": "顺序温度缩放（STS）与截断采纳核验",
+     "when": "准备开启变长紧缩验证或候选树在线剪枝前",
+     "note": "先在同域集按词位拟合 STS 校准置信度，再配同硬件步时代价表跑 cap-accept 实测误裁丢词数，净收益不大于 0 则退回定宽静态图。"
+    }
+   ],
+   "idea": {
+    "problem": "直接跨数据集借用接受率会产生 10%~55% 的预测偏差；而草稿原始置信度普遍偏乐观，未校准置信度或借用异构卡耗时表开启紧缩验证，会误砍大量合法候选词并丢失静态衔接图，反而慢于固定步宽。",
+    "insight": "同一输入分布下前 k 个候选词的累积生存率近似独立于后续截断长度，因此只需跑一轮宽步长采集逐位生存曲线，就能离线算出任意短步宽的期望接受词数。对于在线动态裁剪，深层词位的原始置信度常高估真实通过率，先做按位温度校准并绑定同硬件实测步时代价表，再用全验截断采纳（cap-accept）模式量化误裁损失，才能确保跨档省下的验证时间严格大于少收词与衔接开销。",
+    "how": [
+     "抽取与线上同源的业务语料按检索距离 d_ret≤R 与 d_ret>R 分桶，运行一次宽步长采集逐位生存率，在 CPU 侧反解各并发档的最优静态宽度。",
+     "拟开启变长紧缩验证时，在目标采样温度与同域子集上按词位拟合顺序温度缩放（STS）或逻辑回归参数，将各词位期望校准误差压至 ECE_k≤0.03。",
+     "传入当前 GPU 实测的步时代价表（sps-table）运行 cap-accept 对照实验测准误裁词数 Δτ，确认净省时大于 0 后再切入 compact 紧缩模式。"
+    ],
+    "when_to_think": "多轮对话、代码或长文本服务需要在多个推测步宽间选型时，以及准备开启变长紧缩验证或排查自适应验证为何慢于固定步宽时。"
+   },
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "Ω(q')=1+∑_{k<q'}S_k；紧缩净赢需 T_step(B,q_max)−T_compact>(Δτ/Ω_cap)T_compact+T_glue。",
+   "ceiling": "单次宽步长反推可节省 70% 以上扫参卡时并带来 3%~13% 选型提速；高并发异构批次下校准紧缩可省约 30% 无效验证槽位。",
+   "gain_sources": [
+    {
+     "source": "用同域分层生存曲线离线裁除低收益尾位",
+     "why": "消除跨任务分布差异（数学与多轮加速比可差 2.35x 对 1.56x），仅靠一次宽步长统计即可精准裁去边际接受率过低的尾部步数。",
+     "typical": "消误判，紧 SLA +3%~+13%",
+     "observed_in": [
+      "Qwen3-30B-A3B@Hopper/Blackwell(SM90+)",
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_sd_specbundle_qwen3_30b_eagle3",
+      "rn2_sd_dsv41f_t37_block_sweep"
+     ]
+    },
+    {
+     "source": "用 STS 置信度校准配合 cap-accept 对照拦截过度裁剪",
+     "why": "修正草稿深层词位的过自信偏差，并在上线前精确测出每步误砍合法词的真实代价，挡住负收益配置。",
+     "typical": "18→12 格（383.7 tok/s）；拦误裁 0.79 词致 −5.68%",
+     "observed_in": [
+      "DeepSeek-V4-Pro@B300(SM103)",
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_sd_dspark_sglang_blog",
+      "rn2_sd_dsv41f_t38_ragged_falsified"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "借用其他 GPU 的步时代价表、拿 T=0 参数跑 T>0，或跳过误裁实测直接开启 compact",
+     "symptom": "开启紧缩验证后每步少收 0.5~0.8 个合法词且失去静态衔接图，端到端吞吐反而比固定步宽慢 4%~6%。",
+     "cause": "异构卡代价表高估了边际行验证耗时，或升温采样改变了输出分布尖锐度，导致裁剪器大量误杀原本能通过验证的词位。",
+     "mitigation": "在当前硬件重测步时代价表，并在目标采样温度下跑 cap-accept 确认每步误裁损失低于 0.15 词后再启用紧缩。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_sd_dsv41f_t38_ragged_falsified"
+     ]
+    },
+    {
+     "issue": "长上下文开启自适应验证时沿用默认的 8192 剖析长度",
+     "symptom": "64K 以上长文本服务开启自适应验证后保留过多低概率候选槽，导致验证步时超标。",
+     "cause": "默认 8192 上下文剖析低估了长序列下每增加一个验证词带来的注意力访存耗时斜率。",
+     "mitigation": "将 VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN 显式设为业务真实输入长度的中位数或 p90 分位值。",
+     "observed_in": [],
+     "evidence": [
+      "rn_sd_vllm_adaptive_verification"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TPOT",
+    "low_pct": 3,
+    "high_pct": 13,
+    "assumption": "多步宽或裁剪相对跨集或未校准紧缩",
+    "basis": "verified",
+    "evidence": [
+     "rn2_sd_dsv41f_t37_block_sweep",
+     "rn_sd_dspark_sglang_blog"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "备有线上同源校准子集及当前 GPU 实测步时代价表"
+   ],
+   "implementations": [
+    {
+     "name": "SGLang STS + CAP_ACCEPT 与 vLLM Adaptive",
+     "where": "ragged_verify.py:13-60；vLLM enable_adaptive_verification",
+     "verified_platforms_dtypes": "SM90..SM120；wq:{bf16,fp8,int4,mxfp4,nvfp4}×aq:{bf16,fp8,mxfp8,nvfp4}×kvq:{bf16,fp8}",
+     "verified_models": "DeepSeek-V4-Pro/V4.1-Flash、Qwen3-30B-A3B、R1-Distill-14B",
+     "perf_and_pitfalls": "B300 上 bs=1 实测达 383.7 tok/s；SGLang 漏传 sps-table 会静默退回全量定宽验证；vLLM 自适应验证暂不支持 PP 与 LoRA。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [],
+     "refnotes": [
+      "rn_sd_dspark_sglang_blog",
+      "rn_sd_local_ragged_verify_modes",
+      "rn_sd_vllm_adaptive_verification"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_specdec_survival_cap",
+     "title": "用生存率曲线反解步宽并凭同卡代价表与 cap-accept 核验紧缩收益",
+     "track": "quick_cherry_pick",
+     "trigger": "推测步宽 >=3 选优，或准备开启变长紧缩验证（compact）",
+     "expected_gain": "省 70%+ 卡时，改进 3%~13%",
+     "gain_estimate": {
+      "low_pct": 3,
+      "high_pct": 13,
+      "metric": "TPOT",
+      "assumption": "多步宽或饱和批",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "specdec",
+     "handoffs": [
+      "specdec"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn2_sd_dsv41f_t37_block_sweep",
+      "rn2_sd_dsv41f_t38_ragged_falsified"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "specdec",
+     "target": "specdec.verify_and_control.adaptive_step_and_ragged_verify",
+     "ask": "先通过 cap-accept 误裁率核验再启用生产环境 compact 紧缩验证",
+     "contract": "交付 cap-accept 误裁词数记录与同机四臂 ABBA 对照收据"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "拿数学或代码高接受率外推多轮对话，或在非贪心与缩步场景误开受限动态树",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "数学推理与代码补全的平均接受长度通常比开放多轮工具调用高出 0.5~1.0 词，混用标定会导致容量失准；同时 TRT-LLM 的 MTP-Eagle 动态树不支持非零温度采样，且与按批缩步表互斥。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_sd_specbundle_qwen3_30b_eagle3",
+      "rn2_sd_trtllm_eagle3_dynamic_tree"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_sd_dspark_sglang_blog",
+    "rn2_sd_r1_distill_qwen14b_eagle3"
+   ],
+   "group": "G_specdec",
+   "topic": "specdec.viability_and_calibration",
+   "domain": "specdec"
+  },
+  {
+   "id": "specdec.viability_and_calibration.shadow_kl_counterfactual_calibrator",
+   "kind": "proposal",
+   "title": "单次验证局部对数几率转储与离线反事实多维标定",
+   "summary": "在单次校准运行中异步转储候选路径对数几率与全词表精确配分函数，在 CPU 侧离线反事实重放多温度、多步宽与宽松接受阈值下的期望接受长度。",
+   "principles": [
+    "P10",
+    "P11",
+    "P12"
+   ],
+   "merged_from": [
+    "specdec.acceptance_calibration.shadow_kl_counterfactual_calibrator"
+   ],
+   "variants": [
+    {
+     "name": "无损多温度与多步宽离线重放",
+     "when": "在基准温度邻域内联合调优采样温度、STS 校准参数与推测步宽",
+     "note": "仅转储候选路径原始对数几率与温度网格上的精确 logsumexp，固定同一批生成轨迹消除跨轮随机采样方差。"
+    },
+    {
+     "name": "宽松接受阈值 δ 离线寻优",
+     "when": "契约允许开启有界宽松接受（acc_gate:relaxed）时",
+     "note": "额外转储验证步前 16 大对数几率，在 CPU 端扫描不同宽松阈值 δ 筛出最优 1~2 组参数后再上 GPU 终验。"
+    }
+   ],
+   "idea": {
+    "problem": "联合调优采样温度、STS 校准系数、宽松接受阈值 δ 与推测步宽时，逐格在 GPU 上重跑压测要耗费数十轮卡时，且小幅收益极易被不同运行间的随机采样分支噪声掩盖。",
+    "insight": "在同一上下文前缀下，每个候选词被目标模型接受的概率完全由候选位与头部词的原始对数几率加上全词表配分函数（logsumexp）决定。只需在一次校准运行中异步转储每步数百字节的局部对数几率与精确 logsumexp，就能在 CPU 上固定同一批生成轨迹秒级重放整个参数网格的期望接受率，把数十次压测收敛为 1 次采集加 1 次上机终验。",
+    "how": [
+     "在验证核尾部挂载异步转储钩子，对 100~200 条代表性轨迹记录候选位 logit、top-16 logits 及目标温度网格下的精确全词表 logsumexp。",
+     "在 CPU 侧离线重算任意邻近温度 T'、步宽 γ' 与宽松阈值 δ' 下的逐位接受概率及生存曲线，筛出期望吞吐最高的 1~2 组候选配置。",
+     "将筛出的最优参数放回 GPU 跑真实闭环生成与客观真题精度门禁，核验在线轨迹偏移与回复长度变化。"
+    ],
+    "when_to_think": "需要联合扫描温度、推测步宽、紧缩阈值或思考段宽松阈值且参数组合较多，希望节省标定卡时时（上线前先做最小验证实验）。"
+   },
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "log p_{T'}(x)=z_p(x)/T'−LSE(z_p/T')；α_hat_k=min(1,exp(log p_{T'}−log q_{T'}))，宽松 p_{T'}≥p_{T',top1}−δ'；Ω_hat=1+∑_{k<q'}∏_{j≤k}α_hat_j。",
+   "ceiling": "可节省 75%~90% 网格扫参 GPU 卡时；为控制轨迹分布漂移，温度外推跨度宜限制在基准温度 ±0.3 以内。",
+   "gain_sources": [
+    {
+     "source": "用单次轨迹采集替代多维参数网格穷举并精准对准裁剪与放宽阈值",
+     "why": "缩短推测步宽或微调接受阈值不改变同一前缀位置的主模型与草稿原始对数几率，可在 CPU 秒级完成全网格评估。",
+     "typical": "省 75%~90% 卡时，预计 +4%~+12%（推导）",
+     "observed_in": [],
+     "evidence": [
+      "rn_sd_leviathan_rejection_sampling",
+      "rn2_sd_trtllm_r1_relaxed_acceptance"
+     ]
+    },
+    {
+     "source": "固定同一批前缀隐藏态配对重放以消除跨轮随机分支方差",
+     "why": "不同 STS 温度缩放或步宽策略在完全相同的轨迹点上逐位对比，避免随机采样走出不同分支淹没真实差异。",
+     "typical": "暂无可靠数字（待实测）",
+     "observed_in": [],
+     "evidence": [
+      "rn_sd_dspark_sglang_blog"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "跨过大温度区间或大宽松阈值外推引发在线轨迹分布漂移",
+     "symptom": "基于 T=0 贪心轨迹外推 T=1.0 高温采样时，离线预测接受长度与上机实测偏差超过 8%。",
+     "cause": "高温或较大宽松阈值会让真实生成走出更高熵的词序列，偏离基准采集轨迹的上下文状态分布。",
+     "mitigation": "以线上目标基准温度采集轨迹，仅在 ±0.2~0.3 温度邻域及小阈值 δ 范围内做反事实插值，并保留最终上机复核。",
+     "observed_in": [],
+     "evidence": [
+      "rn_sd_leviathan_rejection_sampling"
+     ]
+    },
+    {
+     "issue": "漏存全词表精确配分函数而仅靠截断 top-k 近似概率分母",
+     "symptom": "在 T'>0.7 的中高温区间内，仅用 top-16 对数几率重算出的目标概率比值 p/q 出现系统性偏置。",
+     "cause": "十万级大词表在中高温下的长尾概率质量总和不可忽略，截断求和会显著低估归一化分母。",
+     "mitigation": "在验证核内对预设温度网格直接归约写出全词表精确 logsumexp 标量。",
+     "observed_in": [],
+     "evidence": [
+      "rn_sd_local_sharded_verify_contract"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 4,
+    "high_pct": 12,
+    "assumption": "设想：未对准裁剪或宽松阈值时成立（省 75%~90% 卡时）",
+    "basis": "theory",
+    "evidence": [
+     "rn_sd_leviathan_rejection_sampling",
+     "rn2_sd_trtllm_r1_relaxed_acceptance"
+    ]
+   },
+   "evidence_tier": "theory",
+   "preconditions": [
+    "验证核支持异步转储钩子且草稿与主模型共享同一词表"
+   ],
+   "implementations": [],
+   "opt_points": [
+    {
+     "id": "op_specdec_logit_calib",
+     "title": "异步转储候选 logit 与精确 logsumexp 实现离线多维参数寻优",
+     "track": "long_term",
+     "trigger": "联合调优 STS、紧缩阈值或宽松接受阈值且候选参数网格超过 6 组",
+     "expected_gain": "省 75%~90% 卡时，预计 +4%~+12%",
+     "gain_estimate": {
+      "low_pct": 4,
+      "high_pct": 12,
+      "metric": "吞吐",
+      "assumption": "设想：裁剪或宽松调优",
+      "basis": "theory"
+     },
+     "effort": "高",
+     "owner_role": "specdec",
+     "handoffs": [
+      "audit"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn_sd_leviathan_rejection_sampling",
+      "rn2_sd_sglang_relaxed_thinking_pr7702"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "auditor",
+     "target": "audit.stats_and_accuracy_gates.paired_full_eval_and_nondeterminism",
+     "ask": "对启用宽松阈值 δ>0 的候选配置执行全量配对真题精度核验",
+     "contract": "未通过真题准确率与复读门禁前严禁合入主分支"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "直接把离线反事实接受率提升等同于端到端提速而跳过真题与耗时复核",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "开启宽松阈值 δ>0 虽然能提高单步接受长度，但可能改变推理路径并拉长总输出词数 O_i 反而抵消提速，终验时须同时核对端到端请求耗时与真题准确率。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_sd_sglang_relaxed_thinking_pr7702"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_sd_leviathan_rejection_sampling",
+    "rn_sd_local_sharded_verify_contract"
+   ],
+   "validation_plan": {
+    "minimal_experiment": "在 Hopper 或 Blackwell 单机上对 100 条真实样本（基准 T=0.6, γ=5）转储候选 logit 与全词表 logsumexp，离线推算 γ'=1..5 及 δ=0..0.03 的接受长度并与逐点上机实测比对。",
+    "success_criteria": "在 ±0.2 温度邻域及 γ'=1..5 范围内离线预测与上机实测接受长度相对误差不超过 3%，且筛出的最优参数档位一致。",
+    "kill_criteria": "若同温度下改变步宽 γ' 或小阈值 δ<=0.02 的离线预测误差超过 8%，则退回逐位生存率统计法。",
+    "effort": "中"
+   },
+   "risks": [
+    "开启宽松阈值 δ>0 可能拉长总输出词数 O_i 从而抵消单步加速",
+    "分片词表验证下需额外同步每行每卡 8~32 字节的跨卡分片 logsumexp"
+   ],
+   "group": "G_specdec",
+   "topic": "specdec.viability_and_calibration",
+   "domain": "specdec"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "specdec.viability.dual_slo_ttft_tpot_budget_gate",
+   "why": "混部阻塞判据已并入 breakeven_and_topology_viability，仅留 1 设想"
+  },
+  {
+   "v2_method": "specdec.viability.heterogeneous_batch_marginal_allocator",
+   "why": "设想与变长验证重叠，留反事实标定设想"
+  },
+  {
+   "v2_method": "specdec.acceptance_calibration.online_entropy_filtered_dual_telemetry",
+   "why": "设想；缩步熔断与防重复已并入 natural_eos_and_recalibration_gate（剔除非 NV 与旧架构）"
+  }
+ ],
+ "domain": "specdec"
+}

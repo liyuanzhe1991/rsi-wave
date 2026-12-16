@@ -1,0 +1,1093 @@
+{
+ "id": "comm.collectives",
+ "category": "comm_and_overlap",
+ "owner_role": "comm",
+ "title": "稠密集合通信：对称内存单边归约、硬件多播与尾核融合",
+ "summary": "按互联拓扑与单次包长，在交换机网内多播归约、对称内存单边推送、大包分流或在线量化、可结合统计量预归约及归约尾核融合之间选型，压低稠密集合通信与收尾耗时。",
+ "principles": [
+  "P02",
+  "P03",
+  "P06",
+  "P07",
+  "P11"
+ ],
+ "core_idea": "建立稠密集合通信（AllReduce、ReduceScatter、AllGather、词表汇总与序列分片合并）的跳数延迟、链路字节、尾核访存与归约误差账本：围绕交换机网内多播归约、对称内存单边推送与固定槽位归约、大包分流与在线量化、尾核内联融合及统计量预归约五个旋钮，权衡同步跳数、总线流量、SM 占用与数值精度。",
+ "model": {
+  "objective": "在满足 TTFT 与 TPOT SLA、算法可被 CUDA Graph 捕获、常驻缓冲不挤占 KV 池且满并发精度不退化的前提下，最小化未掩盖关键路径上的集合通信与收尾耗时。",
+  "equations": [
+   "集合通信耗时与分界载荷：W 张卡归约 V 字节耗时 T_coll = h·α_hop + γ·ρ·V/BW_min + T_codec + T_epi + I_bar·Δt_skew，其中环形 AllReduce 的 h=2(W-1)、γ=2(W-1)/W，网内多播的 h=1、γ≈1，单边 1-shot 的 h=1、γ=W-1，2-shot 的 h=2、γ=2(W-1)/W；延迟带宽分界载荷 V_cross = α_hop·BW_min/γ，1-shot 与 2-shot 拐点 V_12 = α_hop·BW_min/(W-3+2/W)。",
+   "尾核融合、统计量预归约与累加误差：将残差、归一化与下层量化并入归约尾拍且寄存器放慢量 ΔT_occ < T_epi 时净省 HBM 往返；仅交换每行 s_stat 字节的可结合统计量（局部极值或局部注意力输出配 FP32 LSE 与 Top-k）令 ρ = W·s_stat/V_full << 1；跨 L 层、每步 m 级低精度累加的误差随 √(L·m) 增长，单级 FP32 求和令 m=1。"
+  ],
+  "tradeoffs": [
+   "单边 1-shot vs 2-shot 与大包通道：极小包 V < V_12 时 1-shot 仅同步 1 次且免全局屏障吸收到达偏斜，但每卡发 (W-1)V 字节；中等包 V > V_12 切 2-shot 把发送量压回 2(W-1)V/W，超过对称缓冲上限的超大包则交回树形或环回通道。",
+   "交换机网内多播归约 vs 设备侧循环归约：网内归约把多跳压成单跳并将通信 SM 压至个位数以减少计算尾波挤压，但要求一进程一卡做常驻对称地址注册，且叶交换机并发聚合流配额有限、低比特输入受网内累加器位宽限制。",
+   "在线分组量化归约 vs 原精度传输：按块量化为 FP8 或 INT8 使 ρ 接近减半，仅当省下的 γ(1-ρ)V/BW_min 大于编解码耗时 T_codec 且跨层误差不伤精度时有净收益，解码小包强开反倒变慢。",
+   "尾核融合与统计量预归约边界：尾核融合省去多次 [M, H] 张量读写与启动空隙，但受固定对称缓冲与寄存器驻留限制；只传极值或分片 LSE 仅在下游只需该统计量时无损等价，高熵核采样候选不足时需按行回退全收集。"
+  ],
+  "breaks_when": [
+   "无多播 PCIe 节点多卡跨根端口并发投递写触发交换芯片拥塞使单边写带宽骤降，需切拉取读平面或同桥分步。",
+   "融合尾核开启 PDL 提前唤醒后继核但下游算子缺等待栅栏，导致前序核尚未写完显存即被提前读取产生乱码。",
+   "非跨机统一虚拟地址拓扑误调全局指针交换核引发死锁，或变长归约漏给零行分片写哨兵导致无限轮询。"
+  ]
+ },
+ "physics": "集合通信耗时与分界载荷：W 张卡归约 V 字节耗时 T_coll = h·α_hop + γ·ρ·V/BW_min + T_codec + T_epi + I_bar·Δt_skew，其中环形 AllReduce 的 h=2(W-1)、γ=2(W-1)/W，网内多播的 h=1、γ≈1，单边 1-shot 的 h=1、γ=W-1，2-shot 的 h=2、γ=2(W-1)/W；延迟带宽分界载荷 V_cross = α_hop·BW_min/γ，1-shot 与 2-shot 拐点 V_12 = α_hop·BW_min/(W-3+2/W)。；尾核融合、统计量预归约与累加误差：将残差、归一化与下层量化并入归约尾拍且寄存器放慢量 ΔT_occ < T_epi 时净省 HBM 往返；仅交换每行 s_stat 字节的可结合统计量（局部极值或局部注意力输出配 FP32 LSE 与 Top-k）令 ρ = W·s_stat/V_full << 1；跨 L 层、每步 m 级低精度累加的误差随 √(L·m) 增长，单级 FP32 求和令 m=1。",
+ "glossary": [
+  {
+   "term": "NVLS / IB SHARP（SAT）",
+   "plain": "交换芯片直接求和与广播；SAT 为 SHARP 聚合树，数量有限。"
+  },
+  {
+   "term": "SymmMem",
+   "plain": "对称内存：各卡缓冲映射到对等地址，可免握手单边读写。"
+  },
+  {
+   "term": "Posted Write",
+   "plain": "PCIe 投递写，发出即继续，不等完成包。"
+  },
+  {
+   "term": "Lamport 哨兵 / *_v_slotted",
+   "plain": "缓冲内嵌世代标志，轮询即知到齐；*_v_slotted 为固定槽位变长协议，可捕图。"
+  },
+  {
+   "term": "PDL",
+   "plain": "Programmatic Dependent Launch：前序核收尾时启动后继核，后继核以 griddepcontrol.wait 等待。"
+  },
+  {
+   "term": "LSE",
+   "plain": "log(sum(exp(x)))，可按分片合并。"
+  },
+  {
+   "term": "PcieIpcAllReduce",
+   "plain": "面向无 NVLink 双路 PCIe 主机的 4+4 NUMA 分岛分阶段单流 IPC 全归约，避免多块并发跨插槽写拥塞。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "单 NVLink 域 TP 解码",
+   "num": {
+    "nvlink_gbps_min": 400
+   },
+   "first_methods": [
+    "comm.collectives.in_network_nvls_and_ib_sharp",
+    "comm.collectives.ar_finalize_norm_quant_fusion"
+   ]
+  },
+  {
+   "when": "多节点同轨 IB",
+   "requires_traits": [
+    "inter:ib",
+    "rail:optimized"
+   ],
+   "first_methods": [
+    "comm.collectives.in_network_nvls_and_ib_sharp"
+   ]
+  },
+  {
+   "when": "无 NVLink PCIe 小包通信",
+   "num": {
+    "nvlink_gbps_max": 0,
+    "isl_p50_max": 16384
+   },
+   "first_methods": [
+    "comm.collectives.symm_oneshot_twoshot_and_slotted_rs",
+    "comm.collectives.ar_finalize_norm_quant_fusion"
+   ]
+  },
+  {
+   "when": "长预填大包 AllReduce",
+   "num": {
+    "isl_p50_min": 16384
+   },
+   "first_methods": [
+    "comm.collectives.topology_algo_and_quantized_ar"
+   ]
+  },
+  {
+   "when": "大词表或开 DCP",
+   "num": {
+    "vocab_min": 100000
+   },
+   "first_methods": [
+    "comm.collectives.algebraic_pre_reduce_vocab_and_lse",
+    "comm.collectives.sharded_lse_topk_push"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "comm.collectives.in_network_nvls_and_ib_sharp",
+   "kind": "established",
+   "title": "交换机多播与在网归约（NVLS / IB SHARP）",
+   "summary": "在单 NVLink 域或同轨 InfiniBand 集群中，将集合通信的求和与广播卸载至交换芯片网内执行，把多跳同步压成单跳并将通信占用的 SM 压至 6 个以内。",
+   "principles": [
+    "P03",
+    "P06",
+    "P07",
+    "P11"
+   ],
+   "merged_from": [
+    "comm.intranode_collectives.nvls_symm_oneshot",
+    "comm.intranode_collectives.ib_sharp_in_network"
+   ],
+   "idea": {
+    "problem": "常规 Ring 或 Tree 集合通信既要经历多跳同步延迟，又要占用 16 个以上 SM 与主计算核争抢执行波次。",
+    "insight": "把归约求和卸载到交换芯片内部执行后，每张卡只需收发一次数据，将多跳延迟压为单跳网内流水；同时通信 SM 占用降至 <=6 个，直接减少主计算核的尾波等待，且交换机对 BF16 采用 FP32 累加器避免多跳舍入误差。",
+    "how": [
+     "在单 NVLink 域通过 CUDA VMM 将持久通信缓冲集体对称注册为对等虚拟地址，升级 NCCL>=2.27 启用 NVLS 对称低延迟核。",
+     "在同轨 InfiniBand 集群加载 nccl-rdma-sharp-plugins，设置 NCCL_COLLNET_ENABLE=1 与 SHARP_COLL_LOCK_ON_COMM_INIT=1。",
+     "核对网内累加精度（FP8 输入按 FP16 累加），保持一进程一卡部署并仅为主跨机通信组锁定 SHARP 资源。"
+    ],
+    "when_to_think": "在 NVSwitch / MNNVL 或同轨 InfiniBand 集群上，集合通信占步时 >=10% 或通信核抢占 >=16 个 SM 拖慢计算时。"
+   },
+   "physics": "T_innet = h*alpha_mc + N/B_mc（h=1..2，SM<=6），对比环归约 T_ring = 2(W-1)*alpha_r + 2((W-1)/W)*N/B_link（SM>=16）；BF16 网内 FP32 单级累加（m=1）。",
+   "variants": [
+    {
+     "name": "NVLS + 对称虚拟内存",
+     "when": "intra:nvswitch 或 intra:mnnvl 单域集合通信",
+     "note": "需对持久通信缓冲区做集体对称地址注册并保持一进程一卡。"
+    },
+    {
+     "name": "InfiniBand SHARP 网内归约",
+     "when": ">=2 节点 inter:ib + rail:optimized 同轨跨机集合通信",
+     "note": "单台叶交换机仅支持 2 条并发 SAT 流，需设 SHARP_COLL_LOCK_ON_COMM_INIT=1 只锁定主跨机通信组，可重叠 RS 与 AG。"
+    }
+   ],
+   "gain_sources": [
+    {
+     "source": "多跳变单跳",
+     "why": "省 2*(W-1) 跳同步",
+     "typical": "小包延迟最高降 9 倍、NVL8 中小包吞吐最高 2.5 倍",
+     "evidence": [
+      "rn2_cm_nccl227_nvls_symm_ll"
+     ]
+    },
+    {
+     "source": "释放 SM",
+     "why": "不跑环形累加核",
+     "typical": "通信 SM 从 >=16 降到 <=6",
+     "evidence": [
+      "rn2_cm_nccl227_sharp_ag_rs_sm"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "临时张量未命中对称 NVLS 或与同卡多进程冲突",
+     "symptom": "升级 NCCL>=2.27 后小包延迟不降，或开启 NCCL_MULTI_RANK_GPU_ENABLE=1 后直接报错",
+     "cause": "未集体对称注册的张量无法进入对称低延迟核，且 NCCL 2.30+ 不支持同卡多进程走 NVLS",
+     "mitigation": "启动期一次性对称注册持久通信槽位，并采用一进程一卡部署"
+    },
+    {
+     "issue": "多通信组争抢 IB SHARP 流配额或跨轨连线未对齐回退",
+     "symptom": "第二个跨机通信组初始化报错，或未命中网内归约仍走多跳 Ring",
+     "cause": "SHARP 3.15 限制单进程组独占且叶交换机 SAT 流配额有限，或同号网卡未连同一叶交换机",
+     "mitigation": "核验同轨拓扑连线，只给通信最重的主跨机组开启 SHARP"
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 5,
+    "high_pct": 20,
+    "assumption": "NVL8/NVL72、TP>=4 中小包解码受通信限制",
+    "basis": "supported",
+    "evidence": [
+     "rn2_cm_nccl227_nvls_symm_ll"
+    ]
+   },
+   "evidence_tier": "supported",
+   "implementations": [
+    {
+     "name": "NCCL 2.27+ NVLS / CollNet + SHARP 3.15",
+     "where": "NCCL>=2.27；nccl-rdma-sharp-plugins",
+     "verified_platforms_dtypes": "SM90/SM100/SM103 NVL8/NVL72、Quantum IB；BF16/FP8",
+     "verified_models": "通用",
+     "perf_and_pitfalls": "NVLS 限单 NVLink 域",
+     "status": "DOC_CLAIM",
+     "refnotes": [
+      "rn2_cm_ib_sharp_collnet_env"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_comm_collectives_nvls_symm_reg",
+     "title": "升级 NCCL>=2.27 并对称注册 TP 缓冲",
+     "track": "quick_cherry_pick",
+     "trigger": "TP>=4 通信占步时 >=10%",
+     "gain_estimate": {
+      "low_pct": 5,
+      "high_pct": 20,
+      "metric": "单步时间",
+      "basis": "supported"
+     },
+     "effort": "低"
+    },
+    {
+     "id": "op_comm_collectives_ib_sharp_main_pg",
+     "title": "只给主跨机组开 SHARP",
+     "track": "quick_cherry_pick",
+     "trigger": "同轨 IB 跨机 AR/RS 突出（暂无可靠估计）",
+     "gain_estimate": {
+      "low_pct": null,
+      "high_pct": null,
+      "metric": "单步时间",
+      "basis": "supported"
+     },
+     "effort": "低"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "NVLS 限单 NVLink 域；叶交换机 2 条 SAT 流",
+     "type": "PHYSICAL_WALL",
+     "detail": "跨机无 NVSwitch 多播硬件；Quantum 叶交换机 ASIC 并发 SAT 流上限 2。"
+    }
+   ],
+   "refnotes": [
+    "rn2_cm_nccl227_nvls_symm_ll",
+    "rn2_cm_nccl227_nvls_fp8_accum",
+    "rn2_cm_nccl227_sharp_ag_rs_sm",
+    "rn2_cm_nccl227_nvls_multimem_domain",
+    "rn2_cm_nccl230_multi_rank_nvls_trap",
+    "rn2_cm_ib_sharp_collnet_env",
+    "rn2_cm_ib_sharp_sat_resource_limit"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_comm",
+   "topic": "comm.collectives",
+   "domain": "comm"
+  },
+  {
+   "id": "comm.collectives.symm_oneshot_twoshot_and_slotted_rs",
+   "kind": "established",
+   "title": "对称内存单边推送归约与固定槽位变长 RS",
+   "summary": "基于对称双缓冲工作区，用 16 字节投递写与本地翻转哨兵执行 1-shot / 2-shot AllReduce；对变长 ReduceScatter 采用固定槽位、免全局屏障的单级 FP32 推送以完整捕获 CUDA Graph。",
+   "principles": [
+    "P02",
+    "P03",
+    "P06",
+    "P07",
+    "P11"
+   ],
+   "merged_from": [
+    "comm.intranode_collectives.carv2_push",
+    "comm.intranode_collectives.lamport_push_rs"
+   ],
+   "idea": {
+    "problem": "无多播节点上的中小包 AllReduce 与 DP+EP 变长 ReduceScatter 若走默认环形或逐卡循环归约，会产生数十微秒握手延迟、主机回读动态长度同步及多跳 BF16 舍入漂移。",
+    "insight": "中小包耗时受同步跳数主导：发送卡用 16 字节投递写将数据与世代翻转哨兵推入对端对称槽位，接收卡本地轮询到齐后在 FP32 寄存器一次求和写回；无全局屏障设计让先算完的卡立即发包以吸收跨卡偏斜；固定槽位从显存直读有效行数，免除主机同步捕获 CUDA Graph。",
+    "how": [
+     "通过 CUDA VMM 注册零填充对称双缓冲 PushPlane 与 PullPlane，保证张量连续且 16 字节对齐。",
+     "极小消息（如 M<=16）用 1-shot 单跳广播归约，中小消息（<=4 MiB）用 2-shot 双拍分摊带宽，超过 4 MiB 交回大包通道。",
+     "单机 Attention-DP + EP 开启轻量 IPC AllGather 与固定槽位 reduce_scatter_push；上线前先测多源并发写，若触发交换机降速则切至 PullPlane。",
+     "在双路无 NVLink 8 卡 PCIe 节点上启用 4+4 NUMA 分岛分阶段单流推送的 PcieIpcAllReduce（每时刻单出单入避免根复合体写拥塞），放行 attention_tp/moe_tp/shared_experts_tp 全子组并将非 2 幂投机验证行数纳入预调优阶梯，超工作区上限大包自动回退 NCCL。"
+    ],
+    "when_to_think": "无多播节点 TP>=2 单次 <=4 MiB AllReduce 耗时 >20 us，或变长 ReduceScatter 落入循环 ncclReduce 打断静态图时。"
+   },
+   "physics": "1-shot T_1s = alpha + (W-1)*N/B_bn；2-shot T_2s = 2*alpha + 2((W-1)/W)*N/B_bn（W>=3 拐点 N_12 = alpha*B_bn*W/((W-1)(W-2))）；无屏障推送消除偏斜等待且 m=1。",
+   "variants": [
+    {
+     "name": "One-Shot Push（TRT-LLM ONESHOT）",
+     "when": "极小包 N <= N_12（如 M<=16）",
+     "note": "每卡向其余 W-1 个对端直写全量字节并本地求和，仅需 1 次同步。"
+    },
+    {
+     "name": "Two-Shot Push（CAR-v2 / TRT-LLM TWOSHOT）",
+     "when": "N<=4 MiB 且 W>=4",
+     "note": "首拍各推 1/W 分片求和、次拍广播结果，超过阈值切换大包通道。"
+    },
+    {
+     "name": "Lamport 固定槽位 RS / RSv",
+     "when": "单机 Attention-DP + EP 需捕获 CUDA Graph",
+     "note": "复用推送平面零新增显存；须调 *_v_slotted（避免 exact *_v 回读主机长度），零行分片也需写入哨兵。"
+    }
+   ],
+   "gain_sources": [
+    {
+     "source": "投递写 + 本地哨兵",
+     "why": "省握手与远端读",
+     "typical": "8 卡 PCIe Gen5 10–655 KB AR 快 1.60–3.17 倍；合流后双机交叉保守收益 +250.92%",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8"
+     ],
+     "evidence": [
+      "rn_cm_t05_carv2_factory_micro"
+     ]
+    },
+    {
+     "source": "无屏障 FP32 RS",
+     "why": "去掉循环归约的多跳延迟与舍入",
+     "typical": "DEP8 ABBA：B32 单步 24.609→22.801 ms（-7.3%），新增显存 0",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，DEP8"
+     ],
+     "evidence": [
+      "rn2_cm_dsv41_t03_lamport_rs"
+     ]
+    },
+    {
+     "source": "双路 PCIe 4+4 分岛分阶段 PcieIpcAllReduce 覆盖全子组与非 2 幂验证行形",
+     "why": "保证每卡每时刻仅单流进出并最小化跨插槽流量，同时修复无 pynccl 子组守卫避免 MoE 与共享专家归约漏回慢路径。",
+     "typical": "8 卡 PCIe Gen5（80–640 KiB）单次归约较 NCCL 快 2.97x–5.98x，单点 D1 吞吐 +15.38%，B=24 纯解码 +45.1%",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8+EP8 单点 +15.38%，ABBA +13.78% (7.87σ)"
+     ],
+     "evidence": [
+      "rn_cm_sm120_pcie_ipc_ar_subgroups_r2"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "拓扑守卫静默退回 Ring 或循环归约",
+     "symptom": "PCIe 节点仍跑默认 Ring，或变长 ReduceScatter 出现 7 跳 BF16 舍入偏移",
+     "cause": "SGLang 25c1c439 默认仅在全 NVLink 或双卡开启自定义 AR；pynccl.py:243-287 对变长输入循环调 ncclReduce",
+     "mitigation": "实测确认 P2P 写带宽正常后显式开启对称推送与固定槽位归约"
+    },
+    {
+     "issue": "PCIe 交换芯片并发写降速或零行分支漏写哨兵死锁",
+     "symptom": "跨插槽并发写带宽从 37 GB/s 跌至 2.7–7 GB/s，或遇到 0 行分片时对端死等超时",
+     "cause": "交换芯片多源跨根写仲裁阻塞；无屏障轮询要求所有源卡推进世代哨兵号",
+     "mitigation": "命中写阻塞时切换至 PullPlane（实测 51.1 GB/s）；强制 0 行分支照常写入世代哨兵"
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 15,
+    "high_pct": 55,
+    "assumption": "无 NVLink 4–8 卡 PCIe、交换芯片不降速：AR 占步时 >=25% 时 TP 解码吞吐 +20%–55%；DEP8 单步 -4%–9%",
+    "basis": "verified",
+    "evidence": [
+     "rn_cm_t05_carv2_factory_micro"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "SGLang CustomAllReduceV2 + Lamport-Push RS(v)",
+     "where": "custom_all_reduce_v2.py；parallel_state.py:699、:1285",
+     "verified_platforms_dtypes": "SM90/SM100/SM120；BF16/FP16",
+     "verified_models": "DeepSeek-V4.1-Flash",
+     "perf_and_pitfalls": "逐位一致；DEP8 需 SGLANG_ENABLE_PCIE_IPC_DP_COMM=1",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn_cm_sglang_carv2_planes"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_comm_collectives_pcie_carv2_twoshot",
+     "title": "PCIe 开 2shot_push + 大包双层路由",
+     "track": "quick_cherry_pick",
+     "trigger": "<=4 MiB AR >20 us",
+     "gain_estimate": {
+      "low_pct": 20,
+      "high_pct": 55,
+      "metric": "吞吐",
+      "basis": "verified"
+     },
+     "effort": "低"
+    },
+    {
+     "id": "op_comm_collectives_slotted_lamport_rs_ipc_ag",
+     "title": "DP+EP 开 IPC AG 与固定槽位 RS",
+     "track": "quick_cherry_pick",
+     "trigger": "AG/RS(v) 走默认 NCCL 或循环归约",
+     "gain_estimate": {
+      "low_pct": 4,
+      "high_pct": 8,
+      "metric": "单步时间",
+      "basis": "verified"
+     },
+     "effort": "低"
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "decode",
+     "target": "decode.parallelism.tp_and_low_latency_intra",
+     "ask": "对齐静态图批大小档位使解码激活保持在 <=4 MiB 单边推送高效区，并将省出的缓冲显存转给 KV 池",
+     "contract": "100% 命中静态图且剖析内单步 AR/RS 耗时达标"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "PEX890xx/Switchtec 并发写降速",
+     "type": "PHYSICAL_WALL",
+     "detail": ">=2 卡跨 >=2 根端口并发投递写 37→2.7 GB/s；Switchtec >=4 卡降 85%。"
+    },
+    {
+     "title": "并行子组分发断言漏判自定义 IPC 通信器且预调优漏掉非 2 幂投机验证行形",
+     "type": "VERSION_TRAP",
+     "detail": "SGLang 25c1c439 parallel_state.py:757,1073 未包含 pcie_ipc_comm，导致无 pynccl 的 attention_tp/moe_tp/shared_experts_tp 子组被排除在快速 IPC 归约外；且 _tune_batches 仅含 2 的幂而漏掉 3*bs/4*bs 投机验证行形。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8+EP8"
+     ],
+     "evidence": [
+      "rn_cm_sm120_pcie_ipc_ar_subgroups_r2"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_cm_sglang_carv2_planes",
+    "rn_cm_t05_carv2_factory_micro",
+    "rn_cm_factory_r1_comm_stack_gain",
+    "rn2_cm_dsv41_t42_r1_merge_comms",
+    "rn_cm_pcie_pex890xx_posted_collapse",
+    "rn2_cm_dsv41_t03_lamport_rs",
+    "rn_cm_sglang_parallel_state_ar_rs",
+    "rn_cm_khub_nccl_slotted_contract",
+    "rn_cm_trtllm_ar_strategies",
+    "rn_cm_sm120_pcie_ipc_ar_subgroups_r2"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_comm",
+   "topic": "comm.collectives",
+   "domain": "comm"
+  },
+  {
+   "id": "comm.collectives.topology_algo_and_quantized_ar",
+   "kind": "established",
+   "title": "大包拓扑分流（Tree / GDR 环回）与分组量化 AllReduce",
+   "summary": "针对长预填大包受带宽限制的 AllReduce，通过独立通信器切换局部 Tree 算法或 1:1 网卡 GPUDirect RDMA 机内环回抬高有效带宽，或按块在线量化为 FP8 / INT8 减半线上字节。",
+   "principles": [
+    "P03",
+    "P07",
+    "P11"
+   ],
+   "merged_from": [
+    "comm.intranode_collectives.allreduce_algos",
+    "comm.intranode_collectives.quantized_ar_fp8_int8"
+   ],
+   "idea": {
+    "problem": "长上下文预填单次 AllReduce 达数 MB 至上百 MB，双路 PCIe 跨插槽共享内存受限于约 26 GB/s，NVSwitch 节点大包归约同样受带宽限制。",
+    "insight": "大包耗时由 γ · ρ · N / B_bn 主导：一方面为 >4 MiB 大包单建局部 Tree 通信器或借同子树 1:1 网卡 GPUDirect RDMA 环回抬高最窄带宽 B_bn；另一方面按 128 / 256 分组在线量化为 FP8 / INT8 使压缩比 ρ ≈ 0.504，当省下的传输时间大于编解码耗时且跨层误差可控时净降 TTFT。",
+    "how": [
+     "无 NVLink PCIe 节点仅为 >4 MiB AllReduce 单独创建局部设置 NCCL_ALGO=Tree（或接入 Tuner 插件）的子通信器。",
+     "具备 pcie_pxb + 1:1 网卡 + dma-buf 的节点在大包通信器关闭主机共享内存，让 >=3.93 MB 大包走 400G 网卡交换机环回。",
+     "对称内存 TP>=4 长预填开启分组在线量化 AllReduce（如 VLLM_ALLREDUCE_QUANTIZATION），设置包长下限旁路小包并通过真题精度门禁。"
+    ],
+    "when_to_think": "单次 >4 MiB 的大包 AllReduce 占预填单步时间超过 20% 时。"
+   },
+   "physics": "Tree T_tree = 2*ceil(log2 W)*alpha_t + 2*N/B_tree；8 卡 1:1 400G 环回在 N>=3.93 MB 提 B_bn 至 47.5 GB/s；FP16 缩放 G=256 量化 AR 令 rho=0.5+1/G≈0.504，gamma*(1-rho)*N/B_bn > T_codec 时净省时。",
+   "variants": [
+    {
+     "name": "独立通信器局部 Tree 算法",
+     "when": "无 NVLink、无 1:1 环回网卡且单包 >4 MiB",
+     "note": "20.97 MB AllReduce 实测省时 21.1%；切勿设成全局环境变量以免影响其他原语。"
+    },
+    {
+     "name": "1:1 网卡 GPUDirect RDMA 机内环回",
+     "when": "intra:pcie_pxb + nic_ratio:1to1 + gdr:dmabuf",
+     "note": "84 MB AllReduce 由 5.56 ms 降至 3.09 ms（47.5 GB/s，对比 SHM 26.4 / Tree 34.3 GB/s），131K 冷预填 TTFT 降 21.65%。"
+    },
+    {
+     "name": "分组 FP8 / INT8 在线量化 AllReduce",
+     "when": "对称内存 TP>=4 长预填大包",
+     "note": "vLLM PR #39783 在 8×H100 TP4 上实测预填 TTFT 提速 1.03–1.08 倍。"
+    }
+   ],
+   "gain_sources": [
+    {
+     "source": "绕开跨插槽 SHM",
+     "why": "走同 PXB 400G 网卡或低跳数树",
+     "typical": "20.97 MB Tree 省 21.1%；131K TTFT -21.65%",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8/DEP8"
+     ],
+     "evidence": [
+      "rn_cm_t23_private_nccl_roce_loopback"
+     ]
+    },
+    {
+     "source": "量化减半字节",
+     "why": "1 字节替代 BF16 的 2 字节",
+     "typical": "70B 稠密 TP4 预填 TTFT -3%–7%，解码无退化",
+     "observed_in": [
+      "Llama-3.3-70B@8xH100 SXM(SM90)，TP4"
+     ],
+     "evidence": [
+      "rn2_cm_vllm_fp8_int8_quant_ar"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "全局设置 NCCL_ALGO=Tree 引发 AllGather 报错或交界包变慢",
+     "symptom": "all_gather 启动失败，或 5.24 MB 交界区 AllReduce 反而慢 14.1%",
+     "cause": "Tree 算法不支持 AllGather 原语，且中等交界包长受协议切换影响",
+     "mitigation": "仅在专用大包 AllReduce 通信器局部启用，或通过 Tuner 插件按原语和字节数分流"
+    },
+    {
+     "issue": "解码小包误开在线量化倒挂或分组过粗伤及长文精度",
+     "symptom": "解码 TPOT 上升，或超长上下文客观题准确率出现波动",
+     "cause": "小消息量化与反量化开销大于省下的传输时间；逐层两次低比特转换累加舍入误差",
+     "mitigation": "强制设置包长下限让小包自动旁路；精度敏感模型将量化组宽收窄至 group=128"
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TTFT",
+    "low_pct": 3,
+    "high_pct": 22,
+    "assumption": "双路 8 卡 PCIe 走 Tree/环回 -12%–22%；NVSwitch TP>=4 量化 AR -3%–8%",
+    "basis": "verified",
+    "evidence": [
+     "rn_cm_t23_private_nccl_roce_loopback"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "SGLang PCIe Tree 通信器 + 私有 libnccl 环回",
+     "where": "parallel_state.py；独立 libnccl.so.2",
+     "verified_platforms_dtypes": "SM120 8×PCIe Gen5 + 8×400G RoCEv2；BF16",
+     "verified_models": "DeepSeek-V4.1-Flash",
+     "perf_and_pitfalls": "84 MB AR 47.5 GB/s",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn2_cm_dsv41_t23_roce_loopback"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_comm_collectives_pcie_tree_comm",
+     "title": "PCIe 大包单建通信器：Tree 或网卡环回",
+     "track": "quick_cherry_pick",
+     "trigger": "长预填 >4 MiB AR <35 GB/s",
+     "gain_estimate": {
+      "low_pct": 5,
+      "high_pct": 22,
+      "metric": "TTFT",
+      "basis": "verified"
+     },
+     "effort": "中"
+    },
+    {
+     "id": "op_comm_collectives_quant_ar_prefill",
+     "title": "长预填开分组量化 AR 并过精度门禁",
+     "track": "quick_cherry_pick",
+     "trigger": "TP>=4 长预填大包带宽受限",
+     "gain_estimate": {
+      "low_pct": 3,
+      "high_pct": 8,
+      "metric": "TTFT",
+      "basis": "verified"
+     },
+     "effort": "低"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "P2P 变量致捕图卡死或变慢",
+     "type": "CONFIG_TRAP",
+     "detail": "NCCL 2.30.7 设 NCCL_P2P_USE_CUDA_MEMCPY=1 捕图 40 KB 段卡 >2 分钟；P2P_LEVEL=SYS + P2P_READ_ENABLE=1 使 84 MB AR 慢 53%。"
+    },
+    {
+     "title": "RING_LL 核名误导",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "NCCL >=2.19 各 Ring 协议都显示 RING_LL，按线程块大小判断（512=LL、544=Simple、640=Tree）。"
+    }
+   ],
+   "refnotes": [
+    "rn_cm_t05_carv2_factory_micro",
+    "rn_cm_t23_private_nccl_roce_loopback",
+    "rn2_cm_dsv41_t23_roce_loopback",
+    "rn2_cm_dsv41_t23_shm_cross_socket",
+    "rn2_cm_nccl_tuner_plugin_cost_model",
+    "rn2_cm_nccl_env_algo_proto_ctas",
+    "rn_cm_t23_p2p_memcpy_graph_hang",
+    "rn_cm_t23_nccl_ring_ll_misleading_name",
+    "rn2_cm_vllm_fp8_int8_quant_ar",
+    "rn2_cm_vllm_quant_ar_prefill_only"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_comm",
+   "topic": "comm.collectives",
+   "domain": "comm"
+  },
+  {
+   "id": "comm.collectives.ar_finalize_norm_quant_fusion",
+   "kind": "established",
+   "title": "AllReduce 与 MoE 收尾、残差归一化、量化单核融合",
+   "summary": "借助对称内存单边归约与 PDL 提前唤醒机制，将子层尾部的 MoE Finalize、AllReduce、残差相加、RMSNorm 与下层 FP8 / NVFP4 输入量化合为单核，省去显存往返与巨型中间缓冲。",
+   "principles": [
+    "P02",
+    "P06",
+    "P07",
+    "P11"
+   ],
+   "merged_from": [
+    "comm.intranode_collectives.ar_norm_fusion",
+    "kernels.operator_fusion.comm_compute_epilogue"
+   ],
+   "idea": {
+    "problem": "子层尾部的 MoE Finalize、AllReduce、残差归一化与输入量化拆成 3–4 个独立算子时，需多读写 4–6 倍 [M, H] 显存，长文 MoE 还会物化 GiB 级临时缓冲。",
+    "insight": "单边归约尾拍拿到跨卡和时数据已在 FP32 寄存器中：片上就地完成残差、RMSNorm 并直接写出 FP8 / NVFP4 激活与缩放因子，可令尾部 HBM 往返趋零并减少一次 BF16 截断；配合持久化调度与 PDL 提前唤醒下游矩阵乘，还能省去 [M, topk, H] 落盘缓冲。",
+    "how": [
+     "先将底层 TP AllReduce 切换至对称单边或多播协议（ONESHOT / TWOSHOT / MNNVL / SYMM_MEM / CAR-v2）。",
+     "在 <=64 MiB（MAX_COMM_SIZE）范围内开启 AllReduce + Residual + RMSNorm（+ 量化）尾融合核，超限大包自动切回独立归约；大 top-k MoE 启用带 PDL 的 Finalize 融合核。",
+     "开启 PDL 前反汇编确认下游消费核包含 griddepcontrol.wait 指令；前置矩阵乘融合（GEMM+AR）仅在 M<=64 小批启用。"
+    ],
+    "when_to_think": "中小批解码每层 AllReduce → RMSNorm → Quant 链路占步时 >=8%，或长文 MoE Finalize 临时缓冲超过数百 MiB 时。"
+   },
+   "physics": "分离尾核每层访存 T_epi ≈ (4~6 B)*M*H/B_mem + 2*t_launch（MoE 另省 M*topk*H*b_elem 写回）；N<=64 MiB 片上融合令 T_epi->0，超限拆回分核。",
+   "variants": [
+    {
+     "name": "AllReduce + Residual + RMSNorm（+ 量化）",
+     "when": "对称内存拓扑且单次消息 <=64 MiB",
+     "note": "4×B200 TP4 实测 TPOT 降 10%–15%；>64 MiB 强开会使预填 TTFT 上升 <=8%。"
+    },
+    {
+     "name": "持久化 + PDL 融合 MoE Finalize",
+     "when": "cap:pdl 架构且含大 top-k MoE 子层尾部",
+     "note": "8K×top10×8192 场景省去 1.25 GiB 缓冲，预填提速 >10%，BS=1 解码提速 2%。"
+    },
+    {
+     "name": "无 NVLink PCIe 2-Shot 尾拍内联融合",
+     "when": "已开启 CAR-v2 且每步后置归一化耗时 >0.4 ms",
+     "note": "将归一化内联进 2-shot 第二拍，需控制每线程寄存器数以防压低活跃波次。"
+    }
+   ],
+   "gain_sources": [
+    {
+     "source": "寄存器内闭环",
+     "why": "每层少 4–6 MH 字节与 2 次启动",
+     "typical": "4×B200 TP4 稠密 70B TPOT -10%–15%",
+     "observed_in": [
+      "Llama-3.1-70B-Instruct@B200(SM100)，BF16 TP4"
+     ],
+     "evidence": [
+      "rn3_fu_vllm_ar_rms_b200_tp4"
+     ]
+    },
+    {
+     "source": "持久化 + PDL",
+     "why": "省 [M, topk, H] 写回，下游提前初始化",
+     "typical": "8K 预填省 1.25 GiB、>+10%；BS=1 约 +2%",
+     "observed_in": [
+      "DeepSeek-V3.2@B200(SM100)，NVFP4 TP4 EP4"
+     ],
+     "evidence": [
+      "rn3_fu_lmsys_moe_finalize_ar_rms"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "下游算子缺少 griddepcontrol.wait 栅栏即开启 PDL 引发数据污染",
+     "symptom": "开启 PDL 后生成文本乱码或偶发数值发散",
+     "cause": "后继算子在前序归约核完成显存写回前提前启动并读取了旧值",
+     "mitigation": "反汇编核查下游算子 PTX 确含 griddepcontrol.wait 后再置位开启 PDL"
+    },
+    {
+     "issue": "大包超出对称缓冲上限或混合并行组未打通导致回退报错",
+     "symptom": ">64 MiB 时 TTFT 反升 <=8%，或在 TP+DP/PP 混合组及非 7168 隐藏维下运行报错",
+     "cause": "对称通信缓冲容量固定；vLLM 融合 Pass 在混合组存在未打通分支（#34458 / #35426）；cake 核限制 W∈{2,4,8} 且 H=7168",
+     "mitigation": "严格按 64 MiB 门限分流大包，混合并行组受阻时旁路或改走通用对称后端"
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TPOT",
+    "low_pct": 5,
+    "high_pct": 15,
+    "assumption": "TP>=2 已用对称单边归约，消息 <=64 MiB 的中小批解码或大 Finalize 缓冲",
+    "basis": "verified",
+    "evidence": [
+     "rn3_fu_vllm_ar_rms_b200_tp4"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "FlashInfer allreduce_fusion / TRT-LLM AllReduceFusionOp / vLLM 融合 Pass / SGLang（PDL）",
+     "where": "flashinfer.comm>=0.7.6；vLLM PR #20691/#21069；SGLang PR #23765",
+     "verified_platforms_dtypes": "SM90/SM100/SM103（SGLang 含 SM120）；aq:{bf16,fp8,nvfp4}",
+     "verified_models": "Llama-3.1-70B、DeepSeek-V3.2 等",
+     "perf_and_pitfalls": "cake 无量化",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn3_fu_fi_allreduce_fusion_patterns"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_comm_collectives_ar_finalize_rms_quant",
+     "title": "<=64 MiB 内开 AR+RMSNorm(+Quant) 融合",
+     "track": "quick_cherry_pick",
+     "trigger": "尾部拆跑占步时 >=8%",
+     "gain_estimate": {
+      "low_pct": 5,
+      "high_pct": 12,
+      "metric": "TPOT",
+      "basis": "verified"
+     },
+     "effort": "低"
+    },
+    {
+     "id": "op_comm_collectives_pdl_hybrid_epilogue",
+     "title": "PCIe 2shot_push 接尾融合，PDL 补 wait",
+     "track": "long_term",
+     "trigger": "PCIe 归一化 >0.4 ms/步，或缺 wait",
+     "gain_estimate": {
+      "low_pct": 3,
+      "high_pct": 8,
+      "metric": "TPOT",
+      "basis": "supported"
+     },
+     "effort": "高"
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "kernels",
+     "target": "kernels.fusion_and_memory.l2_chunk_residency_and_wide_residual",
+     "ask": "对齐 RMSNorm/超连接数值定义、下层 FP8/NVFP4 缩放排布及 >64 MiB 旁路时的 L2 分块",
+     "contract": "逐元素误差达标、下游含 griddepcontrol.wait 且寄存器不压缩活跃波次"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "缺 griddepcontrol.wait 就开 PDL",
+     "type": "ACCURACY_TRAP",
+     "detail": "后继核提前启动，无 wait 会读到未写完缓冲。"
+    }
+   ],
+   "refnotes": [
+    "rn_cm_trtllm_ar_strategies",
+    "rn_cm_fi_allreduce_fusion_cake",
+    "rn_cm_sglang_comm_ops_inventory",
+    "rn_cm_cake_gemm_allreduce_crossover",
+    "rn3_fu_vllm_ar_rms_b200_tp4",
+    "rn3_fu_lmsys_moe_finalize_ar_rms",
+    "rn3_fu_sglang_ar_pdl_hazard",
+    "rn3_fu_vllm_ar_rms_quant_tpot",
+    "rn3_fu_fi_allreduce_fusion_patterns",
+    "rn3_fu_vllm_ar_rms_tp_dp_bug"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_comm",
+   "topic": "comm.collectives",
+   "domain": "comm"
+  },
+  {
+   "id": "comm.collectives.algebraic_pre_reduce_vocab_and_lse",
+   "kind": "established",
+   "title": "可结合代数预归约：词表极值单播与 (O, LSE) 合并",
+   "summary": "利用全局最大值与在线 Softmax 偶对 (O, LSE) 的分片可结合性，词表分片贪心校验仅单播 8 字节局部极值，KV 序列分片仅交换定长局部输出与 FP32 LSE 并做单级重标定合并。",
+   "principles": [
+    "P02",
+    "P06",
+    "P07",
+    "P11"
+   ],
+   "merged_from": [
+    "comm.intranode_collectives.sharded_p2p_push",
+    "comm.intranode_collectives.cp_lse_attn_merge"
+   ],
+   "idea": {
+    "problem": "大词表 TP 采样或投机校验若做全词表 AllGather 每行需传数百 KB；序列分片 KV 的 Softmax 分母无法线性直接相加，朴素收集多份输出还易触发显存溢出。",
+    "insight": "跨卡交换充分统计量远比搬运原始分片便宜：全局最大值可由各分片 8 字节 (max_val, global_id) 无损合成，线上字节压低超 4000 倍，配异或非零线编码即可免屏障捕获 CUDA Graph；序列分片注意力只需交换定长局部输出 O_r 与同底 FP32 对数配分函数 LSE_r，经单级 FP32 重标定即可无损合并。",
+    "how": [
+     "在 return_logprob=False 的贪心解码或投机校验中跳过 gather_full_logits，将分片极值打包为 8 字节加 _P2P_WIRE_XOR 经对称缓冲单播；开启 logprobs 时自动回退。",
+     "序列分片（DCP / Helix）核验 attn_tp_size % dcp_size == 0 并开启 --dcp-replicate-q-proj；MNNVL 选用 LL128 FIFO（fi_a2a / helixAllToAll），非 MNNVL 选用按头 a2a 或限制分块行数的 ag_rs。",
+     "局部注意力核与跨卡合并核统一对数底（ln 或 log2），在 FP32 寄存器一次完成重标定求和。"
+    ],
+    "when_to_think": "TP>=4 大词表尾部 AllGather 耗时 >0.5 ms/步，或 >=32K 长上下文开启序列分片（DCP / Helix）时。"
+   },
+   "physics": "词表极值单行跨卡字节由 ((W-1)/W)*V*b_logit 降至 8*W=64 B（rho<2.5e-4）；KV 分片按头交换 ((W_cp-1)/W_cp)*M*H_q*(D_v*b_o+4) 字节（与序列长无关），FP32 单级合并 m=1。",
+   "variants": [
+    {
+     "name": "词表分片 8 字节极值单播",
+     "when": "TP>=4、vocab>=100000 且无需返回 logprobs",
+     "note": "零新增常驻显存；无硬件多播节点需显式提供对称缓冲单播分支。"
+    },
+    {
+     "name": "序列分片 (O_r, LSE_r) 按头交换",
+     "when": "isl_p50>=32768 且 dcp_size>=2",
+     "note": "fi_a2a 仅限 MNNVL；非 MNNVL 大分块选用按头 a2a 以免 ag_rs 物化约 2 GiB 临时缓冲；长期可探索流式推送合并核（theory）。"
+    }
+   ],
+   "gain_sources": [
+    {
+     "source": "先求极值再单播",
+     "why": "只传各分片最优候选",
+     "typical": "单行字节降 >4000 倍；TP8 PCIe 投机校验 TPOT -8%–14%",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8"
+     ],
+     "evidence": [
+      "rn2_cm_dsv41_v3_sharded_verify"
+     ]
+    },
+    {
+     "source": "交换 (O_r, LSE_r)",
+     "why": "与序列长度无关，不搬分片 KV",
+     "typical": "百万词解码通信保持微秒级（MNNVL 下 32 倍并发、1.8 倍交互性），合并误差约 1.58e-3",
+     "observed_in": [
+      "DeepSeek-R1@GB300 NVL72(SM103)，1M ctx",
+      "GLM-5.3@RTX PRO 6000D(SM120)，DCP8"
+     ],
+     "evidence": [
+      "rn_dec_trtllm_helix_lse_comm"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "无多播守卫静默关掉分片极值路径，或误用于开启 logprobs 的请求",
+     "symptom": "PCIe 节点仍跑百 KB/行全词表 AllGather，或请求返回错误的对数概率",
+     "cause": "部分实现当 mc_workspace==nullptr 时直接禁用分片归约；单个极值丢弃了完整 Softmax 配分函数分母",
+     "mitigation": "补齐基于对称缓冲的单播推送分支，并严格限定仅在 return_logprob=False 时走极值路径"
+    },
+    {
+     "issue": "非 MNNVL 机器误开 fi_a2a 死锁，或大分块 ag_rs 物化多份输出导致 OOM",
+     "symptom": "GPU 核空转卡死，或 DCP8 在 32K 分块下因约 2 GiB 临时缓冲触发显存溢出",
+     "cause": "FlashInfer dcp_alltoall.py:1-44 依赖 MNNVL 跨机统一地址；ag_rs 路径同时物化全部序列分片输出",
+     "mitigation": "非 MNNVL 环境固定选用按头 a2a 或限制分块大小的 ag_rs"
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TPOT",
+    "low_pct": 8,
+    "high_pct": 35,
+    "assumption": "TP>=4 投机校验开极值单播 -8%–14%；>=32K DCP 选对后端并复制 Q，对比双重收集 -10%–35%",
+    "basis": "verified",
+    "evidence": [
+     "rn2_cm_dsv41_v3_sharded_verify"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "SGLang VERIFY_VOCAB_SHARDS + _P2P_WIRE_XOR；SGLang DCP（ag_rs/a2a/fi_a2a）",
+     "where": "sglang/srt/layers/dcp/planner.py:103-190",
+     "verified_platforms_dtypes": "词表 SM120 8×PCIe TP8；DCP SM90/SM100/SM120",
+     "verified_models": "DeepSeek-V4.1-Flash；MLA/稀疏注意力",
+     "perf_and_pitfalls": "与 CAR-v2 等合流后总收益 +250.92%",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn_dec_src_dcp_planner"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_comm_collectives_sharded_vocab_p2p",
+     "title": "开对称单播分片词表校验与贪心采样",
+     "track": "quick_cherry_pick",
+     "trigger": "TP>=4 全词表 AllGather >0.8 ms/步",
+     "gain_estimate": {
+      "low_pct": 8,
+      "high_pct": 14,
+      "metric": "TPOT",
+      "basis": "verified"
+     },
+     "effort": "低"
+    },
+    {
+     "id": "op_comm_collectives_cp_lse_backend_select",
+     "title": "按拓扑选 DCP 后端并开复制 Q",
+     "track": "quick_cherry_pick",
+     "trigger": "dcp_size>=2 有前置 Q AllGather 或合并慢",
+     "gain_estimate": {
+      "low_pct": 8,
+      "high_pct": 25,
+      "metric": "TPOT",
+      "basis": "supported"
+     },
+     "effort": "低"
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "specdec",
+     "target": "specdec.verify_and_control.sharded_vocab_and_full_cudagraph_verify",
+     "ask": "在静态校验尾图启用词表分片极值单播并对 logprobs 请求保留全词表回退",
+     "contract": "关闭 ignore_eos 核验自然接受长度与客观真题准确率无退化"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "LSE 低精度或对数底不一致",
+     "type": "ACCURACY_TRAP",
+     "detail": "LSE 截成 BF16 或混用 ln/log2 会让输出乱码。"
+    }
+   ],
+   "refnotes": [
+    "rn2_cm_dsv41_v3_sharded_verify",
+    "rn_cm_factory_r1_comm_stack_gain",
+    "rn_cm_sglang_carv2_planes",
+    "rn_dec_trtllm_helix_lse_comm",
+    "rn_dec_sglang_dcp_design",
+    "rn_dec_src_dcp_planner",
+    "rn_cm_flashinfer_dcp_a2a_mnnvl",
+    "rn_cm_dcp_index_k_non_sharding",
+    "rn_cm_mnnvl_fd_exchange_signal_pad"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_comm",
+   "topic": "comm.collectives",
+   "domain": "comm"
+  },
+  {
+   "id": "comm.collectives.sharded_lse_topk_push",
+   "kind": "proposal",
+   "title": "词表分片 LSE 与前 k 候选单播推送",
+   "summary": "设想方案：针对需要输出 logprobs、Top-k 随机采样或温度 T>0 投机校验的大词表 TP 场景，各卡单趟扫描算出 FP32 分片 LSE 与局部前 k 大候选并经对称内存单播交换，免除全词表收集。",
+   "principles": [
+    "P06",
+    "P07",
+    "P11"
+   ],
+   "merged_from": [
+    "comm.intranode_collectives.sharded_lse_topk_push"
+   ],
+   "idea": {
+    "problem": "8 字节极值推送仅适用无 logprobs 的贪心采样；一旦请求开启 logprobs、Top-k 采样或 T>0 投机残差重采样，就会退回每行数百 KB 的全词表收集。",
+    "insight": "对数配分函数 LSE 与前 k 大元素均满足分片可结合归约：每卡在本地 V/W 词表分片单趟扫描算出 FP32 lse_r、命中草稿词 logit 与前 k 个 (logit, gid) 候选（k=8 时仅约 80 字节），经对称内存单播交换后即可在 FP32 下精确还原全局 logprob 与 Top-k 采样分布。",
+    "how": [
+     "将重复惩罚与结构化语法掩码按词表分片区间 [r*V/W, (r+1)*V/W) 在各卡本地应用，消除归约前跨卡耦合。",
+     "每行打包 align16(8+8k) 字节微包经对称 PushPlane 单播给其余 W-1 张卡（温度投机校验额外附带分片残差质量与本地残差抽样词）。",
+     "各卡以 FP32 汇总 LSE_global = log(sum_r exp(lse_r))，输出精确 logprob、执行 Top-k 采样或二阶段无偏残差重采样；仅当大 top_p 在 W*k 候选内累计概率未闭合时按行回退全词表收集。"
+    ],
+    "when_to_think": "TP>=4、词表 V>=100K 的在线服务因开启 logprobs、Top-k 或温度 T>0 采样退回全词表收集（耗时 >1 ms/步）时。"
+   },
+   "physics": "全收集每行 ((W-1)/W)*V*b_logit（V=152064、W=8 时 266.1 KB）；本设想每行 (W-1)*align16(8+8k)（k=8 时 560 B），约降 480 倍；log p(g)=logit_g-log(sum_r exp(lse_r)) 与 FP32 Softmax 等价。",
+   "variants": [
+    {
+     "name": "分片 LSE + Top-k 微包单播",
+     "when": "开启 logprobs 或 Top-k / 低回退率 Top-p 随机采样",
+     "note": "k=8、W=8 时单行总推送仅 560 字节，logprob 相对误差在 1e-6 量级。"
+    },
+    {
+     "name": "携带残差质量的二阶段温度投机校验",
+     "when": "温度 T>0 非贪心投机解码拒绝后的残差分布重采样",
+     "note": "先交换全局 LSE，各分片再算残差总质量 Z_res_r 与本地抽样词做二阶段无偏重采样。"
+    }
+   ],
+   "gain_sources": [
+    {
+     "source": "统计量替代全收集",
+     "why": "不传长尾分数",
+     "typical": "暂无可靠数字（理论每行约降 480 倍）",
+     "evidence": [
+      "rn2_cm_dsv41_v3_sharded_verify"
+     ]
+    },
+    {
+     "source": "FP32 精确还原",
+     "why": "保留原始 logit 与全局 LSE",
+     "typical": "暂无可靠数字（理论误差约 1e-6）",
+     "evidence": [
+      "rn_cm_dcp_index_k_non_sharding"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "高熵分布叠加高阈值 top_p 采样时局部候选集概率未闭合",
+     "symptom": "平坦分布下 W*k 个最大候选的概率和小于目标阈值 p（如 0.95），频繁触发全词表回退",
+     "cause": "长尾概率质量分散在数百个候选 token 上，固定小 k 未能覆盖完整核采样集合",
+     "mitigation": "含 top_p 采样时将 k 调至 16 并监控线上回退率，回退率过高时直接旁路"
+    },
+    {
+     "issue": "词表惩罚或语法掩码未按分片切分导致提前全收集",
+     "symptom": "一开启重复惩罚或结构化输出约束，就在进入采样核前触发全词表 AllGather",
+     "cause": "后处理掩码仍构建在完整词表张量上",
+     "mitigation": "将频率计数与语法位掩码改造为按词表分片区间本地原地应用"
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TPOT",
+    "low_pct": 6,
+    "high_pct": 12,
+    "assumption": "TP>=4、V>=100K，全词表收集占步时 >=10%",
+    "basis": "theory",
+    "evidence": [
+     "rn2_cm_dsv41_v3_sharded_verify"
+    ]
+   },
+   "evidence_tier": "theory",
+   "validation_plan": {
+    "minimal_experiment": "实现 8 卡 k=8 单播原型核，在词表 V=129280..152064、行数 M=1..192、温度 T=0.6..1.0 下与全词表 AllGather 对比单步耗时、logprob 误差及 10 万次采样分布一致性。",
+    "success_criteria": "M=32..192 通信降 >=80%（省 >=1.5 ms/步），误差 <1e-5，关 ignore_eos 后接受长度不变。",
+    "kill_criteria": "强制大 top_p 且回退率 >30%。",
+    "effort": "高"
+   },
+   "risks": [
+    "大 top_p 常回退",
+    "T>0 多一趟同步"
+   ],
+   "opt_points": [
+    {
+     "id": "op_comm_collectives_proto_sharded_lse_topk",
+     "title": "原型开发分片 LSE + Top-k 单播核",
+     "track": "long_term",
+     "trigger": "logprobs 或温度采样退回全收集（>1 ms/步）",
+     "gain_estimate": {
+      "low_pct": 6,
+      "high_pct": 12,
+      "metric": "TPOT",
+      "basis": "theory"
+     },
+     "effort": "高"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "残差重采样套 Top-k 截断有偏",
+     "type": "ACCURACY_TRAP",
+     "detail": "T>0 拒绝后按 max(0, p_target-p_draft) 重采样，须用分片残差质量二阶段抽样。"
+    }
+   ],
+   "refnotes": [
+    "rn2_cm_dsv41_v3_sharded_verify",
+    "rn_cm_dcp_index_k_non_sharding"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_comm",
+   "topic": "comm.collectives",
+   "domain": "comm"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "comm.intranode_collectives.hier_fp32_partial_push",
+   "why": "价值低：未实现的分层推送设想，已被 2-shot 与环回/Tree 覆盖。"
+  }
+ ],
+ "domain": "comm"
+}

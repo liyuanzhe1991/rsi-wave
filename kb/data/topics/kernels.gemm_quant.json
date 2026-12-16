@@ -1,0 +1,1066 @@
+{
+ "id": "kernels.gemm_quant",
+ "category": "compute_and_kernels",
+ "owner_role": "kernels",
+ "title": "线性层矩阵乘与块缩放量化（FP8 / MXFP8 / NVFP4 / MXFP4 / W4A16 / W4A8）",
+ "summary": "线性层耗时取读权重与乘加中较慢者：M 小只压权重，M 大让权重与激活同走 FP8/FP4 张量核或 W4A8，并用块缩放与敏感层保护守精度。",
+ "principles": [
+  "P01",
+  "P02",
+  "P05",
+  "P06",
+  "P11"
+ ],
+ "core_idea": "建立线性层矩阵乘（GEMM）[M, K] × [K, N] 的访存、算力与量化误差账本：围绕有效 token 行数 M、权重与激活字节 (b_w, b_a)、块缩放组宽 g 及多低秩旁路合批策略，权衡 HBM 权重搬运、Tensor Core 算力、在线激活量化耗时与截断误差。",
+ "model": {
+  "objective": "在单卡 HBM 装得下权重、工作区与并发 KV 状态且长短文客观精度达标的前提下，最小化每步全部线性层的总耗时，从而压低 TPOT 与 TTFT 并提升吞吐。",
+  "equations": [
+   "单层 Roofline 与拐点：当 N, K 远大于 M 时，单层耗时 T(M) ≈ t_q + max((b_w · N · K + b_a · M · K) / BW, 2 · M · N · K / P_TC)，其中 t_q 为在线激活量化耗时，BW 为有效 HBM 带宽，P_TC 为持续 Tensor Core 算力；分界拐点 M_ridge = (b_w / 2) · (P_TC / BW)。",
+   "分块填充与容量耦合：CTA 按行分块宽 T_M 推进，实际乘加按 ceil(M / T_M) · T_M 行计费；权重字节正比于 b_w · N · K，压低 b_w 释放 HBM 扩充并发 KV 后，又会反过来推高稳态行数 M。",
+   "分组误差与底座合批：组宽 g 的缩放步长 δ_g = max_{i∈g}|x_i| / Q_max，对激活与权重同乘正交矩阵可在内积不变下均摊尖峰；同 batch 合批 n_a 个低秩旁路比拆批少读 (n_a - 1) 次底座权重，仅多 2 次窄秩分段核。"
+  ],
+  "tradeoffs": [
+   "仅压权重（16-bit 激活）vs 权重与激活同降比特：仅压权重免去 t_q 与激活截断误差，在 M < M_ridge 区随 b_w 等比省时，过拐点后受 16-bit 算力封顶；同降激活位宽使 P_TC 升至 2–4 倍，仅当算力省时大于 t_q（M 越过交叉点 M_cross）才有净收益。",
+   "寄存器内混合反量化 vs 单层缓冲按层解包：原生混合核在寄存器内将 4-bit 权重还原为 8-bit，兼顾低访存与高算力；缺混合核时按层解包到单层复用缓冲跑 8-bit GEMM 仅占一层工作区，但每层多付解包读写 Δb · N · K / BW，需大 M 算力省时覆盖额外访存才划算。",
+   "缩小缩放组宽 g 与豁免敏感层：收紧子块组宽可隔离局部离群值以压低 δ_g，代价是缩放元数据略增字节且需预排连续布局；对少数门控、输出头或浅层块留高精度仅增极小显存，却能抑制深层误差累积。",
+   "多低秩旁路合批 vs 拆批或离线合并：多旁路混批时，省下的 (n_a - 1) · b_w · N · K / BW 底座读取大于 2 次分段核耗时即提速；仅服务单个固定旁路时，离线合并回底座再量化可省掉每层 2 次小核开销。"
+  ],
+  "breaks_when": [
+   "微测未轮转数倍 L2 容量的权重缓冲，使权重驻留 L2 低估 HBM 读取耗时，导致测得的切换点 M_cross 偏小。",
+   "混合位宽核的反量化未被 TMA 与 Tensor Core 流水掩盖，或 TP 后局部 N, K 不整除分块粒度回退慢速通用核。",
+   "小 SRAM 架构装不下大共享内存分块，或深层累积量化偏差引发长文掉点与复读，需实测客观题与自然接受长度。"
+  ]
+ },
+ "physics": "单层 Roofline 与拐点：当 N, K 远大于 M 时，单层耗时 T(M) ≈ t_q + max((b_w · N · K + b_a · M · K) / BW, 2 · M · N · K / P_TC)，其中 t_q 为在线激活量化耗时，BW 为有效 HBM 带宽，P_TC 为持续 Tensor Core 算力；分界拐点 M_ridge = (b_w / 2) · (P_TC / BW)。；分块填充与容量耦合：CTA 按行分块宽 T_M 推进，实际乘加按 ceil(M / T_M) · T_M 行计费；权重字节正比于 b_w · N · K，压低 b_w 释放 HBM 扩充并发 KV 后，又会反过来推高稳态行数 M。；分组误差与底座合批：组宽 g 的缩放步长 δ_g = max_{i∈g}|x_i| / Q_max，对激活与权重同乘正交矩阵可在内积不变下均摊尖峰；同 batch 合批 n_a 个低秩旁路比拆批少读 (n_a - 1) 次底座权重，仅多 2 次窄秩分段核。",
+ "glossary": [
+  {
+   "term": "W4A16 / W8A8 / W4A8 / W4A4",
+   "plain": "权重位数×激活位数的简写。"
+  },
+  {
+   "term": "per-tensor / per-token / block128",
+   "plain": "缩放共享范围：整张量 / 每词元行 / 每 128×128 块。"
+  },
+  {
+   "term": "MXFP8 / MXFP4 / NVFP4",
+   "plain": "块缩放格式：MX 每 32 元素共享 2 的幂缩放；NVFP4 每 16 元素共享 E4M3 缩放并另乘 FP32 缩放。"
+  },
+  {
+   "term": "E4M3 / E2M1 / UE8M0",
+   "plain": "最大 448 的 FP8 / 最大 6 的 FP4 / 纯指数缩放（0xFF 为 NaN）。"
+  },
+  {
+   "term": "wgmma / tcgen05 / TMEM",
+   "plain": "Hopper 矩阵乘指令 / SM100、SM103 张量核指令及其累加内存。"
+  },
+  {
+   "term": "128×4 缩放布局 / Marlin / Machete",
+   "plain": "按张量核读取顺序预排的一维缩放；vLLM 低比特权重×16-bit 激活核（后者面向 Hopper）。"
+  },
+  {
+   "term": "tl.dot_scaled / SWAP_AB",
+   "plain": "Triton 块缩放矩阵乘原语（支持寄存器内融合分组指数计算）；SWAP_AB 将权重置左以消除小批量 M 维填充浪费，配 SPLIT_K 提升 SM 占用率。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "Hopper 跑 FP8，预填为主",
+   "requires_traits": [
+    "arch:sm90",
+    "wq:fp8"
+   ],
+   "num": {
+    "isl_p50": ">=1024"
+   },
+   "first_methods": [
+    "kernels.gemm_quant.fp8_and_blackwell_block_scaled_gemm"
+   ]
+  },
+  {
+   "when": "Blackwell 跑 NVFP4",
+   "requires_traits": [
+    "cap:fp4_tc",
+    "wq:nvfp4",
+    "aq:nvfp4"
+   ],
+   "num": {},
+   "first_methods": [
+    "kernels.gemm_quant.fp8_and_blackwell_block_scaled_gemm"
+   ]
+  },
+  {
+   "when": "低并发解码",
+   "requires_traits": [],
+   "num": {
+    "concurrency": "<=16"
+   },
+   "first_methods": [
+    "kernels.gemm_quant.weight_only_dequant_gemm"
+   ]
+  },
+  {
+   "when": "Hopper 跑 4-bit 且长预填",
+   "requires_traits": [
+    "arch:sm90",
+    "wq:mxfp4"
+   ],
+   "num": {
+    "isl_p50": ">=2048"
+   },
+   "first_methods": [
+    "kernels.gemm_quant.w4a8_and_layer_unpack_fp8"
+   ]
+  },
+  {
+   "when": "多 LoRA",
+   "requires_traits": [
+    "extra:lora"
+   ],
+   "num": {},
+   "first_methods": [
+    "kernels.gemm_quant.lora_shrink_expand_quant_base"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "kernels.gemm_quant.quant_formats_and_sensitivity",
+   "title": "选量化格式：缩放粒度、缩放布局与敏感层分级",
+   "summary": "按硬件指令选编码与缩放粒度，加载期按核要求排好缩放，敏感层留高精度，改精度后做配对验收。",
+   "principles": [
+    "P11",
+    "P02",
+    "P05"
+   ],
+   "idea": {
+    "problem": "缩放太粗、布局不合核的要求或对敏感层一刀切，会掉点、出 NaN 或退回慢核。",
+    "insight": "误差约为组内最大值除以编码档位：缩放组缩到 128×128、32 或 16 元素，离群值只影响本组，每元素仍只占 0.53–1.03 字节。少数敏感层留高精度只多花很少字节，Hadamard 旋转不改输出却摊平尖峰；缩放在加载期排好 128×4 布局可省每步重排。",
+    "how": [
+     "SM90 选用 E4M3 配 per-token 或 block128 缩放；Blackwell 选用硬件原生支持块缩放的 MXFP8、NVFP4 或 MXFP4。",
+     "加载后把缩放排成 128×4 并清零 UE8M0；输出头、门控、衰减门留高精度，FP4 导出开 Hadamard 旋转（RHT）。",
+     "改精度后长短文分开做配对客观题，并关闭 ignore_eos 重测接受长度。"
+    ],
+    "when_to_think": "准备降比特，或量化后掉点、复读、出 NaN 时。"
+   },
+   "variants": [
+    {
+     "name": "FP8 粒度",
+     "when": "FP8 W8A8",
+     "note": "per-tensor 需校准且怕离群值；block128 精度最接近 BF16。"
+    },
+    {
+     "name": "MXFP8 / MXFP4 / NVFP4",
+     "when": "Blackwell 块缩放",
+     "note": "MX 为 32 元素 2 的幂缩放，MXFP4 下浅层块更敏感；NVFP4 为 16 元素带尾数缩放，误差通常更小。"
+    }
+   ],
+   "merged_from": [
+    "kernels.gemm_quant.block_scaled_formats",
+    "kernels.gemm_quant.sensitivity_tiering"
+   ],
+   "physics": "δ_g=max_{i∈g}|x_i|/Q_max，E[e_g^2]≈δ_g^2/12；正交旋转 (XH)(H^T W^T)=XW^T（H^T H=I）保内积均摊尖峰。",
+   "ceiling": "FP8/MXFP8 约 1–1.03B/元素（省 ~50%），NVFP4/MXFP4 约 0.53–0.56B/元素（省 ~73%），豁免敏感层增存 <5%。",
+   "gain_sources": [
+    {
+     "source": "细粒度块缩放",
+     "why": "组内范围窄、步长小",
+     "typical": "权重显存降 48%–73%，block128 精度接近 BF16",
+     "evidence": [
+      "rn2_kc_fp8_per_tensor_vs_block128_acc"
+     ]
+    },
+    {
+     "source": "只保护敏感层并释放原权重",
+     "why": "省下的显存给 KV",
+     "typical": "约省 35%–50% 权重显存",
+     "evidence": [
+      "rn2_kc_reanchor_nn_module_ref"
+     ],
+     "observed_in": [
+      "GLM-5.3@RTX PRO 6000D(SM120)：删除原 BF16 引用"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "缩放张量保留二维形状或编译架构后缀不全",
+     "symptom": "运行期报 ValueError 维度错误或静默退回慢速通用核",
+     "cause": "底层块缩放核只接收预排好的一维 128×4 缩放布局，且旧版 CUTLASS 宏仅放行 sm_120a",
+     "mitigation": "权重加载后统一转换为 128×4 布局并清零空白区，按 PR #3082 补齐架构编译后缀",
+     "evidence": [
+      "rn_kc_fi_mm_mxfp8_scales",
+      "rn_kc_cutlass_sm12x_arch_flags"
+     ]
+    },
+    {
+     "issue": "4-bit 量化时仅保护词表输出头",
+     "symptom": "整网压至 4-bit 后客观题准确率下降超过 2%",
+     "cause": "前馈层上下投影与浅层块的截断误差在深层累加中贡献最大",
+     "mitigation": "将高敏感浅层块、路由门控与输出头保留为 8-bit 或 16-bit",
+     "evidence": [
+      "rn_kc_fp4_layer_block_sensitivity"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "显存",
+    "low_pct": 48,
+    "high_pct": 73,
+    "assumption": "BF16 权重转 FP8 或 4-bit 块缩放，豁免层很少",
+    "basis": "verified",
+    "evidence": [
+     "rn2_kc_fp8_e4m3_vs_e5m2_hw"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "NVIDIA ModelOpt",
+     "where": "Model-Optimizer",
+     "verified_platforms_dtypes": "导出 nvfp4、mxfp4、fp8",
+     "verified_models": "12B 预训练",
+     "perf_and_pitfalls": "RHT 加缩放学习",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn_kc_nvfp4_pretrain_rht",
+      "rn_kc_modelopt_scale_learning"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_gemm_quant_modelopt_selective_ptq",
+     "title": "导出豁免敏感层 + RHT 的检查点",
+     "track": "quick_cherry_pick",
+     "trigger": "需降比特扩 KV",
+     "expected_gain": "省 35%–50%",
+     "gain_estimate": {
+      "low_pct": 35,
+      "high_pct": 50,
+      "metric": "显存",
+      "basis": "supported"
+     },
+     "effort": "低",
+     "evidence": [
+      "rn_kc_modelopt_scale_learning"
+     ]
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "用困惑度或接受长度代替客观题",
+     "type": "ACCURACY_TRAP",
+     "detail": "复读时接受长度反而虚高（4.0–5.3）；长短题混评掩盖长文退化。",
+     "evidence": [
+      "rn_ea_acc_three_forbidden_substitutes"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_kc_fp8_e4m3_vs_e5m2_hw",
+    "rn2_kc_fp8_per_tensor_vs_block128_acc",
+    "rn2_kc_reanchor_nn_module_ref",
+    "rn_ea_acc_three_forbidden_substitutes",
+    "rn_kc_cutlass_sm12x_arch_flags",
+    "rn_kc_fi_mm_mxfp8_scales",
+    "rn_kc_fp4_layer_block_sensitivity",
+    "rn_kc_modelopt_scale_learning",
+    "rn_kc_nvfp4_pretrain_rht"
+   ],
+   "kind": "established",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.gemm_quant",
+   "domain": "kernels"
+  },
+  {
+   "id": "kernels.gemm_quant.fp8_and_blackwell_block_scaled_gemm",
+   "title": "大 M 让权重与激活同走低比特张量核（FP8 / MXFP8 / NVFP4）",
+   "summary": "行数过拐点后耗时由乘加决定：Hopper 用 FP8 W8A8，Blackwell 用内置块缩放的 MXFP8/NVFP4，并按 K%128 与行数选核。",
+   "principles": [
+    "P01",
+    "P05",
+    "P11"
+   ],
+   "idea": {
+    "problem": "M 过拐点后 16-bit 算力就是上限；Hopper FP8 累加精度有限，Blackwell 默认选核可能退回慢核。",
+    "insight": "算力区耗时约 2MNK/P_TC：FP8 把 P_TC 翻倍、FP4 翻 4 倍，拐点不变而耗时整体下移。Hopper wgmma 不支持内维分组缩放，block128 核每 128 个 K 把部分和提升到 FP32 乘缩放；Blackwell 把块缩放做进指令。按 K%128 与 M 选核可减少尾块空转。",
+    "how": [
+     "Hopper block128 用 DeepGEMM（仅 NT）或 CUTLASS FP8Blockwise；per-token 用 cutlass_scaled_mm。",
+     "Blackwell 显式指定原生后端并微测：K%128≠0 走调优 CUTLASS 小分块，其余按行数分大小批核。",
+     "设 VLLM_STRICT_QUANT_SCHEME=1，在时间线核对确实跑了低比特张量核。",
+     "在小批量（M<=32）或窄输出/非对齐归约维（N<=2048 或 K%128!=0 且 M<=256）上，路由至寄存器内融合 ROUND_UP UE8M0 32 元素组量化的 Triton tl.dot_scaled 核（开启 SWAP_AB 消除小 M 填充并配 SPLIT_K 提升占用率）。"
+    ],
+    "when_to_think": "长预填或高并发使 M 超过 π16/β，或落到 Triton 核时。"
+   },
+   "variants": [
+    {
+     "name": "Hopper FP8",
+     "when": "sm90",
+     "note": "峰值为 BF16 的 2 倍；block128 需 FP32 提升。"
+    },
+    {
+     "name": "Blackwell 块缩放",
+     "when": "sm100/sm103 tcgen05；sm120 mma.sync",
+     "note": "SM100 累加在 TMEM，FP4 算力为同卡 FP8 的 2 倍（BF16 的 4 倍）；SM120 无 TMEM、共享内存 99KB，核不能照搬，普通 FP8 倍率需实测。"
+    }
+   ],
+   "merged_from": [
+    "kernels.gemm_quant.fp8_hopper_and_blockwise",
+    "kernels.gemm_quant.fp8_fp4_native"
+   ],
+   "requires_traits": [
+    "cap:fp8_tc"
+   ],
+   "physics": "M>=M_ridge=(b_w/2)*P_TC/β 时 T≈2*ceil(M/T_M)*T_M*N*K/P_TC；FP8/FP4 使同卡 P_TC 达 16-bit 的 2x/4x。",
+   "ceiling": "DeepGEMM 在 H800 上报告 FP8 算子最高约 1550 TFLOP/s。不同形状、缩放和后端的实效需分别测量。",
+   "gain_sources": [
+    {
+     "source": "张量核算力提高 2–4 倍",
+     "why": "耗时与 P_TC 成反比",
+     "typical": "vLLM 文档称 FP8 W8A8 吞吐最高可达 1.6 倍，未提供当前负载的对照区间。",
+     "evidence": [
+      "rn2_kc_fp8_e4m3_vs_e5m2_hw"
+     ]
+    },
+    {
+     "source": "按 (K%128, M) 分流选核",
+     "why": "窄归约维免去补零填充浪费，小行数档位降低核启动与尾块空转开销",
+     "typical": "合流结果包含多项优化，未单独测出选核的吞吐增益。",
+     "evidence": [
+      "rn2_kc_reanchor_mxfp8_autotune",
+      "rn_kc_local_dsv41_v3_r1_unified"
+     ],
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8+EP8：含 3 路 MXFP8 选核的合流 18.47→83.34 tok/s/GPU（未拆单项），短文 953 vs 基线 955/1024"
+     ]
+    },
+    {
+     "source": "小批量与窄维采用寄存器内融合 UE8M0 量化加 SWAP_AB+SPLIT_K 的 tl.dot_scaled 核",
+     "why": "省去独立激活量化核发射、全局显存往返与小 M 硬件分块零填充浪费，同时沿 K 维切分补足 SM 并发块数。",
+     "typical": "M=8 窄维投影单算子相对独立量化加库核加速 4.5 倍。210 次调用相对原生 Triton 从每步 9.04 ms 降至 1.51 ms。独立分支 D1 吞吐提高 29.52%，仅限该测点。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8+EP8 单点 D1 +29.52%"
+     ],
+     "evidence": [
+      "rn_kc_sm120_dot_scaled_fused_ue8m0_r1"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "缺少匹配的原生低比特核时静默回退",
+     "symptom": "大批预填或高并发下吞吐未能相对 16-bit 显著提升",
+     "cause": "引擎默认允许在形状或对齐不满足时自动降级回 16-bit 激活反量化路径",
+     "mitigation": "开启严格量化方案校验开关，并在 GPU 时间线上核对实际调用的张量核指令",
+     "evidence": [
+      "rn2_kc_vllm_strict_quant_trap"
+     ]
+    },
+    {
+     "issue": "DeepGEMM 遇未对齐维度触发断言或进程挂起",
+     "symptom": "归约维 K 未按 128 对齐时抛断言报错或运行卡住",
+     "cause": "SM90 版 DeepGEMM 仅实现 NT 布局与固定 BLOCK_K=128 分块",
+     "mitigation": "将非 NT 布局或 K 不整除 128 的线性层分流至调优 CUTLASS 核",
+     "evidence": [
+      "rn2_kc_vllm_deepgemm_hang_workaround"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": null,
+    "high_pct": null,
+    "assumption": "FP8 W8A8 文档上限为 1.6 倍。单核算力和小批窄维优化的实测不能推出通用端到端吞吐区间。",
+    "basis": "supported",
+    "evidence": [
+     "rn2_kc_fp8_e4m3_vs_e5m2_hw"
+    ]
+   },
+   "evidence_tier": "supported",
+   "implementations": [
+    {
+     "name": "DeepGEMM / CUTLASS FP8；FlashInfer mm_fp4 / mm_mxfp8",
+     "where": "DeepGEMM；cutlass Ex.67；flashinfer.gemm；Triton 3.8 tl.dot_scaled (SWAP_AB+SPLIT_K 寄存器融合 UE8M0)",
+     "verified_platforms_dtypes": "sm90/sm100：fp8 block128、per_token；sm100/sm103/sm120：nvfp4、mxfp4、mxfp8",
+     "verified_models": "FP8/NVFP4 检查点",
+     "perf_and_pitfalls": "H800 最高约 1550 TFLOPS；SM120 auto 的 b12x 仅 NVFP4",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn2_kc_deepgemm_sm90_1d2d",
+      "rn_kc_deepgemm_grouped_modes",
+      "rn_kc_fi_mm_fp4_backends",
+      "rn_kc_sm120_dot_scaled_fused_ue8m0_r1"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_gemm_quant_hopper_fp8_block128_route",
+     "title": "Hopper FP8 命中原生核并开严格检查",
+     "track": "quick_cherry_pick",
+     "trigger": "SM90 FP8 未命中 DeepGEMM/CUTLASS",
+     "expected_gain": "FP8 W8A8 文档上限为 1.6 倍。实际后端切换收益需在目标形状与相同精度门槛下测量。",
+     "gain_estimate": {
+      "low_pct": null,
+      "high_pct": null,
+      "metric": "吞吐",
+      "basis": "supported"
+     },
+     "effort": "低",
+     "evidence": [
+      "rn2_kc_fp8_vllm_backend_order",
+      "rn2_kc_fp8_e4m3_vs_e5m2_hw"
+     ]
+    },
+    {
+     "id": "op_kernels_gemm_quant_unaligned_k_kernel",
+     "title": "为 K%128≠0 窄维写块缩放小分块核",
+     "track": "long_term",
+     "trigger": "窄 K 层占步时 >5%",
+     "expected_gain": "窄层 20%–40%",
+     "gain_estimate": {
+      "low_pct": 20,
+      "high_pct": 40,
+      "metric": "单步时间",
+      "basis": "theory"
+     },
+     "effort": "高",
+     "evidence": [
+      "rn_kc_khub_nvfp4_linear_moe_contract"
+     ]
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "Hopper wgmma 不支持内维分组缩放",
+     "type": "PHYSICAL_WALL",
+     "detail": "SM90 硬件属性：block128 FP8 须周期性提升到 FP32，只能靠流水掩盖。",
+     "evidence": [
+      "rn2_kc_fp8_hopper_wgmma_promotion"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_kc_deepgemm_sm90_1d2d",
+    "rn2_kc_fp8_e4m3_vs_e5m2_hw",
+    "rn2_kc_fp8_hopper_wgmma_promotion",
+    "rn2_kc_fp8_vllm_backend_order",
+    "rn2_kc_reanchor_mxfp8_autotune",
+    "rn2_kc_vllm_deepgemm_hang_workaround",
+    "rn2_kc_vllm_strict_quant_trap",
+    "rn_kc_deepgemm_grouped_modes",
+    "rn_kc_fi_mm_fp4_backends",
+    "rn_kc_khub_nvfp4_linear_moe_contract",
+    "rn_kc_local_dsv41_v3_r1_unified",
+    "rn_kc_sm120_dot_scaled_fused_ue8m0_r1"
+   ],
+   "kind": "established",
+   "group": "G_kernels",
+   "topic": "kernels.gemm_quant",
+   "domain": "kernels"
+  },
+  {
+   "id": "kernels.gemm_quant.weight_only_dequant_gemm",
+   "title": "小 M 只压权重：寄存器内反量化的 W4A16 / W8A16（Machete / FlashInfer）",
+   "summary": "行数低于拐点时耗时几乎全在读权重：权重存 4/8-bit、激活留 16-bit，寄存器内还原后送张量核，按权重字节比例提速。",
+   "principles": [
+    "P01",
+    "P02",
+    "P11"
+   ],
+   "idea": {
+    "problem": "低并发时线性层主要在等读权重，量化激活不省时间，反而多一次量化与截断误差。",
+    "insight": "带宽区耗时约 b_w·N·K/β：权重从 2 字节降到 1 或约 0.53 字节，时间按比例下降，激活留 16-bit 免在线量化与激活截断误差。反量化在寄存器内与 TMA 搬运、wgmma/mma 乘加重叠；省下的权重显存可降 TP 度或扩充 KV 池。M 越过 (b_w/2)·π16/β 后不再提速。",
+    "how": [
+     "先核算解码有效行数 M=并发×(1+每步验证草稿数)，确认稳态 M 低于拐点。",
+     "权重选分组 INT4 或块缩放 MXFP4/NVFP4（激活敏感层留 W8A16），预重排为张量核寄存器布局。",
+     "SM90 选 Machete（wgmma 预打包）；SM100/103/120 选 FlashInfer W4A16 或 CUTLASS 混精核。"
+    ],
+    "when_to_think": "单卡、低并发低延迟、需约 4 倍压缩才装得下时。"
+   },
+   "variants": [
+    {
+     "name": "W4A16",
+     "when": "INT4、MXFP4、NVFP4 权重",
+     "note": "省约 73% 权重字节；拐点 H100 约 76 行、H20 约 10 行。"
+    },
+    {
+     "name": "W8A16",
+     "when": "激活敏感或 M 极小",
+     "note": "字节同 FP8 W8A8 但免激活量化；M 超过约 0.5·π16/β 换 W8A8。"
+    }
+   ],
+   "merged_from": [
+    "kernels.gemm_quant.w4a16_mixed_input",
+    "kernels.gemm_quant.fp6_weight_only",
+    "kernels.gemm_quant.w8a16_weight_only"
+   ],
+   "physics": "M<(b_w/2)*π16/β 时 T≈b_w*N*K/β，耗时与 b_w 成正比；越过拐点后受限于 2MNK/π16。",
+   "ceiling": "4/8-bit 带宽区理论耗时降至 BF16 的 ~27%/50%；大 M 受 16-bit 张量核算力上限约束。",
+   "gain_sources": [
+    {
+     "source": "权重读取字节降至 1/4–1/2",
+     "why": "耗时与字节成正比",
+     "typical": "带宽受限区单层耗时按字节比下降约 45%–70%",
+     "evidence": [
+      "rn2_kc_mxfp4_bf16_marlin_gptoss"
+     ]
+    },
+    {
+     "source": "预打包隐藏反量化",
+     "why": "按 wgmma 布局排好并异步搬运",
+     "typical": "暂无可靠数字",
+     "evidence": [
+      "rn2_kc_machete_hopper_wgmma"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "有效行数 M 越过拐点后仍只压权重",
+     "symptom": "高并发或长预填下吞吐明显落后于 FP8 W8A8",
+     "cause": "仅权重量化在反量化后仍运行于 16-bit 张量核，受 16-bit 算力上限约束",
+     "mitigation": "按线上真实有效行数 M 对照拐点切换至 W8A8 或 W4A8 路径",
+     "evidence": [
+      "rn2_kc_w4a16_vs_w8a8_crossover"
+     ]
+    },
+    {
+     "issue": "路由落入未适配目标架构的默认 Triton 核",
+     "symptom": "启动报错或小批解码延迟反而升高",
+     "cause": "vLLM 默认 Triton MXFP4 核仅针对 SM90 与 SM100 调优验证",
+     "mitigation": "在后端路由配置中显式绑定 Marlin、Machete 或 FlashInfer W4A16 核",
+     "evidence": [
+      "rn2_kc_mxfp4_sm110_triton_trap"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TPOT",
+    "low_pct": 20,
+    "high_pct": 60,
+    "assumption": "TPOT 降低；M<M_ridge、线性层占步时 40%–80%，对比 BF16，按字节推算",
+    "basis": "supported",
+    "evidence": [
+     "rn2_sz_roofline_beff_formula"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "Marlin、Machete、FlashInfer W4A16、Humming",
+     "where": "vllm marlin/machete/humming；flashinfer",
+     "verified_platforms_dtypes": "sm90：int4、mxfp4、fp8 × 16-bit；sm100/sm103：mxfp4、nvfp4 × bf16",
+     "verified_models": "gpt-oss-20b",
+     "perf_and_pitfalls": "Marlin 只跑 16-bit 激活；CC≥10.0 带 Hadamard 的 NVFP4 走 Humming",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn2_kc_marlin_16bit_only_guard",
+      "rn2_kc_marlin_machete_gidx_actorder",
+      "rn2_kc_mxfp4_backend_routing",
+      "rn_kc_vllm_marlin_humming_machete"
+     ],
+     "observed_in": []
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_gemm_quant_w4a16_below_bcross",
+     "title": "M 低于拐点时绑定 Marlin/Machete/FlashInfer",
+     "track": "quick_cherry_pick",
+     "trigger": "M<0.26·π16/β 或落到 Triton 核",
+     "expected_gain": "TPOT 降 20%–60%",
+     "gain_estimate": {
+      "low_pct": 20,
+      "high_pct": 60,
+      "metric": "TPOT",
+      "basis": "supported"
+     },
+     "effort": "低",
+     "evidence": [
+      "rn2_kc_mxfp4_bf16_marlin_gptoss"
+     ]
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "越过拐点后受 16-bit 算力限制",
+     "type": "PHYSICAL_WALL",
+     "detail": "乘加在 16-bit 张量核上，M 远大于拐点时上限只有 FP8 W8A8 的 1/2、FP4 的 1/4。",
+     "evidence": [
+      "rn2_sz_roofline_beff_formula"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_kc_machete_hopper_wgmma",
+    "rn2_kc_marlin_16bit_only_guard",
+    "rn2_kc_marlin_machete_gidx_actorder",
+    "rn2_kc_mxfp4_backend_routing",
+    "rn2_kc_mxfp4_bf16_marlin_gptoss",
+    "rn2_kc_mxfp4_sm110_triton_trap",
+    "rn2_kc_w4a16_vs_w8a8_crossover",
+    "rn2_sz_roofline_beff_formula",
+    "rn_kc_vllm_marlin_humming_machete"
+   ],
+   "kind": "established",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.gemm_quant",
+   "domain": "kernels"
+  },
+  {
+   "id": "kernels.gemm_quant.w4a8_and_layer_unpack_fp8",
+   "title": "4-bit 权重配 8-bit 乘加：W4A8 混合输入核与按层解包 FP8",
+   "summary": "须保留 4-bit 权重而 M 已过 W4A16 拐点时，把乘加切到 8-bit 张量核：寄存器内转换或按层解包到复用暂存区。",
+   "principles": [
+    "P01",
+    "P02",
+    "P11"
+   ],
+   "idea": {
+    "problem": "W4A16 在大 M 受 16-bit 算力限制；SM90 无 FP4 张量核，全模型解压成 FP8 又使权重显存翻倍。",
+    "insight": "W4A8 访存仍约 0.53·N·K 字节而算力项减半。混合输入核在寄存器里把 4-bit 转成 8-bit，转换须藏在搬运与乘加之后。没有这类核时按层解包到复用暂存区再跑 FP8：多约 1.55·N·K 字节读写换乘加翻倍，暂存只占一层。8-bit 激活有截断误差，离群通道需平滑。",
+    "how": [
+     "确认多数步 M 超过 W4A16 拐点，否则留在 W4A16。",
+     "有核就用：SM90 用 QServe/QQQ（INT4×INT8）或 Machete/Humming（INT4×FP8）；SM100 开 VLLM_USE_FLASHINFER_MOE_MXFP4_MXFP8=1；SM120 用 FlashInfer Cake。",
+     "无核就按层解包：划 KV 池前静态分配单层暂存，清 L2 扫 M 定切换点。"
+    ],
+    "when_to_think": "4-bit 才装得下，但长预填或高并发受 16-bit 算力限制时。"
+   },
+   "variants": [
+    {
+     "name": "INT4×INT8",
+     "when": "sm90",
+     "note": "QServe 两级反量化；QQQ 只平滑离群通道并做 Hessian 补偿。"
+    },
+    {
+     "name": "MXFP4×MXFP8",
+     "when": "sm100、sm103、sm120",
+     "note": "硬件直接支持；专家层见 kernels.moe。"
+    },
+    {
+     "name": "按层解包到 FP8",
+     "when": "sm90 且缺混合输入核",
+     "note": "稠密层约 M>1.55·π16/β（H100 约 460 行）才划算，专家层再乘 experts/topk；公开实测取 M=2048；NVFP4 组缩放乘 FP4 值可能超出 E4M3 尾数位，需保留 FP32 外层缩放（推导）。"
+    }
+   ],
+   "merged_from": [
+    "kernels.gemm_quant.w4a8_mixed_input",
+    "kernels.gemm_quant.on_the_fly_w4_to_fp8_unpack"
+   ],
+   "physics": "W4A8：T≈t_q+max(0.53*NK/β, MNK/π16)；按层解包 FP8：净省≈MNK/π16-1.55*NK/β（稠密层需 M>1.55*π16/β）。",
+   "ceiling": "保 4-bit 权重容量同时获 2x 16-bit 算力；按层解包仅占单层暂存（SM90 8K 预填 +48%）。",
+   "gain_sources": [
+    {
+     "source": "4-bit 访存加 8-bit 算力",
+     "why": "乘加翻倍而权重仍是 4-bit",
+     "typical": "W4A8 将权重字节减半并走 8-bit 张量核（大 M 需核对反量化开销）",
+     "evidence": [
+      "rn2_kc_qserve_w4a8kv4"
+     ],
+     "observed_in": []
+    },
+    {
+     "source": "单层暂存解包",
+     "why": "各层复用同一暂存",
+     "typical": "SM90 单卡 8K 预填 +48%，暂存 2.8 GB",
+     "evidence": [
+      "rn2_prefill_sm90_nvfp4_to_fp8_prefill"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "每卡实际有效行数 M 过小",
+     "symptom": "低并发解码开启 W4A8 后反而比 W4A16 更慢",
+     "cause": "处于带宽受限区未触及 16-bit 算力上限，却额外付出了每步在线激活量化开销",
+     "mitigation": "按真实并发下的每卡有效行数 M 实测对比后再决定是否启用",
+     "evidence": [
+      "rn2_kc_w4a16_vs_w8a8_crossover"
+     ]
+    },
+    {
+     "issue": "混合核静默回退或单层解包暂存区未提前预留",
+     "symptom": "时间线未见 8-bit 张量核指令，或长预填触发显存溢出",
+     "cause": "形状不匹配落回 16-bit 后端，或在 KV 缓存池划满后才动态申请解包缓冲",
+     "mitigation": "开启严格量化检查，并在划分 KV 池之前静态预分配单层暂存区",
+     "evidence": [
+      "rn2_kc_humming_machete_w4a8"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 20,
+    "high_pct": 48,
+    "assumption": "4-bit 权重、M 在 16-bit 算力区，对比 W4A16",
+    "basis": "verified",
+    "evidence": [
+     "rn2_prefill_sm90_nvfp4_to_fp8_prefill"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "vLLM W4A8/MXFP4×MXFP8/解包；QServe、QQQ",
+     "where": "PR #9855、mxfp4.py、issue #69876；arXiv:2405.04532",
+     "verified_platforms_dtypes": "sm90/sm100：int4×int8/fp8；sm100/sm120：mxfp4×mxfp8；sm90：nvfp4 解包",
+     "verified_models": "gpt-oss；NVFP4 MoE",
+     "perf_and_pitfalls": "解包 8K 预填 +48%",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn2_kc_humming_machete_w4a8",
+      "rn2_kc_mxfp4_backend_routing",
+      "rn2_prefill_sm90_nvfp4_to_fp8_prefill",
+      "rn2_kc_qqq_adaptive_smoothing"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_gemm_quant_enable_mxfp4_mxfp8",
+     "title": "MXFP4 部署开启 MXFP4×MXFP8 并验精度",
+     "track": "quick_cherry_pick",
+     "trigger": "Blackwell 上 wq:mxfp4 且 M 过拐点",
+     "expected_gain": "+10%–40%",
+     "gain_estimate": {
+      "low_pct": 10,
+      "high_pct": 40,
+      "metric": "吞吐",
+      "basis": "supported"
+     },
+     "effort": "低",
+     "evidence": [
+      "rn2_kc_mxfp4_mxfp8_cross_platform"
+     ]
+    },
+    {
+     "id": "op_kernels_gemm_quant_layerwise_fp8_unpack_bridge",
+     "title": "实现单层暂存解包与按 M 分派",
+     "track": "long_term",
+     "trigger": "SM90 缺 W4A8 核且长预填受限",
+     "expected_gain": "+25%–48%",
+     "gain_estimate": {
+      "low_pct": 25,
+      "high_pct": 48,
+      "metric": "吞吐",
+      "basis": "verified"
+     },
+     "effort": "中",
+     "evidence": [
+      "rn2_prefill_sm90_nvfp4_to_fp8_prefill"
+     ]
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "只看静态屋脊线",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "未优化的 W4A8 核在 M≥128 时可比 W8A8/W4A16 慢近 2 倍，须清 L2 实测。",
+     "evidence": [
+      "rn2_sz_w4a8_roofline_gap_liquidgemm"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_kc_humming_machete_w4a8",
+    "rn2_kc_mxfp4_backend_routing",
+    "rn2_kc_mxfp4_mxfp8_cross_platform",
+    "rn2_kc_qqq_adaptive_smoothing",
+    "rn2_kc_qserve_w4a8kv4",
+    "rn2_kc_w4a16_vs_w8a8_crossover",
+    "rn2_prefill_sm90_nvfp4_to_fp8_prefill",
+    "rn2_sz_w4a8_roofline_gap_liquidgemm"
+   ],
+   "kind": "established",
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.gemm_quant",
+   "domain": "kernels"
+  },
+  {
+   "id": "kernels.gemm_quant.lora_shrink_expand_quant_base",
+   "title": "多 LoRA 共享低比特底座：整批一次底座矩阵乘 + 分段旁路",
+   "summary": "多适配器混批时整批共用一次低比特底座矩阵乘，适配器部分用两次分段核完成收缩与扩张。",
+   "principles": [
+    "P01",
+    "P02",
+    "P05",
+    "P06"
+   ],
+   "idea": {
+    "problem": "按适配器拆批会重复读底座权重，逐请求起小核又带来大量启动间隙。",
+    "insight": "Y=X·W_base+(α/r)·(X·A_i)·B_i：底座整批只读一次，省掉（同批适配器数−1）次底座读取；窄秩旁路用 SGMV 类分段核一次完成全部请求的收缩与扩张，小核合成两次启动。A/B 留 16-bit 几乎不占空间；分块要匹配每适配器词数，否则多算填充。",
+    "how": [
+     "底座走本专题选出的低比特路径，A、B 留 16-bit 放入统一分页池。",
+     "开分段旁路后端（SGLang csgmv/triton、vLLM 分段 LoRA 核），按每适配器词数实测分块。",
+     "单个固定适配器离线合并回底座再量化。"
+    ],
+    "when_to_think": "extra:lora 且同批多个适配器，或挂 LoRA 后小核间隙多时。"
+   },
+   "requires_traits": [
+    "extra:lora"
+   ],
+   "physics": "Y=X*W_base+(α/r)*(X*A_i)*B_i：n_a 个适配器合批省 (n_a-1)*b_w*NK/β 底座读取，仅增 2 次秩 r<<min(N,K) 分段核。",
+   "ceiling": "带宽区底座读取压至拆批的 1/n_a；单固定适配器离线合并后旁路开销归零。",
+   "gain_sources": [
+    {
+     "source": "整批共用一次底座",
+     "why": "耗时与读取次数成正比",
+     "typical": "论文报告数倍提升（平台较旧，需复测）",
+     "evidence": [
+      "rn_srv_punica_sgmv"
+     ]
+    },
+    {
+     "source": "低比特底座 + 16-bit 旁路",
+     "why": "参数几乎都在底座",
+     "typical": "底座显存降 50%–75%（按位宽推算）",
+     "evidence": [
+      "rn_srv_sglang_lora_backends"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "线上仅服务单个固定适配器却仍跑动态旁路",
+     "symptom": "解码 TPOT 明显高于无适配器的纯底座模型",
+     "cause": "每层额外执行两次低算术强度的分段收缩与扩张小核",
+     "mitigation": "将单个固定适配器离线合并回底座权重后再执行量化导出",
+     "evidence": [
+      "rn_srv_punica_sgmv"
+     ]
+    },
+    {
+     "issue": "低比特量化底座挂载适配器后触发反量化回退",
+     "symptom": "开启多适配器后预填吞吐骤降",
+     "cause": "底座与旁路组合未命中原位累加接口，触发整层权重反量化回退",
+     "mitigation": "开启严格量化检查并选用直接向底座输出累加的分段旁路后端",
+     "evidence": [
+      "rn2_kc_vllm_strict_quant_trap"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 100,
+    "high_pct": 300,
+    "assumption": "带宽区、同批 4–8 个适配器，对比按适配器拆批（按读取次数推算）",
+    "basis": "supported",
+    "evidence": [
+     "rn_srv_punica_sgmv"
+    ]
+   },
+   "evidence_tier": "supported",
+   "implementations": [
+    {
+     "name": "SGLang Multi-LoRA 统一分页池与分段核",
+     "where": "--lora-backend（25c1c439）；arXiv:2311.03285",
+     "verified_platforms_dtypes": "底座 bf16/fp8/int4 × 旁路 16-bit（文档）",
+     "verified_models": "稠密与 MoE",
+     "perf_and_pitfalls": "异步加载、LRU/FIFO 驱逐",
+     "status": "DOC_CLAIM",
+     "refnotes": [
+      "rn_srv_sglang_lora_backends",
+      "rn_srv_slora_unified_paging"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_gemm_quant_csgmv_vs_triton_lora_tune",
+     "title": "按每适配器词数比选 csgmv/triton 并调分块",
+     "track": "quick_cherry_pick",
+     "trigger": "收缩/扩张核占单步 >10%",
+     "expected_gain": "5%–20%",
+     "gain_estimate": {
+      "low_pct": 5,
+      "high_pct": 20,
+      "metric": "单步时间",
+      "basis": "supported"
+     },
+     "effort": "低",
+     "evidence": [
+      "rn_srv_sglang_lora_backends"
+     ]
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "把窄秩 A/B 也压到 4-bit",
+     "type": "ACCURACY_TRAP",
+     "detail": "秩 8–64 的矩阵占显存极小却对截断敏感，只压底座。",
+     "evidence": [
+      "rn_srv_sglang_lora_backends"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_kc_vllm_strict_quant_trap",
+    "rn_srv_punica_sgmv",
+    "rn_srv_sglang_lora_backends",
+    "rn_srv_slora_unified_paging"
+   ],
+   "kind": "established",
+   "group": "G_kernels",
+   "topic": "kernels.gemm_quant",
+   "domain": "kernels"
+  },
+  {
+   "id": "kernels.gemm_quant.adaptive_act_precision_dualpath",
+   "kind": "proposal",
+   "title": "同一份 4-bit 权重按行数切换 W4A16 与 W4A8/W4A4（设想）",
+   "summary": "设想：只存一份块缩放 4-bit 权重，小 M 档位走 W4A16，大 M 档位走 W4A8/W4A4 原生核，不增权重显存。",
+   "principles": [
+    "P01",
+    "P02",
+    "P05",
+    "P11"
+   ],
+   "idea": {
+    "problem": "混部时 M 横跨交叉点，单一路径总有一侧慢，存两份权重又浪费显存。",
+    "insight": "两条路径在 M_cross≈(b_w/2)·π16/β+π16·t_q/(2NK) 附近耗时相等。若 W4A16 核直接读原生核的打包权重与缩放，就只需一份权重；捕获静态图时按档位绑定路径，运行期无分支；只对稳健层开启，避免两种激活精度造成输出差异。",
+    "how": [
+     "让 W4A16 核（如 CuTeDSL bf16_nvfp4）直读原生 FP4 核的打包权重。",
+     "启动时清 L2 微测主要 (N, K) 的 M_cross。",
+     "小档位录 W4A16，大档位录激活量化 + W4A8/W4A4，并做配对客观题。"
+    ],
+    "when_to_think": "同一实例 M 同时覆盖 <0.5·M_cross 与 >2·M_cross 时。"
+   },
+   "physics": "T=min(T_W4A16, t_q+T_W4A8/W4A4)，切换点 M_cross≈(b_w/2)*π16/β+π16*t_q/(2NK)，常驻权重字节不变。",
+   "ceiling": "小 M 达无激活量化开销的 4-bit 带宽下限，大 M 达 8/4-bit 张量核算力上限。",
+   "gain_sources": [
+    {
+     "source": "小 M 省掉激活量化",
+     "why": "跳过求最大值与打包核",
+     "typical": "暂无可靠数字（推导）",
+     "evidence": [
+      "rn2_kc_w4a16_vs_w8a8_crossover"
+     ]
+    },
+    {
+     "source": "大 M 用上 2–4 倍算力",
+     "why": "复用同一份权重启动原生核",
+     "typical": "暂无可靠数字（推导）",
+     "evidence": [
+      "rn2_kc_mxfp4_mxfp8_cross_platform"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "两类算子的权重打包顺序与线程映射不一致",
+     "symptom": "直接读取原生 FP4 布局的 W4A16 核实测带宽偏低",
+     "cause": "块缩放指令要求的权重片段排布与传统 Marlin 式预打包顺序不同",
+     "mitigation": "在 CuTeDSL 中定制适配原生 FP4 权重排布的寄存器重排逻辑",
+     "evidence": [
+      "rn_kc_fi_mega_sm100_backends"
+     ]
+    },
+    {
+     "issue": "大小档位激活量化精度不同引起微小输出差异",
+     "symptom": "跨并发档位时少数边界题目输出 token 不完全一致",
+     "cause": "大行数档位激活经过在线块量化，而小行数档位激活保持 16-bit",
+     "mitigation": "仅对数值稳健的线性层开启双路径切换，并通过满并发配对客观题验收",
+     "evidence": [
+      "rn_ea_acc_paired_gate_thresholds"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 10,
+    "high_pct": 30,
+    "assumption": "理论推导：M 同时覆盖交叉点两侧，对比固定单一路径",
+    "basis": "theory",
+    "evidence": [
+     "rn2_kc_w4a16_vs_w8a8_crossover"
+    ]
+   },
+   "evidence_tier": "theory",
+   "implementations": [],
+   "validation_plan": {
+    "minimal_experiment": "按公式估算 M_cross，再单卡对同一份 NVFP4 权重做清 L2 + CUDA Graph 微测（M=1–4096），比较两路耗时与误差。",
+    "success_criteria": "权重显存增量为 0；小 M 比纯 W4A8/W4A4 快 ≥12%，大 M 比纯 W4A16 快 ≥25%，且精度达标。",
+    "kill_criteria": "小 M 时共享布局的 W4A16 核不快于在线量化 + 低比特核（差距 <3%），或精度不过。",
+    "effort": "高"
+   },
+   "risks": [
+    "P/D 分离时 M 只在一侧，按节点固定精度即可。",
+    "两类核若要求不兼容的权重排布，需重写一个核的布局映射。"
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_gemm_quant_dualpath_mcross_proto",
+     "title": "原型：共享 4-bit 权重按静态图档位分流",
+     "track": "long_term",
+     "trigger": "M 横跨 M_cross 两侧",
+     "expected_gain": "10%–30%",
+     "gain_estimate": {
+      "low_pct": 10,
+      "high_pct": 30,
+      "metric": "单步时间",
+      "basis": "theory"
+     },
+     "effort": "高",
+     "evidence": [
+      "rn_kc_fi_mega_sm100_backends"
+     ]
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "不清 L2 就标定 M_cross",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "权重留在 L2 会低估读取代价，测得的切换点偏小；轮转 ≥2.5×L2 的缓冲。",
+     "evidence": [
+      "rn2_kc_w4a16_vs_w8a8_crossover"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_kc_mxfp4_mxfp8_cross_platform",
+    "rn2_kc_w4a16_vs_w8a8_crossover",
+    "rn_ea_acc_paired_gate_thresholds",
+    "rn_kc_fi_mega_sm100_backends"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.gemm_quant",
+   "domain": "kernels"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "kernels.gemm_quant.amd_fp8_fnuz_aiter",
+   "why": "非NV：其他厂商的 FP8 编码与算子库。"
+  },
+  {
+   "v2_method": "kernels.gemm_quant.w8a8_int8_smoothquant",
+   "why": "旧代架构/价值低：服务无 FP8 张量核的上一代卡；Hopper 起 FP8 W8A8 同算力且免平滑校准；平滑思路并入 M1。"
+  }
+ ],
+ "domain": "kernels"
+}

@@ -1,0 +1,367 @@
+{
+ "id": "decode",
+ "title": "解码",
+ "owner_role": "decode",
+ "mission": "在显存容量、显存带宽、机内与机间互联延迟及 GPU 计算单元（SM/CU）并发上限约束下，决定解码阶段的并行切分方式、静态图（CUDA/HIP Graph）档位与单波次并发上限、计算与通信重叠的执行范式、词表投影与图内采样约束，以及单秩并发上限与缓冲槽位划分，在满足单步输出延迟（TPOT）与客观精度要求的前提下提高每张物理 GPU 的有效解码吞吐。",
+ "routing_rules": [
+  {
+   "when": "稠密机内解码，或细粒度 MoE 低批紧延迟",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "concurrency<=16 && tpot_ms<=15",
+   "then_topics": [
+    "decode.parallelism"
+   ],
+   "first_methods": [
+    "decode.parallelism.tp_and_low_latency_intra"
+   ]
+  },
+  {
+   "when": "细粒度 MoE 中高并发或长文，具 MNNVL 或 RDMA",
+   "traits_all": [
+    "moe:fine"
+   ],
+   "traits_any": [],
+   "numeric": "concurrency>=16 && isl_p50>=8192",
+   "then_topics": [
+    "decode.parallelism"
+   ],
+   "first_methods": [
+    "decode.parallelism.wide_ep_and_mnnvl_hybrid",
+    "decode.parallelism.decode_context_parallel_dcp_helix",
+    "decode.parallelism.selective_long_req_dcp"
+   ]
+  },
+  {
+   "when": "超长文受 KV 限制，或超单机跨慢网高并发",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "isl_p50>=65536",
+   "then_topics": [
+    "decode.parallelism"
+   ],
+   "first_methods": [
+    "decode.parallelism.decode_context_parallel_dcp_helix",
+    "decode.parallelism.inter_node_pp_microbatch"
+   ]
+  },
+  {
+   "when": "启用投机且 TPOT 紧（只给起点，不保证全面）",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "tpot_ms<=25",
+   "then_topics": [
+    "decode.batching_and_graph"
+   ],
+   "first_methods": [
+    "decode.batching_and_graph.wave_aligned_concurrency_cap",
+    "decode.batching_and_graph.cudagraph_buckets_and_special_models"
+   ]
+  },
+  {
+   "when": "细粒度 MoE 用 Attention-DP",
+   "traits_all": [
+    "moe:fine"
+   ],
+   "traits_any": [],
+   "numeric": "",
+   "then_topics": [
+    "decode.batching_and_graph"
+   ],
+   "first_methods": [
+    "decode.batching_and_graph.idle_dp_dummy"
+   ]
+  },
+  {
+   "when": "线性注意力混合模型",
+   "traits_all": [
+    "attn:hybrid_linear"
+   ],
+   "traits_any": [],
+   "numeric": "",
+   "then_topics": [
+    "decode.batching_and_graph"
+   ],
+   "first_methods": [
+    "decode.batching_and_graph.cudagraph_buckets_and_special_models",
+    "decode.batching_and_graph.slot_quota_and_preemption_guard"
+   ]
+  },
+  {
+   "when": "多 LoRA",
+   "traits_all": [
+    "extra:lora"
+   ],
+   "traits_any": [],
+   "numeric": "",
+   "then_topics": [
+    "decode.batching_and_graph"
+   ],
+   "first_methods": [
+    "decode.batching_and_graph.cudagraph_buckets_and_special_models"
+   ]
+  },
+  {
+   "when": "离线批量",
+   "traits_all": [
+    "work:batch_offline"
+   ],
+   "traits_any": [],
+   "numeric": "",
+   "then_topics": [
+    "decode.batching_and_graph"
+   ],
+   "first_methods": [
+    "decode.batching_and_graph.slot_quota_and_preemption_guard"
+   ]
+  },
+  {
+   "when": "交互或紧延迟解码，消除步间 CPU 调度与采样回读空隙",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "tpot_ms<=30",
+   "then_topics": [
+    "decode.execution_paradigm"
+   ],
+   "first_methods": [
+    "decode.execution_paradigm.host_device_async_overlap"
+   ]
+  },
+  {
+   "when": "低并发紧延迟解码或投机验证，具备 PDL",
+   "traits_all": [
+    "cap:pdl"
+   ],
+   "traits_any": [],
+   "numeric": "concurrency<=64 && tpot_ms<=15",
+   "then_topics": [
+    "decode.execution_paradigm"
+   ],
+   "first_methods": [
+    "decode.execution_paradigm.persistent_megakernel_and_tile_runtime",
+    "decode.execution_paradigm.host_device_async_overlap"
+   ]
+  },
+  {
+   "when": "细粒度 MoE 专家并行，隐藏每层跨卡 A2A 或跨池往返延迟",
+   "traits_all": [
+    "moe:fine"
+   ],
+   "traits_any": [],
+   "numeric": "concurrency>=16",
+   "then_topics": [
+    "decode.execution_paradigm"
+   ],
+   "first_methods": [
+    "decode.execution_paradigm.moe_microbatch_and_afd_overlap",
+    "decode.execution_paradigm.host_device_async_overlap"
+   ]
+  },
+  {
+   "when": "细粒度 MoE 开环并发波动大，兼顾低谷延迟与高峰吞吐",
+   "traits_all": [
+    "moe:fine",
+    "arrival:open_qps"
+   ],
+   "traits_any": [],
+   "numeric": "",
+   "then_topics": [
+    "decode.execution_paradigm"
+   ],
+   "first_methods": [
+    "decode.execution_paradigm.adaptive_paradigm_dispatch"
+   ]
+  },
+  {
+   "when": "含 JSON Schema、正则或工具调用约束",
+   "traits_all": [
+    "work:structured_output"
+   ],
+   "traits_any": [],
+   "numeric": "",
+   "then_topics": [
+    "decode.sampling_and_constraints"
+   ],
+   "first_methods": [
+    "decode.sampling_and_constraints.structured_grammar_and_jump_forward",
+    "decode.sampling_and_constraints.graph_sampling_and_penalties"
+   ]
+  },
+  {
+   "when": "大词表多卡去同步、省全收集、开惩罚或对拍",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "vocab>=128000 && gpus_per_node>=2",
+   "then_topics": [
+    "decode.sampling_and_constraints"
+   ],
+   "first_methods": [
+    "decode.sampling_and_constraints.graph_sampling_and_penalties",
+    "decode.sampling_and_constraints.epilogue_masked_gumbel_verify"
+   ]
+  },
+  {
+   "when": "PCIe 跨秩数据并行中小并发且显存充裕",
+   "traits_all": [
+    "intra:pcie_pxb"
+   ],
+   "traits_any": [],
+   "numeric": "gpus_per_node>=4 && mem_gb>=80 && concurrency<=256",
+   "then_topics": [
+    "decode.sampling_and_constraints"
+   ],
+   "first_methods": [
+    "decode.sampling_and_constraints.dp_local_lmhead",
+    "decode.sampling_and_constraints.graph_sampling_and_penalties"
+   ]
+  }
+ ],
+ "routing_disclaimer": "本领域路由结果按证据等级分为四层：已验证（verified）→ 有明确支持（supported）→ 理论推导（theory）→ 设想方案（proposal，落地前必须先做最小可行验证并遵守放弃条件），每层内部结合 S1 单步算子毫秒占比按预估收益从高到低排序。本路由规则基于目前已知的硬件与框架机制整理，不保证全面；当画像包含未覆盖的硬件架构或量化格式、命中候选的预估收益均低于瓶颈缺口、单步主要耗时不在候选方法覆盖范围内，或遇到新型注意力与稀疏结构时，必须跳出下表开展全面源码与文献检索并做第一性原理分析，经实测验证后按知识提交规范补充入库。",
+ "north_star_metrics": [
+  "满足延迟门槛的单卡有效解码吞吐（tok/s/GPU）与单用户生成速率（1/TPOT，tok/s/user）：在 TPOT 分位数与客观精度门禁同时达标的前提下，每张物理 GPU 稳定产出的有效 token 速率。",
+  "单步耗时理论下界逼近度与跨卡负载均衡比：实测单步耗时 T_step(b, L_ctx) 相对于硬件四项理论下界（激活权重读取 + KV/状态读取 + 必要跨卡通信 + 算子启动开销）的接近程度，以及多 DP/EP 秩之间最慢卡与平均卡耗时的偏斜比。",
+  "唯一可用 KV 容量与静态图零撤回覆盖率：扣除权重与静态图缓冲后全池可容纳的不重复历史 token 总数，稳态解码步命中静态图的比例（目标 100%，不退回动态图），以及因显存耗尽触发请求撤回重算或溢出的次数（目标为 0）。"
+ ],
+ "owns": [
+  "解码并行方式选型与上下文长度优劣反转计算（张量并行加专家并行 TP+EP、宽专家并行 Wide-EP/DEP、注意力混合张量与数据并行加宽专家并行 Hybrid Attn-TP×DP+EP、解码上下文并行 DCP、层内异构重塑并行 Helix，以及明确流水线并行 PP 不缩短单请求每步延迟 TPOT 的适用边界）。",
+  "静态图（CUDA/HIP Graph）模式选型（全解码图 FULL_DECODE_ONLY 与分段图 PIECEWISE）、批次档位步长（cuda_graph_bs）与静态显存池权衡、GPU 单波次线程块并发上限控制，以及 Attention-DP 下空闲秩伪造最小批次锁步重放。",
+  "解码执行范式与重叠调度编排（步间 CPU 调度与 GPU 执行异步重叠、单批内旁路重叠 SBO 与双微批乒乓重叠 TBO/DBO 的取舍、基于硬件尾头依赖 PDL 的持久化融合核链编排，以及 Tile 级全图静态编译运行时接线评估）。",
+  "静态图内无主机同步的融合采样核与跨 TP 秩同源随机种子、批大小不变（Batch-Invariant）确定性模式、Attention-DP 下单秩本地词表投影（含目标模型词表头精度保护边界），以及结构化输出异步语法掩码与规范词元确定性快进。",
+  "单秩最大活跃并发上限（CAP）与 TPOT 单步时间预算联合定标、避免中途撤回重算的峰值显存余量预留、异步重叠下状态槽位与在途接收缓冲槽（extra_slots）生命周期隔离，以及充足供流条件下的解码单实例压测标定。"
+ ],
+ "not_owns": [
+  {
+   "what": "混部与预填-解码（P-D）分离或注意力-前馈网络（AFD）跨池部署架构、跨实例前缀感知路由、跨阶段占槽时机与 HTTP/SSE 前端协议、多模态编码器分离（EPD）与多 LoRA 路由",
+   "handoff_to": "serving"
+  },
+  {
+   "what": "负载轨迹零卡时回放、全系统五项容量上限联立核算、预填与解码实例整数配比寻优及重尾排队仿真",
+   "handoff_to": "sizing"
+  },
+  {
+   "what": "预填阶段并行切分（PP/DEP/PCP）、分块预填（Chunked Prefill）词数预算与预填队列调度抢占策略",
+   "handoff_to": "prefill"
+  },
+  {
+   "what": "机内集合通信底层原语（NVLS/CAR-v2/Lamport-Push/xGMI）、MoE All-to-All 传输库（DeepEP/Mooncake-EP/NIXL-EP/MORI）与跨实例 KV 传输引擎",
+   "handoff_to": "comm"
+  },
+  {
+   "what": "持久化融合 MegaMoE 核、分组矩阵乘核、稠密/MLA/稀疏索引/线性注意力计算核，以及 FP8/INT8/W4A16/W4A8/FP6/NVFP4/MXFP4/ROCm AITER 等算子实现",
+   "handoff_to": "kernels"
+  },
+  {
+   "what": "多级缓存卸载（HBM/主机内存/远端内存或磁盘）、前缀树与非前缀块复用、KV 低比特压缩与驱逐，以及滑窗/线性状态检查点生命周期管理",
+   "handoff_to": "kvcache"
+  },
+  {
+   "what": "投机草稿机制选型（MTP/DSpark/DFlash/EAGLE-3/后缀检索）、分片词表拒绝采样算法与关闭 ignore_eos 的自然接受率标定",
+   "handoff_to": "specdec"
+  },
+  {
+   "what": "集群空卡与稳态时钟检查、可复现容器部署、服务预热核验与长时压测分段时间线归因",
+   "handoff_to": "e2e"
+  },
+  {
+   "what": "对称 ABBA 统计显著性复核、数千题客观精度与复读率门禁检验，以及框架未接线与硬件物理上限的独立核查",
+   "handoff_to": "audit"
+  },
+  {
+   "what": "Nsight Systems/Kineto 时间线抓取、Nsight Compute/rocprof 算子剖析、nccl-tests/perftest 通信微测与标准发压工具的具体用法",
+   "handoff_to": "tools"
+  }
+ ],
+ "glossary": [
+  {
+   "term": "TPOT",
+   "plain": "Time Per Output Token，解码阶段每产出一个输出 token 的平均或分位耗时（毫秒），其倒数即单用户看到的生成速率。"
+  },
+  {
+   "term": "Wide-EP / DEP",
+   "plain": "宽专家并行配注意力数据并行（Data-Parallel Attention + Expert Parallelism），各 GPU 独立处理不同请求的注意力以消除 KV 重复存储，同时将路由专家分摊到多张 GPU 上。"
+  },
+  {
+   "term": "DCP",
+   "plain": "Decode Context Parallelism，解码上下文并行，在注意力张量并行组内沿序列位置交错切分 KV 缓存，通过合并局部输出与对数和指数（LSE）避免重复存放 KV。"
+  },
+  {
+   "term": "Helix",
+   "plain": "层内异构重塑并行，在注意力子层按头与序列（KVP）切分以分摊长文 KV 读取，进入前馈网络前经一次小包 All-to-All 重塑为张量与专家并行以分摊权重读取。"
+  },
+  {
+   "term": "EPLB",
+   "plain": "Expert Parallelism Load Balancer，专家并行负载均衡器，通过在线统计热门专家访问频次并跨卡复制高频专家与重排映射，减轻最忙 GPU 对全步耗时的拖慢。"
+  },
+  {
+   "term": "SBO / TBO / DBO",
+   "plain": "SBO 为单批内将共享专家或旁路计算与专家通信并行重叠；TBO/DBO（Two-Batch / Dual-Batch Overlap）将当前步拆成两个微批交替执行计算与跨卡 All-to-All 通信。"
+  },
+  {
+   "term": "PDL",
+   "plain": "Programmatic Dependent Launch，SM90 及更新架构支持的硬件级前序核尾部收尾与后继核头部预取重叠指令机制。"
+  },
+  {
+   "term": "Batch-Invariant",
+   "plain": "批大小不变性模式，通过固定矩阵归约分块、注意力切分与随机采样顺序，使同一请求在不同合批大小下得到逐位一致的输出。"
+  }
+ ],
+ "input_axes": [
+  {
+   "axis": "model",
+   "signal": "moe:{dense,coarse,fine} · attn:{mha,gqa,mla,dsa,swa,kda,gdn,mamba,hybrid_linear} · wq:{bf16,fp16,fp8,int8,int4,fp6,nvfp4,mxfp4,mxfp8} × aq:{bf16,fp16,fp8,int8,mxfp8,nvfp4,mxfp4} × kvq:{bf16,fp8,int8,int4,nvfp4} · qscale:{per_tensor,per_channel,per_token,block128,group32,group16,group128} · draft:{none,mtp,dspark,dflash,eagle3,ngram} · xlayer:{kv_share,indexer_share,none} · extra:{engram,vit,lora} · params_b, active_params_b, layers, heads_kv, kv_bytes_per_tok, experts, topk, vocab",
+   "why": "决定每步激活权重读取量与每 token KV/状态读取量的比例、常规注意力 TP>1 是否导致 KV 重复存储（GQA 在 TP<=heads_kv 时均分无重复，而 MLA 在未开启序列切分的常规 TP 下每卡重复存放潜变量）、投机验证对每步查询行数的放大倍数，以及混合线性状态或多模态/多 LoRA 的槽位管理要求。",
+   "routes_to": [
+    "decode.parallelism",
+    "decode.batching_and_graph",
+    "decode.sampling_and_constraints"
+   ]
+  },
+  {
+   "axis": "hardware",
+   "why": "sm_count 决定单波次可同时驻留的线程块上限；mem_gb 与 mem_tbps 决定单机能否容纳模型权重、静态图缓冲余量及带宽受限下的单步耗时下界；算力与带宽之比决定由访存受限转向算力受限的批次拐点 B*；软件栈引擎与底层库版本决定特定静态图模式或融合执行路径是否已接通。",
+   "routes_to": [
+    "decode.parallelism",
+    "decode.batching_and_graph",
+    "decode.execution_paradigm"
+   ]
+  },
+  {
+   "axis": "network",
+   "routes_to": [
+    "decode.parallelism",
+    "decode.execution_paradigm"
+   ]
+  },
+  {
+   "axis": "task",
+   "signal": "work:{chat,rag,code,agentic_multiturn,longctx,batch_offline,structured_output} · arrival:{closed_loop,open_qps} · isl_p50, isl_p99, osl_p50, osl_p99, concurrency, qps, prefix_hit, think_gap_s",
+   "why": "活跃上下文长度改变并行方案排序（短文低并发下切分权重的 TP+EP 步时更短，长文高并发下不重复存 KV 的 Wide-EP/Hybrid/DCP/Helix 吞吐更高）；多轮工具调用、代码与结构化输出触发异步语法掩码和规范词元快进；离线批量与在线闭环/开环决定并发上限的取值目标。",
+   "routes_to": [
+    "decode.parallelism",
+    "decode.execution_paradigm",
+    "decode.sampling_and_constraints",
+    "decode.batching_and_graph"
+   ]
+  },
+  {
+   "axis": "sla",
+   "signal": "tpot_ms, ttft_p50_s, ttft_p99_s · acc_gate:{strict,relaxed}",
+   "why": "tpot_ms 乘以每步平均接受词数给出单步耗时预算，极紧延迟目标（如 tpot_ms<=12）触发持久化融合核链或 Tile 级编译运行时评估；strict 精度门禁禁止在无拒绝采样兜底的目标词表头上使用有损低比特量化，并约束在线低比特量化的最小行数条件。",
+   "routes_to": [
+    "decode.parallelism",
+    "decode.execution_paradigm",
+    "decode.sampling_and_constraints",
+    "decode.batching_and_graph"
+   ]
+  },
+  {
+   "axis": "storage",
+   "signal": "store:{nvme,pfs,object,remote_dram} · host_dram_gb, c2c_gbps, nvme_gbps, pfs_gbps",
+   "why": "从主机内存（含高带宽 C2C 链路）或分布式远端内存池异步拉取 KV 以及 P→D 跨实例写入的节奏，决定步间异步重叠窗口和在途接收缓冲槽（extra_slots）的配额划分，防止刚释放的槽位发生异步读写冲突。",
+   "routes_to": [
+    "decode.execution_paradigm",
+    "decode.batching_and_graph"
+   ]
+  }
+ ]
+}

@@ -1,0 +1,112 @@
+[
+ {
+  "field": "split_rule (1 ref : N refnotes)",
+  "type": "structural_invariant",
+  "desc": "外链拆细铁律：一个外部来源/仓库/源码文件只建一条 `refs/<ref_id>.json`（元数据 ≤1KB，同一 URL 跨组强制复用同一 `ref_id`），其下按【单个章节 / 单条物理结论 / 单组参数开关 / 单个 API 契约 / 单组实测数字】拆成多条原子 `refnote`（每条 ≤600B），严禁在仓库内保存网页或论文全文。"
+ },
+ {
+  "field": "ref.ref_id",
+  "type": "string (required, unique, ^ref_[a-z0-9_]+$)",
+  "desc": "来源级全局唯一主键，对应磁盘文件 `refs/<ref_id>.json`。"
+ },
+ {
+  "field": "ref.kind",
+  "type": "enum (required): doc|repo|paper|blog|pr|local_code|local_experiment",
+  "desc": "来源载体类型；本地源码或实验记录入公开 PR 前须统一为仓库相对路径或脱敏实验归档标识。"
+ },
+ {
+  "field": "ref.title",
+  "type": "string (required, ≤120 chars)",
+  "desc": "来源官方标题（论文名、文档页标题、PR 标题或模块名）。"
+ },
+ {
+  "field": "ref.url",
+  "type": "string (required)",
+  "desc": "规范化一手 URL（剔除追踪查询串）或仓库相对路径。"
+ },
+ {
+  "field": "ref.version_or_commit",
+  "type": "string (required)",
+  "desc": "核验时锁定的软件版本号、Git commit SHA、PR 号或文档修订号（未知填 `unknown`），隔离版本漂移。"
+ },
+ {
+  "field": "ref.date",
+  "type": "string (required, YYYY-MM-DD|unknown)",
+  "desc": "上游发布、合并或提交日期。"
+ },
+ {
+  "field": "ref.verified_on",
+  "type": "string (required, YYYY-MM-DD)",
+  "desc": "最近一次由 `light` 子 Agent 实抓核验该来源可达性、锚点有效性及版本一致性的日期。"
+ },
+ {
+  "field": "ref.source_etag_or_sha256",
+  "type": "string (optional)",
+  "desc": "上游 HTTP ETag/Last-Modified 或本地源码文件 64 位 SHA-256，用于快速判定上游是否发生变更。"
+ },
+ {
+  "field": "refnote.rn_id",
+  "type": "string (required, unique, ^rn_[a-z0-9_]+$)",
+  "desc": "细粒度引注全局唯一 ID（含组短名前缀如 `rn_ka_*`），直接进入 `kb_index.json`（`lvl=rn`），供多个 L2 GUIDE 与 L3 卡片跨域共享引用。"
+ },
+ {
+  "field": "refnote.ref_id",
+  "type": "string (required, foreign_key -> ref.ref_id)",
+  "desc": "所属父级来源 `ref_id`（T18 强校验零悬空外键）。"
+ },
+ {
+  "field": "refnote.anchor",
+  "type": "string (required, ≤100 chars)",
+  "desc": "精确可重抓锚点：文档填章节标题或 `#fragment`，源码填 `file.py:L120-L145`，PR 填 `PR#1234#comment`，论文填 `§3.2 / Table 2 / p.5`；确保按需重抓只拉该小节。"
+ },
+ {
+  "field": "refnote.summary",
+  "type": "string (required, ≤120 字/chars)",
+  "desc": "该锚点对应的单句客观事实摘要（≤120 字符），写入索引 `sum` 字段，不夹杂未证实外推。"
+ },
+ {
+  "field": "refnote.quotes",
+  "type": "string[] (required, 1..3 条, 每条 ≤200 chars)",
+  "desc": "逐字短原文引用硬上限：最多 3 条关键原句或源码守卫行（如 `raise ValueError(...)`），每条 ≤200 字符，兼顾一手可核查性与 ≤600B 体积上限。"
+ },
+ {
+  "field": "refnote.numbers",
+  "type": "string[] (optional, ≤5 项)",
+  "desc": "带单位与完整测试条件的核心数字列表（如 `\"1460 TFLOPs prefill (B200, CUDA 13.3, fused)\"`），严禁剥离硬件/批次前提裸引百分比。"
+ },
+ {
+  "field": "refnote.traits",
+  "type": "string[] (optional)",
+  "desc": "该引注已核实覆盖的受控词表 `key:value` 画像标签（开放世界口径：只标原文实证覆盖项）。"
+ },
+ {
+  "field": "refnote.versions",
+  "type": "string (required)",
+  "desc": "该条结论或代码守卫生效的版本区间/提交范围（如 `\"SGLang 25c1c439\"`、`\"FlashMLA >=2026.09.30\"`），直接支撑 `VERSION_TRAP` 判定。"
+ },
+ {
+  "field": "refnote.status",
+  "type": "enum (required): MEASURED_LOCAL|MEASURED_EXTERNAL|DOC_CLAIM|THEORY|LEGACY_BRANCH",
+  "desc": "引注证据成熟度等级。"
+ },
+ {
+  "field": "refnote.topics",
+  "type": "string[] (required, 1..4 项)",
+  "desc": "关联的 `<topic_id>` 或 `<method_id>` 列表（≤4 项），用于建立外链笔记到方法树的双向索引。"
+ },
+ {
+  "field": "refnote.snippet_sha256",
+  "type": "string (required, ^[0-9a-f]{64}$)",
+  "desc": "对规范化 `anchor + \"\\n\" + \"\\n\".join(quotes)` UTF-8 字节计算的 64 位 SHA-256（索引节点 `sha256` 取其前 16 位），锁定引文防篡改并驱动回执新鲜度校验。"
+ },
+ {
+  "field": "cache.on_demand_fetch",
+  "type": "protocol (light-only, refs/_cache/<content_sha256>.json)",
+  "desc": "内容哈希缓存机制：常规检索只读 `refnote`（≤600B）；仅当 `quotes` 不足以确认实现细节时，由 `light` 子 Agent 执行 `rsi kb fetch <rn_id>` 定位 `url + anchor` 抓取单小节（截断 ≤8KB），按清洗后小节正文的 64 位 `content_sha256` 落盘至 `refs/_cache/<content_sha256>.json`（含 `rn_id, url, anchor, fetched_at, content_sha256, excerpt_md`），后续任意 Agent 命中同一哈希直接零网络复用。"
+ },
+ {
+  "field": "lifecycle.verify_and_refetch",
+  "type": "rule (TTL + commit_diff -> inplace_evolve | yank)",
+  "desc": "核验日期与失效重抓闭环：① 当滚动来源（`doc/repo/pr/blog`）距 `ref.verified_on` 超 30 天、或当前引擎 commit 与 `version_or_commit` 不一致、或缓存未命中且上游 ETag 变化时，标记 `stale` 触发 `light` 定向重抓该 `anchor`；② 新正文 `content_sha256` 未变则仅更新 `verified_on`；③ 若内容已变（如上游移除 `ValueError` 守卫），同步更新 `quotes/versions/snippet_sha256` 重建索引，并将关联 L2/L3 的 `VERSION_TRAP` 原地演进标注“某版本已合入”；④ 若 URL/锚点永久失效且无归档镜像，将对应 `rn_*` 置 `yanked=true` 退出常规路由。"
+ }
+]

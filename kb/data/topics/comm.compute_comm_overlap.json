@@ -1,0 +1,1138 @@
+{
+ "id": "comm.compute_comm_overlap",
+ "category": "comm_and_overlap",
+ "owner_role": "comm",
+ "title": "计算与通信重叠：微批交错、分块融合与 SM 资源隔离",
+ "summary": "核算通信掩盖收益与 SM、显存带宽及队列争用代价，按每卡行数、波次余量与序列长在微批交错、分块融合、核内直发与跨层环状流水间选型。",
+ "principles": [
+  "P03",
+  "P04",
+  "P05",
+  "P06",
+  "P07"
+ ],
+ "core_idea": "建立同一步内计算与跨卡通信并发重叠的掩盖收益、资源争用与整波次跳变账本：围绕双微批交替与单批旁路交错、矩阵乘与集合通信分块流水、GPU 核内直发与零 SM 钩子、跨层/跨阶段流式传输及按尾波余量限幅通信 CTA 五个旋钮，权衡暴露耗时、窄矩阵折损、SM 波次膨胀与多槽显存。",
+ "model": {
+  "objective": "在满足 TTFT 与 TPOT SLA、可被 CUDA Graph 捕获、多槽缓冲不覆写不挤占 KV 池且数值等价的前提下，最小化计算加通信的联合步时。",
+  "equations": [
+   "并发重叠耗时与最优分段数：串行步时 T_serial=T_comp+T_comm+T_sync0，K 段并发步时 T_ovlp=max(α_sm·α_bw·T_comp, β_q·T_comm)+T_unmasked(K)+K·t_ovh（α_sm、α_bw、β_q>=1 为争抢 SM、HBM 带宽与硬件队列的放慢率，t_ovh 为每段握手开销）；依赖流水暴露余项 T_unmasked(K)=min(T_comp,T_comm)/K，最优段数 K*=clip(floor(sqrt(min(T_comp,T_comm)/t_ovh)), 1, floor(M/M_tile_min))。",
+   "波次零膨胀配额与单核融合拐点：全卡 S 个 SM 上主核 W_tiles 块按每 SM 驻留 o 块独跑 k=ceil(W_tiles/(o·S)) 波，通信占 S_c 个 SM 时仅当 S_c<=S_c_max=floor(S-W_tiles/(o·k)) 或走拷贝引擎、即返钩子与网内归约令 S_c=0 时波次不跳升（α_sm=1）；单核矩阵乘加 AllReduce 在 M>M* 时重读权重放大 ceil(M/M*) 倍，序列并行 CP 下计算随分片长平方增长越过平衡点后掩盖线性 KV 环传。"
+  ],
+  "tradeoffs": [
+   "拆双微批交错 vs 单批旁路重叠：拆两个 M/2 微批可用另一半批掩盖无依赖通信，但需双倍槽位且要求 M/2>=M_tile_min；小并发 M/2<M_tile_min 时窄矩阵尾块空转与双倍握手反慢于串行，不拆批而用共享专家或下投影旁路掩盖路由通信更省时。",
+   "细粒度分块流水（增大 K）vs 独立矩阵乘加尾融合：增大 K 按 1/K 压首尾暴露，但 K·t_ovh 上升且 M/K 变窄降填充率；仅大 M 足以摊薄拷贝引擎开销时分块零 SM 流水才优于独立矩阵乘加尾融合，极小 M 走单核直写对端槽。",
+   "GPU 核内直发与持久化大核 vs 即返零 SM 钩子：核内直敲门铃配轮次标志省去启动空隙与屏障，但抬高寄存器并在满波档挤占计算 SM；高算力或大 batch 下改用提交门铃即释放 SM 的钩子（传输期 S_c=0）更能守住主核满速。",
+   "跨阶段流式重叠（按层推 KV、异步 PP、预取压缩权重）边界：主核未满 SM 时异步流近乎免费藏传输，一旦接近满 SM 仍并发拉起占 SM 的收发核就会触发整波次跳升，需切前向后延后收包或硬件 DMA。"
+  ],
+  "breaks_when": [
+   "解码微包与大块 KV 流共用网卡队列或连接逼近片上缓存上限，引发队头阻塞与换出使 β_q 激增一至两个数量级。",
+   "未区分计算流与通信流的高低调度等级，使少量通信 CTA 抢占前序满波，即使 S_c<=S_c_max 仍推迟主核完成。",
+   "剖析时直接累加并发流或 PDL 重叠核时长重复计费，或异步流漏调流绑定使缓冲被提前回收覆写。"
+  ]
+ },
+ "physics": "并发重叠耗时与最优分段数：串行步时 T_serial=T_comp+T_comm+T_sync0，K 段并发步时 T_ovlp=max(α_sm·α_bw·T_comp, β_q·T_comm)+T_unmasked(K)+K·t_ovh（α_sm、α_bw、β_q>=1 为争抢 SM、HBM 带宽与硬件队列的放慢率，t_ovh 为每段握手开销）；依赖流水暴露余项 T_unmasked(K)=min(T_comp,T_comm)/K，最优段数 K*=clip(floor(sqrt(min(T_comp,T_comm)/t_ovh)), 1, floor(M/M_tile_min))。；波次零膨胀配额与单核融合拐点：全卡 S 个 SM 上主核 W_tiles 块按每 SM 驻留 o 块独跑 k=ceil(W_tiles/(o·S)) 波，通信占 S_c 个 SM 时仅当 S_c<=S_c_max=floor(S-W_tiles/(o·k)) 或走拷贝引擎、即返钩子与网内归约令 S_c=0 时波次不跳升（α_sm=1）；单核矩阵乘加 AllReduce 在 M>M* 时重读权重放大 ceil(M/M*) 倍，序列并行 CP 下计算随分片长平方增长越过平衡点后掩盖线性 KV 环传。",
+ "glossary": [
+  {
+   "term": "TBO / DBO / SBO",
+   "plain": "TBO / DBO 拆双微批交替执行计算与通信；SBO 不拆批而用共享专家或下投影旁路掩盖路由通信。"
+  },
+  {
+   "term": "LSA / Multimem",
+   "plain": "对称内存核内直访（LSA）与 NVSwitch 多播归约（Multimem）。"
+  },
+  {
+   "term": "GIN / IBGDA",
+   "plain": "GPU 核内敲门铃发 RDMA，免 CPU 代理。"
+  },
+  {
+   "term": "return_recv_hook",
+   "plain": "提交 RDMA 即返释放全部 SM，算完再查标志。"
+  },
+  {
+   "term": "Copy Engine / PDL",
+   "plain": "零 SM 硬件 DMA；PDL 前核收尾提前触发后核启动。"
+  },
+  {
+   "term": "DWDP / DCP",
+   "plain": "DWDP 预取下层压缩权重免 A2A；DCP 留分片 KV 归约定长 LSE。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "细粒度 MoE 宽 EP 高并发",
+   "requires_traits": [
+    "moe:fine"
+   ],
+   "num": {
+    "concurrency": ">=128",
+    "gpus_per_node": ">=4"
+   },
+   "first_methods": [
+    "comm.compute_comm_overlap.microbatch_and_branch_interleaving",
+    "comm.compute_comm_overlap.device_initiated_and_sm_budget"
+   ]
+  },
+  {
+   "when": "低并发紧 TPOT 解码或机内 TP 通信突出",
+   "requires_traits": [
+    "intra:nvswitch"
+   ],
+   "num": {
+    "concurrency": "<128",
+    "gpus_per_node": ">=2"
+   },
+   "first_methods": [
+    "comm.compute_comm_overlap.device_initiated_and_sm_budget",
+    "comm.compute_comm_overlap.tiled_gemm_collective_overlap",
+    "comm.compute_comm_overlap.wave_aware_cta_throttling"
+   ]
+  },
+  {
+   "when": "32K+ 长文序列并行、P/D 传 KV 或流水预填",
+   "requires_traits": [
+    "work:longctx"
+   ],
+   "num": {
+    "isl_p50": ">=32768"
+   },
+   "first_methods": [
+    "comm.compute_comm_overlap.pipeline_and_ring_cp_overlap"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "comm.compute_comm_overlap.microbatch_and_branch_interleaving",
+   "kind": "established",
+   "title": "双微批交替、单批旁路重叠与在途多槽缓冲",
+   "summary": "基于多槽位隔离缓冲支撑在途并发通信，大 batch 拆双微批交替执行计算与通信（TBO / DBO），小 batch 不拆批而用共享专家与下投影单批旁路掩盖路由通信（SBO），兼顾消除尾块空转与捕获 CUDA Graph。",
+   "principles": [
+    "P03",
+    "P04",
+    "P05",
+    "P06",
+    "P07"
+   ],
+   "merged_from": [
+    "comm.compute_comm_overlap.microbatch_interleaving",
+    "comm.overlap_substrate.microbatch_overlap"
+   ],
+   "variants": [
+    {
+     "name": "TBO / DBO 双微批与互补子批交错",
+     "when": "M/2 >= 64 且跨卡通信占步时 >20%",
+     "note": "两微批交替执行计算与 All-to-All（或 NanoFlow 混排算力/带宽/网络子批）；解码路径须绑定全量静态图。"
+    },
+    {
+     "name": "SBO 单批旁路分支重叠",
+     "when": "M/2 < 64 且模型含共享专家分支",
+     "note": "不拆分当前 batch，用共享专家前向掩盖派发接收、用注意力或下投影掩盖合并发送。"
+    },
+    {
+     "name": "多键固定槽缓冲（*_v_slotted）",
+     "when": "双微批并发或主模型与异构草稿模型共驻",
+     "note": "按（用途、微批、专家数、最大 token 数）隔离留槽并由 GPU 直读长度，杜绝覆写与主机回读。"
+    }
+   ],
+   "idea": {
+    "problem": "单批内计算算子与跨卡通信串行执行会使 20%–50% 的通信时间直接暴露，而共用单一缓冲区强行并发则会引发在途数据覆写或打断 CUDA Graph。",
+    "insight": "利用无数据依赖的第二微批或同批独立分支填补通信等待窗口：大 batch 拆双微批交替执行；当半批行数 M/2 < 64 跌破张量核有效行块时切换至不拆批的 SBO 以免窄矩阵尾块空转；配合预分配多槽缓冲把动态长度留在显存即可免主机同步捕获静态图。",
+    "how": [
+     "按（通信阶段、微批槽号、专家总数、最大 token 数）组合键预建隔离槽位，开启 do_cpu_sync=False 或 *_v_slotted 免主机同步。",
+     "每卡半批行数 M/2 >= 64 时开启 TBO / DBO 或双分块预填交错，并均衡两微批有效 token 长度。",
+     "M/2 < 64 的中小并发切换至 SBO 单批旁路并限制通信核 SM 占用；Attention-DP + EP 解码双微批须绑定全量静态图（full CUDA Graph）。"
+    ],
+    "when_to_think": "宽 EP 跨卡通信占步时 >20% 且传输期间计算单元空闲，或开启双微批及主模型与草稿模型共驻时报缓冲越界与断图时。"
+   },
+   "physics": "双微批 S_c=0 时 T_overlap=max(T_comp,T_comm)+2*t_ovh（实测达最优 50%~72%）；M/2<M_tile_min 折损 (M/2)/M_tile_min；槽显存 N_slot*T_max*H*b。",
+   "gain_sources": [
+    {
+     "source": "双微批或互补子批藏通信",
+     "why": "无依赖微批错峰用张量核与网卡",
+     "typical": "两分块预填 +12%；DBO 隐藏率 11.4%->69.5%（+4.6%）；NanoFlow 1.91x",
+     "observed_in": [
+      "DeepSeek-V3@H800(SM90)，2×8 IB 预填",
+      "Mixtral-8x7B@H100(SM90)，NanoFlow"
+     ],
+     "evidence": [
+      "rn3_ov_sglang_tco_prefill",
+      "rn3_ov_nanoflow_intradevice",
+      "rn_dec_vllm_dbo_decode_regress"
+     ]
+    },
+    {
+     "source": "SBO 与固定槽消空转及同步",
+     "why": "保完整行数免空转，固定槽捕图",
+     "typical": "小批解码消 TBO 负收益降 TPOT",
+     "evidence": [
+      "rn3_ov_sglang_sbo_h20_motivation",
+      "rn_cm_khub_nccl_slotted_contract"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "小 batch 强拆双微批引发窄矩阵尾块空转或动态图切换变慢",
+     "symptom": "低并发解码开启 TBO / DBO 后单步 TPOT 不降反升",
+     "cause": "M/2 < 64 导致张量核大量零填充空转，且未绑全图时双线程调度开销倒挂",
+     "mitigation": "小 batch 自动切换至不拆批的 SBO；解码 DBO 强制绑定全量 CUDA Graph",
+     "evidence": [
+      "rn3_ov_sglang_sbo_h20_motivation",
+      "rn3_ov_vllm_dbo_cudagraph"
+     ]
+    },
+    {
+     "issue": "共用单键全局 EP 缓冲导致主模型与草稿头越界或数据互踩",
+     "symptom": "主模型与异构专家数草稿模型共驻时报非法显存访问，或双微批偶发乱码",
+     "cause": "mooncake.py:69 单键全局缓存未区分专家数与微批槽位，前序流未读完即被覆写",
+     "mitigation": "按（专家数、最大 token 数、微批槽号）拆分多键缓冲并核验跨流事件同步",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_cm_mooncake_ep_state_code_anchor"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 5,
+    "high_pct": 91,
+    "assumption": "跨机 EP 预填/大批解码（+4.6%~+12%）或单机互补子批（+91%）",
+    "basis": "verified",
+    "evidence": [
+     "rn3_ov_sglang_tco_prefill",
+     "rn3_ov_nanoflow_intradevice"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "SGLang TBO/TCO/SBO · vLLM DBO · NanoFlow / Domino",
+     "where": "SGLang PR #8144,#10422,#13327；vLLM PR #23693；contracts.py:104-153；arXiv:2408.12757, 2409.15241",
+     "verified_platforms_dtypes": "SM90/100/120；nvswitch/pcie_pxb + ib/roce；wq/aq:{fp8,bf16,nvfp4}",
+     "verified_models": "DeepSeek-V3/R1, Llama-2-70B, Mixtral-8x7B",
+     "perf_and_pitfalls": "H800 TCO +12%，NanoFlow 1.91x，Domino H100 1.3x；DBO 配 *_v_slotted 与 full CG。",
+     "status": "MEASURED_EXTERNAL",
+     "observed_in": [
+      "DeepSeek-V3@H800(SM90)"
+     ],
+     "refnotes": [
+      "rn3_ov_sglang_tbo_yield",
+      "rn3_ov_sglang_tco_prefill",
+      "rn3_ov_vllm_dbo_cudagraph",
+      "rn_cm_khub_nccl_slotted_contract",
+      "rn3_ov_ds_v3_decode_2mb_rdma",
+      "rn3_ov_nanoflow_intradevice",
+      "rn3_ov_domino_tensor_slice"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_comm_compute_comm_overlap_tbo_vs_sbo_select",
+     "title": "按 M/2 选大批 TBO/DBO 或小批 SBO",
+     "track": "quick_cherry_pick",
+     "trigger": "MoE 通信 >20%",
+     "gain_estimate": {
+      "low_pct": 8,
+      "high_pct": 25,
+      "metric": "吞吐",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "observed_in": [
+      "DeepSeek-V3@H800(SM90)"
+     ],
+     "evidence": [
+      "rn3_ov_sglang_tco_prefill",
+      "rn3_ov_sglang_sbo_h20_motivation"
+     ]
+    },
+    {
+     "id": "op_comm_compute_comm_overlap_dual_slot_ep_buffer",
+     "title": "按多键拆分 EP 缓冲槽以解锁双微批与主模型/草稿模型共驻",
+     "track": "long_term",
+     "trigger": "单例缓冲拒 TBO 或越界",
+     "gain_estimate": {
+      "low_pct": 4,
+      "high_pct": 12,
+      "metric": "吞吐",
+      "basis": "supported"
+     },
+     "effort": "中",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_cm_mooncake_ep_state_code_anchor",
+      "rn_pf_src_dsv4_pp_tbo_guard"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "decode",
+     "target": "decode.execution_paradigm.moe_microbatch_and_afd_overlap",
+     "ask": "按 TPOT 与静态图选 TBO/DBO 或 SBO",
+     "contract": "DP 锁步捕图且小批无退化"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "M/2 < 64 引发张量核尾块空转",
+     "type": "PHYSICAL_WALL",
+     "detail": "不足整块仍耗整块周期加双倍通信，慢于串行。",
+     "evidence": [
+      "rn3_ov_sglang_sbo_h20_motivation"
+     ]
+    },
+    {
+     "title": "版本参数钩子拦截 TBO",
+     "type": "VERSION_TRAP",
+     "detail": "SGLang 25c1c439 参数钩子（:428-436）拦截部分架构 TBO。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_pf_src_dsv4_pp_tbo_guard"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn3_ov_sglang_tbo_yield",
+    "rn3_ov_sglang_tco_prefill",
+    "rn3_ov_vllm_dbo_cudagraph",
+    "rn3_ov_nanoflow_intradevice",
+    "rn_cm_khub_nccl_slotted_contract",
+    "rn_cm_mooncake_ep_state_code_anchor"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_comm",
+   "topic": "comm.compute_comm_overlap",
+   "domain": "comm"
+  },
+  {
+   "id": "comm.compute_comm_overlap.tiled_gemm_collective_overlap",
+   "kind": "established",
+   "title": "矩阵乘与集合通信分块流水及小批单核融合",
+   "summary": "借助对称虚拟内存或硬件拷贝引擎（Copy Engine）按分块（Tile）粒度边算边传：小 batch 用单核内联融合省去显存往返，大 batch 切换零 SM 拷贝流水或尾核融合以避免重复读取权重。",
+   "principles": [
+    "P04",
+    "P05",
+    "P06",
+    "P07"
+   ],
+   "merged_from": [
+    "comm.compute_comm_overlap.fine_grained_op_tile_overlap",
+    "comm.overlap_substrate.gemm_ar_fusion"
+   ],
+   "variants": [
+    {
+     "name": "单核内联 GEMM + AllReduce（cake / UB）",
+     "when": "M<=64..128 且具备对称虚拟内存",
+     "note": "矩阵乘尾声直接单边写对端槽位归约省去落盘；128<M<=2048 退回独立 GEMM 加尾核融合。"
+    },
+    {
+     "name": "Copy Engine 分块流水（Async-TP）",
+     "when": "M>2048 的 TP 长预填或大合批",
+     "note": "利用 P2P DMA（S_c=0）重叠分块 AllGather+GEMM 与 GEMM+ReduceScatter，全程只读一次权重。"
+    },
+    {
+     "name": "分块信号融合核（Flux / TileLink / Comet）",
+     "when": "单批 TP 或 MoE 通信占 20%–47% 且不便拆批",
+     "note": "按分块到达信号流水化执行 AllGather+Gather+GroupGEMM 与 Scatter+ReduceScatter。"
+    }
+   ],
+   "idea": {
+    "problem": "没有第二微批可供交错时，整层矩阵乘与 AllGather / ReduceScatter / AllReduce 串行执行，必须等整张量写完 HBM 后才能启动跨卡传输。",
+    "insight": "将张量沿分块粒度边接收边计算、边产出分块边推送归约，可省去整张量等待与中间激活 HBM 往返。单核内联 GEMM+AllReduce 在 M>128 时会因跨分块重复读权重变慢，因此大 M 需切回零 SM 硬件拷贝流水或独立 GEMM 加尾核融合。",
+    "how": [
+     "在 NVSwitch、MNNVL 或同子树 PCIe 域内集体注册对称内存工作区与信号垫（Signal Pad）。",
+     "极小行数 M<=128 走单核 cake_gemm_allreduce；中等行数 128<M<=2048 切换为独立 GEMM 加 allreduce_fusion 尾融合。",
+     "大行数 M>2048 开启基于 Copy Engine 的分块 Async-TP 流水或 Flux / TileLink 分块信号融合核。"
+    ],
+    "when_to_think": "机内或 MNNVL 域内 TP>=2 或 MoE 集合通信占步时 15%–47%，不便拆双微批或需直接压低单请求延迟时。"
+   },
+   "physics": "K 段余项 min(T_comp*(1+c_A),T_comm)/K（Copy Engine S_c=0，读一次权重）；单核 GEMM+AR 在 M>128 重读 ceil(M/128) 倍（M>=256 慢 25%~30%）。",
+   "gain_sources": [
+    {
+     "source": "分块边收边算藏同批通信",
+     "why": "传输藏入相邻 GEMM，Copy Engine 零 SM",
+     "typical": "8 卡 NVSwitch Flux 预填 1.66x、解码 1.30x；Comet 1.71x",
+     "evidence": [
+      "rn3_ov_flux_inference_speedup",
+      "rn3_ov_comet_moe_overlap"
+     ]
+    },
+    {
+     "source": "小批单核 GEMM+AR 省往返",
+     "why": "尾声直推对端槽求和",
+     "typical": "SM100/103 MNNVL 在 M<=64 快 1.1~1.3x（M=128 持平）",
+     "evidence": [
+      "rn_cm_cake_gemm_allreduce_crossover",
+      "rn3_ov_fi_cake_gemm_ar"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "在 M>128 区间误用单核内联 GEMM+AllReduce 引发重读权重减速",
+     "symptom": "当批行数 M>=256 时，单核融合反而比拆开执行慢 25%–30%",
+     "cause": "单核持久化网格限制导致每处理 128 行分块都要重新从 HBM 读取整份权重",
+     "mitigation": "严格设置 M<=128 分流门限，超限自动切至独立 GEMM 加尾融合或 Async-TP",
+     "evidence": [
+      "rn3_ov_fi_cake_gemm_ar_cutoff"
+     ]
+    },
+    {
+     "issue": "架构编译限制或通信策略互斥导致融合核未生效",
+     "symptom": "运行期静默退回顺序 NCCL 集合通信或直接抛出不支持异常",
+     "cause": "cake 核仅编译支持 SM100/103 的 BF16/FP16；部分对称策略仅允许固定顺序调用",
+     "mitigation": "上线前核对算子架构与精度支持表，不匹配时改走通用 allreduce_fusion",
+     "evidence": [
+      "rn_cm_fi_allreduce_fusion_cake",
+      "rn_cm_trtllm_ar_strategies"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 10,
+    "high_pct": 42,
+    "assumption": "对称互联 TP>=2 或 MoE 通信 >=15%，按 M 分段路由",
+    "basis": "verified",
+    "evidence": [
+     "rn3_ov_flux_inference_speedup",
+     "rn3_ov_comet_moe_overlap"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "FlashInfer cake · TRT-LLM UB · PyTorch Async-TP · Flux/Comet/TileLink",
+     "where": "cake_gemm_allreduce.py:16-33；PyTorch PR #179918；sglang/kernels/ops/communication/；arXiv:2406.06858, 2502.19811, 2503.20313",
+     "verified_platforms_dtypes": "SM90/100/103/120；nvswitch/mnnvl/pcie_pxb；wq/aq:{bf16,fp16,fp8,int8,nvfp4}",
+     "verified_models": "TP2/4/8 稠密与 MoE",
+     "perf_and_pitfalls": "M<=64 快 1.1~1.3x，M>128 切 allreduce_fusion，>2048 走 Copy Engine。",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn_cm_cake_gemm_allreduce_crossover",
+      "rn3_ov_fi_cake_gemm_ar_cutoff",
+      "rn3_ov_fi_ar_rmsnorm_quant",
+      "rn3_ov_pytorch_async_tp_ag",
+      "rn_cm_sglang_comm_ops_inventory",
+      "rn3_ov_flux_inference_speedup",
+      "rn3_ov_comet_moe_overlap"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_comm_compute_comm_overlap_tiered_tp_fusion_dispatch",
+     "title": "按 M 三段分流（<=128 单核 / 中段尾融合 / >2048 Async-TP）",
+     "track": "quick_cherry_pick",
+     "trigger": "TP>=2 通信 >15% 且有对称算子",
+     "gain_estimate": {
+      "low_pct": 10,
+      "high_pct": 30,
+      "metric": "单步时间",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "evidence": [
+      "rn3_ov_fi_cake_gemm_ar_cutoff",
+      "rn3_ov_pytorch_async_tp_ag"
+     ]
+    },
+    {
+     "id": "op_comm_compute_comm_overlap_tilelink_or_pcie_push_epilogue",
+     "title": "接 TileLink/Comet 或同子树 PCIe 尾声直推融合核",
+     "track": "long_term",
+     "trigger": "不便拆批且通信占 20%~47%",
+     "gain_estimate": {
+      "low_pct": 12,
+      "high_pct": 40,
+      "metric": "单步时间",
+      "basis": "supported"
+     },
+     "effort": "高",
+     "evidence": [
+      "rn3_ov_tilelink_moe",
+      "rn_cm_sglang_carv2_planes"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "comm",
+     "target": "comm.collectives.ar_finalize_norm_quant_fusion",
+     "ask": "M>128 复用对称区接管尾融合 AR+Norm+Quant",
+     "contract": "不翻倍显存且延迟不退化"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "单核 GEMM+AR 在 M>128 重读权重慢约 1.3 倍",
+     "type": "PHYSICAL_WALL",
+     "detail": "超 128 行跨分块重读权重使显存流量成倍放大。",
+     "evidence": [
+      "rn3_ov_fi_cake_gemm_ar_cutoff"
+     ]
+    },
+    {
+     "title": "块间栅栏过密拉低矩阵核效率",
+     "type": "CONFIG_TRAP",
+     "detail": "融合总耗时需小于独立 GEMM 加独立通信。",
+     "evidence": [
+      "rn3_ov_coconet_chunked_ar"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn3_ov_pytorch_async_tp_ag",
+    "rn3_ov_flux_inference_speedup",
+    "rn3_ov_tilelink_moe",
+    "rn3_ov_comet_moe_overlap",
+    "rn3_ov_fi_cake_gemm_ar_cutoff",
+    "rn_cm_cake_gemm_allreduce_crossover"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_comm",
+   "topic": "comm.compute_comm_overlap",
+   "domain": "comm"
+  },
+  {
+   "id": "comm.compute_comm_overlap.device_initiated_and_sm_budget",
+   "kind": "established",
+   "title": "核内直发单边通信、发后释 SM 钩子与通信 SM 预算控制",
+   "summary": "由 GPU 核内线程直写对称内存或网卡门铃并用轮次标志替代全局屏障，结合提交即返的零 SM 钩子（return_recv_hook）、网内归约与专用通信器 CTA 限额，消除主机介入与主计算波次膨胀。",
+   "principles": [
+    "P03",
+    "P04",
+    "P05",
+    "P06",
+    "P07"
+   ],
+   "merged_from": [
+    "comm.compute_comm_overlap.device_initiated_persistent_fusion",
+    "comm.overlap_substrate.kernel_initiated_comm",
+    "comm.overlap_substrate.comm_sm_budget"
+   ],
+   "variants": [
+    {
+     "name": "发后即返钩子与交换机网内归约",
+     "when": "跨机双流通信原占 20–96 个 SM 或集合通信挤压主核波次",
+     "note": "return_recv_hook 提交门铃即返回令传输期 S_c=0；SHARP 将 AG / RS 压至 <=6 个 SM。"
+    },
+    {
+     "name": "核内单边直发加单调轮次标志",
+     "when": "M<=224 小 batch 解码且启动与栅栏占步时 >=15%",
+     "note": "机内走 LSA / Multimem、跨机走多上下文 GIN，用槽位轮次号替代全局流屏障。"
+    },
+    {
+     "name": "持久化融合大核与块级运行时",
+     "when": "TPOT<=15ms 紧延迟解码或后台无停顿刷新专家槽",
+     "note": "采用 MegaMoE / MPK / TileRT / PDL，按线程束（Warp）分离通信与计算职责以控制寄存器数。"
+    }
+   ],
+   "idea": {
+    "problem": "主机驱动的传统通信包含启动、CPU 代理唤醒与全局屏障开销，且常驻轮询核会抢占数十个 SM 迫使主计算核多跑一整波。",
+    "insight": "GPU 核内直敲门铃可将发起延迟压至 0.7–2 us，并用槽内单调轮次号仅等待本步依赖数据；发后即返钩子或交换机 SHARP 归约可令传输期间通信占用 S_c=0，守住主计算核波次数不变；小 batch 配合持久化大核或 PDL 还能省去逐核启动空隙。",
+    "how": [
+     "开启 NCCL_CUMEM_ENABLE=1 与 DMA-BUF / peermem 直通，设置 ginContextCount>=4 实现多队列无锁并发发包。",
+     "跨机宽 EP 开启 return_recv_hook=True 释放传输期 SM；小 batch 解码固化 SELF / LSA / GIN 路由表接入 MegaMoE / PDL / TileRT。",
+     "仅在专用侧流通信器上限制最大 CTA 数量，并将解码微包队列与跨机大块 KV 流队列物理隔离。"
+    ],
+    "when_to_think": "微秒级核启动与同步栅栏密集、并发通信核抢占 >15% SM 拖慢主计算，或需要无停顿后台刷新专家权重槽位时。"
+   },
+   "physics": "发起 0.7 us、单跳 4.0 us，锁争用按 1/N_ctx 降；钩子 S_c=0（对比 20..96 SM），SHARP S_c<=6；共单队列延迟放大 10~1000x，~3000 连接消息率 -59%。",
+   "gain_sources": [
+    {
+     "source": "核内直发与块运行时消空隙屏障",
+     "why": "直写对称内存或门铃并轮次同步",
+     "typical": "小包 AR 快 9x；Lamport RS -7.3%；8×B200 TileRT 3~4x，MPK 1.7x",
+     "observed_in": [
+      "DeepSeek-V3@B200(SM100)，TileRT",
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，DEP8",
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，MegaMoE"
+     ],
+     "evidence": [
+      "rn2_cm_nccl227_nvls_symm_ll",
+      "rn2_cm_dsv41_t03_lamport_rs",
+      "rn3_ov_tilert_tile_runtime"
+     ]
+    },
+    {
+     "source": "发后释 SM 钩子与网内归约消波次膨胀",
+     "why": "传输期零 SM 占用免挤出尾波",
+     "typical": "132 SM 卡挽回 20~96 SM；SHARP 令 AG/RS <=6 SM",
+     "observed_in": [
+      "DeepSeek-V3@H800(SM90)，EP128"
+     ],
+     "evidence": [
+      "rn3_ov_deepep_ll_hook",
+      "rn2_cm_nccl227_sharp_ag_rs_sm"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "微包与大块流共用网卡队列或跨机连接数逼近 3000 引发尾延迟激增",
+     "symptom": "并发传输大块 KV 或扩卡后，原本 4 us 的小包延迟暴涨 1–3 个数量级",
+     "cause": "大包造成同队列队头阻塞，且过多连接撑爆网卡片上上下文缓存（消息率跌 59%）",
+     "mitigation": "物理隔离快慢业务队列并配多 GIN 上下文，多机先做机内 LSA 聚合再跨网卡发送",
+     "evidence": [
+      "rn3_ov_nvshmem_ibgda_pitfalls",
+      "rn_cm_nccl_gin_contexts"
+     ]
+    },
+    {
+     "issue": "核内内联通信抬高寄存器占用，或全局硬改 MAX_CTAS 拖慢主通信",
+     "symptom": "大 M 档位下持久化融合核变慢，或全局限制 CTA 后共卡多进程吞吐下滑",
+     "cause": "单核内联通信逻辑拉高每线程寄存器数压低驻留率；全局覆盖 MAX_CTAS 破坏默认代价模型",
+     "mitigation": "按 Warp 专职化分离收发逻辑且大 M 退回发后即返钩子；仅对独立侧流通信器限制 CTA",
+     "evidence": [
+      "rn3_ov_nvshmem_ibgda_pitfalls",
+      "rn2_cm_nccl_env_algo_proto_ctas"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TPOT",
+    "low_pct": 7,
+    "high_pct": 70,
+    "assumption": "中小批解码用核内直发、钩子或持久化/块运行时（1.08x~3.5x）",
+    "basis": "verified",
+    "evidence": [
+     "rn2_cm_dsv41_t03_lamport_rs",
+     "rn3_ov_tilert_tile_runtime"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "NCCL >=2.28 Device API · DeepEP hook/V2 · FlashInfer MegaMoE · MPK/TileRT",
+     "where": "DeepEP #61, PR #347；flashinfer/moe_ep/backends/mega/；SGLang PR #39832；arXiv:2512.22219；TileRT",
+     "verified_platforms_dtypes": "SM90/100/103/120；nvswitch/mnnvl/pcie_pxb + ib/roce；wq:{nvfp4,mxfp4,fp8,bf16}×aq:{nvfp4,mxfp8,fp8,bf16}",
+     "verified_models": "GLM-5.3-Flash, DeepSeek-V4.1-Flash, DeepSeek-V3/R1, Qwen3-MoE",
+     "perf_and_pitfalls": "钩子传输期 0 SM；SELF/LSA/GIN 融合整层（旧开关 LEGACY_BRANCH）；8×B200 TileRT 3~4x。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)",
+      "DeepSeek-V3@B200(SM100)"
+     ],
+     "refnotes": [
+      "rn_cm_nccl_gin_contexts",
+      "rn3_ov_deepep_ll_hook",
+      "rn_cm_deepep_v25_v26_features",
+      "rn_kc_local_fi_cake_transport",
+      "rn3_ov_tilert_tile_runtime"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_comm_compute_comm_overlap_hook_and_sm_budget",
+     "title": "切 return_recv_hook 零 SM 传输、固定 LSA+GIN 表并限 CTA",
+     "track": "quick_cherry_pick",
+     "trigger": "通信占 >=16 SM 使计算慢 >3% 或单队列争用",
+     "gain_estimate": {
+      "low_pct": 6,
+      "high_pct": 25,
+      "metric": "单步时间",
+      "basis": "supported"
+     },
+     "effort": "低",
+     "evidence": [
+      "rn3_ov_deepep_ll_hook",
+      "rn_cm_nccl_gin_contexts"
+     ]
+    },
+    {
+     "id": "op_comm_compute_comm_overlap_persistent_mega_or_gin_v2",
+     "title": "低延迟解码接 MegaMoE / PDL / TileRT 或升 GIN V2",
+     "track": "long_term",
+     "trigger": "TPOT<=12ms 启动栅栏 >20%",
+     "gain_estimate": {
+      "low_pct": 18,
+      "high_pct": 60,
+      "metric": "TPOT",
+      "basis": "verified"
+     },
+     "effort": "高",
+     "evidence": [
+      "rn3_ov_fi_megamoe_persistent",
+      "rn3_ov_tilert_tile_runtime"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "kernels",
+     "target": "kernels.moe.persistent_megamoe",
+     "ask": "Warp 分离计算与通信控寄存器",
+     "contract": "无全局栅栏且不降驻留率"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "双路 PCIe 交换芯片多源 Posted Write 降速 85%~93%",
+     "type": "PHYSICAL_WALL",
+     "detail": "PEX890xx/PM50100 跨根并发写跌至 2.7~7 GB/s（P2P 读 51 GB/s 不降）。",
+     "evidence": [
+      "rn_cm_pcie_pex890xx_posted_collapse"
+     ]
+    },
+    {
+     "title": "旧定制开关主线不存在且钩子仅传输期零 SM",
+     "type": "VERSION_TRAP",
+     "detail": "旧 MegaMoE 开关属 LEGACY_BRANCH；DeepEP 打包合并仍需 SM。",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_cm_deepep_v25_v26_features"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn3_ov_deepep_ll_hook",
+    "rn3_ov_fi_megamoe_persistent",
+    "rn3_ov_tilert_tile_runtime",
+    "rn3_ov_nvshmem_ibgda_pitfalls",
+    "rn2_cm_dsv41_t03_lamport_rs",
+    "rn_cm_nccl_gin_contexts",
+    "rn_cm_pcie_pex890xx_posted_collapse"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_comm",
+   "topic": "comm.compute_comm_overlap",
+   "domain": "comm"
+  },
+  {
+   "id": "comm.compute_comm_overlap.pipeline_and_ring_cp_overlap",
+   "kind": "established",
+   "title": "跨层/跨阶段传输重叠与序列环状流水（逐层 KV、DWDP、异步 PP、Ring/DCP）",
+   "summary": "借助分离部署逐层推 KV、高带宽域异步预取下层压缩专家权重（DWDP）、满 SM 流水线延后收包，以及长上下文预填环形注意力与解码分片 KV 定长 LSE 归约，将跨阶段与跨卡大流量藏入前向计算。",
+   "principles": [
+    "P03",
+    "P04",
+    "P05",
+    "P07"
+   ],
+   "merged_from": [
+    "comm.compute_comm_overlap.layer_stage_pipeline_overlap",
+    "comm.compute_comm_overlap.sequence_ring_cp_overlap",
+    "comm.overlap_substrate.cross_node_pp_p2p"
+   ],
+   "variants": [
+    {
+     "name": "逐层流式推 KV 与 DWDP 权重预取",
+     "when": "P/D 传 KV >15% TTFT，或 NVSwitch MoE 预填权重 P2P 快于计算",
+     "note": "零 SM RDMA 边算边推 KV 压低尾暴露；DWDP 异步预取下层压缩权重免除偏斜 All-to-All。"
+    },
+    {
+     "name": "异步 PP 与满 SM 延后收包",
+     "when": "跨段 PP 分块预填（pp_size>=2）",
+     "note": "未满波时用独立通信流配 record_stream；满 SM 时改走前向后延后收包避免挤出整波次。"
+    },
+    {
+     "name": "预填 Ring / USP 与解码 DCP / Helix",
+     "when": ">=32K 长预填或 >=64K 长文解码",
+     "note": "预填借二次方注意力算力掩盖 KV 环传；解码各卡保留分片 KV 仅归约定长 FP32 (O_i, LSE_i)。"
+    }
+   ],
+   "idea": {
+    "problem": "预填算完再整传 KV、MoE 同步等待偏斜 All-to-All、PP 跨段通信阻塞或抢占计算 SM，以及长上下文全量拉取 KV，都会在关键路径暴露大块通信。",
+    "insight": "把大块传输拆成 K 段零 SM 流水可将首尾暴露压至 1/K，并转换跨卡传输对象：高带宽预填改传体积更小且无偏斜的压缩专家权重（DWDP），长预填靠随序列平方增长的算力掩盖线性 KV 环传，长文解码留分片 KV 仅归约定长 (O_i, LSE_i)；主核满 SM 时延后收包守住波次不膨胀。",
+    "how": [
+     "P/D 分离开启逐层流式推 KV 并配合步初 prepare_kv_writes() 排干；NVSwitch MoE 预填核验权重 P2P 耗时不超计算后开启 --dwdp-size。",
+     "PP 跨段预填：主核未占满 SM 时开启专用通信流并绑定 record_stream()；主核占满超 90% SM 时将异步深度置 0 并开启前向后延后收包。",
+     ">=32K 长预填开启 Zigzag / USP 均衡环形注意力；>=64K 长文解码切换至 DCP / Helix，保留局部 BF16 输出配单级 FP32 LSE 重标定。"
+    ],
+    "when_to_think": "P/D 分离传 KV 占 TTFT >15%、机内 MoE 预填受偏斜 All-to-All 拖累、PCIe PP 并发变慢，或 >=32K–64K 长文受限于 KV 容量与带宽时。"
+   },
+   "physics": "K 段余项 min(T_comp,T_comm)/K；DWDP 需 V_w/B_p2p<=T_comp；AFD 50ms 需单层 <=272us；Ring CP 在 S_seq/P_cp>=S*=b_kv_l*P_sust/(2*H_q*d_h*B_link)（b_kv_l:单层每词 KV 字节）全藏；DCP 定长 O(B*M_q*H_q*(d_v+4))。",
+   "gain_sources": [
+    {
+     "source": "逐层推 KV、DWDP 与延后收包 PP",
+     "why": "边算边传压暴露，拉权重免 A2A，延后收包保满波",
+     "typical": "H20 推 KV TTFT -42.7%；4×B200 DWDP4 1.54~1.92x；PP 延后收包 +7.3%（抢 SM -0.55%）",
+     "observed_in": [
+      "GLM-5.3-Flash@H20(SM90)",
+      "gpt-oss-120b@B200(SM100)，DWDP4",
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，2×PP4"
+     ],
+     "evidence": [
+      "rn3_ov_vllm_mooncake_layerwise",
+      "rn3_ov_dwdp_vmm_perf",
+      "rn2_prefill_reanchor_glm53f_2xpp4"
+     ]
+    },
+    {
+     "source": "Ring/USP 与解码定长 LSE 归约",
+     "why": "二次方算力藏环传；解码免搬 KV 归约定长微包",
+     "typical": ">=4K~8K 词/卡环传近全藏；>64K 解码 KV 带宽线性扩展",
+     "observed_in": [
+      "GLM-5.3@RTX PRO 6000D(SM120)，DCP 误差 0.001578"
+     ],
+     "evidence": [
+      "rn2_prefill_ring_attention_overlap",
+      "rn_dec_sglang_dcp_design",
+      "rn_cm_dcp_index_k_non_sharding"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "异步流漏调 record_stream 提前覆写缓冲，或跨段各自跳过通信引发死锁",
+     "symptom": "输出偶发乱码，或在长短混合微批下运行数十步后跨段互等卡死",
+     "cause": "分配器在侧流读完前回收复用张量；PP 各段独立判定跳过中间块收发导致握手机制失配",
+     "mitigation": "所有跨流张量强制调用 record_stream() 并在步初排干；由调度头统一下发跨段跳过标志",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_cm_sglang_pp_async_overlap",
+      "rn2_prefill_reanchor_trap_skip_mid_chunk"
+     ]
+    },
+    {
+     "issue": "DCP 局部输出提前截断为 FP8 伤精度，或朴素连续切分造成前半秩空等",
+     "symptom": "长上下文评测掉点，或因果掩码下前半序列分片卡提前算完空等后半卡",
+     "cause": "在跨卡对数重标定合并前做 FP8 截断放大误差；连续切分使前段有效注意力计算量减半",
+     "mitigation": "局部输出保持 BF16 配合单级 FP32 LSE 归约；长预填采用 Zigzag / Interleave 对称切分",
+     "observed_in": [
+      "GLM-5.3@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_prefill_vllm_fa3_out_quant_trap",
+      "rn_pf_sglang_cp_zigzag_vs_interleave"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TTFT",
+    "low_pct": 15,
+    "high_pct": 55,
+    "assumption": "P/D 推 KV（-42.7%）、>=32K Ring/USP 或 DWDP（+54%~92%）",
+    "basis": "verified",
+    "evidence": [
+     "rn3_ov_vllm_mooncake_layerwise",
+     "rn3_ov_dwdp_vmm_perf"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "vLLM Layerwise KV · SGLang Chunked KV / DWDP / Async PP / CP · TRT-LLM Helix",
+     "where": "vLLM PR #65613；SGLang PR #19931,#29778,#19582；scheduler_pp_mixin.py:1758-1772；prefill_cp.mdx；arXiv:2310.01889",
+     "verified_platforms_dtypes": "SM90/100/120；nvswitch/mnnvl/pcie_pxb + ib/roce/efa；wq:{mxfp4,nvfp4,fp8,bf16}",
+     "verified_models": "GLM-5.3-Flash, Llama-3-8B, gpt-oss-120b 及长文 MoE/MLA/稀疏注意力",
+     "perf_and_pitfalls": "推 KV -42.7%，DWDP4 1.54~1.92x，PP +7.3%；稀疏 CP 用 Interleave，FIFO a2a 需 MNNVL。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "GLM-5.3-Flash@H20(SM90)",
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn3_ov_vllm_mooncake_layerwise",
+      "rn3_ov_dwdp_vmm_perf",
+      "rn2_cm_sglang_pp_async_overlap",
+      "rn2_prefill_reanchor_glm53f_2xpp4",
+      "rn_pf_sglang_cp_zigzag_vs_interleave",
+      "rn_dec_sglang_dcp_design",
+      "rn2_prefill_ring_attention_overlap",
+      "rn_dec_trtllm_helix_lse_comm"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_comm_compute_comm_overlap_layer_kv_dwdp_pp_select",
+     "title": "开逐层推 KV、DWDP 或满 SM PP 延后收包",
+     "track": "quick_cherry_pick",
+     "trigger": "P/D 传 KV >15%、MoE 预填偏斜或 PP 抢 SM",
+     "gain_estimate": {
+      "low_pct": 5,
+      "high_pct": 50,
+      "metric": "TTFT",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "observed_in": [
+      "GLM-5.3-Flash@H20(SM90)"
+     ],
+     "evidence": [
+      "rn3_ov_vllm_mooncake_layerwise",
+      "rn3_ov_dwdp_vmm_perf"
+     ]
+    },
+    {
+     "id": "op_comm_compute_comm_overlap_cp_ring_usp_dcp_helix",
+     "title": "长文接预填 Zigzag/USP 与解码 DCP/Helix FP32 LSE",
+     "track": "long_term",
+     "trigger": ">=32K 预填限容量且 >=64K 解码限带宽",
+     "gain_estimate": {
+      "low_pct": 20,
+      "high_pct": 55,
+      "metric": "TPOT",
+      "basis": "supported"
+     },
+     "effort": "中",
+     "observed_in": [
+      "GLM-5.3@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_prefill_ring_attention_overlap",
+      "rn_dec_sglang_dcp_design"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "decode",
+     "target": "decode.parallelism.decode_context_parallel_dcp_helix",
+     "ask": "交错 KV 映射并禁局部 FP8 截断",
+     "contract": "定长通信且 FP32 LSE 无损"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "计算短于传输（S_seq/P_cp<S* 或慢网 AFD>272us）暴露等待",
+     "type": "PHYSICAL_WALL",
+     "detail": "双缓冲至多隐藏等长于并发计算的传输，超出直接暴露。",
+     "evidence": [
+      "rn2_prefill_ring_attention_overlap",
+      "rn2_dec_afd_stepmesh_272us"
+     ]
+    },
+    {
+     "title": "漏调 record_stream 或局部 FP8 提前截断致算错",
+     "type": "ACCURACY_TRAP",
+     "detail": "提前覆写静默出乱码；重加权前 FP8 截断伤精度。",
+     "observed_in": [
+      "GLM-5.3@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_cm_sglang_pp_async_overlap",
+      "rn2_prefill_vllm_fa3_out_quant_trap"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn3_ov_vllm_mooncake_layerwise",
+    "rn3_ov_dwdp_vmm_perf",
+    "rn2_cm_sglang_pp_async_overlap",
+    "rn2_prefill_reanchor_glm53f_2xpp4",
+    "rn2_prefill_ring_attention_overlap",
+    "rn2_prefill_vllm_fa3_out_quant_trap",
+    "rn_dec_sglang_dcp_design",
+    "rn_cm_dcp_index_k_non_sharding"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_comm",
+   "topic": "comm.compute_comm_overlap",
+   "domain": "comm"
+  },
+  {
+   "id": "comm.compute_comm_overlap.wave_aware_cta_throttling",
+   "kind": "proposal",
+   "title": "按计算核尾波空闲 SM 动态调节通信 CTA 配额",
+   "summary": "设想方案：按各静态图批次档位主计算核的尾波空闲 SM 余量动态限制并发通信 CTA 上限，满波无余量档位自动切换零 SM 通道或串行，消除并发通信引发的整波次耗时跳升。",
+   "principles": [
+    "P04",
+    "P05",
+    "P06",
+    "P07"
+   ],
+   "merged_from": [
+    "comm.overlap_substrate.wave_aware_cta_throttling"
+   ],
+   "variants": [
+    {
+     "name": "静态图分档 CTA 配额表",
+     "when": "开启分档 CUDA Graph 的变并发解码或混合预填",
+     "note": "按各档主核 W_tiles 算出 S_c_max 注入通信核网格，并配合高低流优先级调度。"
+    },
+    {
+     "name": "满波档位零 SM 旁路回退",
+     "when": "当前档位尾波空闲 S_c_max < 2 或运行全卡持久化大核",
+     "note": "自动切换至 Copy Engine、发后即返钩子或退回串行，守住较串行零回退下限。"
+    }
+   ],
+   "idea": {
+    "problem": "动态批大小下，固定 CTA 数量的并发通信核会在部分静态图档位把主计算核挤过整数波边界，导致计算耗时阶梯跳升 25%–50%。",
+    "insight": "当并发通信核占用的 SM 数满足 S_c <= floor(S - W_tiles / (o * k)) 时，主计算核波次数保持 k 不变（c_A = 0）；有尾波空闲时免费重叠通信，满波无余量时自动切零 SM DMA 或退回串行以避免多跑一整波。",
+    "how": [
+     "在捕获分档 CUDA Graph 时记录各批次档位主计算核总分块数 W_tiles、每 SM 驻留块数 o 与全卡总 SM 数 S。",
+     "按公式 S_c_max = floor(S - W_tiles / (o * ceil(W_tiles / (o * S)))) 离线生成各档位的零膨胀通信 CTA 上限表。",
+     "配置高优先级计算流与低优先级通信流，向自定义通信核注入 min(S_c_target, S_c_max)；当 S_c_max < 2 时自动切零 SM 通道或串行执行。"
+    ],
+    "when_to_think": "开启侧流归约、双微批重叠或异步 PP 后，随并发变化的吞吐曲线呈锯齿状波动且部分档位慢于串行时。"
+   },
+   "physics": "k=ceil(W_tiles/(o*S))，S_c_max=floor(S-W_tiles/(o*k))。S_c<=S_c_max 时 c_A=0 净省 min(T_comp,T_comm(S_c))；越界突增 T_comp/k；全卡核 S_c_max=0。",
+   "gain_sources": [
+    {
+     "source": "尾波闲置 SM 跑通信消跨波放慢",
+     "why": "守住 c_A=0 不拉长计算波次",
+     "typical": "理论 k=2..4 非满波档避 25%~50% 挤压并净省 4%~15% 步时",
+     "evidence": [
+      "rn2_kc_reanchor_side_stream_cta",
+      "rn2_prefill_reanchor_trap_pp_async_sm"
+     ]
+    },
+    {
+     "source": "满波档切零 SM 或串行消回退",
+     "why": "S_c_max=0 绕开占 SM 并发",
+     "typical": "推导消除满波点 0.5%~8% 负优化",
+     "evidence": [
+      "rn2_prefill_reanchor_trap_pp_async_sm",
+      "rn_pf_src_pp_recv_after_forward"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "标准集合通信库初始化后难以在静态图内按步动态修改 CTA 数量",
+     "symptom": "MAX_CTAS 在建组期固定，难以在捕获不同档位 CUDA Graph 时按批传入不同网格大小",
+     "cause": "常规通信器将通道与线程块数量绑定在初始化阶段",
+     "mitigation": "在自定义对称单边通信核显式暴露 num_ctas 参数，或通过 Tuner 插件按消息字节返回通道数",
+     "evidence": [
+      "rn_cm_sglang_carv2_planes",
+      "rn2_cm_nccl_env_algo_proto_ctas"
+     ]
+    },
+    {
+     "issue": "计算流与通信流优先级相同时，通信 CTA 抢先占入前序满波",
+     "symptom": "即使严格满足 S_c <= S_c_max，并发运行仍轻微推迟主计算核完成时间",
+     "cause": "硬件调度器对相同优先级的并发流按轮询方式派发线程块，挤占了前几波满载 SM",
+     "mitigation": "显式创建高优先级计算流与低优先级通信流，让通信块仅填充尾波空位",
+     "evidence": [
+      "rn2_kc_reanchor_side_stream_cta"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 4,
+    "high_pct": 15,
+    "assumption": "通信原占 8~24 SM 且主核处 2~5 波次对比固定 CTA 并发",
+    "basis": "theory",
+    "evidence": [
+     "rn2_kc_reanchor_side_stream_cta",
+     "rn2_cm_nccl227_sharp_ag_rs_sm"
+    ]
+   },
+   "evidence_tier": "theory",
+   "implementations": [],
+   "validation_plan": {
+    "minimal_experiment": "0 卡扫 B=1..128 各档 W_tiles 与 S_c_max；8 卡微测对比高低流优先级下 S_c_max、固定 32 CTA 及串行步时。",
+    "success_criteria": "全档较串行回退 <=0.5%，至少一半非满波档净省 >=5%。",
+    "kill_criteria": "高低流优先级下仍有 >30% 测点慢于串行，或 S_c_max 过小使通信超计算。",
+    "effort": "中"
+   },
+   "risks": [
+    "相邻算子 W_tiles 不同可能挤占注意力核",
+    "尾波仅 2~4 SM 时带宽可能不足"
+   ],
+   "opt_points": [
+    {
+     "id": "op_comm_compute_comm_overlap_wave_slack_cta_cap",
+     "title": "按图档位标定零膨胀 CTA 配额与流优先级",
+     "track": "long_term",
+     "trigger": "并发通信使特定批大小步时 >10% 跳升",
+     "gain_estimate": {
+      "low_pct": 4,
+      "high_pct": 15,
+      "metric": "单步时间",
+      "basis": "theory"
+     },
+     "effort": "中",
+     "evidence": [
+      "rn2_kc_reanchor_side_stream_cta",
+      "rn2_prefill_reanchor_trap_pp_async_sm"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "kernels",
+     "target": "kernels.moe.grouped_and_mixed_precision_moe",
+     "ask": "导出各档 W_tiles 与每 SM 驻留数 o",
+     "contract": "捕图前精确算 S_c_max"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "未设高低流优先级时低配额 CTA 仍先占 SM",
+     "type": "CONFIG_TRAP",
+     "detail": "设高优计算流加低优通信流确保只填尾波空位。",
+     "evidence": [
+      "rn2_kc_reanchor_side_stream_cta"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_kc_reanchor_side_stream_cta",
+    "rn2_prefill_reanchor_trap_pp_async_sm",
+    "rn2_cm_nccl227_sharp_ag_rs_sm",
+    "rn_pf_src_pp_recv_after_forward",
+    "rn_cm_sglang_carv2_planes"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_comm",
+   "topic": "comm.compute_comm_overlap",
+   "domain": "comm"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "comm.compute_comm_overlap.unified_contention_aware_overlap_router",
+   "why": "重复：见 decode.execution_paradigm.adaptive_paradigm_dispatch"
+  },
+  {
+   "v2_method": "comm.compute_comm_overlap.dual_plane_qos_doorbell_isolation",
+   "why": "重复：并入 device_initiated_and_sm_budget"
+  },
+  {
+   "v2_method": "comm.overlap_substrate.pcie_pull_tiled_gemm_rs",
+   "why": "价值低：写降速已入避雷"
+  },
+  {
+   "v2_method": "comm.compute_comm_overlap.host_device_async_scheduling / tiered_storage_io_overlap",
+   "why": "并入 decode.execution_paradigm 与 kvcache.tiering_offload"
+  },
+  {
+   "v2_method": "非 NVIDIA 与 A100(SM80) 条目",
+   "why": "非NV/A100-"
+  }
+ ],
+ "domain": "comm"
+}

@@ -1,0 +1,1061 @@
+{
+ "id": "kernels.linear_hybrid",
+ "category": "compute_and_kernels",
+ "owner_role": "kernels",
+ "title": "线性注意力、门控增量与状态空间计算核",
+ "summary": "用分块矩阵对偶把固定维状态递推转为 Tensor Core 矩阵乘，覆盖变长打包预填、卷积递推归一化单核解码、投机验证外提，以及长序列分段状态传递与混合精度预填。",
+ "principles": [
+  "P01",
+  "P02",
+  "P06",
+  "P11"
+ ],
+ "core_idea": "围绕固定维度矩阵状态递推 S_t = A_t S_{t-1} + B_t 建立状态显存流量、块内 Tensor Core GEMM、跨段前缀规约与递推误差账本：调节分块长度 C、时间与值维切分度 P、单步融合范围、块内位宽及状态快照步距 s_ckpt。",
+ "model": {
+  "objective": "在主状态保持高精度递推且长上下文输出满足精度门禁的前提下，最小化预填耗时（TTFT）与单步解码及投机验证耗时（TPOT）。",
+  "equations": [
+   "分块预填与时间分段规约：设并发序列乘头数为 G、序列长为 L、单头状态字节为 B_S，按块长 C 做矩阵对偶变换后状态仅在块边界读写 HBM，总状态流量降至 2G⌈L/C⌉B_S，预填耗时 T_prefill ≈ max(F_mm/P_TC, (B_io + 2G⌈L/C⌉B_S)/BW_HBM)；当 G 小于 SM 数时沿时间切 P 段做两遍状态传递，串行块步数降至 ⌈L/(P·C)⌉ + P，额外读写约 2PGB_S 状态。",
+   "单步解码验证访存与误差传播：解码或投机验证每序列仅处理 N_q ≪ C 个 token，耗时 T_step ≈ (2GB_S + B_act)/BW_HBM + K_ker·t_launch，由状态往返、中间激活读写 B_act 与核启动次数 K_ker 主导；跨 L 步递推局部误差 e_t 按 ‖E_L‖ ≤ Σ_t(Π_{j>t}‖A_j‖)‖e_t‖ 累积，按步距 s_ckpt 写快照则增加 G·⌊L/s_ckpt⌋·B_S 写流量。"
+  ],
+  "tradeoffs": [
+   "增大分块长度 C vs 片上容量与衰减门稳定域：增大 C 按 2B_S/C 压低每 token 状态访存并推高块内 GEMM 算术强度，但块内中间张量占用的 SRAM 与寄存器随之增长，且对数衰减门跨度过大时易超出免缩放区间导致下溢。",
+   "时间分段 P 或值维切块 vs 跨段归约开销：单条长预填等 G 远小于 SM 数时，增大 P、沿值维切块或启用相邻 CTA 簇协作可补满空闲 SM，并在 P ≈ √(L/C) 附近最小化串行步数；当 G 已铺满全部 SM 时继续切分只增加 2PGB_S 归约流量。",
+   "单步多算子融合与外提 vs 寄存器占用：将短卷积、门控递推与归一化融合进单核并捕获进 CUDA Graph 可令 B_act 趋零、K_ker 归 1，投机验证外提跨块共享范数与指数还能省去重复超越函数计算，代价是单核寄存器压力上升。",
+   "块内 GEMM 降位宽或加密快照 vs 误差累积与写放大：仅在预填算力受限时将不进入状态递推链的块内 GEMM 降至 FP8 才提速，主状态与块内求逆需保持 FP32 以防误差逐块放大；缩小 s_ckpt 细化复用与回滚粒度，但写流量按 1/s_ckpt 增长。"
+  ],
+  "breaks_when": [
+   "门控对数衰减跨出免缩放稳定域，或变长打包时序列末尾填充位未清零，导致块内指数差下溢或产生 NaN 污染后续递推状态。",
+   "混合架构中固定维度状态层占单步排他耗时的比例较小，单层加速被常规注意力或专家层稀释，端到端收益偏离本层公式。",
+   "算子内含运行期动态显存分配、跨卡同步或不可写 TMA 描述符更新，直接阻断 CUDA Graph 捕获，使可运行性约束先于耗时模型生效。"
+  ]
+ },
+ "physics": "分块预填与时间分段规约：设并发序列乘头数为 G、序列长为 L、单头状态字节为 B_S，按块长 C 做矩阵对偶变换后状态仅在块边界读写 HBM，总状态流量降至 2G⌈L/C⌉B_S，预填耗时 T_prefill ≈ max(F_mm/P_TC, (B_io + 2G⌈L/C⌉B_S)/BW_HBM)；当 G 小于 SM 数时沿时间切 P 段做两遍状态传递，串行块步数降至 ⌈L/(P·C)⌉ + P，额外读写约 2PGB_S 状态。；单步解码验证访存与误差传播：解码或投机验证每序列仅处理 N_q ≪ C 个 token，耗时 T_step ≈ (2GB_S + B_act)/BW_HBM + K_ker·t_launch，由状态往返、中间激活读写 B_act 与核启动次数 K_ker 主导；跨 L 步递推局部误差 e_t 按 ‖E_L‖ ≤ Σ_t(Π_{j>t}‖A_j‖)‖e_t‖ 累积，按步距 s_ckpt 写快照则增加 G·⌊L/s_ckpt⌋·B_S 写流量。",
+ "glossary": [
+  {
+   "term": "KDA",
+   "plain": "逐键维向量门控线性注意力，门形状 [B,T,H,d_k]。"
+  },
+  {
+   "term": "GDN",
+   "plain": "每头标量门控线性注意力（Gated DeltaNet）。"
+  },
+  {
+   "term": "SSD",
+   "plain": "状态空间对偶，半可分矩阵化扫描为分块矩阵乘。"
+  },
+  {
+   "term": "WY 表示",
+   "plain": "秩-1 修正写为 I-WY^T，化递推为求逆加矩阵乘。"
+  },
+  {
+   "term": "split-dv",
+   "plain": "并发头少于 SM 时沿值维 d_v 切块补并行度。"
+  },
+  {
+   "term": "2-CTA Cluster",
+   "plain": "相邻两块编组共享数据提升窄头占用率。"
+  },
+  {
+   "term": "cu_seqlens",
+   "plain": "累积长度数组，拼多序列单次入核省循环。"
+  },
+  {
+   "term": "tensormap",
+   "plain": "TMA 描述符，捕图内改写需预分配可写缓冲。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "向量门线性层预填与拼批",
+   "requires_traits": [
+    "attn:kda"
+   ],
+   "num": {
+    "isl_p50": ">=1024"
+   },
+   "first_methods": [
+    "kernels.linear_hybrid.chunked_linear_prefill_kda_gdn_ssd"
+   ]
+  },
+  {
+   "when": "混合线性架构原生核与捕图",
+   "requires_traits": [
+    "attn:hybrid_linear"
+   ],
+   "num": {
+    "isl_p50": ">=512"
+   },
+   "first_methods": [
+    "kernels.linear_hybrid.chunked_linear_prefill_kda_gdn_ssd",
+    "kernels.linear_hybrid.kda_fused_decode_and_spec_verify"
+   ]
+  },
+  {
+   "when": "状态空间层分块与长文切分",
+   "requires_traits": [
+    "attn:mamba"
+   ],
+   "num": {
+    "isl_p50": ">=512"
+   },
+   "first_methods": [
+    "kernels.linear_hybrid.chunked_linear_prefill_kda_gdn_ssd",
+    "kernels.linear_hybrid.sequence_split_cp_and_step_checkpoint"
+   ]
+  },
+  {
+   "when": "FP8 矩阵核超长文与检查点",
+   "requires_traits": [
+    "cap:fp8_tc"
+   ],
+   "num": {
+    "isl_p50": ">=24576"
+   },
+   "first_methods": [
+    "kernels.linear_hybrid.sequence_split_cp_and_step_checkpoint",
+    "kernels.linear_hybrid.fp8_block_wy_linear_prefill"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "kernels.linear_hybrid.chunked_linear_prefill_kda_gdn_ssd",
+   "kind": "established",
+   "title": "线性与状态空间分块矩阵乘预填、变长打包及图捕获封装",
+   "summary": "利用 WY 表示或半可分矩阵对偶将逐词串行状态递推转为分块 Tensor Core 矩阵乘，按门控形态匹配安全块长与双核拆分，并结合变长打包、值维切分与自定义算子封装消除拼批循环和断图空隙。",
+   "principles": [
+    "P01",
+    "P02",
+    "P06",
+    "P11"
+   ],
+   "idea": {
+    "problem": "朴素串行递推无法调用 Tensor Core 矩阵核，且每处理一个 token 都要往返显存读写每头 64KB 的状态矩阵；通用 C=64 Triton 分块核在向量门控下容易发生衰减差分溢出，多序列预填会退回 Python 逐条循环，小并发断图又会导致流式多处理器闲置与核启动空隙。",
+    "insight": "借助 WY 表示或状态空间对偶变换，算子仅在分块边界读写显存状态，将状态流量压至原来的 1/C 并把 90% 以上的计算转化为块矩阵乘。向量门控采用 C=16 短分块免去重缩放，并拆成 K1/K2 双核防止指数下溢与寄存器打爆；标量门控与状态空间层采用 C=64 分块配合值维切分（split-dv）补齐并行度，再通过 cu_seqlens 变长打包与最小自定义算子入图消除循环和断图。",
+    "how": [
+     "预填路径按门控形态切换原生分块核：逐键维向量门控改用 C=16 双核实现（cuDNN、FlashInfer BT=16、cuLA 或 FlashKDA），标量门控与状态空间层改用 cuDNN、Cake/FlashInfer GDN 或 FLA/SSD 算子，并让块内求逆与递推主状态保持 FP32。",
+     "单批含两条及以上序列（num_seqs >= 2）时，将不短于 1024 token 的序列按累积长度数组（cu_seqlens）打包为单次入核并传入独立的 state_indices；当 N_seq * H < sm_count 时开启 split-dv 铺满空闲核心。",
+     "将状态递推核封装为最小 PyTorch custom op 使前后常规层顺利进入 CUDA Graph，同时对齐 --page-size 64 缓存页粒度，并用 zeros_like 清零补齐槽位。"
+    ],
+    "when_to_think": "当模型包含向量门控（KDA）、标量门控（GDN）或状态空间对偶（SSD）线性层且其算子耗时占单步总长超过 15%，或在剖析时间线上看到多序列逐条循环发核与静态图断图空隙时，应优先引入本方案。"
+   },
+   "variants": [
+    {
+     "name": "向量门 C=16 拆核打包",
+     "when": "模型采用逐键维向量门控线性注意力（attn:kda），头维固定为 D=128 且对数衰减门满足 g >= -5 时适用。",
+     "note": "将块内求逆与跨块递推拆分为 K1/K2 两核以防止溢出；将长度不低于 1024 token 的序列变长打包入核，短于 1024 token 的序列保留轻量核处理。"
+    },
+    {
+     "name": "标量门 C=64 WY 捕图",
+     "when": "模型采用每头标量门控线性注意力（attn:gdn），且运行在 SM90、SM100、SM103 或 SM120 架构 GPU 上时适用。",
+     "note": "在 SM100/SM103 上优先选用 cuDNN 或零主机同步的 Cake GDN 算子；在 SM120 上须预先分配 32KB 可写 tensormap 缓冲区以支持捕图。"
+    },
+    {
+     "name": "半可分扫描与捕图",
+     "when": "模型采用状态空间对偶结构（attn:mamba）执行长序列预填或混合批调度时适用。",
+     "note": "采用 C=64 半可分矩阵乘配合值维切分（split-dv）跑满硬件核心，并通过最小 custom op 封装让前后投影层进入静态图。"
+    }
+   ],
+   "merged_from": [
+    "kernels.linear_hybrid.kda_chunked_and_varlen_pack",
+    "kernels.linear_hybrid.gdn_mamba_ssd_and_conv1d"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "WY 表示求解 (I+tril(diag(beta)K K^T,-1))W=diag(beta)K，SSD 计算半可分对偶 Y=(L⊙C B^T)X，两者均将显存状态流量压至 1/C；门控满足 g>=-5 时取 C=16 免去块内重缩放，低并发下靠 split-dv 补满网格。",
+   "ceiling": "GB200 上 cuDNN 原生核在 SSM 提速 15.9x、GDN 提速 7.1x、KDA 较 FlashKDA 提速 6.1x；开启分段捕图吞吐 +14.3%，双实例 PP4 变长打包吞吐 +4.69%。",
+   "gain_sources": [
+    {
+     "source": "WY/SSD 分块矩阵对偶、C=16 双核拆分与值维切分",
+     "why": "分块对偶将显存状态读写压至 1/C 并把主体运算转入 Tensor Core，双核拆分消除了向量门控溢出，split-dv 填平了低并发下的核心闲置。",
+     "typical": "单算子吞吐在 SSD 上提升 2–8x，FlashKDA 提升 2.29x–3.27x，cuDNN 原生核提升 7.1x–15.9x",
+     "observed_in": [
+      "Mamba-2@GB200(SM100)，15.9x",
+      "Qwen3-Next@GB200(SM100)，7.1x"
+     ],
+     "evidence": [
+      "rn_ka_cudnn_linear_attn_bw"
+     ]
+    },
+    {
+     "source": "cu_seqlens 变长序列打包与自定义算子捕图",
+     "why": "变长打包省去了多序列拼批时每批约 8.4ms 的 Python 循环发核与切片拷贝开销，自定义算子封装则让递推核前后各层完整进入静态图。",
+     "typical": "双实例 PP4 吞吐提升 4.69%（其中变长打包贡献 +3.75%）；分段 CUDA Graph 吞吐提升 14.3%",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，2xPP4",
+      "Qwen3-Next@H100(SM90)，+14.3%"
+     ],
+     "evidence": [
+      "rn2_ka_exp_glm53_kda_fi_pack",
+      "rn2_dec_qwen3_next_sglang_pcg"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "门控对数衰减越界下溢或未清零填充缓冲引发输出 NaN",
+     "symptom": "服务在处理长文本预填或命中不满批的 CUDA Graph 档位时，输出出现 NaN 并污染后续递推状态。",
+     "cause": "门控值小于 -5 时免缩放核在 BF16 下会发生指数差分下溢；此外捕图桶位若用 empty_like 分配填充张量，残留脏数据经指数运算后会产生 NaN。",
+     "mitigation": "门控越出 [-5, 0] 时设 FLA_FLASH_KDA=0 切回带安全重缩放的核（或开启 cuLA safe_gate=True），并将捕图填充缓冲统一改为 zeros_like 清零。",
+     "observed_in": [
+      "Qwen3-Next@H100(SM90)"
+     ],
+     "evidence": [
+      "rn2_dec_qwen3_next_sglang_pcg"
+     ]
+    },
+    {
+     "issue": "SM120 捕图缺少 32KB tensormap 缓冲或误开 DIRECT=2 触发回退",
+     "symptom": "在 SM120 上开启 CUDA Graph 捕获时报错非法访存，或在混合分块预填下总吞吐反而下降约 1%。",
+     "cause": "SM120 原生 GDN 核在图内改写 TMA 描述符时缺少预分配的可写缓冲区；而开启 DIRECT=2 时有超过 40% 的混合批次因不满足对齐而回退慢路径。",
+     "mitigation": "初始化阶段预分配 32KB 可写 tensormap 工作区传入算子，并在混合预填调度中保持 DIRECT=1 标准分派。",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_ka_khub_linear_contracts",
+      "rn2_prefill_reanchor_trap_kda_direct2"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 4,
+    "high_pct": 35,
+    "assumption": "切换架构原生分块核，同时开启变长序列打包并纳入静态图捕获（单算子实测快 2.3x–15.9x）",
+    "basis": "verified",
+    "evidence": [
+     "rn_ka_cudnn_linear_attn_bw",
+     "rn2_ka_exp_glm53_kda_fi_pack"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "模型满足头维 D==128 等形状契约，且递推主状态与块内求逆保持 FP32",
+    "变长打包时为各序列传入独立的 state_indices，并与短卷积缓存窗口同步更新"
+   ],
+   "implementations": [
+    {
+     "name": "NVIDIA cuDNN Linear Attention",
+     "where": "cudnn-frontend (arXiv:2611.36424)",
+     "verified_platforms_dtypes": "arch:{sm100,sm103}；aq:{bf16,fp16}+FP32",
+     "verified_models": "KDA, GDN, Mamba-2, Qwen3-Next",
+     "perf_and_pitfalls": "结合时间维序列切分与 split-dv，在 GB200 上实测提速 6.1x–15.9x。",
+     "status": "MEASURED_EXTERNAL",
+     "observed_in": [
+      "Mamba-2@GB200(SM100)"
+     ],
+     "refnotes": [
+      "rn_ka_cudnn_linear_attn_bw"
+     ]
+    },
+    {
+     "name": "FlashKDA、cuLA 与 FLA >=0.5.0",
+     "where": "MoonshotAI/FlashKDA, cuLA & fla",
+     "verified_platforms_dtypes": "arch:{sm90,sm100,sm103,sm120}；aq:bf16+FP32",
+     "verified_models": "attn:{kda,gdn}",
+     "perf_and_pitfalls": "需 CUDA 12.9+ 且默认要求门控落在 [-5, 0]；越界时调用 cuLA 须设 safe_gate=True。",
+     "status": "MEASURED_EXTERNAL",
+     "observed_in": [],
+     "refnotes": [
+      "rn_ka_flashkda_chunk16_split",
+      "rn3_ka_cula_kda_entries"
+     ]
+    },
+    {
+     "name": "FlashInfer KDA/Cake GDN 与捕图",
+     "where": "flashinfer PR #4445/#5320 & SGLang PR #17613",
+     "verified_platforms_dtypes": "arch:{sm90,sm100,sm103,sm120}；aq:{bf16,fp16}+FP32",
+     "verified_models": "Qwen3-Next, Mamba-2, attn:{kda,gdn}",
+     "perf_and_pitfalls": "支持 DV2 值维二切分与零主机同步捕图，开启分段 CUDA Graph 吞吐提升 14.3%。",
+     "status": "MEASURED_EXTERNAL",
+     "observed_in": [
+      "Qwen3-Next@H100(SM90)"
+     ],
+     "refnotes": [
+      "rn3_ka_cake_gdn_hostfree",
+      "rn2_dec_qwen3_next_sglang_pcg"
+     ]
+    },
+    {
+     "name": "SM120 KDA 打包（历史分支）",
+     "where": "LEGACY_BRANCH: kda_triton.py",
+     "verified_platforms_dtypes": "arch:sm120；aq:bf16+FP32",
+     "verified_models": "GLM-5.3-Flash",
+     "perf_and_pitfalls": "双实例 PP4 吞吐由 25477 升至 26671 tok/s（+4.69%）；主干现已统一绑至 FlashInfer 与 FLA。",
+     "status": "LEGACY_BRANCH",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn2_ka_exp_glm53_kda_fi_pack"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_linear_hybrid_native_chunk_and_cg",
+     "title": "切 cuDNN / FlashInfer / FlashKDA 原生核并入 CUDA Graph",
+     "track": "quick_cherry_pick",
+     "trigger": "通用 Triton 分块核耗时或断图空隙占单步总长超过 15% 时触发",
+     "expected_gain": "端到端吞吐提升 5%–25%",
+     "gain_estimate": {
+      "low_pct": 5,
+      "high_pct": 25,
+      "metric": "吞吐",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "kernels",
+     "handoffs": [
+      "prefill",
+      "decode"
+     ],
+     "observed_in": [
+      "Qwen3-Next@H100(SM90)"
+     ],
+     "evidence": [
+      "rn_ka_cudnn_linear_attn_bw"
+     ]
+    },
+    {
+     "id": "op_kernels_linear_hybrid_kda_varlen_pack",
+     "title": "多序列预填实现 cu_seqlens 打包与状态槽直传",
+     "track": "long_term",
+     "trigger": "多序列拼批预填退回逐条循环发核与张量切片拷贝时触发",
+     "expected_gain": "预填及混合批吞吐提升 3.75%–4.69%",
+     "gain_estimate": {
+      "low_pct": 3.5,
+      "high_pct": 5,
+      "metric": "吞吐",
+      "basis": "verified"
+     },
+     "effort": "中",
+     "owner_role": "kernels",
+     "handoffs": [
+      "prefill",
+      "kvcache"
+     ],
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，2xPP4"
+     ],
+     "evidence": [
+      "rn2_ka_exp_glm53_kda_fi_pack"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "kvcache",
+     "target": "kvcache.hybrid_state.unified_arena_and_aliased_pools",
+     "ask": "对齐前置短卷积窗口、递推状态槽与 64 token 缓存页边界",
+     "contract": "打包期间严格隔离各序列的 state_indices 槽位"
+    },
+    {
+     "to_role": "decode",
+     "target": "decode.batching_and_graph.cudagraph_buckets_and_special_models",
+     "ask": "以最小 custom op 封装递推核入图，并用 zeros_like 初始化填充槽位",
+     "contract": "严禁使用未清零的 empty_like 分配捕图填充张量"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "在 SM120 上调用原生 GDN 算子时遗漏预分配 32KB 可写 tensormap",
+     "type": "CONFIG_TRAP",
+     "detail": "SM120 原生 GDN 核要求头维固定为 D=128，且必须传入预分配的 [256*128] 可写 uint8 工作区供图内更新 TMA 描述符，否则捕图重放会直接触发非法访存。",
+     "observed_in": [],
+     "evidence": [
+      "rn_ka_khub_linear_contracts"
+     ]
+    },
+    {
+     "title": "盲目照搬历史分支定制开关或误设 DIRECT=2 导致性能倒退",
+     "type": "VERSION_TRAP",
+     "detail": "部分融合打包环境变量仅存在于历史实验分支而未合入社区主干，上线前须用剖析器核对实跑核函数名；同时切勿误开 DIRECT=2 直通模式，否则高频回退会导致吞吐反降约 1%。",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_prefill_reanchor_trap_kda_direct2"
+     ]
+    },
+    {
+     "title": "小批解码或窄头数下未开启 split-dv 导致大量核心空转",
+     "type": "PHYSICAL_WALL",
+     "detail": "当批大小乘以头数（B*H）小于 GPU 流式多处理器数量时，仅按序列与头划分网格会让大量硬件核心物理闲置，必须开启沿值维 d_v 切块补足并行度。",
+     "observed_in": [
+      "Mamba-2@GB200(SM100)"
+     ],
+     "evidence": [
+      "rn_ka_cudnn_linear_attn_bw"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_ka_flashkda_chunk16_split",
+    "rn_ka_cudnn_linear_attn_bw",
+    "rn_ka_mamba2_ssd_dual",
+    "rn_ka_khub_linear_contracts",
+    "rn2_ka_exp_glm53_kda_fi_pack",
+    "rn2_prefill_reanchor_trap_kda_direct2",
+    "rn2_dec_qwen3_next_sglang_pcg",
+    "rn3_ka_cula_kda_entries",
+    "rn3_ka_cake_gdn_hostfree"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.linear_hybrid",
+   "domain": "kernels"
+  },
+  {
+   "id": "kernels.linear_hybrid.kda_fused_decode_and_spec_verify",
+   "kind": "established",
+   "title": "线性状态层单步融合解码、窄头集群协作与链式投机验证核",
+   "summary": "解码阶段在单核内融合宽度为 4 的短卷积、激活、门控递推与归一化以省去中间激活显存往返，对窄头数模型开启 2-CTA Cluster 提升占用率，并在投机验证切块时外提跨块共享的键范数与门控指数。",
+   "principles": [
+    "P01",
+    "P02",
+    "P06"
+   ],
+   "idea": {
+    "problem": "单步解码分立启动短卷积、SiLU、状态递推和门控归一化四个小核，会多出 3 轮激活显存读写与核间空隙；链式投机验证沿值维切成 16 块并行时，各分块又会把完全相同的键向量范数与门控指数重复计算 16 遍。",
+    "insight": "解码耗时受访存带宽与启动延迟主导，将四算子融合进单核即可把中间激活留在片上寄存器，窄头数（H=8）还可借 2-CTA Cluster 协作翻倍核心占用率。投机验证时同头的 M_v 个值维分块共享键与门控输入，将其范数和指数外提算好并驻留 L2 静态缓冲即可省去 (M_v-1)/M_v 的超越函数开销，非流水并行下还能直接裁掉掩码比较小核。",
+    "how": [
+     "常规解码接入四算子融合核（SM100/SM103 选 fused_kda_decode 或 Cake，SM120 选 b12x gdn_decode），在头数 H=8 且批行数不超过 9 时开启 2-CTA 协作分派。",
+     "在进入 CUDA Graph 录制前静态预分配约 101MB 工作缓冲，验证时先运行轻量核算出键范数与门控指数写入 L2，再由 M_v=16 个值维分块并发读取并更新递推状态。",
+     "非流水并行部署下跳过树掩码比较小核，并配合 16 槽环形缓冲将验证通过的 FP32 主状态延迟两步批量写回全局池。"
+    ],
+    "when_to_think": "当解码剖析中看到每个线性状态层连续启动 3 个及以上细碎小核，或开启投机解码后线性验证核耗时占整步验证超过 15% 时，应优先推进本方案。"
+   },
+   "variants": [
+    {
+     "name": "四算子融合解码",
+     "when": "常规自回归解码单序列每步仅处理 1 个查询 token（N_q=1）且头维固定为 D=128 时适用。",
+     "note": "在单核内串联执行宽度 4 短卷积、SiLU 激活、门控状态递推与门控 RMSNorm，直接省去 3 次中间激活显存往返。"
+    },
+    {
+     "name": "窄头 2-CTA 分派",
+     "when": "运行在 SM100 或 SM103 架构上，模型头数较窄（H=8）且单批活跃行数处于 1–9 行的低并发档位时适用。",
+     "note": "批行数在 1–9 行时调度 2-CTA Cluster 共享片上数据提升核心占用率，增至 10–18 行时自动切换至 wide512 线程块配置。"
+    },
+    {
+     "name": "验证外提与延迟写回",
+     "when": "开启链式投机解码使单序列验证长度为 N_q = gamma + 1，且验证核沿值维切分为 M_v=16 块时适用。",
+     "note": "将共享键范数与门控指数预计算驻留 L2 缓存，在非流水并行下裁掉比较小核，并用 16 槽环形缓冲延迟归并写回主状态。"
+    }
+   ],
+   "merged_from": [
+    "kernels.linear_hybrid.kda_fused_decode_and_spec_verify"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "四算子单核融合每层省去 3 次规模为 2*N_seq*H*d_v 的激活显存读写；投机验证在 M_v=16 分块下外提共享范数与指数，将超越函数计算量从 16*d_k 压至 d_k（节省 93.75%）。",
+   "ceiling": "SM100/SM103 上 H=8 借 2-CTA 协作可铺满 148 个 SM；SM120 单卡每步省 1.12ms，8 卡 DEP8 每步省 0.32–0.69ms。",
+   "gain_sources": [
+    {
+     "source": "解码四算子单核融合与窄头 2-CTA 协作",
+     "why": "片上寄存器直传省去了每层 3 次激活显存往返与启动空隙，2-CTA Cluster 则在 H=8 窄头数下将活跃线程块数翻倍以补满核心占用率。",
+     "typical": "每层线性解码算子由 3–4 个分立小核压缩为 1 个融合核",
+     "observed_in": [],
+     "evidence": [
+      "rn_ka_src_fi_kda_fused_decode"
+     ]
+    },
+    {
+     "source": "投机验证超越函数外提、比较核裁剪与延迟写回",
+     "why": "外提共享范数与指数省去了 M_v=16 分块下 15 倍的超越函数重算，同时裁掉了冗余掩码比较核并通过小环归并减半每步状态写回流量。",
+     "typical": "单卡每步缩短 1.12ms；8 卡 DEP8 下每步节省 0.32–0.69ms",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_ka_exp_glm53_kda_prep_skip_cmp"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "在 CUDA Graph 捕获期内惰性分配缓冲区导致显存成倍膨胀",
+     "symptom": "按多档批大小录制 CUDA Graph 后，引擎额外消耗数 GB 显存甚至挤占 KV 缓存触发显存不足。",
+     "cause": "约 101MB 的验证外提缓冲区在图捕获回调内首次动态申请，导致各批大小档位的私有图内存池各自保留独立副本而无法共享。",
+     "mitigation": "在模型初始化完成且尚未开始录制 CUDA Graph 前一次性静态预分配该缓冲区，供所有捕图档位复用。",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_ka_exp_glm53_kda_prep_skip_cmp"
+     ]
+    },
+    {
+     "issue": "旧版融合解码核硬编码限制头维与注意力头数档位",
+     "symptom": "调整张量并行度改变单卡头数，或将融合核用于标量门控模型时，运行期直接报形状或分派错误。",
+     "cause": "FlashInfer 0.7.4 等早期版本仅实例化了 D=128 及 8..96 离散头数档位的核模板，且门控输入仅支持逐键维向量。",
+     "mitigation": "升级至支持通用头数分派的 recurrent_kda 接口，标量门控模型则改用专用的 gdn_decode 融合核。",
+     "observed_in": [],
+     "evidence": [
+      "rn3_ka_fi_kda_dispatch"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 3,
+    "high_pct": 12,
+    "assumption": "模型含 30 层以上线性层，同时启用单步融合解码、验证外提与冗余比较核裁剪",
+    "basis": "verified",
+    "evidence": [
+     "rn2_ka_exp_glm53_kda_prep_skip_cmp"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "满足头维 D=128 与算子支持的注意力头数档位契约",
+    "捕图前完成共享缓冲区静态预分配；流水线并行叠加投机解码时须保留掩码比较核"
+   ],
+   "implementations": [
+    {
+     "name": "FlashInfer recurrent_kda 与 Cake",
+     "where": "flashinfer PR #4445,#5551",
+     "verified_platforms_dtypes": "arch:{sm100,sm103,sm120}；aq:{bf16,fp16}+FP32",
+     "verified_models": "attn:kda（H=8..96）",
+     "perf_and_pitfalls": "集成四算子单核融合解码；H=8 低并发档位按行数自动分派 2-CTA 或 wide512。",
+     "status": "DOC_CLAIM",
+     "observed_in": [],
+     "refnotes": [
+      "rn3_ka_cake_kda_cluster2"
+     ]
+    },
+    {
+     "name": "FlashInfer SM120 b12x gdn_decode",
+     "where": "flashinfer b12x/sequence/gdn_decode/",
+     "verified_platforms_dtypes": "arch:sm120；aq:bf16+FP32",
+     "verified_models": "attn:{gdn,kda}",
+     "perf_and_pitfalls": "融合单步递推解码与状态提交，运行环境需安装 CuTe-DSL 与 Triton。",
+     "status": "DOC_CLAIM",
+     "observed_in": [],
+     "refnotes": [
+      "rn_ka_src_fi_b12x_gdn"
+     ]
+    },
+    {
+     "name": "验证外提与清核（历史分支）",
+     "where": "LEGACY_BRANCH: fused_sigmoid_gating_recurrent.py",
+     "verified_platforms_dtypes": "arch:sm120；aq:bf16+FP32",
+     "verified_models": "GLM-5.3-Flash",
+     "perf_and_pitfalls": "DEP8 下实测每步省 0.32–0.69ms；社区主干未默认内置，需按源码手动接线。",
+     "status": "LEGACY_BRANCH",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn2_ka_exp_glm53_kda_prep_skip_cmp"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_linear_hybrid_kda_fused_decode",
+     "title": "启用卷积 + 递推 + 门控 RMSNorm 单核解码",
+     "track": "quick_cherry_pick",
+     "trigger": "每层线性解码连续启动 3 个及以上独立小核时触发",
+     "expected_gain": "解码单步时间降低 2%–6%",
+     "gain_estimate": {
+      "low_pct": 2,
+      "high_pct": 6,
+      "metric": "单步时间",
+      "basis": "supported"
+     },
+     "effort": "低",
+     "owner_role": "kernels",
+     "handoffs": [
+      "decode"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn_ka_src_fi_kda_fused_decode"
+     ]
+    },
+    {
+     "id": "op_kernels_linear_hybrid_kda_verify_hoist",
+     "title": "验证外提值维分块超越函数并联动小环归并",
+     "track": "long_term",
+     "trigger": "投机验证沿值维 d_v 切块导致超越函数成倍重复计算时触发",
+     "expected_gain": "每步验证耗时节省 0.32–1.12ms",
+     "gain_estimate": {
+      "low_pct": 4,
+      "high_pct": 12,
+      "metric": "单步时间",
+      "basis": "verified"
+     },
+     "effort": "高",
+     "owner_role": "kernels",
+     "handoffs": [
+      "specdec",
+      "decode"
+     ],
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_ka_exp_glm53_kda_prep_skip_cmp"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "specdec",
+     "target": "specdec.verify_and_control.recurrent_state_rollback_and_async_spec",
+     "ask": "配合接入 16 槽环形缓冲以延迟两步批量写回 FP32 主状态",
+     "contract": "请求被抢占换出或导出前缀缓存前必须先把环内状态刷回全局池"
+    },
+    {
+     "to_role": "decode",
+     "target": "decode.batching_and_graph.cudagraph_buckets_and_special_models",
+     "ask": "捕图前静态预分配验证缓冲，并在非流水并行拓扑下关闭掩码比较核",
+     "contract": "所有 CUDA Graph 档位复用同一块约 101MB 静态缓冲区"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "切勿在 CUDA Graph 录制回调内动态懒加载百兆级工作缓冲",
+     "type": "CONFIG_TRAP",
+     "detail": "验证外提所需的约 101MB 缓冲区必须在模型运行器初始化阶段静态预分配并固定地址，若留到捕图期间按档位动态创建，多档图池会重复吃掉数 GB 显存。",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_ka_exp_glm53_kda_prep_skip_cmp"
+     ]
+    },
+    {
+     "title": "投机验证超越函数外提仅存在于历史定制分支而非主干默认路径",
+     "type": "VERSION_TRAP",
+     "detail": "社区主干尚未默认集成验证范数指数外提与比较核跳过逻辑，迁移复现时不能只设环境变量，必须在递推验证算子入口处补齐源码接线。",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_sd_glm53f_kdafold"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_ka_src_fi_kda_fused_decode",
+    "rn_ka_src_fi_b12x_gdn",
+    "rn2_ka_exp_glm53_kda_prep_skip_cmp",
+    "rn2_sd_glm53f_kdafold",
+    "rn3_ka_fi_kda_dispatch",
+    "rn3_ka_cake_kda_cluster2"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.linear_hybrid",
+   "domain": "kernels"
+  },
+  {
+   "id": "kernels.linear_hybrid.sequence_split_cp_and_step_checkpoint",
+   "kind": "established",
+   "title": "长序列时间维两阶段状态传递并行与核内步进检查点直写",
+   "summary": "利用线性递推结合律将超长序列沿时间维切段，首遍从零初态并行计算各段局部增量，次遍跨段归约固定维状态并修正输出，同时在核内按缓存页对齐步距直接写出状态检查点。",
+   "principles": [
+    "P01",
+    "P02",
+    "P06",
+    "P11"
+   ],
+   "idea": {
+    "problem": "低并发下跑 32k–1M 超长预填时，沿时间轴串行递推使每个注意力头仅占 1 个线程块，导致大量流式多处理器闲置且首字延迟（TTFT）极高；若在算子外部按页拆段循环调核保存前缀状态快照，又会增加核启动开销并打断异步重叠调度。",
+    "insight": "线性递推 S_t = G_t ⊙ S_{t-1} + u_t 满足结合律：沿时间维切成 P 段后，首遍令各段从零初态并行算出状态增量与累积衰减门，次遍仅对每头 64KB 的固定维状态做前缀归约即可精确修正各段输出。同时在预填核内部按对齐页长的步距直接写出 FP32 状态快照，单次入核即可兼顾长文并行预填与前缀缓存落盘。",
+    "how": [
+     "在单卡低并发（N_seq * H < sm_count）且输入长度不低于 24576 token 时，开启卡内时间维序列切分（cuDNN sequence split）执行两阶段并行归约。",
+     "多卡协同压低超长输入 TTFT 时开启线性层上下文并行（cake_gdn 设 use_cp=True），跨卡仅传递每头 64KB 的 FP32 状态矩阵与段级累积衰减门。",
+     "启用前缀缓存时将引擎页长（--page-size 64）与算子分块长（FLA_CHUNK_SIZE=64）对齐，并在核内开启步进直写保留 FP32 状态快照。"
+    ],
+    "when_to_think": "当低并发长文本预填（isl_p50 >= 24576）出现流式多处理器大量空转、首字延迟超标，或因外部拆段写快照导致核启动密集时，应优先采用本方案。"
+   },
+   "variants": [
+    {
+     "name": "卡内序列切分",
+     "when": "单批序列数乘头数小于流式多处理器数（N_seq * H < sm_count）且中位输入长度 isl_p50 >= 16384 时适用。",
+     "note": "在单卡内部将长序列沿时间切成 P 段铺满空闲流式多处理器，再做片内跨段状态归约，全程零跨卡通信。"
+    },
+    {
+     "name": "跨卡线性状态 CP",
+     "when": "单条超长输入请求单卡预填仍超出 TTFT 门槛，需跨多卡协同分担预填计算时适用。",
+     "note": "与全注意力层共用上下文并行切分边界，跨卡集合通信仅传递固定大小的 FP32 状态矩阵与累积衰减门。"
+    },
+    {
+     "name": "页对齐步进检查点",
+     "when": "在线负载前缀缓存命中率较高（prefix_hit > 0.3）或需按页粒度回滚递推状态时适用。",
+     "note": "将检查点步距设为算子分块长度的整数倍（不小于 64 token），在单次入核推进到块边界时直接写出 FP32 状态快照。"
+    }
+   ],
+   "merged_from": [
+    "kernels.linear_hybrid.sequence_split_cp_and_step_checkpoint"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "physics": "沿时间切 P 段后串行块步数降至 T/(P*C)+P；跨段归约仅传 P*H*4*d_k*d_v 字节（如 H=16,d=128,P=8 共 8MB）；核内步进直写省去外部拆段的 T/stride 次启核。",
+   "ceiling": "GB200 低并发（小 B*H）下 cuDNN 序列切分加 split-dv 实测快 6.1x–15.9x；跨 P 卡线性状态 CP 将本层耗时压向约 1/P。",
+   "gain_sources": [
+    {
+     "source": "时间维切分与两阶段状态传递归约",
+     "why": "以固定维小状态矩阵的轻量跨段归约为代价打破时间步串行依赖，换取时间维上 P 倍的卡内核心或跨卡并行度。",
+     "typical": "在 SM100 低并发（小 B*H）场景下，单算子吞吐提升 6.1x–15.9x",
+     "observed_in": [
+      "Mamba-2@GB200(SM100)"
+     ],
+     "evidence": [
+      "rn_ka_cudnn_linear_attn_bw"
+     ]
+    },
+    {
+     "source": "分块预填核内按页对齐步进直写快照",
+     "why": "保持整条长序列单次入核连续执行并在块边界顺带落盘快照，省去外部拆段循环启核开销并打通异步重叠调度。",
+     "typical": "主要消除拆段启核与同步阻塞，暂无独立剥离的百分比读数",
+     "observed_in": [],
+     "evidence": [
+      "rn2_prefill_hybrid_linear_gdn_page64"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "状态快照步距与算子分块长度未对齐导致前缀缓存错位",
+     "symptom": "开启前缀缓存后命中长文前缀输出异常，或启用异步重叠调度时触发状态槽边界报错。",
+     "cause": "引擎配置的缓存页大小不是底层线性算子 chunk_size 的整数倍，导致核函数无法在分块边界截获对齐页边界的状态。",
+     "mitigation": "统一配置 --page-size 64 与 FLA_CHUNK_SIZE=64，确保状态快照步距严格为分块长度的整数倍。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_prefill_hybrid_linear_gdn_page64"
+     ]
+    },
+    {
+     "issue": "跨卡线性状态 CP 直接套用免预热捕图时运行报错",
+     "symptom": "开启 use_cp=True 后直接走免预热（host-free）CUDA Graph 捕获会抛出流捕获或同步异常。",
+     "cause": "跨卡上下文并行在次遍状态归约中包含集合通信同步原语，未经预热直接录图会触发通信组惰性初始化拦截。",
+     "mitigation": "长文预填路径保持急切模式执行，若需捕图则先执行预热迭代完成跨卡通信初始化并校验图节点。",
+     "observed_in": [],
+     "evidence": [
+      "rn3_ka_cake_gdn_cp"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TTFT",
+    "low_pct": 15,
+    "high_pct": 45,
+    "assumption": "并发不超过 2（concurrency <= 2）跑 32k 及以上预填时开启序列切分或跨卡 CP，且线性层耗时占比 >= 25%",
+    "basis": "supported",
+    "evidence": [
+     "rn_ka_cudnn_linear_attn_bw"
+    ]
+   },
+   "evidence_tier": "supported",
+   "preconditions": [
+    "长文本预填明显受时间维串行步数与低核心占用率制约",
+    "状态快照步距满足分块长度整除条件（checkpoint_stride % chunk_size == 0）"
+   ],
+   "implementations": [
+    {
+     "name": "NVIDIA cuDNN 卡内序列切分",
+     "where": "cudnn-frontend (arXiv:2611.36424)",
+     "verified_platforms_dtypes": "arch:{sm100,sm103}；aq:{bf16,fp16}+FP32",
+     "verified_models": "Mamba-2, GDN, KDA",
+     "perf_and_pitfalls": "针对小 B*H 场景沿时间维切段并行归约，在 GB200 上实测提速 6.1x–15.9x。",
+     "status": "MEASURED_EXTERNAL",
+     "observed_in": [
+      "Mamba-2@GB200(SM100)"
+     ],
+     "refnotes": [
+      "rn_ka_cudnn_linear_attn_bw"
+     ]
+    },
+    {
+     "name": "FlashInfer Cake GDN CP 与检查点",
+     "where": "flashinfer PR #5320,#4445",
+     "verified_platforms_dtypes": "arch:{sm100,sm103}；aq:{bf16,fp16}+FP32",
+     "verified_models": "attn:{gdn,kda}",
+     "perf_and_pitfalls": "原生支持跨卡上下文并行（use_cp=True）与分块边界步进快照写出。",
+     "status": "DOC_CLAIM",
+     "observed_in": [],
+     "refnotes": [
+      "rn3_ka_cake_gdn_cp"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_linear_hybrid_seq_split_cp",
+     "title": "长文本预填接入卡内时间维序列切分或跨卡线性状态 CP",
+     "track": "long_term",
+     "trigger": "低并发 32k 及以上预填出现大量 SM 闲置或 TTFT 超标时触发",
+     "expected_gain": "首字延迟（TTFT）降低 15%–45%",
+     "gain_estimate": {
+      "low_pct": 15,
+      "high_pct": 45,
+      "metric": "TTFT",
+      "basis": "supported"
+     },
+     "effort": "高",
+     "owner_role": "kernels",
+     "handoffs": [
+      "prefill",
+      "comm"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn_ka_cudnn_linear_attn_bw"
+     ]
+    },
+    {
+     "id": "op_kernels_linear_hybrid_step_ckpt_align",
+     "title": "对齐 64 token 分块与缓存页粒度并开启核内步进快照直写",
+     "track": "quick_cherry_pick",
+     "trigger": "外部拆段循环发核写快照或分块与缓存页未对齐时触发",
+     "expected_gain": "首字延迟（TTFT）降低 3%–10%",
+     "gain_estimate": {
+      "low_pct": 3,
+      "high_pct": 10,
+      "metric": "TTFT",
+      "basis": "supported"
+     },
+     "effort": "中",
+     "owner_role": "kernels",
+     "handoffs": [
+      "kvcache",
+      "prefill"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn2_prefill_hybrid_linear_gdn_page64"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "prefill",
+     "target": "prefill.parallelism.context_parallel_pcp_usp",
+     "ask": "与常规注意力层协同对齐上下文并行（CP）的切分边界",
+     "contract": "跨卡仅交换 FP32 状态矩阵与累积衰减门，不传完整键值序列"
+    },
+    {
+     "to_role": "kvcache",
+     "target": "kvcache.hybrid_state.recurrent_checkpoint_and_write_filter",
+     "ask": "按底层算子块长的整数倍划分递推状态缓存槽位",
+     "contract": "状态快照写出步距不小于 64 token"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "实现线性层跨卡 CP 时误搬全注意力键值环传或漏传衰减门",
+     "type": "CONFIG_TRAP",
+     "detail": "线性层跨卡并行无需环传庞大的键值张量，只需传递每头固定维状态与本段累积衰减门；但若只传状态增量而漏传累积衰减门，后段输出会严重失真。",
+     "observed_in": [],
+     "evidence": [
+      "rn3_ka_cake_gdn_cp"
+     ]
+    },
+    {
+     "title": "按逐词粒度落盘每头 64KB 状态快照会瞬间跑满显存写带宽",
+     "type": "PHYSICAL_WALL",
+     "detail": "单头 FP32 状态体积达 64KB，若每推进 1 个 token 都写回显存快照，算术强度会退回 O(1) 并被带宽墙卡死，必须用不小于 64 token 的页对齐步距摊薄写流量。",
+     "observed_in": [],
+     "evidence": [
+      "rn2_prefill_hybrid_linear_gdn_page64"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_ka_cudnn_linear_attn_bw",
+    "rn_ka_mamba2_ssd_dual",
+    "rn2_prefill_hybrid_linear_gdn_page64",
+    "rn3_ka_cake_gdn_cp",
+    "rn3_ka_cake_gdn_hostfree",
+    "rn3_ka_cake_kda_prefill_decode"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.linear_hybrid",
+   "domain": "kernels"
+  },
+  {
+   "id": "kernels.linear_hybrid.fp8_block_wy_linear_prefill",
+   "kind": "proposal",
+   "title": "块内 FP8 矩阵乘与 FP32 状态链混合精度线性预填核",
+   "summary": "设想方案：在分块线性预填核中让块内三角求逆与跨块主状态全程保持 FP32，仅把占预填运算量超 90% 的规整块矩阵乘在线按行量化至 FP8 Tensor Core 执行后再累加回主状态。",
+   "principles": [
+    "P01",
+    "P02",
+    "P11"
+   ],
+   "idea": {
+    "problem": "现有线性注意力与状态空间分块预填核在具备两倍 FP8 Tensor Core 算力的 Hopper 与 Blackwell GPU 上，依然全程采用 BF16 或 FP16 计算分块矩阵乘，导致长序列算力受限预填完全未能利用硬件原生 8-bit 矩阵吞吐。",
+    "insight": "在 WY 表示与状态空间对偶算法中，数值敏感的 C×C 下三角求逆占总浮点运算量不足 3%，超过 90% 都是规整块矩阵乘。只要让门控、求逆与跨块递推主状态保持 BF16/FP32，仅将块修正张量与每步只读的瞬态状态副本在线量化为 FP8（e4m3fn 或 MXFP8）送入矩阵核并以 FP32 累加回主状态，就能减半矩阵指令周期与跨核中间字节数，同时避免量化误差沿状态链跨块放大。",
+    "how": [
+     "第一阶段预处理核（K1）以 FP32/BF16 完成门控前缀、归一化与三角求逆，在输出块修正张量前按行在线量化为 e4m3fn 并写出每行 FP32 缩放因子。",
+     "第二阶段递推核（K2）常驻 FP32 主状态矩阵，每推进一块时生成只读瞬态 FP8 状态副本，调用 WGMMA 或 tcgen05 执行块矩阵乘并以 FP32 累加回主状态。",
+     "核末尾将输出块乘回对应的行缩放因子并转为 BF16 写回显存，保持对外算子接口与上下游层不变。"
+    ],
+    "when_to_think": "当硬件具备原生 FP8 Tensor Core（cap:fp8_tc），且在长文本预填（isl_p50 >= 16384）中观察到 BF16 线性分块核矩阵单元利用率超过 60%、排他耗时占整步预填超过 15% 时，值得立项验证。"
+   },
+   "variants": [
+    {
+     "name": "全矩阵乘 e4m3fn + FP32 状态",
+     "when": "运行在支持 FP8 Tensor Core 的 SM90、SM100、SM103 或 SM120 GPU 上，以 C=64 标准块长跑 isl_p50 >= 16384 长预填时适用。",
+     "note": "将块内交互与跨块状态投影两类矩阵乘均交由按行缩放的 e4m3fn 执行，跨块递推主状态全程驻留 FP32。"
+    },
+    {
+     "name": "仅块内 FP8 或 MXFP8",
+     "when": "在 64k 及以上超长上下文下模型对残差项 (v - S^T k) 精度敏感，或运行在支持微块缩放的 SM100/SM103/SM120 架构上时适用。",
+     "note": "将参与状态反馈的跨块矩阵乘保留为 BF16，或改用 32 元素一组的硬件 MXFP8 微块量化抑制长程残差漂移。"
+    }
+   ],
+   "merged_from": [
+    "kernels.linear_hybrid.fp8_block_wy_linear_prefill"
+   ],
+   "requires_traits": [
+    "cap:fp8_tc"
+   ],
+   "physics": "在 d=128、C=64 下每 token 约 164K FLOPs 中有超 93% 为块矩阵乘；转入 2x 吞吐的 FP8 Tensor Core 并扣除在线缩放开销后，理论耗时压至 BF16 的 55%–68%，跨核中间字节减少约 48%。",
+   "ceiling": "单算子理论加速上限约 1.45x–1.8x；目前社区尚无现成开源实现。",
+   "gain_sources": [
+    {
+     "source": "超 90% 分块矩阵乘转入双倍吞吐 FP8 Tensor Core（理论）",
+     "why": "通过 WGMMA 或 tcgen05 原生 FP8 指令将块矩阵乘峰值吞吐翻倍，直接缩短算力受限长预填的执行周期。",
+     "typical": "暂无实测数字（扣除量化开销后单算子耗时理论降低 30%–45%）",
+     "observed_in": [],
+     "evidence": [
+      "rn_ka_cudnn_linear_attn_bw"
+     ]
+    },
+    {
+     "source": "双核拆分下 K1 至 K2 跨核中间张量减半（理论）",
+     "why": "将 K1 落盘供 K2 读取的块张量由 2 字节 BF16 压为 1 字节 FP8 加行缩放因子，可削减约 48% 的跨核显存带宽。",
+     "typical": "暂无实测数字（跨核中间张量读写流量理论减少约 48%）",
+     "observed_in": [],
+     "evidence": [
+      "rn_ka_flashkda_chunk16_split"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "瞬态 FP8 状态副本投影误差经残差项跨块累积（理论）",
+     "symptom": "在 64k 及以上超长上下文评测中负对数似然（NLL）上升，或长文客观真题准确率出现退化。",
+     "cause": "门控增量残差 (v - S^T k) 依赖历史状态副本的内积投影，按行粗粒度 FP8 量化产生的微小截断误差会随分块递推逐步累积。",
+     "mitigation": "退回仅对不进入状态反馈的块内矩阵乘开启 FP8，或在支持架构上改用 1×32 细粒度 MXFP8 微块缩放。",
+     "observed_in": [],
+     "evidence": [
+      "rn_ka_fla_deltanet_wy"
+     ]
+    },
+    {
+     "issue": "在 C=16 短分块或短序列下在线缩放开销抵消加速收益（理论）",
+     "symptom": "在 C=16 小块长向量门控核或短文本输入下开启 FP8 量化后，算子实测并不比 BF16 基线更快。",
+     "cause": "块长仅为 16 时矩阵乘维度过窄难以吃满 FP8 指令吞吐，每 16 个 token 做一次按行最大值归约与缩放反倒占用了可观开销。",
+     "mitigation": "仅在块长 C=64 且打包有效总词数 T >= 4096 的长序列高算术强度路径上开启本混合精度核。",
+     "observed_in": [],
+     "evidence": [
+      "rn_ka_cudnn_linear_attn_bw"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TTFT",
+    "low_pct": 4,
+    "high_pct": 12,
+    "assumption": "在具备 cap:fp8_tc 的硬件上跑 16k 及以上预填，且线性状态层占预填总耗时不低于 25%",
+    "basis": "theory",
+    "evidence": [
+     "rn_ka_cudnn_linear_attn_bw"
+    ]
+   },
+   "evidence_tier": "theory",
+   "preconditions": [
+    "硬件支持 cap:fp8_tc，且算子内主状态与块内求逆全程保持 FP32",
+    "上线前通过 64k+ 长文 NLL 校验与满并发客观真题精度门禁"
+   ],
+   "implementations": [],
+   "validation_plan": {
+    "minimal_experiment": "单卡微测：在 C=64 线性预填核矩阵乘入口插入在线按行 e4m3fn 量化（主状态与求逆保持 FP32），在 T=32768,H=32,D=128 下实测算子耗时与长文 NLL。",
+    "success_criteria": "算子耗时较 BF16 基线核下降不低于 20%，64k NLL 绝对差不超过 0.002，并通过长文真题精度门禁。",
+    "kill_criteria": "即使退回仅对块内局部矩阵乘开启 FP8 仍突破精度退化门禁，或算子净提速不足 10% 时终止。",
+    "effort": "高"
+   },
+   "risks": [
+    "若模型对残差项 (v - S^T k) 量化噪声敏感而退回仅量化块内矩阵乘，算子提速收益将减半。",
+    "在 C=16 短分块下按块重算缩放因子的归约开销明显高于 C=64，会削弱矩阵核加速比。"
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_linear_hybrid_fp8_wy_proto",
+     "title": "原型开发块内 FP8 Tensor Core 矩阵乘与 FP32 状态链预填核",
+     "track": "long_term",
+     "trigger": "硬件支持 cap:fp8_tc 且长文预填中 BF16 线性核矩阵利用率高、占预填耗时超过 20% 时触发",
+     "expected_gain": "算子耗时降低 20%–40%，首字延迟（TTFT）降低 4%–12%",
+     "gain_estimate": {
+      "low_pct": 4,
+      "high_pct": 12,
+      "metric": "TTFT",
+      "basis": "theory"
+     },
+     "effort": "高",
+     "owner_role": "kernels",
+     "handoffs": [
+      "prefill",
+      "audit"
+     ],
+     "observed_in": [],
+     "evidence": [
+      "rn_ka_cudnn_linear_attn_bw"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "auditor",
+     "target": "audit.stats_and_accuracy_gates.longctx_repeat_and_modality_gates",
+     "ask": "在满并发下执行主评测集与长文集对原装基线的逐题精度对比",
+     "contract": "主集准确率 >= base * 98%，长文小集净少对 <= max(2 题, 3%)"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "严禁把跨块传递的递推主状态直接存成 FP8 原位累加",
+     "type": "ACCURACY_TRAP",
+     "detail": "e4m3fn 仅有 3 位有效尾数，若把跨块主状态本身存为 FP8 并多步累加微小块增量，会发生严重的大数吃小数截断并抹平长程记忆，主状态必须保持 FP32。",
+     "observed_in": [],
+     "evidence": [
+      "rn_ka_flashkda_chunk16_split"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_ka_flashkda_chunk16_split",
+    "rn_ka_cudnn_linear_attn_bw",
+    "rn_ka_fla_deltanet_wy",
+    "rn2_prefill_hybrid_linear_gdn_page64"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.linear_hybrid",
+   "domain": "kernels"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "kernels.linear_hybrid.tree_masked_spec_state_verify",
+   "why": "重复/价值低：仅留 1 个设想，树状态回滚归 specdec.verify_and_control"
+  }
+ ],
+ "domain": "kernels"
+}

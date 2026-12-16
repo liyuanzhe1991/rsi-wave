@@ -1,0 +1,72 @@
+[
+ {
+  "field": "id",
+  "type": "string (required, unique)",
+  "desc": "全局唯一节点主键与学习回执绑定 ID：L0=`<d>`（由索引动态发现，不写死领域数），L1=`<d>.<topic>`，L2=`<d>.<topic>.<method>`，op=`op_<d>_<slug>`，card=`<card_id>`，rn=`rn_<grp>_<slug>`，tool=`tool_<d>_<slug>`；关键词命中赋最高权重 3×。"
+ },
+ {
+  "field": "lvl",
+  "type": "enum (required): L0|L1|L2|op|card|rn|tool",
+  "desc": "知识树层级枚举：L0=领域总览，L1=专题物理与对比，L2=方法指南，op=可执行优化点，card=L3实测/陷阱/推导卡，rn=拆细外链引注，tool=剖析/复算脚本；供 `rsi kb find --level` 精确过滤。"
+ },
+ {
+  "field": "parent",
+  "type": "string (optional, L0省略)",
+  "desc": "直接父节点 ID（构成无环归属树，L0 无父节点省略该键）：L1→`<d>`，L2→`<d>.<topic>`，op/card→`<d>.<topic>.<method>`，rn→`ref_<slug>`，tool→`<d>` 或 `<method_id>`。"
+ },
+ {
+  "field": "title",
+  "type": "string (required, ≤80 chars)",
+  "desc": "紧凑可读标题（UTF-8 ≤80 字符）；`rn` 节点填来源短名加精确锚点（如 `FlashMLA README#Performance`），关键词检索赋权重 2×。"
+ },
+ {
+  "field": "sum",
+  "type": "string (required, ≤120 字/chars)",
+  "desc": "单句高密度摘要，硬上限 ≤120 字符（T18 契约测试强校验，超长拒绝构建）：L0 写浓缩使命，L1/L2/card/rn 写核心机理或定量结论，op 写触发条件与工时/收益简述；关键词检索赋权重 1×。"
+ },
+ {
+  "field": "traits",
+  "type": "string[] (optional, 空数组省略)",
+  "desc": "受控词表 `key:value` 标签数组。在 L2/op 上语义为硬前置条件 `requires_traits`（对标 kernel-hub RFC-0005 C-ELIGIBILITY，画像缺任一 trait 即硬过滤淘汰，根治空 `applicable_regimes` 导致的 P0 饱和）；在 card/rn 上语义为已核实工况标签，供匹配加分。"
+ },
+ {
+  "field": "status",
+  "type": "enum (optional, L0/L1省略): MEASURED_LOCAL|MEASURED_EXTERNAL|DOC_CLAIM|THEORY|LEGACY_BRANCH",
+  "desc": "证据等级：L2 取下属实现最高非废弃状态，op/card/rn 填自身证据等级。`LEGACY_BRANCH` 专标仅存于历史定制分支的开关或核文件，路由默认降权并禁止当作原装现成开关派发 quick_cherry_pick。"
+ },
+ {
+  "field": "role",
+  "type": "string (optional, rn可省)",
+  "desc": "单一归属角色 ID（对齐 `flow_spec` 角色注册表，如 `serving|sizing|prefill|decode|comm|kernels|kvcache|specdec|e2e|audit`）；L0/L1/L2/card/tool 继承领域 `owner_role`，op 取显式 `owner_role`。"
+ },
+ {
+  "field": "track",
+  "type": "enum (optional, 仅 lvl=op 必填): quick_cherry_pick|long_term|practice",
+  "desc": "优化点执行轨道（非 `op` 节点省略）：`quick_cherry_pick`（≤2h 现成开关/底层库/小补丁）、`long_term`（>2h 写核/移植/引擎接线，须含画像+Kineto触发与止损）、`practice`（sizing/e2e/audit 方法学动作）。"
+ },
+ {
+  "field": "sha256",
+  "type": "string (required, ^[0-9a-f]{16}$)",
+  "desc": "目标条目规范化内容的 SHA-256 前 16 位小写 hex 前缀（对齐 `study_align.py` 指纹口径，较 64 位每节点省 48B）：文件节点对磁盘字节计算，op 对所属方法内该 op 规范化 JSON 计算，rn 取 `snippet_sha256[:16]`；与 `id` 共同构成 `knowledge_receipt_r{n}.json` 防伪绑定。"
+ },
+ {
+  "field": "bytes",
+  "type": "int (required, ≤400)",
+  "desc": "本节点去除空值键后紧凑 UTF-8 JSON（`separators=(',',':')`）的精确字节数，硬上限 ≤400B（T18 校验；因深层节点 id+parent+path 静态开销达 150–210B，汉字 3B/字下 title+sum 宜精炼于 55 字内）；`rsi kb find/route` 逐条累加 `bytes <= 4096` 硬截断。"
+ },
+ {
+  "field": "path",
+  "type": "string (required, repo-relative)",
+  "desc": "宿主文件仓库根相对路径（严禁含机器绝对路径）：L0/L1/L2/card/tool 指向各自文件；内嵌项 op 指向所属 `GUIDE.md`、rn 指向所属 `refs/<ref_id>.json`（`rsi kb show` 凭节点 `id` 提取内嵌块，免重复拼接 `#<id>` 省 25–50B）。"
+ },
+ {
+  "field": "topics",
+  "type": "string[] (optional, 仅 lvl=rn, ≤4项)",
+  "desc": "外链引注挂载的 `<topic_id>` 或 `<method_id>` 数组（最多 4 项），将跨组共享的 `rn_*` 映射回领域树与角色过滤。"
+ },
+ {
+  "field": "yanked",
+  "type": "bool (optional, 默认false省略)",
+  "desc": "软下架布尔位（对标 RFC-0010 C-INDEX）：仅当存量卡 `retire` 或外链锚点永久失效时置 `true`；常规检索自动过滤，但保留索引记录供历史轮次回执验签。"
+ }
+]

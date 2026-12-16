@@ -1,0 +1,1079 @@
+{
+ "id": "audit.stats_and_accuracy_gates",
+ "category": "profiling_bench_and_audit",
+ "owner_role": "auditor",
+ "title": "性能统计显著性准入与成对客观真题精度门禁",
+ "summary": "同机单臂初筛与 ABBA 或双机交叉把关吞吐，配最小样本量与等延迟内插核验尾延迟，以冻结基线成对比对、防复读与混批探针守精度。",
+ "principles": [
+  "P08",
+  "P11",
+  "P12"
+ ],
+ "core_idea": "建立对比压测漂移抵消与客观真题成对翻转的统计检验账本：围绕时间槽排布（同机单臂、四臂 ABBA 或双机交叉）、SLA 等延迟前沿两点包夹内插、冻结基线同批次逐题成对评测及成组序贯早停四个旋钮，在有限评测卡时下同时控制误放行率与漏筛率。",
+ "model": {
+  "objective": "在给定测试卡时预算下拦截温升漂移、延迟滑动、数值退化、尾部循环复读与混批缓存碰撞造成的虚假收益或隐性劣化，同时避免真实提升被系统随机噪声淹没。",
+  "equations": [
+   "吞吐对称温漂抵消与等延迟内插：节点 k 在时间槽 t 的吞吐读数含延迟滑动项 κ · (L - L_sla)、节点静态差 δ_k、线性温漂 β · t 与随机噪声；四臂序列 A_1 → B_1 → B_2 → A_2 令双臂平均采样时刻相等以消去 β · t，保守净收益满足 (mean(B) - mean(A) - |A_2 - A_1|) / mean(A) ≥ δ_min 且均值差大于 2σ 时显著；双臂延迟偏离 L_sla 时取两侧相邻实测点按权重 w = (L_sla - L_1) / (L_2 - L_1) ∈ [0, 1] 凸组合内插，且 q 分位尾延迟方差反比于 N · f(Q_q)^2。",
+   "成对真题翻转方差与尾部复读检测：候选与冻结基线锁定相同提示模板、相同动态 batch 大小、贪婪解码且服务端真实解码生成不少于 2 个 token 时，模板与并行归约偏差成对抵消，净失分 n_10 - n_01 的二项方差仅由不一致翻转题数 n_10 + n_01 决定；同时结合长输出文本的 zlib 压缩比拦截循环复读退化，并在关闭忽略结束符下复核自然投机接受率。"
+  ],
+  "tradeoffs": [
+   "同机单臂共用基线初筛 vs 四臂 ABBA 或双机交叉：K 个候选在同机共用一次基线仅需 (1 + K) 个时间槽，可消去 δ_k 大幅省初筛卡时，但留有单槽温漂 β · Δt；当候选收益接近温漂与起机底噪时，改用单机 ABBA 或两台同构空闲机同步 AB/BA 交叉才能剥离顺序温漂并将双机墙钟耗时减半。",
+   "定并发单点直比 vs 等延迟前沿包夹内插：固定并发度单点直比省去多点扫压，但易把放大 batch 推高延迟换来的吞吐增长误判为算子提速；双臂延迟明显偏移时，在 SLA 边界两侧各测一点做凸组合内插可还原等延迟净收益，避免全曲线密集扫点。",
+   "全量题集固定评测 vs 分层快筛及序贯早停：数千题全量成对评测对微幅退化检出功效高但耗卡时；先跑分层小集快筛或按预设消耗边界做序贯似然比早停，可在总误放行率受控下提前淘汰劣化与无收益候选，但早停通过点的收益均值带向上选择偏倚，不宜直接用于容量外推。",
+   "全局批次不变确定性算子 vs 评测期同并发控制：开启批次不变归约核能彻底消除动态拼批带来的浮点非结合律波动，但显著拉低线上算子吞吐；仅在成对评测时对齐双臂并发度与请求序列，即可不损线上性能而压低归约噪声。"
+  ],
+  "breaks_when": [
+   "节点在长窗口后段触及功耗墙或散热极限触发阶跃式非线性降频，首尾基线极差 |A_2 - A_1| 急剧放大，四臂线性温漂抵消失效。",
+   "预填与解码分离部署下评测题仅生成单个输出 token（首 token 由预填实例产出而未入解码步），导致解码侧改动处于零覆盖漏检状态。",
+   "等延迟包夹两点跨越 GPU 线程块波次跳变使局部吞吐延迟曲线非单调，或多适配器与多模态混批时前缀哈希漏拼模态键引发跨请求静默污染。"
+  ]
+ },
+ "physics": "吞吐对称温漂抵消与等延迟内插：节点 k 在时间槽 t 的吞吐读数含延迟滑动项 κ · (L - L_sla)、节点静态差 δ_k、线性温漂 β · t 与随机噪声；四臂序列 A_1 → B_1 → B_2 → A_2 令双臂平均采样时刻相等以消去 β · t，保守净收益满足 (mean(B) - mean(A) - |A_2 - A_1|) / mean(A) ≥ δ_min 且均值差大于 2σ 时显著；双臂延迟偏离 L_sla 时取两侧相邻实测点按权重 w = (L_sla - L_1) / (L_2 - L_1) ∈ [0, 1] 凸组合内插，且 q 分位尾延迟方差反比于 N · f(Q_q)^2。；成对真题翻转方差与尾部复读检测：候选与冻结基线锁定相同提示模板、相同动态 batch 大小、贪婪解码且服务端真实解码生成不少于 2 个 token 时，模板与并行归约偏差成对抵消，净失分 n_10 - n_01 的二项方差仅由不一致翻转题数 n_10 + n_01 决定；同时结合长输出文本的 zlib 压缩比拦截循环复读退化，并在关闭忽略结束符下复核自然投机接受率。",
+ "glossary": [
+  {
+   "term": "ABBA / 双机 AB-BA",
+   "plain": "单机 A1→B1→B2→A2 消线性温漂，或双同型机同步跑 A→B 与 B→A 兼消节点差且墙钟减半。"
+  },
+  {
+   "term": "Goodput",
+   "plain": "同时满足 TTFT/TPOT 门槛且分母含超时报错的有效吞吐。"
+  },
+  {
+   "term": "等延迟前沿内插",
+   "plain": "目标延迟两侧紧邻点凸组合内插，消放宽延迟换吞吐的混淆。"
+  },
+  {
+   "term": "动态批归约非确定性",
+   "plain": "温度 0 时变批大小改浮点累加序，引 1%–2.2% 波动。"
+  },
+  {
+   "term": "zlib 复读与规范快进",
+   "plain": ">=200B 压缩比 <0.15 筛复读；结构化按词表填确定片段（ff-tokens）。"
+  },
+  {
+   "term": "α 消耗与 SPRT",
+   "plain": "预分误报预算或累计似然比，控误报下让退化补丁早停。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "闭环初筛或合流消漂移（不保证全面）",
+   "requires_traits": [
+    "arrival:closed_loop"
+   ],
+   "num": {
+    "tpot_ms": "<9999"
+   },
+   "first_methods": [
+    "audit.stats_and_accuracy_gates.single_arm_and_abba_drift_gate"
+   ]
+  },
+  {
+   "when": "开环严 p99 或延迟偏移内插（不保证全面）",
+   "requires_traits": [
+    "arrival:open_qps"
+   ],
+   "num": {
+    "ttft_p99_s": "<=5",
+    "tpot_ms": "<=100"
+   },
+   "first_methods": [
+    "audit.stats_and_accuracy_gates.tail_quantile_and_iso_slo_frontier",
+    "audit.stats_and_accuracy_gates.single_arm_and_abba_drift_gate"
+   ]
+  },
+  {
+   "when": "严精度验证量化、算子或缓存（不保证全面）",
+   "requires_traits": [
+    "acc_gate:strict"
+   ],
+   "first_methods": [
+    "audit.stats_and_accuracy_gates.paired_full_eval_and_nondeterminism",
+    "audit.stats_and_accuracy_gates.longctx_repeat_and_modality_gates"
+   ]
+  },
+  {
+   "when": "长文、稀疏滑窗、结构化或多模态（不保证全面）",
+   "requires_traits": [
+    "work:longctx"
+   ],
+   "num": {
+    "isl_p50": ">=24576"
+   },
+   "first_methods": [
+    "audit.stats_and_accuracy_gates.longctx_repeat_and_modality_gates",
+    "audit.stats_and_accuracy_gates.sequential_sprt_early_stop_gate"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "audit.stats_and_accuracy_gates.single_arm_and_abba_drift_gate",
+   "kind": "established",
+   "title": "同节点单臂初筛与四臂 ABBA / 双机交叉漂移抵消门禁",
+   "summary": "单点候选在同一独占节点复用基线仅跑单臂（净增 >= 3%）快速初筛；合流候选采用四臂 ABBA 或双机同步 AB/BA 交叉抵消温漂与节点静态差，保守净收益 >= 0.5% 且大于 2σ 方可签发收据。",
+   "principles": [
+    "P12"
+   ],
+   "merged_from": [
+    "audit.stats_gates.single_arm_screen",
+    "audit.stats_gates.abba_drift_2sigma"
+   ],
+   "variants": [
+    {
+     "name": "同机单臂初筛",
+     "when": "同一轮并行探索 K >= 2 个单点改动，仅判定是否进入合流候选池时",
+     "note": "同机共享一次基线 A，过 64 题冒烟后跑一次单臂 B，净增 >= 3% 入池，不得替代正式统计收据。"
+    },
+    {
+     "name": "单机 ABBA vs 双机 AB/BA",
+     "when": "合流仅有 1 台空闲节点 vs 有 2 台同型号空闲节点（同臂差 <= 20%）时",
+     "note": "单机 A1→B1→B2→A2 对称消温漂（共享 B 时仅由 A1/A2 估标准误）；双机同步跑 AB 与 BA 兼消节点差且墙钟减半。"
+    }
+   ],
+   "idea": {
+    "problem": "单点探索逐个跑满四臂耗费巨量卡时；而多改动合流净收益常在 0.5%–5%，按先后顺序测 A→B 极易把连续满载热降频误判为退化，或把起机与节点波动当成提升。",
+    "insight": "吞吐读数叠加了节点静态差 δ_k、满载线性温升 β·t 与起机波动。单点筛选绑同一 0 MiB 独占节点与随机种子即可消去 δ_k，用 >= 3% 门槛压制起机噪声，把总压测槽位从 4K 压至 1+K；合流跑单机四臂 ABBA（双臂采样时刻均值相等消去 β·t）或双机同步 AB/BA 交叉（兼消 δ_k 与时间差且墙钟减半），扣除首尾漂移配 0.25% 底噪下限即可守住 >= 0.5% 真实收益。",
+    "how": [
+     "在 0 MiB 独占机取回代误差 <= 15% 工作点（180–600 秒）测一次 A；候选过 64 题冒烟后带唯一 cache_salt 预热跑单臂 B，核验 cancelled == 0 且净增 >= 3% 后进入合流池。",
+     "锁定合流提交并用 tar -x 增量覆盖以保留预编译 .so；两台同型机（差 <= 20%）同步跑 AB/BA，单机连续热身跑 ABBA（共享 B 容器时清空全层可驱逐池并设 b_shared_container=True）。",
+     "运行 rsi stats-gate --out-receipt 核验扣除锚点漂移后的保守净收益 g - d >= 0.5% 且均值差 > 2σ，签发带 SHA256 绑定的收据。"
+    ],
+    "when_to_think": "多分支探索需要快速筛选单点改动，或合流后在固定延迟点确认 0.5%–5% 净收益申领正式压测令牌时。"
+   },
+   "physics": "单臂比(1+K)/(4K)。ABBA：d=|A2-A1|/|mean_A|*100%，sd_A=|A1-A2|/√2，sd_B=|B1-B2|/√2，spread=sd_A(共享B) 或 hypot(sd_A,sd_B)/√2，σ_diff=max(0.0025|mean_A|,spread)；双机(s_dir∈{±1})：d_X=s_dir*(X_B-X_A)，d_Y=s_dir*(Y_B-Y_A)，raw_diff=(d_X+d_Y)/2，d_ord=|d_X-d_Y|/2，d=d_ord/mean_A*100%，σ_diff=max(0.0025·mean_A,d_ord)。放行：(g-d>=0.5%)∧(raw_diff/σ_diff>2)∧(gap<=20%)。",
+   "gain_sources": [
+    {
+     "source": "同节点共享基线 A 的单臂初筛大幅压缩探索压测卡时",
+     "why": "基线 A 只在独占节点测量一次，每个探索候选仅付出 1 个压测时间槽而非完整的 4 槽对比。",
+     "typical": "并行筛选 K=4..8 个单点候选时节省 68%–72% 压测卡时",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8+EP8"
+     ],
+     "evidence": [
+      "rn_sz_fact_v3_anchor_val",
+      "rn_ea_stats_abba_gate"
+     ]
+    },
+    {
+     "source": "四臂 ABBA 与双机交叉抵消热漂移并减半合流门禁墙钟",
+     "why": "利用对称时间槽消去满载温升与节点静态差，单机复用 B 容器还省去一次冷重启与捕图。",
+     "typical": "双机交叉省 45%–50% 墙钟，单机复用 B 省 15%–25% 耗时，稳定分辨 >= 0.5% 净收益",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，B4 200k 解码 ABBA"
+     ],
+     "evidence": [
+      "rn_ea_stats_abba_gate",
+      "rn_ea_stats_crossover_gate",
+      "rn_ea_stats_shared_container_sigma",
+      "rn2_ea_reanchor_anatomy_bucket"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "跨异构 CPU 节点单臂直比，或节点存在后台进程争抢 GPU",
+     "symptom": "相同代码在两台机器上吞吐相差 5%–20%，或同配置重跑方差剧增。",
+     "cause": "异构 CPU 与 NUMA 存在发射速率差；后台 GPU 争抢使算子慢约 21%、标准差放大 30 倍。",
+     "mitigation": "单臂筛选严格绑定同一 0 MiB 独占机，双机交叉前核验同臂差 <= 20%。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，双路异构 EPYC"
+     ],
+     "evidence": [
+      "rn_ea_health_gpu_contention_30x",
+      "rn_ea_health_epyc_mixed_cpu"
+     ]
+    },
+    {
+     "issue": "预热污染正式前缀池、换臂漏清可驱逐池或试次间长休眠降温",
+     "symptom": "活跃 token_usage 为 0 但下轮仍命中 4,096 词残留前缀，或冷卡首臂因短时睿频虚快 1%–3%。",
+     "cause": "预热未加盐隔离哈希，清存漏掉可驱逐树，且试次间休眠破坏了满载功耗与结温稳态。",
+     "mitigation": "预热注入唯一 cache_salt，换臂清空全层池，A1 前连续满载热身并禁长休眠。",
+     "evidence": [
+      "rn_ea_preflight_vllm_cache_salt",
+      "rn_ea_preflight_flush_evictable_blind",
+      "rn2_ea_reanchor_stale_probe",
+      "rn_ea_phys_sleep_breaks_steady_state"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "门禁卡时/墙钟",
+    "low_pct": 45,
+    "high_pct": 72,
+    "assumption": "并行初筛 K=3..8 个单点候选可省 60%–72% 压测卡时，合流双机同步交叉可省 45%–50% 墙钟。",
+    "basis": "verified",
+    "evidence": [
+     "rn_ea_stats_abba_gate",
+     "rn_ea_stats_crossover_gate",
+     "rn_sz_fact_v3_anchor_val"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "RSI Bench, Screen & Stats Gate",
+     "where": "rsi/bench_pd.py, s2_flow.py & gates_stats.py",
+     "verified_platforms_dtypes": "SM90–120 全精度",
+     "verified_models": "DeepSeek-V4.1-Flash, GLM-5.3-Flash",
+     "perf_and_pitfalls": "施加 0.25% 相对标准误底噪、>= 0.5% 保守净收益、> 2σ 显著性、双机差 <= 20% 与 SHA256 收据校验。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，B4 200k ABBA"
+     ],
+     "refnotes": [
+      "rn_sz_fact_v3_anchor_val",
+      "rn_ea_stats_abba_gate",
+      "rn_ea_stats_crossover_gate",
+      "rn_ea_stats_shared_container_sigma",
+      "rn_ea_comp_receipt_sha256_bind"
+     ]
+    },
+    {
+     "name": "vLLM Warmup Salt & InferenceMAX",
+     "where": "vLLM bench serve & InferenceMAX",
+     "verified_platforms_dtypes": "SM90–120 全精度",
+     "verified_models": "Llama-3.1-70B, DeepSeek-R1/V3",
+     "perf_and_pitfalls": "预热阶段自动注入唯一 cache_salt 隔离块哈希，防止污染正式窗口前缀命中率。",
+     "status": "DOC_CLAIM",
+     "refnotes": [
+      "rn_ea_preflight_vllm_cache_salt",
+      "rn_sz_infmax_concurrency_sweep"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_audit_stats_and_accuracy_gates_same_node_1arm",
+     "title": "单点探索带盐预热复用同机基线 A 跑单臂，合流采用双机同步 AB/BA 或共享 B 容器跑 ABBA",
+     "track": "practice",
+     "trigger": ">= 2 个单点提案并行初筛或合流准入正式压测前",
+     "expected_gain": "筛选压测卡时压至 (1+K)/(4K)，双机交叉将合流门禁墙钟减半",
+     "gain_estimate": {
+      "low_pct": 45,
+      "high_pct": 72,
+      "metric": "门禁卡时/墙钟",
+      "assumption": "共享 A 或双机交叉",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "auditor",
+     "evidence": [
+      "rn_sz_fact_v3_anchor_val",
+      "rn_ea_stats_crossover_gate",
+      "rn_ea_stats_shared_container_sigma"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "e2e",
+     "target": "e2e.deploy_and_benchmark.repro_deploy_so_guard_and_cleanup",
+     "ask": "部署时采用增量覆盖保留预编译 .so，并在同容器换臂间彻底清空全层级缓存",
+     "contract": "各节点 .so 扩展加载完好且换臂后全层可驱逐词元严格归零"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "整目录挂载遮蔽预编译 .so 反转收益，或截止丢慢单与全零输入掩盖降频",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "整目录挂载遮蔽 .so 会引入约 3.5% 纯 Python 回退损耗，足以把 +3% 真收益测成负值；限时丢弃慢单会虚抬吞吐，全零输入则会掩盖真实功耗降频。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8+EP8 双机彩排"
+     ],
+     "evidence": [
+      "rn2_ea_reanchor_bind_mount_so_t41",
+      "rn_ea_phys_trtllm_duration_drop",
+      "rn_ea_phys_idle_gap_and_zero_input",
+      "rn_ea_phys_power_cap_overrides_lgc"
+     ]
+    }
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_audit",
+   "topic": "audit.stats_and_accuracy_gates",
+   "domain": "audit"
+  },
+  {
+   "id": "audit.stats_and_accuracy_gates.tail_quantile_and_iso_slo_frontier",
+   "kind": "established",
+   "title": "尾延迟最小样本量门禁与等延迟前沿包夹内插",
+   "summary": "通过稳态窗口时长与最小样本数下限、剔除冷启动首片、含错分母 Goodput 及小样本二项惩罚防止 p99 尾延迟虚低，并在目标延迟两侧包夹内插以消除延迟滑动混淆。",
+   "principles": [
+    "P05",
+    "P08",
+    "P12"
+   ],
+   "merged_from": [
+    "audit.stats_gates.window_quantile_goodput_gate",
+    "audit.stats_gates.iso_sla_frontier_gate"
+   ],
+   "variants": [
+    {
+     "name": "闭环双点包夹内插",
+     "when": "闭环定并发压测（closed_loop）且两臂 TPOT 或 TTFT 偏移 > 3% 时",
+     "note": "在 L_sla（或 1000/TPOT）两侧测紧邻并发点做 w ∈ [0, 1] 凸组合内插并传播标准误，严禁越界外推。"
+    },
+    {
+     "name": "开环最大合规 QPS",
+     "when": "开环到达（open_qps）含严格 p99 约束，或长请求样本落在 300 <= N < 1,000 时",
+     "note": "跑 >= 600 秒剔除首片冷启动后搜最大合规 λ* 算含错 Goodput；小样本按二项 95% 上界调高分位秩次。"
+    }
+   ],
+   "idea": {
+    "problem": "短窗口、混入冷启动首片或分母漏算超时错单会低估 p99 违约率；而改动联动改变吞吐与延迟，或开环未饱和区吞吐恒等于发送率时，单点直比会误放行假提速或漏判真收益。",
+    "insight": "p99 尾延迟方差反比于 N·f(Q_q)^2，须保证最小完结样本或加小样本二项置信惩罚，并将错单计入 Goodput 分母。定并发吞吐混有延迟滑动项 κ·ΔL；唯有在目标延迟 L_sla 两侧不跨未测 SM 波次边界紧邻包夹内插（权重平方和 <= 1 不放大方差），或开环二分搜最大合规 QPS，才能等延迟无偏比容量。",
+    "how": [
+     "在线压测保持 >= 600 秒且完结样本 N >= 600，多进程客户端开 --slice-duration 剔除冷启动首片并开 --goodput（分母含错单）；300 <= N < 1,000 时施加二项惩罚。",
+     "定并发下两臂 TPOT/TTFT 偏移 > 3% 时，补测紧邻 L_sla 两侧的 c_low 与 c_high，按 w ∈ [0, 1] 线性内插吞吐与标准误后再跑 ABBA。",
+     "开环泊松或突发负载下，用二分法定位同时满足 p99 TTFT 与 TPOT 的最大可持续请求率 λ*。"
+    ],
+    "when_to_think": "压测含严格 p99 尾延迟门槛、采用开环请求率发压，或评估投机解码、分块与批上限等联动改变吞吐和延迟的改动时。"
+   },
+   "physics": "超限 K~Binomial(N,1-q)，允许超限 k_max 满足 Σ_{j=0}^{k_max} C(N,j)(1-q)^j q^{N-j}<=α。开环 W_q∝(ρ/(1-ρ))·(c_a^2+c_s^2)/2。包夹 w=(L_sla-L_1)/(L_2-L_1)∈[0,1]，Ŷ_iso=(1-w)Y_1+wY_2，Var=(1-w)^2σ_1^2+w^2σ_2^2<=max(σ_1^2,σ_2^2)；开环搜最大合规 λ*。",
+   "gain_sources": [
+    {
+     "source": "样本下限、小样本二项惩罚与含错分母 Goodput 阻断容量高估",
+     "why": "防止小样本漏采长尾慢单或漏计错单美化尾延迟，并阻断拿离线吞吐乘固定系数冒充在线容量。",
+     "typical": "8×SM103 FP4 实测 Server/Offline 吞吐比在 85.36%–97.87% 变动，直接实测规避最高 14.6% 折算高估",
+     "observed_in": [
+      "DeepSeek-R1@DGX B300(SM103)，FP4 MLPerf v6.1",
+      "gpt-oss-120b@DGX B300(SM103)，FP4 MLPerf v6.1"
+     ],
+     "evidence": [
+      "rn_ea_stats_mlperf_early_stop",
+      "rn_sz_aiperf_goodput_frac",
+      "rn2_ea_mlperf_server_offline_gap"
+     ]
+    },
+    {
+     "source": "双点包夹等延迟内插与多进程去首片还原真实吞吐-延迟前沿",
+     "why": "剥离定并发下 5%–15% 延迟滑动混淆，同时消除首片冷启动污染与单核客户端 GIL 压制。",
+     "typical": "剔除首片冷启动使 TTFT 从 545 ms 回归稳态 344–388 ms（-30%）；1000 QPS 多进程消除 7.2x 压制；局部包夹省 60%–75% 扫点",
+     "evidence": [
+      "rn_ea_phys_iso_interactivity",
+      "rn_ea_monitor_timeslice_warmup",
+      "rn2_ea_bench_aiperf_multiprocess",
+      "rn2_ea_bench_client_gil_7x"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "投机解码混用块间隔 ITL 与每词 TPOT，或在开环未饱和区直接比吞吐",
+     "symptom": "开启投机后整句更快但 ITL 翻倍；开环下 p99 降 > 20% 但两臂吞吐差 < 0.1% 被误拒。",
+     "cause": "投机单帧返多词使帧间 ITL 与均摊 TPOT 分化；开环未饱和区吞吐严格等于客户端发送率。",
+     "mitigation": "统一锁定服务端词数均摊的 TPOT 口径；开环改为搜索满足 p99 的最大可持续 QPS。",
+     "evidence": [
+      "rn2_ea_vllm_itl_vs_tpot_specdec",
+      "rn_ea_phys_mlperf_server_poisson"
+     ]
+    },
+    {
+     "issue": "变长长链推理误套固定短窗检验，或在拐点直接样条插值单卡成本",
+     "symptom": "重尾输出频繁误触 TEST04 短窗报警，或在帕累托拐点附近内插成本剧烈振荡。",
+     "cause": "长链重尾输出主导短窗方差；成本与吞吐呈倒数非线性，对倒数做样条插值易过冲。",
+     "mitigation": "跑 >= 600 秒同种子完整轨迹；先线性内插等延迟吞吐，再除以单卡成本换算。",
+     "evidence": [
+      "rn2_ea_mlperf_test01_test04",
+      "rn_sz_infx_pareto_tco_spline"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "偏差消除与扫点节省",
+    "low_pct": null,
+    "high_pct": null,
+    "assumption": "规避最高 14.6% 离线折算高估、5%–15% 延迟滑动混淆与 7.2x 单核客户端压制，扫点减少 60%–75%。",
+    "basis": "verified",
+    "evidence": [
+     "rn2_ea_mlperf_server_offline_gap",
+     "rn2_ea_bench_client_gil_7x",
+     "rn_ea_phys_iso_interactivity"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "MLPerf LoadGen & AIPerf Goodput",
+     "where": "inference_rules.adoc & aiperf",
+     "verified_platforms_dtypes": "SM90–120 全精度",
+     "verified_models": "DeepSeek-R1, gpt-oss-120b",
+     "perf_and_pitfalls": "二分搜索 p99 合规 QPS 并收紧小样本分位秩次；10 进程客户端以含错单总数计算真实 Goodput。",
+     "status": "MEASURED_EXTERNAL",
+     "observed_in": [
+      "DeepSeek-R1@DGX B300(SM103)，FP4 MLPerf v6.1"
+     ],
+     "refnotes": [
+      "rn_ea_stats_mlperf_early_stop",
+      "rn2_ea_mlperf_loadgen_modes",
+      "rn2_ea_mlperf_server_offline_gap",
+      "rn2_ea_bench_aiperf_multiprocess",
+      "rn_sz_aiperf_goodput_frac"
+     ]
+    },
+    {
+     "name": "InferenceX & vLLM Goodput",
+     "where": "InferenceX & vllm bench serve --goodput",
+     "verified_platforms_dtypes": "SM90–120 全精度",
+     "verified_models": "DeepSeek-R1/V3, Qwen3-235B",
+     "perf_and_pitfalls": "按目标 1000/TPOT 区间线性内插单卡吞吐送入统计门禁，支持 Gamma 突发到达压测。",
+     "status": "DOC_CLAIM",
+     "refnotes": [
+      "rn_ea_phys_iso_interactivity",
+      "rn_sz_infx_iso_interactivity",
+      "rn2_ea_vllm_goodput_slo",
+      "rn2_ea_vllm_burstiness_gamma"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_audit_stats_and_accuracy_gates_timeslice_goodput",
+     "title": "启用多进程切片剔除冷启动首片并算含错 Goodput，延迟差 > 3% 时在 SLA 两侧包夹内插后跑 ABBA",
+     "track": "quick_cherry_pick",
+     "trigger": "含严格 p99 门槛、请求率 > 100 QPS 或两臂定并发延迟偏移 > 3% 时",
+     "expected_gain": "消除首片冷启动与单核 GIL 压制，剥离牺牲延迟换来的表观吞吐假阳性",
+     "gain_estimate": {
+      "low_pct": 10,
+      "high_pct": 80,
+      "metric": "测量偏差缩减",
+      "assumption": "对比单进程或未内插",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "auditor",
+     "evidence": [
+      "rn2_ea_bench_aiperf_multiprocess",
+      "rn_ea_phys_iso_interactivity",
+      "rn_ea_monitor_timeslice_warmup"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "sizing",
+     "target": "sizing.capacity_and_pd_planning.goodput_pareto_and_tco",
+     "ask": "提供目标延迟 L_sla 两侧紧邻的实测并发容量包络点",
+     "contract": "满足内插权重 w ∈ [0, 1] 且两点之间不跨越未测的 SM 波次边界"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "离线吞吐固定折算在线、内插权重越界外推或 N=150 小样本直读 p99",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "Server/Offline 比跨模型在 85.36%–97.87% 间变化；w ∉ [0, 1] 越界外推易踩中波次跳升；仅 150 条样本直读 p99 极易漏检真实违约。",
+     "observed_in": [
+      "DeepSeek-R1@DGX B300(SM103)，FP4 MLPerf v6.1"
+     ],
+     "evidence": [
+      "rn2_ea_mlperf_server_offline_gap",
+      "rn_sz_solver_no_extrap_skew",
+      "rn_ea_stats_mlperf_early_stop"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_ea_stats_abba_gate"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_audit",
+   "topic": "audit.stats_and_accuracy_gates",
+   "domain": "audit"
+  },
+  {
+   "id": "audit.stats_and_accuracy_gates.paired_full_eval_and_nondeterminism",
+   "kind": "established",
+   "title": "冻结基线逐题成对评测与动态批非确定性控制",
+   "summary": "准备期一次性只读固化原装基线与 64 题快筛子集；合流期匹配补全与对话端点、锁定外部提示模板与双臂相同批大小以消除 1%–2.2% 动态归约波动，强制生成 >= 2 词并传停止词逐题比对主集（>= 基线×98%）。",
+   "principles": [
+    "P11",
+    "P12"
+   ],
+   "merged_from": [
+    "audit.accuracy_gates.paired_full_eval",
+    "audit.accuracy_gates.lmeval_suite_and_nondeterminism"
+   ],
+   "variants": [
+    {
+     "name": "64 题快筛 vs 千题合流",
+     "when": "单点非逐位改动探索初筛 vs 多改动合流进入正式压测前的全栈终审",
+     "note": "单点跑只读 64 题省 > 90% 词元；合流满并发全栈跑 >= 500 题主集比对冻结基线，要求 >= 基线 × 98%（严苛档 99%/99.9%）。"
+    },
+    {
+     "name": "端点匹配与同批消噪",
+     "when": "多选对数概率题 vs 自由生成题，以及跨批次并发对比精度时",
+     "note": "多选题走 local-completions；生成题传 stop 词、锁外部 Jinja2 并固定双臂同 batch_size 消去最高 2.21% 归约波动。"
+    }
+   ],
+   "idea": {
+    "problem": "每轮重跑原装基线耗双倍机时；分离部署用 1 词短答题会让解码核错误完全漏检；而错选评测端点、模板改写或双臂动态批大小不同，会在贪婪解码下引入 1%–2.21% 波动与续写污染。",
+    "insight": "观测准确率 A_obs = A_model + Δ_template + Δ_kernel(bs) + Δ_extract：原装基线一次 SHA256 只读固化省一半机时，同题成对翻转差 L = n_10 - n_01 抵消题目难度方差。temperature=0 下变批仍会改变分块核归约顺序；锁定双臂同并发与 batch_size、外部固定 Jinja2 模板、传 stop 词并限生成 >= 2 词，可零开销消除归约波动并确保请求穿过解码核。",
+    "how": [
+     "在原装基线跑通千题级客观主集（>= 500 题），写只读锁固化哈希与 64 道分层抽样题；单点非逐位改动先跑 64 题快筛。",
+     "对数概率多选题走 local-completions 配本地分词；自由生成题外部固定 Jinja2 模板，单轮少样本关闭多轮转换并传 stop 词（思维链上限设 32,768）。",
+     "合流在真实服务端锁定双臂同并发与 batch_size 并开 --log_samples，拦截 < 2 解码词响应，核验主集准确率 >= 基线 × 98%。"
+    ],
+    "when_to_think": "修改量化精度、替换算子或启用异步投机验证，及排查 temperature=0 跨批波动 1%–2% 或补全续写掉点时。"
+   },
+   "physics": "变 bs 实测 |Δ_kernel(bs)|=2.21%(BoolQ bs=16 vs 32)，锁模板与同 bs 对消。翻转差 L=n_10-n_01，Var(L)≈n_10+n_01；K 轮机时 2K→1+K。P/D 解码词数 max(0,T_comp-1)，限 T_comp>=2。",
+   "gain_sources": [
+    {
+     "source": "原装基线只读固化复用与 64 题分层子集快速初筛",
+     "why": "同权重与评测集下原装基线只跑一次，单点改动数分钟内用 64 题即可淘汰掉点补丁。",
+     "typical": "节省约 50% 基线机时与 90%–94% 单点快筛词元（64 题曾当场拦截 -6.25pt 退化候选）",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)",
+      "GLM-5.3@RTX PRO 6000D(SM120)，NVFP4/FP8 MTP"
+     ],
+     "evidence": [
+      "rn_ea_acc_paired_gate_thresholds",
+      "rn_ea_acc_r1_unified_pass",
+      "rn2_sd_glm53_t08_mtp_acc"
+     ]
+    },
+    {
+     "source": "同批大小锁定、stop 停止词与 >= 2 解码词门禁消除假掉点与漏检",
+     "why": "零推理损耗消除变批归约偏移与答后续写覆盖，并强制每题至少经历一次真实解码步。",
+     "typical": "支撑 MMLU 14,042 题与带 stop 的 GSM8K 1,319 题零污染通过，消除最高 2.21pt 变批波动",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，共享专家FP8"
+     ],
+     "evidence": [
+      "rn2_ea_acc_batch_nondeterminism",
+      "rn2_ea_lmeval_log_samples",
+      "rn2_ea_reanchor_gsm8k_stop",
+      "rn_ea_acc_no_1token_masking"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "分离部署用 1 词题漏检解码核错误，或补全接口漏传 stop 引发续写污染",
+     "symptom": "解码核算错但单字母多选题得分不变，或数学题答对后续写新题覆盖末尾数字致得分暴跌。",
+     "cause": "首词由预填节点产出，1 词作答根本不进解码核；缺 stop 词时末尾提取器会抓错续写数字。",
+     "mitigation": "强制拦截 completion_tokens < 2 的评测结果，并为补全任务显式注入题目边界 stop 词。",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，共享专家FP8"
+     ],
+     "evidence": [
+      "rn_ea_acc_no_1token_masking",
+      "rn2_ea_reanchor_gsm8k_stop"
+     ]
+    },
+    {
+     "issue": "误用 chat 端点跑对数概率多选题，或默认 2,048 词上限截断长思维链",
+     "symptom": "跑 MMLU 抛 NotImplementedError，少样本分隔符偏移，或思维链未出答案即被截断判错。",
+     "cause": "chat 接口无输入提示 logprobs，聊天模板会改写少样本格式，且 2,048 词上限不够容纳完整推理链。",
+     "mitigation": "多选题改用 local-completions，单轮少样本传 --fewshot_as_multiturn false，思维链上限设 32,768。",
+     "evidence": [
+      "rn2_ea_acc_lmeval_endpoints",
+      "rn2_ea_acc_lmeval_delimiter_multiturn",
+      "rn2_ea_acc_suite_coverage"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "评测机时节省",
+    "low_pct": 50,
+    "high_pct": 90,
+    "assumption": "多轮共享只读基线节省约 50% 基线机时，单点 64 题快筛节省 90%–94% 生成词元。",
+    "basis": "verified",
+    "evidence": [
+     "rn_ea_acc_paired_gate_thresholds",
+     "rn2_sd_glm53_t08_mtp_acc"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "RSI Paired Gate & Harness",
+     "where": "rsi/gates_stats.py, accuracy_v3.py & openai_accuracy_harness.py",
+     "verified_platforms_dtypes": "SM90–120 全精度",
+     "verified_models": "DeepSeek-V4.1-Flash, GLM-5.3-Flash",
+     "perf_and_pitfalls": "核验主集 >= 基线 × 98%、显式传 stop 停止词、拦截 < 500 题或 < 2 解码词并校验 SHA256 签名。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，953/1024 vs 955/1024"
+     ],
+     "refnotes": [
+      "rn_ea_acc_paired_gate_thresholds",
+      "rn_ea_acc_r1_unified_pass",
+      "rn_ea_acc_no_1token_masking",
+      "rn2_ea_reanchor_gsm8k_stop"
+     ]
+    },
+    {
+     "name": "lm-eval Iso-Batch & MLPerf TEST01",
+     "where": "lm-evaluation-harness & MLPerf v5.0/v6.1",
+     "verified_platforms_dtypes": "SM90–120 全精度",
+     "verified_models": "DeepSeek-R1, gpt-oss-120b",
+     "perf_and_pitfalls": "多选题走 local-completions 配外部 Jinja2 与同批大小消噪；严苛档支持 99%/99.9% 阈值与 TEST01。",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn2_ea_acc_lmeval_endpoints",
+      "rn2_ea_acc_batch_nondeterminism",
+      "rn2_ea_lmeval_log_samples",
+      "rn_ea_acc_mlperf_targets",
+      "rn2_ea_mlperf_99_vs_999_acc",
+      "rn2_ea_mlperf_test01_test04"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_audit_stats_and_accuracy_gates_freeze_stop_2tok",
+     "title": "一次性固化原装基线与 64 题子集，显式注入 stop 词、锁定双臂同批大小并限制生成 >= 2 词",
+     "track": "quick_cherry_pick",
+     "trigger": "首次建立精度锚点，或评测分离式部署、低比特量化与补全生成任务时",
+     "expected_gain": "节省 50% 基线机时与 90% 以上快筛词元，消除续写污染与最高 2.2% 变批波动",
+     "gain_estimate": {
+      "low_pct": 50,
+      "high_pct": 90,
+      "metric": "词元缩减",
+      "assumption": "多轮共享基线",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "auditor",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_ea_acc_paired_gate_thresholds",
+      "rn2_ea_reanchor_gsm8k_stop",
+      "rn2_ea_acc_batch_nondeterminism"
+     ]
+    },
+    {
+     "id": "op_audit_stats_and_accuracy_gates_topk_kl_screen",
+     "title": "基于 32 条冻结标准轨迹执行强迫前向 Top-20 KL 散度连续快筛",
+     "track": "long_term",
+     "trigger": "扫描多组敏感层量化混合策略且长思维链 64 题自回归生成过慢时",
+     "expected_gain": "数十秒内通过单次前向采集数万词散度，提前筛除隐性数值退化组合",
+     "gain_estimate": {
+      "low_pct": 70,
+      "high_pct": 85,
+      "metric": "快筛耗时缩减",
+      "assumption": "对比自回归",
+      "basis": "theory"
+     },
+     "effort": "中",
+     "owner_role": "auditor",
+     "evidence": [
+      "rn_kc_fp4_layer_block_sensitivity",
+      "rn2_dec_batch_invariant_principle"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "kernels",
+     "target": "kernels.gemm_quant.quant_formats_and_sensitivity",
+     "ask": "在成对精度掉点越界时定位数值敏感层并回退高精度格式",
+     "contract": "满足 64 题快筛零复读、无 < 2 词响应且全栈主集准确率 >= 基线 × 98%"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "分离部署用 1 词题掩盖解码核错误，或常驻开启批不变慢核跑性能",
+     "type": "ACCURACY_TRAP",
+     "detail": "1 词响应零次进解码核会导致解码端损坏漏检；常驻批不变核慢 24%–62%，精度门禁只需锁定双臂同 batch_size 即可消噪。",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，共享专家FP8"
+     ],
+     "evidence": [
+      "rn_ea_acc_no_1token_masking",
+      "rn2_ea_acc_batch_nondeterminism",
+      "rn2_dec_batch_invariant_overhead"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_ea_lmeval_tokenized_requests"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_audit",
+   "topic": "audit.stats_and_accuracy_gates",
+   "domain": "audit"
+  },
+  {
+   "id": "audit.stats_and_accuracy_gates.longctx_repeat_and_modality_gates",
+   "kind": "established",
+   "title": "长上下文防复读、自然接受率复核与多模态混批检验",
+   "summary": "对百K级长文小样本集采用离散净少对上限，扫描 >= 200B 输出的 zlib 压缩比 < 0.15 拦截尾部复读并关闭 ignore_eos 重测自然接受率；结构化输出双检语法与语义，多模态与多适配器并发跑混批探针。",
+   "principles": [
+    "P10",
+    "P11",
+    "P12"
+   ],
+   "merged_from": [
+    "audit.accuracy_gates.long_ctx_repeat_check",
+    "audit.accuracy_gates.structured_lora_multimodal_gate"
+   ],
+   "variants": [
+    {
+     "name": "百K离散界、zlib 与自然 τ 复核",
+     "when": "长上下文评测（isl_p50 >= 24,576）或含稀疏/滑窗注意力、KV 压缩及投机解码时",
+     "note": "仅对 32–320 题长文集开 small_subset=True（主集禁开）并调低静态显存占比防 OOM，核验离散净少对上限与 zlib < 0.15，关 ignore_eos 复测 τ。"
+    },
+    {
+     "name": "结构化双检与混批探针",
+     "when": "启用结构化语法解码、动态多 LoRA 适配器或多模态前缀与编码缓存时",
+     "note": "同时核验语法 100% 与字段语义 >= 基线 × 98%（仅规范 ff-tokens）；并发混发同前缀异适配器/异图请求验证零跨路碰撞（E_coll == 0）。"
+    }
+   ],
+   "idea": {
+    "problem": "百K长文小集样本少易因比例红线单题误判；低比特或稀疏漏块常诱发尾部死循环复读并虚抬草稿接受长度 τ；纯文本单路串行测试还会漏检非规范快进掉点与混批缓存碰撞。",
+    "insight": "32–320 题长文小集用离散上限 max(2, floor(0.03 * N_s)) 防单题抖动；循环复读使 zlib 压缩比跌至 0.02–0.12 且草稿连中把 τ 虚抬至 4.0–5.3，须扫 zlib < 0.15 并关 ignore_eos 重测自然 τ。非规范快进保语法却扭曲分布，前缀哈希漏拼 (lora_name, lora_path) 或 mm_hash 则混批串味，须双检语义并跑混批探针。",
+    "how": [
+     "对 > 32k–256k 独立长文小集调低静态显存占比确保零 OOM；对 >= 200 字节输出核验 zlib < 0.15 新增 <= max(3, 0.3%) 且总占比 < 1%，改精度后关 ignore_eos 重测 τ。",
+     "在 JsonSchemaBench 同时验证 JSON 语法合法率 == 100% 且字段语义 >= 基线 × 98%，确认仅对规范分词启用 ff-tokens 快进。",
+     "并发混发共享文本前缀但绑定不同 (lora_name, lora_path) 或不同图像的请求，对照单路输出断言零跨路污染（E_coll == 0）。"
+    ],
+    "when_to_think": "含稀疏/滑窗注意力或 KV 压缩、评测百K长文、观测 τ > 4.0 反常偏高，及启用结构化输出、多 LoRA 或视觉缓存时。"
+   },
+   "physics": "N_s∈[32,320] 净少对<=max(2,floor(0.03*N_s))；|x|>=200B 复读 CR=|zlib(x)|/|x|<0.15(新增<=max(3,floor(0.003*N)) 且 <1%)，τ 虚高至 4.0–5.3。A_struct=P(valid)·P(sem|valid)；混批碰撞 E_coll==0。",
+   "gain_sources": [
+    {
+     "source": "长文离散门限、峰值显存校准与自然 τ 复核防止 OOM 废跑及配比失真",
+     "why": "消除超长上下文索引工作区缺口导致的 OOM 混入判分，并剥离尾部复读与强制续写对 τ 的虚高放大。",
+     "typical": "静态占比调至 0.80 消除百K长文 134 条 OOM（320/320 通过）；关 ignore_eos 剥离 +1.0%–2.9% 膨胀，区分问答（3.7）与多轮（3.32）",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_ea_acc_r1_unified_pass",
+      "rn_ea_preflight_mem_fraction_oom",
+      "rn2_sd_dsv41f_t14_zlib_natural_calib"
+     ]
+    },
+    {
+     "source": "语法语义双检与并发混批探针安全放行多词快进及跨请求缓存复用",
+     "why": "拦截非规范子词切分引发的填值掉点，以及漏拼适配器路径或图像哈希造成的跨请求 KV 错配。",
+     "typical": "同精度安全放行快进（TPOT 快 1.24x–1.44x），100% 检出同名重指向 LoRA 或共用 <image> 占位符污染",
+     "evidence": [
+      "rn2_dec_sglang_llguidance_ff",
+      "rn2_dec_ff_noncanonical_trap",
+      "rn2_kv_vllm_lora_name_path_hash",
+      "rn2_kv_vllm_apc_mm_and_salt_keys"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "静态显存占比过高致百K长文 OOM 混入判分，或拿 τ 未降与单层误差代评",
+     "symptom": "160k+ 报百余条空响应拉低得分，或单层误差小且 τ > 4.0 实则长文尾部死循环复读。",
+     "cause": "超长稀疏索引与捕图耗尽显存余量；周期复读让草稿头连续猜中反常推高 τ。",
+     "mitigation": "调低静态显存占比确认请求错误数为零，强制执行真题、zlib < 0.15 扫描与 --no-ignore-eos 复核 τ。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，mfs=0.88报134条OOM"
+     ],
+     "evidence": [
+      "rn_ea_preflight_mem_fraction_oom",
+      "rn_ea_acc_three_forbidden_substitutes"
+     ]
+    },
+    {
+     "issue": "结构化输出只查 JSON 合法率，或多适配器与多模态缓存只做单路串行测试",
+     "symptom": "JSON 语法合法但填错字段值，或单路测试全对、并发混跑就串入他路图像或适配器特征。",
+     "cause": "非规范快进偏离模型分布；单路串行不会触发并发共享前缀树下的哈希碰撞。",
+     "mitigation": "同时核验字段语义准确率，并在并发下混发同前缀异 LoRA 路径或异图金丝雀探针。",
+     "evidence": [
+      "rn2_dec_ff_noncanonical_trap",
+      "rn2_kv_vllm_lora_name_path_hash",
+      "rn2_kv_vllm_apc_mm_and_salt_keys"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "长文通过与快进/缓存放行",
+    "low_pct": null,
+    "high_pct": null,
+    "assumption": "消除长文 OOM 与复读引起的 τ=4.0–5.3 失真，在零精度退化下安全放行结构化快进（1.24x–1.44x）。",
+    "basis": "verified",
+    "evidence": [
+     "rn_ea_preflight_mem_fraction_oom",
+     "rn2_sd_dsv41f_t14_zlib_natural_calib",
+     "rn2_dec_sglang_llguidance_ff"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "RSI Small-Subset, zlib & Natural-EOS",
+     "where": "rsi/gates_stats.py & audit/REDTEAM_PROTOCOL.md",
+     "verified_platforms_dtypes": "SM90–120 全精度",
+     "verified_models": "DeepSeek-V4.1-Flash, GLM-5.3-Flash",
+     "perf_and_pitfalls": "对 >= 200 字节输出扫描压缩比 CR < 0.15，拦截主集滥开 small_subset，并强制关闭 ignore_eos 复测自然 τ。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，320/320通过"
+     ],
+     "refnotes": [
+      "rn_ea_acc_paired_gate_thresholds",
+      "rn_ea_acc_r1_unified_pass",
+      "rn_ea_acc_three_forbidden_substitutes",
+      "rn2_sd_dsv41f_t14_zlib_natural_calib"
+     ]
+    },
+    {
+     "name": "LLGuidance FF-Tokens & Prefix Hash",
+     "where": "sglang#17062 & vllm kv_cache_utils.py",
+     "verified_platforms_dtypes": "SM90–120 全精度",
+     "verified_models": "结构化、多 LoRA 与多模态",
+     "perf_and_pitfalls": "双检结构化输出语法与字段语义；前缀块哈希拼接 (lora_name, lora_path) 与 mm_hash 防止错配。",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn2_dec_sglang_llguidance_ff",
+      "rn2_dec_ff_noncanonical_trap",
+      "rn2_kv_vllm_lora_name_path_hash",
+      "rn2_kv_vllm_apc_mm_and_salt_keys",
+      "rn2_kv_vllm_mm_encoder_cache"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_audit_stats_and_accuracy_gates_longctx_zlib_eos",
+     "title": "百K长文下调静态显存占比配合 zlib 扫描与自然 τ 重测，并接入结构化双检与混批探针",
+     "track": "practice",
+     "trigger": "评测 > 32k 长文、改动量化或投机草稿头，及启用结构化输出、多 LoRA 或视觉缓存时",
+     "expected_gain": "防止长文 OOM 混入判分与复读虚抬 τ，拦截非规范快进语义掉点及缓存碰撞",
+     "gain_estimate": {
+      "low_pct": null,
+      "high_pct": null,
+      "metric": "OOM/失真/碰撞拦截",
+      "assumption": "E_coll==0 且零复读膨胀",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "auditor",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_ea_preflight_mem_fraction_oom",
+      "rn2_sd_dsv41f_t14_zlib_natural_calib",
+      "rn2_dec_sglang_llguidance_ff",
+      "rn2_kv_vllm_lora_name_path_hash"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "specdec",
+     "target": "specdec.viability_and_calibration.natural_eos_and_recalibration_gate",
+     "ask": "在非逐位一致改动后关闭 ignore_eos 在目标真实轨迹上重测自然接受长度 τ",
+     "contract": "严禁沿用改前旧 τ、异分布问答集 τ 或随机词元接受率做容量规划"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "用接受率 τ 或单层误差代门禁、主集滥开 small_subset 或串行漏检混批碰撞",
+     "type": "ACCURACY_TRAP",
+     "detail": "死循环复读会将 τ 虚抬至 4.0–5.3，单层误差也掩盖深层累积偏移；主集严禁开启小集模式，多 LoRA/多模态须在并发混批下核验哈希隔离。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_ea_acc_three_forbidden_substitutes",
+      "rn_ea_acc_paired_gate_thresholds",
+      "rn2_kv_vllm_lora_name_path_hash"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_kv_vllm_lora_name_cross_instance"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_audit",
+   "topic": "audit.stats_and_accuracy_gates",
+   "domain": "audit"
+  },
+  {
+   "id": "audit.stats_and_accuracy_gates.sequential_sprt_early_stop_gate",
+   "kind": "proposal",
+   "title": "成组序贯压测与成对精度似然比早停止损门禁",
+   "summary": "设想方案：在无状态单臂压测预设检查点施加 O'Brien-Fleming α 消耗界与条件功效止损线，并在分层置乱的精度微批上维护成对 Wald 序贯似然比，让明显退化补丁提前释放 GPU。",
+   "principles": [
+    "P11",
+    "P12"
+   ],
+   "merged_from": [
+    "audit.stats_gates.sequential_gsprt_early_stop",
+    "audit.accuracy_gates.sequential_sprt_early_reject"
+   ],
+   "variants": [
+    {
+     "name": "无状态 O'Brien-Fleming 早停",
+     "when": "单轮并行初筛 >= 5 个无状态算子或调度候选且单臂时长 >= 300 秒时",
+     "note": "仅用于同机单臂初筛或双机同步等长截断；严禁用于单机串行 ABBA 不等长截断或慢热多级缓存。"
+    },
+    {
+     "name": "置乱微批 Wald SPRT 早停",
+     "when": "长思维链生成负载（输出中位数 >= 4,096 词）单次评测耗时超 15 分钟时",
+     "note": "分层置乱后严格按连续 16/32 题全完结屏障更新成对似然比，>= 10% 重度掉点平均 24–48 题止损。"
+    }
+   ],
+   "idea": {
+    "problem": "长窗单臂压测或长思维链千题评测单次需 10–30 分钟，早期已明显掉速、掉点或死循环的失败补丁跑满全程空耗卡时；但人工盯着读数按 2σ 随意停表又会使假阳性率翻数倍。",
+    "insight": "稳态时间片吞吐差与置乱微批成对变错题数均为可加增量过程：压测在起跑前预设检查点用 O'Brien-Fleming α 消耗界与条件功效 < 10% 止损线控总误报 <= α；精度在分层置乱后仅按连续题号全完结微批更新成对 Wald 似然比 Λ_m 与复读数，越界先拉日志再清场，只留临界候选跑满全窗。",
+    "how": [
+     "起跑前预设 180/360/600s 检查点及 O'Brien-Fleming 阈值（3.47/2.45/2.00）；精度题集按类别与长度做固定种子分层置乱并绑基线。",
+     "中期条件功效 < 10%，或连续 16/32 题全完结微批触发 Λ_m >= ln((1-β)/α) 及复读超标时，先拉回样本与 engine_logs/ 再停机清零 0 MiB。",
+     "合流分支一律跑满定长对称交叉窗与 >= 500 题全集签发正式收据，严禁拿早期放行点估计值做多机容量外推。"
+    ],
+    "when_to_think": "单轮并行初筛较多无状态算子或量化候选（单臂 >= 300–600 秒），或评估长思维链模型且单次精度评测超 15 分钟时。"
+   },
+   "physics": "压测 t_m=T_m/T_M，Z_m=Δ_m/σ_m，Cov(Z_j,Z_m)=√(t_j/t_m)，O'Brien-Fleming 界保误报<=α；精度 Λ_m=n_{10,m}ln(q_1/q_0)+(M_m-n_{10,m})ln((1-q_1)/(1-q_0))>=ln((1-β)/α)，q∈[0.15,0.20] 时 E[M_stop]≈24–36 题。",
+   "gain_sources": [
+    {
+     "source": "理论推导：让明显掉速、重度掉点或死循环复读的失败补丁早期释放 GPU",
+     "why": "省去无望达标候选在后半段窗口的无效发压及数百道 32k 长思维链题目的生成机时。",
+     "typical": "理论预计可节省失败候选 35%–60% 发压卡时，>= 10% 重度掉点评测可缩短 60%–85% 时长",
+     "evidence": [
+      "rn_ea_monitor_timeslice_warmup",
+      "rn_ea_acc_paired_gate_thresholds",
+      "rn2_ea_acc_suite_coverage"
+     ]
+    },
+    {
+     "source": "理论推导：用预设 α 消耗边界与序贯似然比替代人工看分中途停表",
+     "why": "消除多次偷看中间日志并择机按 2σ 停表带来的 2–4 倍累计假阳性膨胀。",
+     "typical": "理论控压测总误报 <= 5%、精度早拒误杀 <= 1%（对比无修正连续偷看下的 12%–20% 误报率）",
+     "evidence": [
+      "rn_ea_stats_abba_gate",
+      "rn_ea_stats_mlperf_early_stop"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "预期风险：慢热多级缓存早期偏慢被误杀，或单机 ABBA 早停破坏热对称",
+     "symptom": "依赖大缓存复用的候选在前 180 秒因未爬满被误拒，或单机 B1 早停冷却导致后续臂失衡。",
+     "cause": "填满多级缓存需数分钟稳态流量；单机串行 ABBA 要求四臂等长满载才能线性消温漂。",
+     "mitigation": "慢热缓存禁用早期止损；压测早停仅限无状态单臂初筛或双机同步等长截断。",
+     "evidence": [
+      "rn_ea_monitor_timeslice_warmup",
+      "rn_ea_phys_sleep_breaks_steady_state",
+      "rn_ea_stats_crossover_gate"
+     ]
+    },
+    {
+     "issue": "预期风险：未置乱题序引发分布偏倚，或异步并发按先返回顺序更新漏长题复读",
+     "symptom": "开头集中难题致正常补丁被假早停，或早期全为先做完的短题而漏掉在途长题死循环。",
+     "cause": "原始评测集按学科或难度排列非同分布；并发请求完成耗时与生成长度正相关。",
+     "mitigation": "强制做固定种子分层置乱，且严格按置乱后连续题号全完结屏障更新统计量。",
+     "evidence": [
+      "rn_ea_acc_paired_gate_thresholds",
+      "rn2_ea_acc_suite_coverage"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "初筛卡时",
+    "low_pct": 35,
+    "high_pct": 65,
+    "assumption": "理论假设无状态初筛中 >= 60% 候选非临界，或长思维链候选存在 >= 10% 重度掉点。",
+    "basis": "theory",
+    "evidence": [
+     "rn_ea_monitor_timeslice_warmup",
+     "rn_ea_stats_abba_gate",
+     "rn_ea_acc_paired_gate_thresholds"
+    ]
+   },
+   "evidence_tier": "theory",
+   "implementations": [],
+   "validation_plan": {
+    "minimal_experiment": "零卡时离线回放 20 组 600s 压测的 10s 切片核验检查点一致率；在 1,024 题基线注入 0.5%–20% 退化做置乱仿真，测 16 题微批 SPRT 误拒率与平均停机题数。",
+    "success_criteria": "压测零新增假阳性、>= 3% 正向漏筛 <= 2% 且发压省时 >= 30%；精度 <= 1.5% 波动误拒 <= 1.0%，>= 10% 退化平均停机 <= 48 题。",
+    "kill_criteria": "前后段漂移 > 1.5% 致误杀 > 5%、起机占比 > 75% 使总省时 < 10%，或首波已发大半题致节省 < 20% 则放弃。",
+    "effort": "中"
+   },
+   "risks": [
+    "早放行点估计带向上选择偏倚，严禁直接用于多机容量外推",
+    "超长输出前 180 秒完结样本 < 50 条时早期方差大难以触发早停"
+   ],
+   "opt_points": [
+    {
+     "id": "op_audit_stats_and_accuracy_gates_obf_sprt_proto",
+     "title": "为无状态单臂初筛接入 O'Brien-Fleming 检查点，并为长链评测接入全完结微批 SPRT 止损",
+     "track": "long_term",
+     "trigger": "单轮并行初筛 >= 5 个无状态单臂（>= 300 秒）或长思维链评测单次超 15 分钟时",
+     "expected_gain": "在受控误报率下让明显退化与死循环补丁在首个检查点提前释放 GPU",
+     "gain_estimate": {
+      "low_pct": 35,
+      "high_pct": 65,
+      "metric": "初筛卡时",
+      "assumption": ">=60% 非临界或 >=10% 掉点",
+      "basis": "theory"
+     },
+     "effort": "中",
+     "owner_role": "auditor",
+     "evidence": [
+      "rn_ea_monitor_timeslice_warmup",
+      "rn_ea_stats_abba_gate",
+      "rn_ea_acc_paired_gate_thresholds"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "e2e",
+     "target": "e2e.deploy_and_benchmark.preflight_prewarm_and_cache_flush",
+     "ask": "检查点前确保完成满载热身，触发早停时先完整拉回样本与引擎日志再归零显存",
+     "contract": "完整留存翻转题号、生成原文与全节点日志后复核 0 MiB"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "未做 α 消耗修正而人工按 2σ 随意停表，或异步评测未按连续题号屏障更新",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "纯噪声下 10 次按 2σ 择机停表会使假阳性率升至 19% 以上，阈值须在起跑前静态固定；异步评测不按连续题号屏障更新会因短题先回漏检长题复读。",
+     "evidence": [
+      "rn_ea_stats_abba_gate",
+      "rn_ea_acc_paired_gate_thresholds",
+      "rn2_ea_acc_suite_coverage"
+     ]
+    }
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_audit",
+   "topic": "audit.stats_and_accuracy_gates",
+   "domain": "audit"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "audit.stats_gates.cuped_block_bootstrap_gate",
+   "why": "由同种子单臂/ABBA 与序贯早停覆盖"
+  }
+ ],
+ "domain": "audit"
+}

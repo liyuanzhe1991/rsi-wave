@@ -1,0 +1,87 @@
+[
+ {
+  "path": "domains/<d>/OVERVIEW.md",
+  "level": "L0",
+  "budget": "≤3KB (3,072B)/域；10域S0摘要总包 ≤12KB (对齐 core_pack_max_bytes)",
+  "must_have": [
+   "领域使命（mission）与可量化北极星指标（north_star_metrics）",
+   "单一权责归属（owns）与非本域跨岗交接表（not_owns → handoff_to），含新增一等域 comm 共10域",
+   "六维画像输入轴（hardware/network/storage/model/task/sla → routes_to 专题）",
+   "结构化路由规则（traits_all/traits_any/numeric → then_topics/first_methods + 物理理由）",
+   "极简 L1 专题外链菜单（对标 kernel-hub overview.md 与 llms.txt，严禁混入核参数开关与 L3 单次战报数字）"
+  ]
+ },
+ {
+  "path": "domains/<d>/<topic>/TOPIC.md",
+  "level": "L1",
+  "budget": "≤6KB (6,144B)/专题",
+  "must_have": [
+   "专题职责范围（what）、核心观测指标（metrics）与关键影响因子（factors）",
+   "可计算物理上限模型（physics.model 公式、变量字典 variables、硬拐点/交叉条件 crossovers）",
+   "方法谱系横向对比表（method_compare：mechanism / wins_when / loses_when / status）",
+   "下属 L2 方法导航目录与 ≤120 字单句摘要"
+  ]
+ },
+ {
+  "path": "domains/<d>/<topic>/<method>/GUIDE.md",
+  "level": "L2",
+  "budget": "≤8KB (8,192B)/方法；summary 视图 ≤600B",
+  "must_have": [
+   "方法级物理天花板 vs 常见实现差距（physics & ceiling）、硬前置资格条件（requires_traits & preconditions）",
+   "开放世界 5 列实现表（名称、位置 where、已证实支持的平台与精度、已验证模型、简要性能与避雷重点 + status + rn_*；未列出≠不支持，禁写无物理推导限制）",
+   "分轨优化点（opt_points：quick_cherry_pick ≤2h / long_term 含画像+Kineto毫秒触发·里程碑·止损 / practice，绑定 owner_role）",
+   "跨岗交接契约（handoffs：to_role / target method_id / ask / contract）",
+   "分类避雷表（PHYSICAL_WALL 必附物理推导；VERSION_TRAP 必附 file:line 与对应 long_term；LEGACY_BRANCH 隔离定制分支开关）",
+   "下属 L3 卡片清单、关联脚本工具与一手 rn_* 引用列表"
+  ]
+ },
+ {
+  "path": "domains/<d>/<topic>/<method>/cards/<card_id>.md",
+  "level": "L3",
+  "budget": "单卡 ≤4KB (4,096B)；顶部 JSON front matter ≤800B；slug ≤32 chars",
+  "must_have": [
+   "顶部合法 JSON front matter（card_id、parent method_id、traits[]、status、四键溯源、refnotes[]、独立审计与统计/精度门禁证据指针）",
+   "单一原子事实正文：单次本地实测（MEASURED_LOCAL）、单个陷阱最小复现或单篇理论推导",
+   "原地演化并列相图（新硬件/模型/版本结论相悖或扩充边界时原地追加相图对比，严禁另起平行重复卡）",
+   "零内网主机名与个人绝对路径脱敏合规；定制分支专属开关/文件强标 LEGACY_BRANCH"
+  ]
+ },
+ {
+  "path": "domains/<d>/scripts/<tool_slug>.{py,sh}",
+  "level": "L3",
+  "budget": "单脚本 ≤12KB；索引登记节点 ≤400B",
+  "must_have": [
+   "只读探针、屋脊线/排队复算或日志剖析可执行脚本（在对应 L2 GUIDE 与 kb_index.json 中以 lvl=tool 登记）",
+   "顶部 CLI 参数契约注释与输入输出 JSON 示例，严禁硬编码集群节点名或私密路径"
+  ]
+ },
+ {
+  "path": "refs/<ref_id>.json",
+  "level": "ref",
+  "budget": "ref 元数据 ≤1KB (1,024B)；内嵌单条 refnote ≤600B",
+  "must_have": [
+   "全局唯一 ref_<slug> 来源元数据（kind、title、规范化 url、version_or_commit、date、verified_on、可选 source_etag_or_sha256）",
+   "1:N 原子拆细的 refnotes[] 数组（按章节/结论/参数/API/实测数字拆分：rn_id、anchor、≤120字 summary、≤3条 ≤200字 quotes、numbers、traits、versions、status、topics、snippet_sha256）",
+   "默认严禁存储外部网页或论文全文"
+  ]
+ },
+ {
+  "path": "refs/_cache/<content_sha256>.json",
+  "level": "ref",
+  "budget": "单锚点切片缓存 ≤8KB (8,192B)；默认不入 Git 与常驻上下文",
+  "must_have": [
+   "仅当 refnote 短引用不足时由 light 子 Agent 执行 rsi kb fetch <rn_id> 按 url+anchor 抓取的目标小节切片",
+   "以清洗后小节正文的 64 位 content_sha256 内容寻址命名（含 rn_id、fetched_at、verified_version、excerpt_md），供多 Worker 零重复抓取共享复用"
+  ]
+ },
+ {
+  "path": "kb_index.json",
+  "level": "index",
+  "budget": "每节点 ≤400B；rsi kb find/route 单次输出 ≤4KB (4,096B)；派单注入总预算 ≤12KB",
+  "must_have": [
+   "由 rsi kb index 确定性扫描生成的全库紧凑索引（顶层含 schema_version、kb_fingerprint 与 nodes[]，框架只读索引不硬编码领域名单或卡片数）",
+   "全量覆盖 L0/L1/L2/op/card/rn/tool 节点，每节点含 id、lvl、title、≤120字 sum、16位 sha256 前缀、紧凑序列化 bytes 与相对 path",
+   "空值键（空数组/空串/false）序列化时省略以严守 ≤400B/节点，支撑 ≤4KB 硬截断与 id+sha256 学习回执校验"
+  ]
+ }
+]

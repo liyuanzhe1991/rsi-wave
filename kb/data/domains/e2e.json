@@ -1,0 +1,208 @@
+{
+ "id": "e2e",
+ "title": "端到端",
+ "owner_role": "e2e",
+ "mission": "消除共享集群硬件异常、容器挂载覆盖、探针缓存残留、压测客户端开销与计时/缓存假象对性能测量的干扰，保障从单卡低成本实例到多机机柜集群的微基准与端到端压测可复现、先归档日志再清零显存，并通过时间分块监控与事前预测对账定位真实系统瓶颈。注：本领域路由规则按“已验证 → 有明确支持 → 理论推导”分层排序，不保证覆盖全部新硬件、编排器与异常工况；当画像含未覆盖特征或实测与预测偏差超过 15% 且既有规则无法解释时，须补充采集原始遥测与底层文档做专项分析。",
+ "routing_rules": [
+  {
+   "when": "多卡选机与容器补丁部署（不保证全面）",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "gpus_per_node>=2",
+   "then_topics": [
+    "e2e.deploy_and_benchmark"
+   ],
+   "first_methods": [
+    "e2e.deploy_and_benchmark.cluster_health_fabric_and_homogeneity",
+    "e2e.deploy_and_benchmark.repro_deploy_so_guard_and_cleanup"
+   ]
+  },
+  {
+   "when": "长文、前缀复用或分离多模态预热清存（不保证全面）",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "max_ctx>=32768",
+   "then_topics": [
+    "e2e.deploy_and_benchmark"
+   ],
+   "first_methods": [
+    "e2e.deploy_and_benchmark.preflight_prewarm_and_cache_flush"
+   ]
+  },
+  {
+   "when": "高并发、高 QPS 或投机压测校准（不保证全面）",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "concurrency>=32",
+   "then_topics": [
+    "e2e.deploy_and_benchmark"
+   ],
+   "first_methods": [
+    "e2e.deploy_and_benchmark.workload_realism_and_client_calib",
+    "e2e.deploy_and_benchmark.preflight_prewarm_and_cache_flush"
+   ]
+  },
+  {
+   "when": "首轮稳态屋脊标定与未接线清点（不保证全面）",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "gpus_per_node>=1",
+   "then_topics": [
+    "e2e.profiling_and_anatomy"
+   ],
+   "first_methods": [
+    "e2e.profiling_and_anatomy.sustained_roofline_thermal_and_l2",
+    "e2e.profiling_and_anatomy.runtime_lib_scout",
+    "e2e.profiling_and_anatomy.critical_path_dedup_skew_and_waves"
+   ]
+  },
+  {
+   "when": "PDL 或长文多卡去重与排偏斜（不保证全面）",
+   "traits_all": [
+    "cap:pdl"
+   ],
+   "traits_any": [],
+   "numeric": "isl_p99>=16384",
+   "then_topics": [
+    "e2e.profiling_and_anatomy"
+   ],
+   "first_methods": [
+    "e2e.profiling_and_anatomy.critical_path_dedup_skew_and_waves",
+    "e2e.profiling_and_anatomy.sustained_roofline_thermal_and_l2"
+   ]
+  },
+  {
+   "when": "高并发拆解队列、未命中与残差（不保证全面）",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "concurrency>=32",
+   "then_topics": [
+    "e2e.profiling_and_anatomy"
+   ],
+   "first_methods": [
+    "e2e.profiling_and_anatomy.timeslice_anatomy_and_miss_reconcile",
+    "e2e.profiling_and_anatomy.critical_path_dedup_skew_and_waves"
+   ]
+  },
+  {
+   "when": "多卡细粒度 MoE 多流传导预测（设想，不保证全面）",
+   "traits_all": [
+    "moe:fine"
+   ],
+   "traits_any": [],
+   "numeric": "gpus_per_node>=4",
+   "then_topics": [
+    "e2e.profiling_and_anatomy"
+   ],
+   "first_methods": [
+    "e2e.profiling_and_anatomy.critical_path_skew_dag_twin",
+    "e2e.profiling_and_anatomy.critical_path_dedup_skew_and_waves"
+   ]
+  }
+ ],
+ "routing_disclaimer": "本路由表仅按已知画像特征给出优先排查方向（按 已验证 → 有明确支持 → 理论推导 分层，层内按预期影响幅度排序），不保证全面；遇到新加速器、新容器调度栈或主要耗时不在候选覆盖范围时，必须结合原始日志、时间线剖析与外部一手文档开展全面搜索与核实。",
+ "north_star_metrics": [
+  "可复现部署与清场完整率（容器内预编译原生 .so 保留率 100%，脚本可执行位与 /dev/shm 余量核验率 100%，长连接异常重置率 0%，实验结束先归档 engine_logs/ 后显存归 0 MiB 率 100%）",
+  "长窗稳态一致性与预测对账精度（900s–3600s 计分窗按 600s 时间分块无热降频或缓存驱逐跳变，事前冻结预测值与实测结果相对误差 <= 15%）",
+  "测量物理保真度（冷显存微测带宽不超过硬件标称峰值，同流 PDL 重叠区间去重误差为 0 ms，压测客户端 CPU/GIL 不构成发压瓶颈，长上下文关键路径零漏检）"
+ ],
+ "owns": [
+  "单一干净分支可复现部署（增量挂载源码时保留镜像预编译原生 .so、K8s LeaderWorkerSet 与 SLURM Pyxis/Enroot .sqsh 标准化部署、install -m 755 权限校验、HTTP Keep-Alive 与多进程分词配置、setsid 守护与退出看门狗先拉日志后清零显存）",
+  "正式压测前五步核验与预热规程（静态语法与权限检查、跨节点 commit/.so/CUDA Graph 档位与长文显存余量核对、2 分钟探针与原生扩展正面断言、含可驱逐块与远端存储的全层缓存清空、算子 JIT 编译预热与业务前缀灌池口径隔离）",
+  "长窗运行监控与分块归因（按 10s/600s 时间分块对齐客户端分段计时、引擎前向步耗时、各级缓存命中/淘汰率与全节点 GPU 功耗时钟遥测，剥离前端 Python GIL 队列积压并与事前冻结预测逐项对账）",
+  "端到端与微基准测量规范（TDP 功耗上限下的持续稳态时钟、>=2.5 倍 L2 容量的环形缓冲冲刷、同流 PDL 重叠区间去重、真实长上下文并发下 >=20 步 Kineto 细粒度关键路径拆解、AIPerf/vLLM bench/SGLang bench 跨工具口径与供流饱度 >=0.95 校准）"
+ ],
+ "not_owns": [
+  {
+   "what": "单池混部、P-D 物理分离、条件分离与多模态编码器分离（EPD）架构选型，以及前缀感知路由与准入控制策略",
+   "handoff_to": "serving"
+  },
+  {
+   "what": "离线负载轨迹回放、单实例压测曲线标定、P:D 节点整数配比搜索与排队论容量建模",
+   "handoff_to": "sizing"
+  },
+  {
+   "what": "预填阶段的并行切分拓扑选型、分块预算调度策略与中间分块冗余计算裁剪",
+   "handoff_to": "prefill"
+  },
+  {
+   "what": "解码阶段的并行拓扑选型、CUDA Graph 档位与单波 SM 并发上限计算、异步重叠及结构化输出编排",
+   "handoff_to": "decode"
+  },
+  {
+   "what": "NCCL/RCCL、Mooncake、NIXL、DeepEP 等集合通信原语、对称内存与跨节点 RDMA KV 传输底座实现",
+   "handoff_to": "comm"
+  },
+  {
+   "what": "Attention、稀疏索引、混合线性状态、MoE 分组矩阵乘与 FP8/INT8/W4A16/W4A8/FP6/FP4 量化计算核实现",
+   "handoff_to": "kernels"
+  },
+  {
+   "what": "多级 KV 缓存驱逐/预取算法、非前缀选择性重算融合与混合线性/滑窗状态检查点机制",
+   "handoff_to": "kvcache"
+  },
+  {
+   "what": "投机解码草稿算法选型、动态推测步长控制与自然停止分布下的双口径接受率标定",
+   "handoff_to": "specdec"
+  },
+  {
+   "what": "独立四臂 ABBA 统计显著性裁决、客观真题成对精度门禁、防作弊静态扫描与 audit_receipt.json 签发",
+   "handoff_to": "audit"
+  },
+  {
+   "what": "Nsight Systems、Nsight Compute、rocprof、nccl-tests、ib_write_bw、compute-sanitizer 等单工具命令速查与读数说明",
+   "handoff_to": "tools"
+  }
+ ],
+ "input_axes": [
+  {
+   "axis": "hardware",
+   "why": "满载功耗触及 TDP 上限会触发硬件降频并覆盖软件锁频；40–256 MB 大容量 L2 在小张量重复微测中易驻留数据制造超物理带宽假象；PDL 重叠执行若直接求和会重复计入等待时间；跨 NUMA 或混用不同代 CPU 会引入 2%–5% 基线波动",
+   "routes_to": [
+    "e2e.deploy_and_benchmark",
+    "e2e.profiling_and_anatomy"
+   ]
+  },
+  {
+   "axis": "network",
+   "routes_to": [
+    "e2e.deploy_and_benchmark"
+   ]
+  },
+  {
+   "axis": "storage",
+   "signal": "宿主机内存（host_dram_gb）、容器 /dev/shm 配额，以及共享文件系统（store:pfs）、本地 NVMe（store:nvme）或远端内存池（store:remote_dram）中的镜像与多级缓存状态",
+   "why": "容器默认 64 MB /dev/shm 会导致多卡进程间通信崩溃；多机并发拉取远端大镜像易超时；探针后若仅核查活跃 token_usage==0，会遗漏可驱逐前缀块与 L2/L3 远端缓存残留而污染正式计分",
+   "routes_to": [
+    "e2e.deploy_and_benchmark"
+   ]
+  },
+  {
+   "axis": "model",
+   "signal": "注意力与状态机制（attn:gqa / mla / dsa / swa / hybrid_linear）、专家规模、多模态视觉编码器（extra:vit）与多 LoRA（extra:lora）、投机草稿头（draft:*）及权重/激活/KV 量化组合（wq/aq/kvq）",
+   "why": "低精度算子（FP8/INT8/W4A16/W4A8/FP4）与原生前缀树依赖容器预编译 .so 及首次 JIT 编译，整目录挂载源码会遮蔽 .so 静默退回慢实现；含稀疏索引、滑窗/线性状态或视觉编码的模型在短文粗粒度汇总中易漏检长上下文耗时激增与捕图显存溢出",
+   "routes_to": [
+    "e2e.deploy_and_benchmark",
+    "e2e.profiling_and_anatomy"
+   ]
+  },
+  {
+   "axis": "task",
+   "signal": "负载形态（work:chat / code / rag / agentic_multiturn / longctx / batch_offline）与到达模式（arrival:closed_loop / open_qps）、输入输出长度（isl_p50 / osl_p50）、前缀命中率（prefix_hit）及轮间思考间隔（think_gap_s）",
+   "why": "多轮会话思考间隔易触发 HTTP Keep-Alive 连接超时重置；高并发或高 QPS 流式输出易使单进程压测客户端或引擎前端受 Python GIL 限制产生排队假象；离线批量吞吐与在线限流服务吞吐不可按固定比例换算",
+   "routes_to": [
+    "e2e.deploy_and_benchmark",
+    "e2e.profiling_and_anatomy"
+   ]
+  },
+  {
+   "axis": "sla",
+   "signal": "首字延迟（ttft_p50_s / ttft_p99_s）、单输出词延迟（tpot_ms）以及 900s–3600s 完整计分窗口的零错误、零提前丢单要求",
+   "why": "严格的尾分位延迟约束要求在正式计分前严格隔离算子 JIT 预热与业务前缀灌池，并在长窗运行中按时间分块追踪到达、排队、缓存淘汰与事前预测残差（<= 15%）",
+   "routes_to": [
+    "e2e.deploy_and_benchmark",
+    "e2e.profiling_and_anatomy"
+   ]
+  }
+ ]
+}

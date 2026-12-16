@@ -1,0 +1,698 @@
+[
+ {
+  "key": "arch",
+  "type": "enum",
+  "values": [
+   "sm80",
+   "sm89",
+   "sm90",
+   "sm100",
+   "sm103",
+   "sm120",
+   "cdna3",
+   "cdna4",
+   "ascend",
+   "tpu",
+   "gaudi"
+  ],
+  "source": "recon",
+  "used_for": "加速器架构代际；筛选计算核与通信原语支持范围"
+ },
+ {
+  "key": "cap",
+  "type": "enum[]",
+  "values": [
+   "wgmma",
+   "tcgen05",
+   "tmem",
+   "tma",
+   "pdl",
+   "cluster_mc",
+   "fp4_tc",
+   "fp6_tc",
+   "fp8_tc",
+   "int8_tc"
+  ],
+  "source": "recon",
+  "used_for": "硬件指令与特性集合；决定低比特矩阵乘、TMA与PDL可用性"
+ },
+ {
+  "key": "sm_count",
+  "type": "number",
+  "values": [],
+  "source": "recon",
+  "used_for": "单卡SM/CU数量；评估网格波次利用率与持久化核排布"
+ },
+ {
+  "key": "tflops_bf16",
+  "type": "number",
+  "values": [],
+  "source": "recon",
+  "used_for": "单卡BF16/FP16稠密峰值算力(TFLOPS，不含2:4稀疏)"
+ },
+ {
+  "key": "tflops_fp8",
+  "type": "number",
+  "values": [],
+  "source": "recon",
+  "used_for": "单卡FP8稠密峰值算力(TFLOPS，无则填0，区分累加精度)"
+ },
+ {
+  "key": "tflops_fp4",
+  "type": "number",
+  "values": [],
+  "source": "recon",
+  "used_for": "单卡FP4稠密峰值算力(TFLOPS，无则填0)"
+ },
+ {
+  "key": "tops_int8",
+  "type": "number",
+  "values": [],
+  "source": "recon",
+  "used_for": "单卡INT8稠密峰值算力(TOPS)"
+ },
+ {
+  "key": "sustained_tflops",
+  "type": "number",
+  "values": [],
+  "source": "anatomy",
+  "used_for": "主精度实测持续算力(TFLOPS)；算屋脊线拐点B*"
+ },
+ {
+  "key": "mem",
+  "type": "enum",
+  "values": [
+   "hbm2e",
+   "hbm3",
+   "hbm3e",
+   "hbm4",
+   "gddr6",
+   "gddr7",
+   "lpddr5x"
+  ],
+  "source": "recon",
+  "used_for": "显存介质类型；影响访存延迟、带宽效率与ECC开销"
+ },
+ {
+  "key": "mem_gb",
+  "type": "number",
+  "values": [],
+  "source": "recon",
+  "used_for": "单卡可用显存容量(GB，替hbm_gb)；算最小分片与KV上限"
+ },
+ {
+  "key": "mem_tbps",
+  "type": "number",
+  "values": [],
+  "source": "anatomy",
+  "used_for": "单卡显存带宽(TB/s，优先实测值)；定访存受限耗时下限"
+ },
+ {
+  "key": "l2_mb",
+  "type": "number",
+  "values": [],
+  "source": "recon",
+  "used_for": "单卡L2缓存容量(MB)；指导算子分块驻留与激活复用"
+ },
+ {
+  "key": "smem_kb_per_sm",
+  "type": "number",
+  "values": [],
+  "source": "recon",
+  "used_for": "单SM/CU共享内存或LDS容量(KB)；约束分块尺寸"
+ },
+ {
+  "key": "gpus_per_node",
+  "type": "number",
+  "values": [],
+  "source": "recon",
+  "used_for": "单节点物理加速器数量；决定机内并行跨度上限"
+ },
+ {
+  "key": "intra",
+  "type": "enum",
+  "values": [
+   "nvswitch",
+   "mnnvl",
+   "nvlink_bridge",
+   "pcie_pix",
+   "pcie_pxb",
+   "pcie_phb",
+   "pcie_sys",
+   "xgmi",
+   "none"
+  ],
+  "source": "recon",
+  "used_for": "机内互联拓扑；决定TP/PP/EP机内通信代价"
+ },
+ {
+  "key": "nvlink_gbps",
+  "type": "number",
+  "values": [],
+  "source": "recon",
+  "used_for": "单卡机内NVLink/xGMI单向带宽(GB/s，无则填0)"
+ },
+ {
+  "key": "pcie_gen",
+  "type": "number",
+  "values": [],
+  "source": "recon",
+  "used_for": "主机与GPU接口PCIe代际(4/5/6)"
+ },
+ {
+  "key": "pcie_gbps",
+  "type": "number",
+  "values": [],
+  "source": "recon",
+  "used_for": "单卡PCIe单向带宽(GB/s)；定PCIe通信与主机卸载吞吐"
+ },
+ {
+  "key": "nvlink_domain_gpus",
+  "type": "number",
+  "values": [],
+  "source": "recon",
+  "used_for": "同一高速互联域GPU总数(如HGX=8，NVL72=72，PCIe=1)"
+ },
+ {
+  "key": "nodes",
+  "type": "number",
+  "values": [],
+  "source": "recon",
+  "used_for": "部署节点总数(单机填1)"
+ },
+ {
+  "key": "inter",
+  "type": "enum",
+  "values": [
+   "ib",
+   "roce",
+   "efa",
+   "tcp",
+   "none"
+  ],
+  "source": "recon",
+  "used_for": "机间网络协议；决定跨机A2A、KV传输与集合通信后端"
+ },
+ {
+  "key": "nic_gbps",
+  "type": "number",
+  "values": [],
+  "source": "recon",
+  "used_for": "单张高速数据面网卡端口线速(Gb/s)"
+ },
+ {
+  "key": "nics_per_node",
+  "type": "number",
+  "values": [],
+  "source": "recon",
+  "used_for": "单节点高速数据面网卡端口数"
+ },
+ {
+  "key": "nic_ratio",
+  "type": "enum",
+  "values": [
+   "1to1",
+   "shared",
+   "none"
+  ],
+  "source": "recon",
+  "used_for": "GPU与高速网卡配比；影响并发注入与跨机传输上限"
+ },
+ {
+  "key": "gdr",
+  "type": "enum",
+  "values": [
+   "dmabuf",
+   "peermem",
+   "none"
+  ],
+  "source": "recon",
+  "used_for": "GPUDirect RDMA方式；决定跨机收发是否省去主机拷贝"
+ },
+ {
+  "key": "gin",
+  "type": "enum",
+  "values": [
+   "yes",
+   "no"
+  ],
+  "source": "recon",
+  "used_for": "核内发起RDMA能力(IBGDA/GIN)；定核内低延迟A2A可用性"
+ },
+ {
+  "key": "rail",
+  "type": "enum",
+  "values": [
+   "optimized",
+   "shared",
+   "none"
+  ],
+  "source": "recon",
+  "used_for": "机间轨道交换拓扑；决定同号卡跨机直达延迟与拥塞"
+ },
+ {
+  "key": "host",
+  "type": "enum",
+  "values": [
+   "numa1",
+   "numa2",
+   "grace_c2c"
+  ],
+  "source": "recon",
+  "used_for": "主机CPU与NUMA架构；影响绑核、跨路PCIe与C2C内存池"
+ },
+ {
+  "key": "host_dram_gb",
+  "type": "number",
+  "values": [],
+  "source": "recon",
+  "used_for": "单节点可用主机内存(GB)；定二级KV池与参数卸载容量"
+ },
+ {
+  "key": "host_mem_tbps",
+  "type": "number",
+  "values": [],
+  "source": "recon",
+  "used_for": "单节点主机内存总带宽(TB/s)；约束主机侧缓存读写速率"
+ },
+ {
+  "key": "c2c_gbps",
+  "type": "number",
+  "values": [],
+  "source": "recon",
+  "used_for": "CPU-GPU一致性直连(NVLink-C2C)单向带宽(GB/s)"
+ },
+ {
+  "key": "cpu_cores",
+  "type": "number",
+  "values": [],
+  "source": "recon",
+  "used_for": "单节点物理CPU核心数；约束分词、调度与传输并发度"
+ },
+ {
+  "key": "store",
+  "type": "enum[]",
+  "values": [
+   "nvme",
+   "pfs",
+   "object",
+   "remote_dram"
+  ],
+  "source": "recon",
+  "used_for": "外部存储与远端内存池集合；定三级KV卸载与加载后端"
+ },
+ {
+  "key": "nvme_gbps",
+  "type": "number",
+  "values": [],
+  "source": "recon",
+  "used_for": "单节点本地NVMe聚合读取带宽(GB/s)"
+ },
+ {
+  "key": "pfs_gbps",
+  "type": "number",
+  "values": [],
+  "source": "recon",
+  "used_for": "单节点共享并行文件系统实测读取带宽(GB/s)"
+ },
+ {
+  "key": "engine",
+  "type": "enum",
+  "values": [
+   "sglang",
+   "vllm",
+   "trtllm",
+   "lmdeploy",
+   "tgi"
+  ],
+  "source": "recon",
+  "used_for": "推理服务引擎类型"
+ },
+ {
+  "key": "engine_version",
+  "type": "string",
+  "values": [],
+  "source": "recon",
+  "used_for": "引擎版本或commit SHA；核查版本限制与未接入路径"
+ },
+ {
+  "key": "cuda_version",
+  "type": "string",
+  "values": [],
+  "source": "recon",
+  "used_for": "CUDA或ROCm版本；决定编译目标与驱动特性支持"
+ },
+ {
+  "key": "nccl_version",
+  "type": "string",
+  "values": [],
+  "source": "recon",
+  "used_for": "NCCL或RCCL版本；判断对称内存与GIN等新接口支持"
+ },
+ {
+  "key": "kernel_libs",
+  "type": "string",
+  "values": [],
+  "source": "recon",
+  "used_for": "容器内算子库版本(flashinfer/deepgemm/cutlass/aiter)"
+ },
+ {
+  "key": "attn",
+  "type": "enum[]",
+  "values": [
+   "mha",
+   "gqa",
+   "mla",
+   "dsa",
+   "nsa",
+   "swa",
+   "kda",
+   "gdn",
+   "mamba",
+   "hybrid_linear"
+  ],
+  "source": "config.json",
+  "used_for": "注意力与状态机制集合；决定注意力核、状态池与CP方案"
+ },
+ {
+  "key": "moe",
+  "type": "enum",
+  "values": [
+   "dense",
+   "fine",
+   "coarse"
+  ],
+  "source": "config.json",
+  "used_for": "FFN稀疏形态；决定专家并行、负载均衡与分组GEMM"
+ },
+ {
+  "key": "wq",
+  "type": "enum",
+  "values": [
+   "bf16",
+   "fp16",
+   "fp8",
+   "int8",
+   "int4",
+   "fp6",
+   "nvfp4",
+   "mxfp4",
+   "mxfp8"
+  ],
+  "source": "config.json",
+  "used_for": "权重量化格式；定权重体积与解码每步权重访存字节"
+ },
+ {
+  "key": "aq",
+  "type": "enum",
+  "values": [
+   "bf16",
+   "fp16",
+   "fp8",
+   "int8",
+   "mxfp8",
+   "nvfp4",
+   "mxfp4"
+  ],
+  "source": "config.json",
+  "used_for": "激活计算精度；与wq组合定指令路径(W4A16/W4A8/W4A4/W8A8)"
+ },
+ {
+  "key": "kvq",
+  "type": "enum",
+  "values": [
+   "bf16",
+   "fp8",
+   "int8",
+   "int4",
+   "nvfp4"
+  ],
+  "source": "config.json",
+  "used_for": "KV缓存精度；定单token缓存字节、注意力访存与KV传输量"
+ },
+ {
+  "key": "qscale",
+  "type": "enum[]",
+  "values": [
+   "none",
+   "per_tensor",
+   "per_channel",
+   "per_token",
+   "block128",
+   "group128",
+   "group32",
+   "group16",
+   "fnuz"
+  ],
+  "source": "config.json",
+  "used_for": "缩放粒度与编码集合；定分块核匹配、在线量化与FNUZ兼容"
+ },
+ {
+  "key": "draft",
+  "type": "enum",
+  "values": [
+   "none",
+   "mtp",
+   "dspark",
+   "dflash",
+   "eagle3",
+   "ngram"
+  ],
+  "source": "config.json",
+  "used_for": "投机草稿机制；路由投机损益模型、验证图与草稿量化"
+ },
+ {
+  "key": "xlayer",
+  "type": "enum[]",
+  "values": [
+   "kv_share",
+   "indexer_share",
+   "none"
+  ],
+  "source": "config.json",
+  "used_for": "跨层KV或索引共享；影响实际缓存体积与PP切分对齐"
+ },
+ {
+  "key": "extra",
+  "type": "enum[]",
+  "values": [
+   "engram",
+   "vit",
+   "lora"
+  ],
+  "source": "config.json",
+  "used_for": "附加模块集合；触发Engram卸载、编码器分离或多LoRA路由"
+ },
+ {
+  "key": "params_b",
+  "type": "number",
+  "values": [],
+  "source": "config.json",
+  "used_for": "模型总参数量(十亿，B)"
+ },
+ {
+  "key": "active_params_b",
+  "type": "number",
+  "values": [],
+  "source": "config.json",
+  "used_for": "单token前向激活参数量(十亿，B；稠密等于params_b)"
+ },
+ {
+  "key": "weights_gb",
+  "type": "number",
+  "values": [],
+  "source": "config.json",
+  "used_for": "当前wq精度下总权重体积(GB)；用于显存与解码带宽估算"
+ },
+ {
+  "key": "layers",
+  "type": "number",
+  "values": [],
+  "source": "config.json",
+  "used_for": "主干网络层数；影响同步次数、PP切分与CUDA Graph规模"
+ },
+ {
+  "key": "heads_q",
+  "type": "number",
+  "values": [],
+  "source": "config.json",
+  "used_for": "每层查询头数；约束注意力TP度与GQA分组大小"
+ },
+ {
+  "key": "heads_kv",
+  "type": "number",
+  "values": [],
+  "source": "config.json",
+  "used_for": "每层键值头数(MLA记为1)；决定KV分片上限与复制策略"
+ },
+ {
+  "key": "head_dim",
+  "type": "number",
+  "values": [],
+  "source": "config.json",
+  "used_for": "单注意力头维度；决定寄存器压力与原生核适配条件"
+ },
+ {
+  "key": "kv_bytes_per_tok",
+  "type": "number",
+  "values": [],
+  "source": "config.json",
+  "used_for": "当前kvq下单token全层新增KV字节(B/tok)；评估压缩与卸载"
+ },
+ {
+  "key": "experts",
+  "type": "number",
+  "values": [],
+  "source": "config.json",
+  "used_for": "每层路由专家总数(稠密填0)"
+ },
+ {
+  "key": "topk",
+  "type": "number",
+  "values": [],
+  "source": "config.json",
+  "used_for": "每token每层激活专家数(稠密填0)"
+ },
+ {
+  "key": "vocab",
+  "type": "number",
+  "values": [],
+  "source": "config.json",
+  "used_for": "词表大小；影响lm_head计算量与采样开销"
+ },
+ {
+  "key": "max_ctx",
+  "type": "number",
+  "values": [],
+  "source": "config.json",
+  "used_for": "模型支持的最大上下文长度(tokens)"
+ },
+ {
+  "key": "work",
+  "type": "enum[]",
+  "values": [
+   "chat",
+   "rag",
+   "code",
+   "agentic_multiturn",
+   "longctx",
+   "reasoning_long_out",
+   "batch_offline",
+   "structured_output",
+   "multi_lora"
+  ],
+  "source": "contract",
+  "used_for": "负载类型集合；决定前缀复用、分块调度、语法约束与分离部署"
+ },
+ {
+  "key": "arrival",
+  "type": "enum",
+  "values": [
+   "closed_loop",
+   "open_qps"
+  ],
+  "source": "contract",
+  "used_for": "请求到达方式；决定闭环Little定律或开环排队建模"
+ },
+ {
+  "key": "isl_p50",
+  "type": "number",
+  "values": [],
+  "source": "contract",
+  "used_for": "输入序列长度P50(tokens)"
+ },
+ {
+  "key": "isl_p99",
+  "type": "number",
+  "values": [],
+  "source": "contract",
+  "used_for": "输入序列长度P99(tokens)；评估长输入阻塞与分块阈值"
+ },
+ {
+  "key": "osl_p50",
+  "type": "number",
+  "values": [],
+  "source": "contract",
+  "used_for": "输出序列长度P50(tokens)"
+ },
+ {
+  "key": "osl_p99",
+  "type": "number",
+  "values": [],
+  "source": "contract",
+  "used_for": "输出序列长度P99(tokens)；评估长输出解码显存峰值"
+ },
+ {
+  "key": "prefix_hit",
+  "type": "number",
+  "values": [],
+  "source": "contract",
+  "used_for": "跨请求或跨轮前缀命中率(0-1)；评估亲和路由与多级缓存"
+ },
+ {
+  "key": "lcp_tokens",
+  "type": "number",
+  "values": [],
+  "source": "contract",
+  "used_for": "最长公共前缀中位长度(tokens)；标定亲和路由切换阈值"
+ },
+ {
+  "key": "concurrency",
+  "type": "number",
+  "values": [],
+  "source": "contract",
+  "used_for": "闭环并发度或稳态在途请求数"
+ },
+ {
+  "key": "qps",
+  "type": "number",
+  "values": [],
+  "source": "contract",
+  "used_for": "请求到达率或稳态吞吐率(req/s)"
+ },
+ {
+  "key": "think_gap_s",
+  "type": "number",
+  "values": [],
+  "source": "contract",
+  "used_for": "多轮交互轮间间隔(秒，单轮填0)；定缓存保活窗口"
+ },
+ {
+  "key": "step_bottleneck_share",
+  "type": "number",
+  "values": [],
+  "source": "anatomy",
+  "used_for": "单步最高耗时算子簇占比(0-1)；加权排序优化收益"
+ },
+ {
+  "key": "tpot_ms",
+  "type": "number",
+  "values": [],
+  "source": "contract",
+  "used_for": "单输出token延迟上限(ms，离线填9999)；约束最大批大小"
+ },
+ {
+  "key": "ttft_p50_s",
+  "type": "number",
+  "values": [],
+  "source": "contract",
+  "used_for": "首字延迟P50上限(秒)"
+ },
+ {
+  "key": "ttft_p99_s",
+  "type": "number",
+  "values": [],
+  "source": "contract",
+  "used_for": "首字延迟P99上限(秒)；约束排队水位、抢占与早拒阈值"
+ },
+ {
+  "key": "acc_gate",
+  "type": "enum",
+  "values": [
+   "strict",
+   "relaxed"
+  ],
+  "source": "contract",
+  "used_for": "精度门禁档位；约束有损量化、稀疏近似与缓存驱逐"
+ }
+]

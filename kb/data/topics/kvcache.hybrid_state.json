@@ -1,0 +1,894 @@
+{
+ "id": "kvcache.hybrid_state",
+ "category": "memory_and_kvcache",
+ "owner_role": "kvcache",
+ "title": "混合线性注意力、滑窗与稀疏索引多池状态管理",
+ "summary": "协同管理全注意力、滑窗、稀疏索引与线性递归状态多池：单池借还、跨层源池零拷贝、潜向量高低精度拆分、滑窗有界回放与状态分级存档，消除单池先满与整段重算。",
+ "principles": [
+  "P02",
+  "P03",
+  "P09",
+  "P11"
+ ],
+ "core_idea": "建立混合状态模型的多子池容量、有效命中与重算搬运账本：将随序列增长的全注意力池、定长局部滑窗池（窗口宽 W）、块对齐稀疏索引池与定长线性递推快照池纳入统一约束，围绕跨池显存借还、跨层源池零拷贝共享、非对称通道精度拆分、滑窗尾槽与有界回放以及递推快照分级存档五个旋钮，消除单池先满与整段重算。",
+ "model": {
+  "objective": "在满足 TTFT/TPOT 延迟预算、客观精度门禁以及主存与外部存储写带宽上限的前提下，最大化固定显存内的可服务并发 C 与各子池有效前缀命中下界 L_h，最小化子池失配引发的预填重算与状态搬运耗时。",
+  "equations": [
+   "多子池并发与联合命中下界：静态分池并发 C_static = min_s floor(M_s / D_s) 受最先耗尽的子池限制，打通跨池借还后提升至 C_unified = floor((M_pool - F_frag) / Σ_s D_s)，F_frag 为页对齐或颗粒尾碎片；有效前缀命中 L_h = min_s L_s 取各子池命中最小值，任一子池提前淘汰都会迫使差额 (L - L_h) 个 token 重算。",
+   "跨卡复制、源层共享与非对称槽位字节：状态跨卡复制倍数 R_dup(s) = P_a / (min(P_a, G_s) · C_seq)；总层数 L 中仅有 L_src 个源层实际产出状态供下游层零拷贝引用时，驻留与传输字节均按 L_src / L 缩减；含无位置内容维与相位敏感位置维的压缩槽，每 token 字节为 d_c · b_low + b_scale + d_pos · b_high。",
+   "滑窗回放与递推快照损益：保留 N_tail > C_act · k_fork 个滑窗尾槽占 N_tail · W · b_win 显存且续接零重算，改用有界回放可释放前缀滑窗池、每次续接仅重算末尾 W 个 token（耗时 T_pf(W)）；线性递推状态只能从最近快照顺序续算，仅当 p · T_pf(ΔL) > B_rec / (r_ckpt · BW_link) + T_sync 时存档换入才优于重算。"
+  ],
+  "tradeoffs": [
+   "跨池共享显存 vs 页碎片与页表开销：单张量统一池或虚拟显存颗粒重映射能回收各子池闲置显存，但等字节页分组会放大单页 token 数加剧短序列内部碎片，虚拟显存映射则需配合高低水位滞回防频繁改页表。",
+   "扩充滑窗尾保护槽 vs 有界回放：调大静态尾槽可在解码零额外开销下保住长前缀命中，但会挤占主池显存；有界回放把显存让回主池以提高并发上限，代价是续接与预填需重算末尾 W 个 token。",
+   "递推快照密集存档与直通落盘 vs 存储和写带宽消耗：加密快照档位并对会话根与分叉立即写外部池可消除回退重算与跨机缺状态，但耗主存与写带宽；单链中间轮延迟写并回收旧快照可削减无效写盘，代价是窗口内突发跨机分叉可能读不到中间态。"
+  ],
+  "breaks_when": [
+   "闭环长思考间隔会话的挂起分支随时间累积占满滑窗尾池或主存递推状态池，短时探针尚未触及淘汰上限，会漏检长稳态窗口中后程的命中率下跌。",
+   "流水线并行（PP）各段按本地统计独立跳过状态快照落盘造成外存分片残缺，或网卡驱动不支持虚拟显存缓冲区的零拷贝 RDMA 注册而退回主机中转。"
+  ]
+ },
+ "physics": "多子池并发与联合命中下界：静态分池并发 C_static = min_s floor(M_s / D_s) 受最先耗尽的子池限制，打通跨池借还后提升至 C_unified = floor((M_pool - F_frag) / Σ_s D_s)，F_frag 为页对齐或颗粒尾碎片；有效前缀命中 L_h = min_s L_s 取各子池命中最小值，任一子池提前淘汰都会迫使差额 (L - L_h) 个 token 重算。；跨卡复制、源层共享与非对称槽位字节：状态跨卡复制倍数 R_dup(s) = P_a / (min(P_a, G_s) · C_seq)；总层数 L 中仅有 L_src 个源层实际产出状态供下游层零拷贝引用时，驻留与传输字节均按 L_src / L 缩减；含无位置内容维与相位敏感位置维的压缩槽，每 token 字节为 d_c · b_low + b_scale + d_pos · b_high。；滑窗回放与递推快照损益：保留 N_tail > C_act · k_fork 个滑窗尾槽占 N_tail · W · b_win 显存且续接零重算，改用有界回放可释放前缀滑窗池、每次续接仅重算末尾 W 个 token（耗时 T_pf(W)）；线性递推状态只能从最近快照顺序续算，仅当 p · T_pf(ΔL) > B_rec / (r_ckpt · BW_link) + T_sync 时存档换入才优于重算。",
+ "glossary": [
+  {
+   "term": "线性递归状态",
+   "plain": "Mamba/GDN/KDA 层的定长历史张量，只能从前一快照顺序续算。"
+  },
+  {
+   "term": "有界回放（Bounded Replay）",
+   "plain": "每运行槽留 W 词环形缓冲，续接时滑窗层只重算末尾 W 词。"
+  },
+  {
+   "term": "跨层共享源层",
+   "plain": "实际写出 KV/索引的层，下游层直接读它的页。"
+  },
+  {
+   "term": "fp8_ds_mla / nvfp4_ds_mla",
+   "plain": "MLA 每词槽：无位置分量用 FP8 或 NVFP4，RoPE 保高精度，共 656B 或 352B。"
+  },
+  {
+   "term": "CUDA VMM",
+   "plain": "CUDA 驱动虚拟内存接口（cuMemMap 等），虚拟地址与 2 MB 物理块分开管理。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "滑窗池先于全注意力池耗尽",
+   "requires_traits": [
+    "attn:swa"
+   ],
+   "num": {
+    "isl_p50": ">=8192",
+    "prefix_hit": ">=0.3"
+   },
+   "first_methods": [
+    "kvcache.hybrid_state.swa_tail_and_replay",
+    "kvcache.hybrid_state.unified_arena_and_aliased_pools"
+   ]
+  },
+  {
+   "when": "长上下文受 MLA/索引显存与跨机字节限制",
+   "requires_traits": [
+    "attn:mla"
+   ],
+   "num": {
+    "isl_p50": ">=16384"
+   },
+   "first_methods": [
+    "kvcache.hybrid_state.unified_arena_and_aliased_pools"
+   ]
+  },
+  {
+   "when": "线性状态多轮/裁剪/分叉",
+   "requires_traits": [
+    "attn:hybrid_linear"
+   ],
+   "num": {
+    "isl_p50": ">=4096",
+    "prefix_hit": ">=0.3"
+   },
+   "first_methods": [
+    "kvcache.hybrid_state.recurrent_checkpoint_and_write_filter",
+    "kvcache.hybrid_state.unified_arena_and_aliased_pools"
+   ]
+  },
+  {
+   "when": "多类子池静态分池浪费或统一池受限",
+   "requires_traits": [
+    "attn:hybrid_linear"
+   ],
+   "num": {
+    "concurrency": ">=16"
+   },
+   "first_methods": [
+    "kvcache.hybrid_state.unified_arena_and_aliased_pools",
+    "kvcache.hybrid_state.virtual_vmm_heterogeneous_pool"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "kvcache.hybrid_state.unified_arena_and_aliased_pools",
+   "kind": "established",
+   "title": "异构单池动态借还、跨层源池别名与潜向量非对称布局",
+   "summary": "将全注意力、滑窗与线性状态合入单池并按重算代价驱逐，仅存储和传输跨层唯一源层，对潜向量做非对称通道压缩并将稀疏索引按 64 token 连续存放。",
+   "principles": [
+    "P02",
+    "P03",
+    "P09",
+    "P11"
+   ],
+   "idea": {
+    "problem": "异构状态模型采用静态分池时，任一子池先满就会卡住整体并发；跨层共享 KV 或索引的模型若按总层数重复分配页面会浪费近半显存与传输带宽；而潜向量粗暴统一量化或稀疏索引分散存储又会损伤精度并拖慢访存。",
+    "insight": "同时省去三类冗余字节：各子池用量偏斜造成的单侧闲置显存、跨层共享层的重复页分配与跨机搬运字节、以及潜向量高维无位置分量的读写字节。通过单张量双向池或等字节页分组打通跨池容量并按重算代价排序驱逐；仅在物理显存和跨机传输中注册实际产出状态的源层 L_src；对压缩潜向量仅量化 512 维无位置内容分量、保留高精度 RoPE 相位分量，并将稀疏索引键按 64 token 整块连续紧排。",
+    "how": [
+     "未开分离部署与外部卸载时对比开启 --enable-unified-memory 与静态配比；含线性递推层时启用 --radix-eviction-policy state_cost 按重算代价驱逐。",
+     "按实际写出状态的唯一源层数 L_src 核算 KV 容量与 P/D 跨机传输描述符，并将流水线并行（PP）切点对齐在稀疏索引源层边界。",
+     "MLA 与稀疏注意力模型显式选用 656B FP8 布局（SM100+ 经校准后可选 352B NVFP4），将 index_k 按 block_size=64 连续对齐存放，并在分配时将 UE8M0 缩放缓冲区清零防 NaN。"
+    ],
+    "when_to_think": "各状态子池利用率相差超过 20%、模型含跨层 KV 或索引共享，或长上下文 MLA/DSA 受显存容量与解码访存带宽双重限制时。"
+   },
+   "variants": [
+    {
+     "name": "单池伸缩 + 重算代价驱逐（KVArena + StateCostStrategy）",
+     "when": "未同时开启 P/D 分离、分层卸载与投机草稿环",
+     "note": "各异构子池在单一字节池内按需借还并惰性整理，按重算代价保留线性递推状态分支。"
+    },
+    {
+     "name": "等字节页层组（KVCacheGroupSpec）",
+     "when": "要求零外部碎片，或需与分层卸载、解码上下文并行（DCP）协同",
+     "note": "按最小公倍数放大注意力 block_size 以对齐递推状态槽字节；DCP 下递推块须整除全注意力块。"
+    },
+    {
+     "name": "跨层源池别名 + 索引源层 PP 对齐",
+     "when": "模型含跨层共享（xlayer:kv_share 或 xlayer:indexer_share）",
+     "note": "仅分配和跨机传输 L_src 个源层页面，下游共享层零拷贝引用并省去跨机传百 MiB 级 top-k 索引。"
+    },
+    {
+     "name": "非对称潜向量槽 + 64 词连续索引池",
+     "when": "模型采用 attn:mla 或 attn:dsa 跑长上下文",
+     "note": "SM90+ 用 656B fp8_ds_mla（512B FP8 NoPE + 16B scale + 128B BF16 RoPE），SM100+ 校准后可选 352B nvfp4_ds_mla。"
+    }
+   ],
+   "merged_from": [
+    "kvcache.hybrid_state.unified_arena_groups",
+    "kvcache.hybrid_state.cross_layer_source_aliasing",
+    "kvcache.hybrid_state.mla_and_dsa_sparse_layout"
+   ],
+   "gain_sources": [
+    {
+     "source": "只存、只传源层页",
+     "why": "消费层零拷贝，PP 对齐后不跨机拉索引",
+     "typical": "1:1 共享省 50% KV；PP2×TP8 省 64~256 MiB 跨机传输，32K 预填 +152.86%；PP8 65K +282.96%",
+     "observed_in": [
+      "GLM-5.3@RTX PRO 6000D(SM120)，PP2×TP8/PP8"
+     ],
+     "evidence": [
+      "rn2_prefill_reanchor_dsv41_swa_replay",
+      "rn_pf_exp_glm53_pp2tp8_38_40",
+      "rn2_prefill_local_glm53_pp8_part"
+     ]
+    },
+    {
+     "source": "潜向量非对称低比特",
+     "why": "内容分量压 FP8/NVFP4，RoPE 保相位",
+     "typical": "1152B → 656B（−43.1%，62 层 128K 8.72 → 4.96 GiB）；SM100 352B（2.66 GiB）",
+     "evidence": [
+      "rn2_kv_flashmla_128k_footprint",
+      "rn2_kv_vllm_nvfp4_ds_mla_352b_layout"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "等字节页分组放大短序列内部碎片，或稀疏注意力页大小非 64 触发断言",
+     "symptom": "短输入多分支负载实测可跑并发明显低于理论估算；设 block_size=16 或 1 启动直接报错",
+     "cause": "框架为对齐大状态张量把注意力页放大到 400 token 以上增加尾页浪费；闪电索引器内核要求 index_k 严格按 64 token 整块对齐",
+     "mitigation": "容量估算时每活跃序列额外扣除 0.5·block_size 尾碎片；DSA 固定 block_size=64 并在 P/D 传输中捆绑搬运 index_k",
+     "evidence": [
+      "rn_kv_vllm_hybrid_kv_groups",
+      "rn2_kv_vllm_dsa_indexer_block64"
+     ]
+    },
+    {
+     "issue": "跨层共享模型误按总层数 L 而非唯一源层数 L_src 核算容量",
+     "symptom": "手工预算的最大并发与 KV 上限比引擎实测承载能力保守近一倍",
+     "cause": "下游共享层直接别名引用上游源层页表，并不额外消耗独立物理页与传输带宽",
+     "mitigation": "读取模型配置锁定唯一源层数 L_src 计账，并在跨机传输中仅注册源层缓冲",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_prefill_reanchor_dsv41_swa_replay",
+      "rn_kv_sgl_swa_req_ring"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "显存",
+    "low_pct": 15,
+    "high_pct": 69,
+    "assumption": "子池偏斜 >20% 合池省 10%~25%；跨层共享省 30%~50%；潜向量 656B/352B 省 43%~69%",
+    "basis": "verified",
+    "evidence": [
+     "rn_kv_unified_mem_arena",
+     "rn2_prefill_reanchor_dsv41_swa_replay",
+     "rn2_kv_flashmla_fp8_656b_layout",
+     "rn2_kv_vllm_nvfp4_ds_mla_352b_layout"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "SGLang 跨层源层 KV 别名与索引源层 PP 对齐",
+     "where": "sglang/srt/mem_cache/allocator/swa.py; models/deepseek_v4*.py",
+     "verified_platforms_dtypes": "SM90/SM100/SM120；kvq bf16/fp8",
+     "verified_models": "DeepSeek-V4.1-Flash, GLM-5.3",
+     "perf_and_pitfalls": "晚层零拷贝复用源层页",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn_kv_sgl_swa_req_ring",
+      "rn_pf_exp_glm53_pp2tp8_38_40"
+     ]
+    },
+    {
+     "name": "FlashMLA/vLLM/SGLang/TRT-LLM 非对称 MLA 槽与 Block-64 Indexer",
+     "where": "vllm/v1/attention/backends/mla/flashmla_sparse.py; sglang kv_cache_dtype.py (b498f462)",
+     "verified_platforms_dtypes": "SM90/SM100/SM120 fp8 656B；SM100 另有 nvfp4 352B",
+     "verified_models": "DeepSeek-V3/R1, V3.2-Exp",
+     "perf_and_pitfalls": "TRT-LLM V2 首尾保留 256 个高精度词",
+     "status": "DOC_CLAIM",
+     "refnotes": [
+      "rn2_kv_vllm_dsv32_sm90_vs_sm100_layout",
+      "rn2_kv_trtllm_mixed_prec_kv"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kvcache_source_only_budget_and_pp_align",
+     "title": "按 L_src 核算并发，PP 对齐索引源层",
+     "track": "quick_cherry_pick",
+     "trigger": "含跨层共享，按 L 算容量或跨机传索引",
+     "expected_gain": "并发预算修正 30%~50%",
+     "gain_estimate": {
+      "low_pct": 30,
+      "high_pct": 50,
+      "metric": "显存",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "handoffs": [
+      "prefill",
+      "sizing"
+     ],
+     "evidence": [
+      "rn_pf_exp_glm53_pp2tp8_38_40"
+     ]
+    },
+    {
+     "id": "op_kvcache_unified_arena_and_source_disagg",
+     "title": "打通统一池与卸载/P-D/草稿环，源层单份搬运",
+     "track": "long_term",
+     "trigger": "子池偏斜 >25% 被守卫挡住",
+     "expected_gain": "回收 10%~25% 显存，传输 −30%~50%",
+     "gain_estimate": {
+      "low_pct": 15,
+      "high_pct": 45,
+      "metric": "显存",
+      "basis": "supported"
+     },
+     "effort": "高",
+     "handoffs": [
+      "comm",
+      "specdec"
+     ],
+     "evidence": [
+      "rn_kv_unified_mem_limits"
+     ]
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "未打通组合开统一池报错，或 auto 静默退 BF16",
+     "type": "VERSION_TRAP",
+     "detail": "SGLang 25c1c439 对压缩 KV、PD/HiCache/草稿环（dflash_draft_ring.py:1-56）拦截统一池；b498f462 auto 仅 SM100+ 无 sink 的 DSA 选 fp8_e4m3，须显式传参。",
+     "evidence": [
+      "rn_kv_unified_mem_limits",
+      "rn2_kv_sgl_dsa_auto_fp8_sm100"
+     ]
+    },
+    {
+     "title": "RoPE/源层粗量化或 UE8M0 缩放未清零",
+     "type": "ACCURACY_TRAP",
+     "detail": "源层误差被多层累加；UE8M0（MXFP8 纯指数缩放）0xFF 即 NaN，须 torch.zeros 分配。",
+     "evidence": [
+      "rn2_kv_flashmla_fp8_656b_layout",
+      "rn2_kv_src_int8_ckpt_mxfp8_ue8m0",
+      "rn_kv_cacheblend_eurosys25"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_kv_unified_mem_arena",
+    "rn_kv_unified_mem_limits",
+    "rn_kv_sgl_kv_arena_band",
+    "rn_kv_sgl_state_cost_evict",
+    "rn_kv_vllm_hybrid_kv_groups",
+    "rn_kv_vllm_hybrid_prefix_intersect",
+    "rn_kv_vllm_offload_hybrid_dcp",
+    "rn_sd_local_dflash_kv_ring_formula",
+    "rn2_prefill_reanchor_dsv41_swa_replay",
+    "rn_kv_sgl_swa_req_ring",
+    "rn2_kv_vllm_dsa_indexer_block64",
+    "rn_pf_exp_glm53_pp2tp8_38_40",
+    "rn2_prefill_local_glm53_pp8_part",
+    "rn_srv_vllm_nixl_compat_matrix",
+    "rn_kv_cacheblend_eurosys25",
+    "rn2_kv_flashmla_128k_footprint",
+    "rn2_kv_flashmla_fp8_656b_layout",
+    "rn2_kv_vllm_nvfp4_ds_mla_352b_layout",
+    "rn2_kv_vllm_dsv32_sm90_vs_sm100_layout",
+    "rn2_kv_sgl_dsa_auto_fp8_sm100",
+    "rn2_kv_src_int8_ckpt_mxfp8_ue8m0",
+    "rn2_kv_trtllm_mixed_prec_kv"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_kvcache",
+   "topic": "kvcache.hybrid_state",
+   "domain": "kvcache"
+  },
+  {
+   "id": "kvcache.hybrid_state.swa_tail_and_replay",
+   "kind": "established",
+   "title": "扩容滑窗前缀尾保护槽或改用每槽有界回放",
+   "summary": "扩充滑窗前缀尾保护槽或改每运行槽 W 词环形有界回放，量化时跳过滑窗层，消除小滑窗池先满引发的整段前缀重算。",
+   "principles": [
+    "P02",
+    "P03",
+    "P09",
+    "P11"
+   ],
+   "idea": {
+    "problem": "含滑动窗口注意力层的模型默认仅保留极少的前缀尾保护槽（如 128 个），多轮并发运行几分钟后尾槽即被填满淘汰，连带使仍在显存中的数万 token 全注意力前缀失去联合命中而整段重算。",
+    "insight": "消除最先耗尽的小滑窗池对多池联合命中下界的截断，用少量尾窗显存或末尾 W 个 token 的局部回放换回省去数万 token 预填重算的收益。全注意力池宽裕时调高静态尾保护槽覆盖全部活跃与挂起分支，解码步零额外开销；高并发显存吃紧时改开有界回放释放分页滑窗池，把腾出的显存全部让给全注意力池。此外滑窗层显存按窗口 W 封顶，开启全局低比特 KV 量化时跳过滑窗层即可以极小显存代价保住局部敏感精度。",
+    "how": [
+     "核算活跃并发与思考间隔挂起分支总数，全注意力池宽裕时将 --swa-prefix-tails 调高至覆盖全部分支（如 >=2048）。",
+     "高并发下全注意力池容量吃紧时改开 --enable-encoder/decoder-swa-bounded-replay，专用无图预填节点同步关闭尾图捕获器的多余行数预留。",
+     "开启全局 FP8/NVFP4 KV 量化时用 --kv-cache-dtype-skip-layers 跳过滑窗层，并用 >=3600s 完整计分窗口核验中后程零滑窗异常淘汰。"
+    ],
+    "when_to_think": "含滑动窗口注意力层（attn:swa）运行多轮长上下文负载，出现全注意力池未满但丢失复用率 >10%，或压测中后程 TTFT p99 突然恶化时。"
+   },
+   "requires_traits": [
+    "attn:swa"
+   ],
+   "variants": [
+    {
+     "name": "扩充滑窗前缀尾保护槽（--swa-prefix-tails）",
+     "when": "全注意力池显存余量充足且解码 TPOT 余量偏紧",
+     "note": "令尾槽数大于活跃并发乘挂起分支数（如 TP8 C=16/20 设 2048 占 18.04 GB/卡），解码步零附加开销。"
+    },
+    {
+     "name": "每运行槽环形有界回放（Bounded Replay）",
+     "when": "高并发长上下文下全注意力池显存紧张",
+     "note": "前缀滑窗池归零使全注意力池扩容 +5.80%，续接仅回放末尾 W 个 token，纯解码步略慢 0.7%~2.8%。"
+    },
+    {
+     "name": "低比特 KV 量化跳过滑窗层（--kv-cache-dtype-skip-layers）",
+     "when": "混合滑窗模型开启全局 FP8/NVFP4 KV 缓存",
+     "note": "滑窗层显存按窗口 W 封顶不随长文增长，跳过量化保留 BF16 几乎不增加显存占用。"
+    }
+   ],
+   "merged_from": [
+    "kvcache.hybrid_state.swa_tail_and_replay"
+   ],
+   "gain_sources": [
+    {
+     "source": "保住末尾 W 词滑窗 KV",
+     "why": "各子池同时命中，免整段重算",
+     "typical": "TP8 C=16 tails=2048：丢失复用 50.0%→6.7%，TTFT p99 11.73→3.39 s，吞吐 +19.87%",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8 C=16"
+     ],
+     "evidence": [
+      "rn_kv_dsv41_swa_tails_2048"
+     ]
+    },
+    {
+     "source": "有界回放让出滑窗显存、裁掉非尾段预填",
+     "why": "swa_tokens=0，滑窗层只算最后 W 词",
+     "typical": "丢失复用 48.6%→5.0%，TTFT p99 12.90→3.70 s；叠加通信与分页索引优化 C=20 达 37.69~38.76 tok/s/GPU（+115%~121%）",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8 C=16/20"
+     ],
+     "evidence": [
+      "rn_kv_dsv41_bounded_replay_t21",
+      "rn_kv_dsv41_t47_c20_edge"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "短窗口探针压测漏检滑窗尾池在中后程慢性饱和",
+     "symptom": "前 15 分钟 TTFT p99 正常，运行至第 19~40 分钟时丢失复用率升至 >11% 且长间隔会话频繁重算",
+     "cause": "闭环长思考间隔会话的挂起分支随时间累积，偏小的尾槽数（如 tails=1024）在短探针内尚未填满",
+     "mitigation": "按峰值并发乘分支系数留足尾槽（>=2048）或改用有界回放，并用 >=3600s 完整计分窗核验",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8 C=16"
+     ],
+     "evidence": [
+      "rn_kv_dsv41_swa_tails_1024_trap"
+     ]
+    },
+    {
+     "issue": "有界回放尾图捕获器忽略 --disable-cuda-graph 开关导致额外显存占用与 OOM",
+     "symptom": "专用预填节点同时开启 --disable-cuda-graph 与有界回放时启动停顿 31 秒，并多占 9.59 GiB 显存触发 OOM",
+     "cause": "SGLang 25c1c439 的 deepseek_v4_replay_tail.py:159-182 未检查 disable_cuda_graph，默认仍捕获 16 张尾图",
+     "mitigation": "无图预填模式下将尾图最大行数置零（TAIL_GRAPH_MAX_ROWS=0）或补齐 disable_cuda_graph 判断分支",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，DEP8 Prefill"
+     ],
+     "evidence": [
+      "rn_pf_src_dsv4_replay_tail_bug",
+      "rn2_prefill_reanchor_trap_replay_tail_oom"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TTFT",
+    "low_pct": 50,
+    "high_pct": 75,
+    "assumption": "attn:swa 多轮长上下文（isl_p50 >= 16000）且默认尾池溢出；吞吐约 +20%",
+    "basis": "verified",
+    "evidence": [
+     "rn_kv_dsv41_swa_tails_2048",
+     "rn_kv_dsv41_bounded_replay_t21"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "SGLang --swa-prefix-tails 与 Bounded Replay (_swa_req_ring)",
+     "where": "sglang/srt/mem_cache/allocator/swa.py:299-366",
+     "verified_platforms_dtypes": "尾槽 SM90/SM100/SM120；回放 SM100/SM120",
+     "verified_models": "DeepSeek-V4.1-Flash-NVFP4",
+     "perf_and_pitfalls": "尾槽占用会缩小全注意力池",
+     "status": "MEASURED_LOCAL",
+     "refnotes": [
+      "rn_kv_sgl_swa_req_ring",
+      "rn_kv_dsv41_bounded_replay_t44"
+     ]
+    },
+    {
+     "name": "vLLM --kv-cache-dtype-skip-layers",
+     "where": "vllm/config/cache.py",
+     "verified_platforms_dtypes": "SM90/SM100；kvq fp8",
+     "verified_models": "含 sliding_window 层的模型",
+     "perf_and_pitfalls": "按层号或 sliding_window 类型跳过量化",
+     "status": "DOC_CLAIM",
+     "refnotes": [
+      "rn2_kv_vllm_kv_skip_layers",
+      "rn2_kv_gqa_swa_bounded_cap"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kvcache_swa_tails_vs_bounded_replay",
+     "title": "--swa-prefix-tails>=2048 或切换有界回放",
+     "track": "quick_cherry_pick",
+     "trigger": "attn:swa、isl_p50>=16000，丢失复用 >10%",
+     "expected_gain": "TTFT p99 降 >70%，吞吐约 +20%",
+     "gain_estimate": {
+      "low_pct": 50,
+      "high_pct": 75,
+      "metric": "TTFT",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "handoffs": [
+      "prefill",
+      "sizing"
+     ],
+     "evidence": [
+      "rn_kv_dsv41_swa_tails_2048",
+      "rn_kv_dsv41_bounded_replay_t21"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_kv_sgl_swa_req_ring",
+    "rn_kv_dsv41_swa_tails_2048",
+    "rn_kv_dsv41_swa_tails_1024_trap",
+    "rn_kv_dsv41_t47_c20_edge",
+    "rn_kv_dsv41_bounded_replay_t21",
+    "rn_kv_dsv41_bounded_replay_t44",
+    "rn2_prefill_reanchor_dsv41_swa_replay",
+    "rn2_prefill_reanchor_trap_replay_tail_oom",
+    "rn_pf_src_dsv4_replay_tail_bug",
+    "rn2_kv_vllm_kv_skip_layers",
+    "rn2_kv_gqa_swa_bounded_cap"
+   ],
+   "group": "G_kvcache",
+   "topic": "kvcache.hybrid_state",
+   "domain": "kvcache"
+  },
+  {
+   "id": "kvcache.hybrid_state.recurrent_checkpoint_and_write_filter",
+   "kind": "established",
+   "title": "线性递归状态主存分级检查点、旧轮回收与共享层写过滤",
+   "summary": "将线性递推状态快照下沉至主机内存并在续接后即时回收旧轮、用对称 INT8 压缩冷快照；多机共享存储下对根与分叉直通落盘，单链短命态延迟过滤。",
+   "principles": [
+    "P02",
+    "P03",
+    "P09",
+    "P11"
+   ],
+   "idea": {
+    "problem": "线性递推层单个状态快照高达数十至 150 MB 且无法从后续位置逆推截断：存档太少会在上下文裁剪或跨机分叉时被迫重算几万 token，全放显存或逐轮写外部共享存储又会迅速耗尽槽位与写带宽。",
+    "insight": "用毫秒级的主存或共享存储异步换入替代秒级的数万 token 预填重算，并按会话树节点寿命削减显存驻留与无效外存写入。单机下将持久化快照下沉至主机内存（PCIe Gen5 或 NVLink-C2C 换入仅约 1~5 ms），在同一会话续接后立即释放被替代的旧轮快照，并对冷快照做单次对称 INT8 压缩；多机共享外部存储时让首轮根常驻主存且对根与分叉节点免等待直通落盘以消除跨实例缺状态，对单链中间轮设延迟窗口丢弃已被续接替代的短命状态，PP>1 下由跨段共识统一落盘判定。",
+    "how": [
+     "启用分层缓存时单独核算并调大主机第二状态池，保持 hicache_host_mamba_used_states / total_states < 85%，状态池受限时开启 Int8CheckpointStore 将槽位翻倍。",
+     "单机多轮或含回退分叉负载对比 --hybrid-cache-checkpoints-level 2 与 3；确保 page_size 整除线性注意力核分块大小（FLA_CHUNK_SIZE=64）。",
+     "多机共享外存时对首轮根节点与引用计数 >=2 的分叉节点开启免等待直通写盘，单链中间轮延迟写过滤短命态，PP>1 时用 @rank_consensus 保持全段一致。"
+    ],
+    "when_to_think": "模型含线性递推状态层（attn:hybrid_linear）运行多轮对话、上下文裁剪或子代理分叉，出现有 KV 却缺状态退回重算、主存状态池先满淘汰或状态写盘占满共享外存水位时。"
+   },
+   "requires_traits": [
+    "attn:hybrid_linear"
+   ],
+   "physics": "ΔL=L_fork−max{t*≤L_fork}；换入 37~148 MB 约 1~5 ms ≪ 重算 >3000 ms；INT8 冷槽 0.5·S_ckpt；p_persist=(N_root+N_fork+N_unreplaced_tail)/N_total，实测 100% → 16.0%。",
+   "variants": [
+    {
+     "name": "主存分级存档 + INT8 压缩（level 2/3 + Int8CheckpointStore）",
+     "when": "单机原装引擎运行多轮或中段分叉负载且主机内存充足",
+     "note": "level 2 存分叉与终点，level 3 在每预填块边界存档提升命中率；Int8CheckpointStore 将离线状态槽容量扩大 2 倍。"
+    },
+    {
+     "name": "快照仅驻主存 + 续接即时回收 + 末尾前补档",
+     "when": "全开 level 3 超出主存预算，但上下文裁剪集中在靠近末尾位置",
+     "note": "持久快照不占显存且续接后立即释放旧轮（保留跨度从约 1500 扩至 5000+ 请求），距末尾 [2048, 2048+chunk) 补存 1 档可将缺档重算从 597 压至 189 tok/req。"
+    },
+    {
+     "name": "根/分叉直通共享池 + 单链延迟过滤 + PP 共识",
+     "when": "多节点集群挂载外部共享存储运行多轮对话与 90 秒内跨实例子代理分叉",
+     "note": "首轮根常驻主存且根/分叉免等待写外存，单链延迟过滤跳过短命态使写盘比降至 16.0%，PP>1 经 @rank_consensus 保证全段一致。"
+    }
+   ],
+   "merged_from": [
+    "kvcache.hybrid_state.checkpoint_lifecycle",
+    "kvcache.hybrid_state.l3_state_write_filter"
+   ],
+   "gain_sources": [
+    {
+     "source": "快照下沉主存、续接回收、块边界补档",
+     "why": "显存槽留给活跃请求，回退点离快照更近",
+     "typical": "147.6 MB/快照只放主存：TTFT p90 22.0→8.1 s、预填 +29%；并发 2 下 level 3 命中 88.3%→93.5%",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，PP4",
+      "Qwen3.8-Flash-Next@NVIDIA GPU(CUDA)，C=2"
+     ],
+     "evidence": [
+      "rn2_kv_exp_glm53f_host_only_ckpt",
+      "rn_kv_ckpt_level3_hit_gain"
+     ]
+    },
+    {
+     "source": "根/分叉直通 + 单链延迟过滤",
+     "why": "91.3% 跨机分叉在父请求完成后 90 秒内；单链旧状态少被读",
+     "typical": "分叉命中 +42.95%；冷实例读回 40,960 词 TTFT 1242.68→321.27 ms（|ΔNLL|=0.0012）；写盘比 16.0%、共享池零淘汰；40 卡 TTFT p99 34.49→24.13 s",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，40卡 6×PP4+DEP16+5节点Mooncake"
+     ],
+     "evidence": [
+      "rn_kv_glm53f_wave4_l3_probe",
+      "rn2_kv_exp_glm53f_state_delay",
+      "rn_kv_glm53f_e2e_120404"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "主机第二状态池配额漏算先于 KV 池淘汰，或开启延迟过滤时漏配根/分叉直通",
+     "symptom": "主存 KV 池未满但 hicache_host_mamba_used_states 贴满触发淘汰；或外存写量下降后跨机子代理出现大量 no-state 未命中",
+     "cause": "忽略了百 MB 级递推状态槽的独立内存消耗；无差别的延迟写过滤让 90 秒内派生的跨实例子代理只读到 KV 而读不到状态快照",
+     "mitigation": "单独扩充主机状态池使利用率低于 85%；多机延迟写过滤同步启用首轮根主存常驻与根/分叉节点免等待直通落盘",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，5节点Mooncake"
+     ],
+     "evidence": [
+      "rn_kv_hicache_mamba_host_pool",
+      "rn2_kv_exp_glm53f_wave4_root_multislot"
+     ]
+    },
+    {
+     "issue": "流水线并行（PP）各段独立判定写过滤导致外部存储状态分片残缺",
+     "symptom": "PP>1 跨实例从外部共享池加载递推状态时报分片缺失并回退整段重算",
+     "cause": "不同流水段本地时钟或词数统计存在微小偏差，导致同一快照部分阶段写盘、部分阶段跳过",
+     "mitigation": "由主流水段统一生成写盘决策，并经 @rank_consensus 跨段广播后再执行落盘或跳过",
+     "observed_in": [
+      "GLM-5.3-Flash@RTX PRO 6000D(SM120)，PP4"
+     ],
+     "evidence": [
+      "rn2_kv_exp_glm53f_state_delay",
+      "rn_kv_hybrid_ckpt_levels"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TTFT",
+    "low_pct": 25,
+    "high_pct": 63,
+    "assumption": "attn:hybrid_linear 多轮/裁剪/跨机分叉且频繁缺状态重算（单机 TTFT p90 −63%，多机 p99 约 −30%）",
+    "basis": "verified",
+    "evidence": [
+     "rn_kv_ckpt_level3_hit_gain",
+     "rn2_kv_exp_glm53f_host_only_ckpt",
+     "rn_kv_glm53f_wave4_l3_probe",
+     "rn_kv_glm53f_e2e_120404"
+    ]
+   },
+   "evidence_tier": "verified",
+   "implementations": [
+    {
+     "name": "SGLang checkpoints-level 与 Int8CheckpointStore",
+     "where": "server_args.py; mem_cache/mamba_checkpoint_pool.py:25,61",
+     "verified_platforms_dtypes": "SM90/SM100/SM120；INT8 检查点",
+     "verified_models": "Qwen3.5/3.8-Flash-Next, Nemotron-H, Kimi-Linear, Jamba",
+     "perf_and_pitfalls": "需防主存状态池配额不足",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn_kv_hybrid_ckpt_levels",
+      "rn_kv_ckpt_level3_hit_gain",
+      "rn2_kv_src_int8_ckpt_mxfp8_ue8m0"
+     ]
+    },
+    {
+     "name": "主存独占检查点、末尾补档与根/分叉写过滤",
+     "where": "LEGACY_BRANCH 071d3b3e: unified_cache/components/mamba.py",
+     "verified_platforms_dtypes": "SM120 + PP4 + Mooncake NVMe",
+     "verified_models": "GLM-5.3-Flash-NVFP4",
+     "perf_and_pitfalls": "40 卡 695.23 tok/s/GPU、读取率 95.85%；需在检查点池移植续接回收、末尾补档与跨段共识过滤逻辑",
+     "status": "LEGACY_BRANCH",
+     "refnotes": [
+      "rn2_kv_exp_glm53f_tail_ckpt",
+      "rn2_kv_exp_glm53f_e2e_120404"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kvcache_hybrid_ckpt_level_and_host_pool",
+     "title": "调 checkpoints-level，扩主存状态池并开 INT8",
+     "track": "quick_cherry_pick",
+     "trigger": "状态池先满或缺中间档",
+     "expected_gain": "有效命中 +5% 以上",
+     "gain_estimate": {
+      "low_pct": 5,
+      "high_pct": 30,
+      "metric": "TTFT",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "handoffs": [
+      "kernels"
+     ],
+     "evidence": [
+      "rn_kv_ckpt_level3_hit_gain"
+     ]
+    },
+    {
+     "id": "op_kvcache_port_root_fork_l3_state_filter",
+     "title": "移植历史分支状态存档逻辑（回收、补档、直通、写过滤）",
+     "track": "long_term",
+     "trigger": "level 3 超主存，或 no-state 未命中 >5%",
+     "expected_gain": "写盘 −60%~84%，TTFT p99 −25%~30%",
+     "gain_estimate": {
+      "low_pct": 15,
+      "high_pct": 43,
+      "metric": "TTFT",
+      "basis": "verified"
+     },
+     "effort": "中",
+     "handoffs": [
+      "prefill",
+      "e2e"
+     ],
+     "evidence": [
+      "rn2_kv_exp_glm53f_tail_ckpt",
+      "rn2_kv_exp_glm53f_state_delay",
+      "rn2_ea_reanchor_miss_diag_probe"
+     ]
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "递推状态不能从末尾快照反向切出分叉点",
+     "type": "PHYSICAL_WALL",
+     "detail": "S_t = A_t·S_{t−1} + B_t·x_t 有损聚合，只能从最近快照 t* 顺序重算；未落档零头（≤1 个分块）也须重算。",
+     "evidence": [
+      "rn_kv_hybrid_ckpt_levels",
+      "rn2_kv_exp_glm53f_tail_ckpt"
+     ]
+    },
+    {
+     "title": "压测前只调 /flush_cache",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "根直通会把预热写入外存；只查 token_usage==0 漏掉可驱逐缓存，须核验 kv_evictable_tokens 并清空外存。",
+     "evidence": [
+      "rn2_ea_reanchor_stale_probe"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_kv_hybrid_ckpt_levels",
+    "rn_kv_ckpt_level3_hit_gain",
+    "rn_kv_hicache_mamba_host_pool",
+    "rn2_kv_exp_glm53f_host_only_ckpt",
+    "rn2_kv_exp_glm53f_tail_ckpt",
+    "rn2_kv_src_int8_ckpt_mxfp8_ue8m0",
+    "rn2_prefill_hybrid_linear_gdn_page64",
+    "rn_kv_glm53f_wave4_l3_probe",
+    "rn_kv_glm53f_e2e_120404",
+    "rn2_kv_exp_glm53f_state_delay",
+    "rn2_kv_exp_glm53f_wave4_root_multislot",
+    "rn2_kv_exp_glm53f_e2e_120404",
+    "rn2_ea_reanchor_miss_diag_probe",
+    "rn2_ea_reanchor_stale_probe"
+   ],
+   "group": "G_kvcache",
+   "topic": "kvcache.hybrid_state",
+   "domain": "kvcache"
+  },
+  {
+   "id": "kvcache.hybrid_state.virtual_vmm_heterogeneous_pool",
+   "kind": "proposal",
+   "title": "用 CUDA 虚拟显存映射动态共享多子池物理颗粒",
+   "summary": "各子池（含草稿环）各占独立连续虚拟地址段，底层按高低水位共享 2 MB 物理显存颗粒，兼顾原生小页与零切分浪费。",
+   "principles": [
+    "P02",
+    "P03",
+    "P06"
+   ],
+   "idea": {
+    "problem": "三类以上异构子池并存时，软件单张量统一池需要停顿搬移中间分段或与投机草稿环守卫冲突；而等字节页分组又被迫将注意力页放大到 400 token 以上，造成严重的短序列尾页内部碎片。",
+    "insight": "利用 GPU 硬件页表解耦虚拟地址连续性与物理显存块归属，同时消除静态分池的单侧闲置显存、等页大块的尾页浪费以及软件分段整理的同步拷贝耗时。通过 CUDA Driver VMM 接口为每类子池（含草稿环）各自预留充足的独立连续虚拟地址段，算子与 CUDA Graph 看到的仍是基址恒定、各自原生最优页大小的连续张量；底层则从统一的 2 MB 物理颗粒池按高低水位滞回批量解绑与重映射，无需改动任何计算核。",
+    "how": [
+     "启动时为每类异构子池分别调用 cuMemAddressReserve 预留等于总缓存显存上限的独立连续虚拟地址段（本身不占物理显存）。",
+     "将可用缓存物理显存切分为 2 MB 颗粒（cuMemCreate）放入空闲栈，低水位时按 32~64 MB 批量从空闲栈或高余量子池尾部解绑并重映射。",
+     "跨机 RDMA 传输前用 ib_write_bw --use_cuda_dmabuf 核验网卡与内核支持 gdr:dmabuf 零拷贝注册，仅支持旧 peermem 时配置小型固定钉页收发环。"
+    ],
+    "when_to_think": "模型同时包含三类及以上异构状态子池（含草稿环），面临静态分池浪费、等页大块短序列碎片 >10%，或软件统一池与跨机传输/投机解码守卫冲突时。"
+   },
+   "physics": "F_frag=C_active·Σ_g 0.5·P_g·B_g+K·G_vmm（各池原生页 P_g，免 P_attn>400；G_vmm=2 MB、K=4 时尾部 < 8 MB）；重捕获 0 次、整理拷贝 0 字节；利用率上限 >99%。",
+   "variants": [
+    {
+     "name": "全池 CUDA VMM + dmabuf GPUDirect RDMA 直通",
+     "when": "集群支持 gdr:dmabuf，或运行于单机 NVSwitch / NVL72 环境",
+     "note": "计算池与跨机传输直接复用同一套 2 MB 物理显存颗粒，全程零中转拷贝。"
+    },
+    {
+     "name": "VMM 异构计算池 + cudaMalloc 固定钉页传输环",
+     "when": "节点仅加载传统 gdr:peermem 模块无法直接注册 VMM 地址",
+     "note": "计算与驻留走 VMM 弹性共享颗粒，跨机 P→D 或外存读写经小型固定钉页环形缓冲流式转发。"
+    }
+   ],
+   "merged_from": [
+    "kvcache.hybrid_state.virtual_vmm_heterogeneous_pool"
+   ],
+   "gain_sources": [
+    {
+     "source": "同时消除分池闲置与等页尾碎片（理论推导）",
+     "why": "不必为迁就百 KB 状态放大 block_size，各池按 2 MB 共享显存",
+     "typical": "理论估计多回收 10%~25%（暂无实测）",
+     "evidence": [
+      "rn_kv_unified_mem_arena",
+      "rn_kv_vllm_hybrid_kv_groups"
+     ]
+    },
+    {
+     "source": "扩容只改页表、不搬中间段（理论推导）",
+     "why": "各池独立虚拟生长空间，草稿环基址不变",
+     "typical": "理论估计：整理拷贝 0 字节，免满池整理的毫秒级解码抖动",
+     "evidence": [
+      "rn_kv_sgl_kv_arena_band",
+      "rn_sd_local_dflash_kv_ring_formula"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "仅加载传统 nvidia-peermem 的节点无法对 VMM 虚拟地址注册 RDMA 内存区域",
+     "symptom": "开启跨机 P/D 分离或远端缓存传输时网卡注册 MR 报错，或静默退回主机内存中转",
+     "cause": "传统 nvidia-peermem 不支持 cuMemCreate 虚拟映射显存，需 Linux 内核与网卡驱动支持 ib_umem_dmabuf",
+     "mitigation": "上线前用 ib_write_bw --use_cuda_dmabuf 核验直通能力；不支持时回退配置固定 cudaMalloc 钉页传输缓冲环",
+     "evidence": [
+      "rn_kv_unified_mem_limits"
+     ]
+    },
+    {
+     "issue": "未设高低水位滞回或随机发放空闲页导致频繁重映射与高地址颗粒被钉住",
+     "symptom": "满水位附近频繁触发 cuMemUnmap/cuMemMap 抬高主机延迟，或高地址 2 MB 物理块因残留个别存活小页借不出",
+     "cause": "缺乏滞回缓冲区间导致边界震荡，且随机发页使存活小页散落在高地址物理颗粒内",
+     "mitigation": "按 32~64 MB 批量设高低水位滞回区间，页分配器优先发放低地址空闲页以促使高地址 2 MB 颗粒整块腾空",
+     "evidence": [
+      "rn_kv_sgl_kv_arena_band"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "显存",
+    "low_pct": 10,
+    "high_pct": 25,
+    "assumption": "3 类以上子池、浪费 >10% 时（理论估计，须先微测）",
+    "basis": "theory",
+    "evidence": [
+     "rn_kv_unified_mem_arena",
+     "rn_kv_vllm_hybrid_kv_groups"
+    ]
+   },
+   "evidence_tier": "theory",
+   "validation_plan": {
+    "minimal_experiment": "单卡微基准（约 200 行）：3 个各预留 80 GB 虚拟段的子池共享 2 MB 颗粒，验证 CUDA Graph 回放、64 MB 批量重映射延迟与 dmabuf 注册；过线再接入引擎对比静态分池。",
+    "success_criteria": "零重捕获、单步波动 <1%、重映射不阻塞、利用率 >=97%。",
+    "kill_criteria": "无 dmabuf 且钉页环使跨机延迟恶化 >10%，或高地址颗粒回收率长期 <20%。",
+    "effort": "高"
+   },
+   "risks": [
+    "存活页散落阻断 2 MB 颗粒整块解绑，须低地址优先分配；非 dmabuf 集群多一层钉页环"
+   ],
+   "opt_points": [
+    {
+     "id": "op_kvcache_proto_vmm_heterogeneous_pool",
+     "title": "验证 CUDA VMM 多子池 2 MB 颗粒共享原型",
+     "track": "long_term",
+     "trigger": "三类以上子池浪费明显，统一池受守卫或碎片限制",
+     "expected_gain": "回收 10%~25% 显存",
+     "gain_estimate": {
+      "low_pct": 10,
+      "high_pct": 25,
+      "metric": "显存",
+      "basis": "theory"
+     },
+     "effort": "高",
+     "handoffs": [
+      "comm",
+      "specdec"
+     ],
+     "evidence": [
+      "rn_kv_unified_mem_arena",
+      "rn_kv_sgl_kv_arena_band"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_kv_unified_mem_arena",
+    "rn_kv_sgl_kv_arena_band",
+    "rn_kv_vllm_hybrid_kv_groups",
+    "rn_kv_unified_mem_limits",
+    "rn_sd_local_dflash_kv_ring_formula"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_kvcache",
+   "topic": "kvcache.hybrid_state",
+   "domain": "kvcache"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "kvcache.hybrid_state.adaptive_fork_aware_checkpointing",
+   "why": "与主存分级存档、末尾补档、INT8 重复"
+  }
+ ],
+ "domain": "kvcache"
+}

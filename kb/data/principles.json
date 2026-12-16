@@ -1,0 +1,495 @@
+{
+ "principles": [
+  {
+   "id": "P01",
+   "name": "算术强度与屋脊线",
+   "law": "算子耗时不低于计算量除以持续算力与访存字节除以有效带宽的较大值；算术强度低于拐点受带宽限制，高于拐点受算力限制。",
+   "formula": "T >= max(F/P_sust, B/BW_eff)；I = F/B，I_ridge = P_sust/BW_eff；线性层(N,K>>M)拐点 M_ridge = (b_w/2)*(P_sust/BW_eff)（F[FLOP], B[B], P_sust:稳态算力[FLOP/s], BW_eff:有效带宽[B/s], b_w:每参数字节[B]）。",
+   "intuition": "算子耗时由矩阵计算与显存搬运中较慢者决定。单次读权重或历史 KV 只服务少量词元时，张量核多在等显存喂数。并行词数越过拐点后访存被掩盖，只有切入低比特张量核或裁减运算量才能提速。",
+   "when_it_bites": "Hopper(SM90)与 Blackwell(SM100/103/120)上，小批解码、长 KV 读取与高稀疏专家层受带宽限制（FP8 拐点约 560–590 FLOP/B）；长预填、大批专家汇聚与吸收后潜变量注意力受算力限制。",
+   "levers": [
+    "带宽受限区（M < M_ridge）压缩权重或 KV 字节 b_w（W4A16、NVFP4、FP8/NVFP4 KV），按字节比例降耗时。",
+    "合批、潜变量矩阵吸收或宽专家并行跨卡汇聚词元推高有效行数 M，摊薄单次读取。",
+    "算力受限区（M >= M_ridge）将权重与激活同切原生低比特指令（SM90 wgmma、SM100 tcgen05、SM120 块缩放 MXFP8/NVFP4），获 2×–4× 吞吐。",
+    "复合核内让异步张量核与特殊函数单元（Softmax 指数）交错流水，防超越函数拉低算力。"
+   ],
+   "pitfalls": [
+    "大批算力受限区仍用仅权重量化（W4A16/W8A16），未启用低比特张量核还多付反量化周期。",
+    "用纸面突发峰值代替稳态算力 P_sust（实测可低 15%–50%），或漏拦静默回退 16-bit 激活路径。"
+   ],
+   "topics": [
+    "audit.compliance_and_ceilings",
+    "decode.batching_and_graph",
+    "decode.parallelism",
+    "e2e.profiling_and_anatomy",
+    "kernels.attention_dense",
+    "kernels.fusion_and_memory",
+    "kernels.gemm_quant",
+    "kernels.linear_hybrid",
+    "kernels.mla_sparse",
+    "kernels.moe",
+    "kernels.toolchain_and_agents",
+    "kvcache.compression_eviction",
+    "prefill.parallelism",
+    "prefill.scheduling_and_execution",
+    "serving.architecture",
+    "sizing.capacity_and_pd_planning",
+    "sizing.workload_and_calibration",
+    "specdec.draft_and_memory",
+    "specdec.verify_and_control",
+    "specdec.viability_and_calibration",
+    "tools.profiling_bench_and_debug"
+   ],
+   "evidence": [
+    "rn2_sz_roofline_ridge_h100_b200",
+    "rn2_kc_w4a16_vs_w8a8_crossover",
+    "rn_kc_cutlass_sm100_tcgen05"
+   ]
+  },
+  {
+   "id": "P02",
+   "name": "每词字节预算与存储层次",
+   "law": "显存容量决定并发驻留的权重与词元上限，片上寄存器、共享内存和 L2 每多留住一次中间张量，就少付一次跨显存往返代价。",
+   "formula": "N_tok_max = floor((M_cap - M_w - M_work)/b_state)；多卡状态复制倍数 R_dup(s) = P_a/(min(P_a, G_s)*C_seq)，唯一状态容量 K_unique = P_a*M_state/sum_s(b_s*R_dup(s))；T_mem = sum_l(V_l/BW_l)（M_cap:可用显存[B], M_w:权重[B], M_work:工作区[B], G_s:状态 s 沿头维独立组数, P_a:注意力组卡数, C_seq:序列切分度）。",
+   "intuition": "从寄存器、张量内存（TMEM）、共享内存、L2 到显存和主存，越靠内带宽越高但容量越小。显存扣去权重和工作区后除以每词字节规定了最大并发词数；当注意力组卡数 P_a 大于某状态张量的独立头组数 G_s 且未沿序列维切分（C_seq=1）时，该状态跨卡复制 R_dup 倍。中间结果留在片上 SRAM 或 L2 消费即可省掉显存往返流量。",
+   "when_it_bites": "大模型、128K+ 长文、P_a > G_s 状态跨卡复制或多池混合架构致显存吃紧、频繁驱逐重算；或宽残差、全词表 logits 物化及多步状态超出片上缓存引发显存流量倍增。",
+   "levers": [
+    "用低比特权重与在线状态量化、潜变量压缩、跨层共享或滑窗定长环形池压低 M_w 与 b_s；P_a > G_s 时改走请求维并行（P_a=1）或序列维切分（增大 C_seq）使 R_dup 归 1。",
+    "用张量内存加速器（TMA）搬块入共享内存，在寄存器或 SM100 256KB TMEM 内累加与在线归一化，免中间矩阵落显存。",
+    "按目标 GPU 实测可用 L2 容量（约数十至百余 MB）切分批窗口配编程依赖启动（PDL），让后继核直接读热 L2。",
+    "将温冷状态卸载至 Grace NVLink-C2C 主存（900 GB/s）、锁页主存或 GPUDirect NVMe 扩充总容量。"
+   ],
+   "pitfalls": [
+    "漏算多档静态图、对称通信缓冲、原精度权重引用或词表临时张量，引发高并发显存溢出。",
+    "异构状态池静态硬划配额致单池先尽阻塞整卡，或把 SM90 228KB 共享内存分块直搬 SM120（99KB）回退慢核。"
+   ],
+   "topics": [
+    "comm.collectives",
+    "comm.interconnect_runtime",
+    "comm.kv_transfer",
+    "decode.batching_and_graph",
+    "decode.parallelism",
+    "decode.sampling_and_constraints",
+    "e2e.profiling_and_anatomy",
+    "kernels.attention_dense",
+    "kernels.fusion_and_memory",
+    "kernels.gemm_quant",
+    "kernels.linear_hybrid",
+    "kernels.mla_sparse",
+    "kernels.moe",
+    "kvcache.compression_eviction",
+    "kvcache.hybrid_state",
+    "kvcache.reuse_and_events",
+    "kvcache.tiering_offload",
+    "prefill.parallelism",
+    "prefill.scheduling_and_execution",
+    "serving.admission_and_slo",
+    "serving.architecture",
+    "serving.scaling_and_failover",
+    "sizing.capacity_and_pd_planning",
+    "specdec.draft_and_memory",
+    "specdec.verify_and_control",
+    "specdec.viability_and_calibration"
+   ],
+   "evidence": [
+    "rn2_kv_gqa_llama70b_bf16_vs_fp8",
+    "rn2_kv_c2c_bandwidth_unified_mem",
+    "rn2_kc_reanchor_mhc_l2_dsv41"
+   ]
+  },
+  {
+   "id": "P03",
+   "name": "关键路径与最慢分片限制",
+   "law": "局部加速的端到端上限受限于其在未重叠关键路径上的时间占比；同步并行与串联流水的总速度由最慢分片或最慢阶段决定。",
+   "formula": "S_e2e = 1/((1 - f_crit) + f_crit/s) <= 1/(1 - f_crit)；同步步时 T_step = max_r(T_r) + t_sync；串联吞吐 X_sys = min_k(N_k*mu_k)（f_crit:排他关键路径占比[0..1], s:局部加速比, T_r:第 r 秩耗时[s], N_k*mu_k:第 k 阶段总产能）。",
+   "intuition": "端到端耗时由最长串行依赖链决定，已被重叠掩盖或占比极小的算子再快也难改总延迟。多卡并行与多池串联在集合通信或交接处必须同步对齐。只要单卡因词数偏多、热点专家集中、退回动态图或链路降速落后，其余卡都只能空等。",
+   "when_it_bites": "微基准提速但线上吞吐不变；Attention-DP + 宽专家并行跨秩或专家偏斜拉长通信等待；预填与解码配卡失衡；或单进程前端 GIL 阻塞发包。",
+   "levers": [
+    "剥离同流 PDL 提前发射与多流重叠，按真实负载排他关键路径占比 f_crit 排定优化次序。",
+    "网关按活跃词数与 KV 水位均衡 DP 各秩，MoE 启用专家负载均衡（EPLB）与热点副本，空闲秩补虚拟批保静态图。",
+    "多阶段分离按实测单卡产能配平各池卡数 N_k，避免扩充非瓶颈池虚增物理卡分母。",
+    "将外置分词、流式拼帧、语法掩码编译及慢速管理网口移出 GPU 关键路径。"
+   ],
+   "pitfalls": [
+    "未去重直接累加追踪器核函数 dur，误把 PDL 停等主核的尾核或已掩盖通信当主瓶颈。",
+    "用短文冷启占比外推长文稳态收益，或在同步组内仅让部分秩动态早退致省时全耗在栅栏等待。"
+   ],
+   "topics": [
+    "audit.compliance_and_ceilings",
+    "comm.collectives",
+    "comm.compute_comm_overlap",
+    "comm.interconnect_runtime",
+    "comm.moe_a2a",
+    "decode.batching_and_graph",
+    "decode.parallelism",
+    "e2e.deploy_and_benchmark",
+    "e2e.profiling_and_anatomy",
+    "kernels.toolchain_and_agents",
+    "kvcache.hybrid_state",
+    "prefill.parallelism",
+    "prefill.scheduling_and_execution",
+    "serving.admission_and_slo",
+    "serving.architecture",
+    "serving.frontend",
+    "serving.routing",
+    "sizing.capacity_and_pd_planning",
+    "sizing.workload_and_calibration",
+    "specdec.verify_and_control",
+    "specdec.viability_and_calibration",
+    "tools.health_and_comm_probes",
+    "tools.profiling_bench_and_debug"
+   ],
+   "evidence": [
+    "rn2_sz_t01_anatomy_sol_headroom",
+    "rn_ea_phys_pdl_dedup",
+    "rn_sz_glm53_t32_1p1d_beats_2p1d"
+   ]
+  },
+  {
+   "id": "P04",
+   "name": "并发重叠与资源争用",
+   "law": "两阶段重叠耗时等于较慢者加上未掩盖的首尾同步与硬件争用放慢量；仅当双方分占异构单元或利用空闲波次时重叠才有净收益。",
+   "formula": "T_ovlp = max(T_A*(1 + c_A), T_B*(1 + c_B)) + t_exp，净省时 (T_A + T_B) - T_ovlp > 0（T_A,T_B:独跑耗时[s], c_A,c_B:争抢 SM/缓存/带宽的放慢率[>=0], t_exp:切分握手与首尾暴露耗时[s]）。",
+   "intuition": "并行重叠至多省掉较快阶段耗时，但片上 SM、显存带宽与 PCIe 通道共享有限。若双流同时满载争抢同类资源，或拆双微批使矩阵变窄且通信握手翻倍，放慢量与切分开销就会大于掩盖时长。只有正交调用独立引擎或填补波次空闲才真省时。",
+   "when_it_bites": "MoE 派发合并与计算交错、分块预填与 KV 传输流水、CPU 调度与 GPU 执行异步并行、及核内 TMA/张量核/SFU 双消费者流水时，双流并发后单核明显拉宽。",
+   "levers": [
+    "CPU 异步准备下一步元数据掩盖主机开销，核内 TMA、异步张量核与 CUDA Core/SFU 双组（Ping-Pong）分占流水线。",
+    "靠 DMA 复制、NVLS/IB SHARP 交换机归约或核内单边 RDMA 完成传输与预取，不抢计算 SM。",
+    "小批选不拆批的单批分支重叠（SBO，共享专家掩盖路由通信），大批充裕时再开双微批交错（TBO/DBO）。",
+    "通信核或辅助核与满载主核争抢 SM 时限制其驻留线程块数（CTA 限幅）或延后流水线接收，防抢主流波次。"
+   ],
+   "pitfalls": [
+    "低并发解码强拆双微批重叠 All-to-All，握手翻倍且窄矩阵低效，步时反慢数倍。",
+    "算力满载预填开启占 SM 的并发通信核，或双向并发写拥塞 PCIe 交换机致吞吐倒退。"
+   ],
+   "topics": [
+    "comm.compute_comm_overlap",
+    "comm.kv_transfer",
+    "decode.execution_paradigm",
+    "decode.sampling_and_constraints",
+    "e2e.profiling_and_anatomy",
+    "kernels.fusion_and_memory",
+    "kvcache.tiering_offload",
+    "prefill.scheduling_and_execution",
+    "serving.admission_and_slo",
+    "serving.architecture",
+    "specdec.verify_and_control",
+    "tools.profiling_bench_and_debug"
+   ],
+   "evidence": [
+    "rn2_ka_fa3_sfu_overlap",
+    "rn_dec_sglang_tbo_sbo",
+    "rn_dec_vllm_dbo_decode_regress"
+   ]
+  },
+  {
+   "id": "P05",
+   "name": "计算单元波次与分块对齐",
+   "law": "GPU 按整数个线程块分批铺满流多处理器并按固定维度分块计算，任务刚越过单波容量或分块边界时耗时阶梯跳升，未填满部分全是空转。",
+   "formula": "W = ceil(N_CTA/(k_res*N_SM))，T_kern ≈ W*t_tile；有效填充比 eta = (sum_g m_g)/sum_g(ceil(m_g/T_M)*T_M)（N_CTA:总块数, N_SM:SM 数[SM90=132, SM100=148, SM120=156], k_res:单 SM 驻留块数, m_g:组行数, T_M:块宽[64/128]）。",
+   "intuition": "GPU 在空间上按离散分块与整数波次推进。总线程块哪怕比单波容量多 1 块，整卡也要多跑一轮尾波并重读显存，步时阶梯跳变。同理，稀疏专家每组仅几行却套 128 行大块核时，绝大部分周期都在算无效零填充。",
+   "when_it_bites": "并发乘验证宽度刚越过 `N_SM` 整数倍（如 156 SM 跑 162 行）；细粒度 MoE 解码单专家行数远小于 64；TP 切分后局部 N/K 不整除 128；或长文单批块数不足一波。",
+   "levers": [
+    "按 `N_SM` 与验证宽度 `q` 设单波上限 `CAP_1wave = floor(k_res*N_SM/q)` 并对齐静态图档位，消除尾波。",
+    "小并发长文解码开自适应 Split-KV（FlashDecoding/XQA）或 SM100 双 CTA 协同，沿序列维切块铺满 SM。",
+    "稀疏小批走小 Tile 核（16/32/64）配块对齐取整，大批预填切回 128/256 深流水大块核。",
+    "设计 TP/EP 度数与 KV 页块（64/128/256）使局部维度整除硬件矩阵与 128×4 缩放块粒度。"
+   ],
+   "pitfalls": [
+    "并发上限或预留槽多放几路，使绝大多数解码步刚跨过单波边界平白多花数毫秒。",
+    "高稀疏小批 MoE 硬套大 `BLOCK_M` 核浪费算力，或忽略 TP 后非 128 对齐残数维触发回退慢核。"
+   ],
+   "topics": [
+    "audit.compliance_and_ceilings",
+    "comm.compute_comm_overlap",
+    "decode.batching_and_graph",
+    "decode.execution_paradigm",
+    "decode.parallelism",
+    "e2e.profiling_and_anatomy",
+    "kernels.attention_dense",
+    "kernels.gemm_quant",
+    "kernels.mla_sparse",
+    "kernels.moe",
+    "kernels.toolchain_and_agents",
+    "sizing.workload_and_calibration",
+    "specdec.verify_and_control",
+    "specdec.viability_and_calibration"
+   ],
+   "evidence": [
+    "rn2_ea_reanchor_cap27_wave",
+    "rn_kc_sonicmoe_token_rounding",
+    "rn2_kc_h100_deepgemm_tp_crossover"
+   ]
+  },
+  {
+   "id": "P06",
+   "name": "核启动开销与融合边界",
+   "law": "合并小算子或捕获静态图能省去核启动、主机调度与同步空隙，但融合核耗尽寄存器或共享内存导致占用率骤降甚至溢出时反而变慢。",
+   "formula": "T_chain = sum_i max(t_host,i, t_gpu,i + t_launch) + N_sync*t_sync；k_res = min(k_hw, floor(65536/(R_thr*N_thr)), floor(S_SM/S_CTA))；Delta_T_fuse = Delta_T_launch_mem - Delta_T_occ_spill > 0（R_thr:线程寄存器, S_SM:SM 共享内存[SM90/100 228KB, SM120 99KB]）。",
+   "intuition": "解码每层有十余个微秒级小核，逐个发射或夹杂主从同步会让 GPU 长期空等 CPU。捕获 CUDA Graph 或融合相邻访存核可消除启动间隙与中间显存读写。但每 SM 65536 个寄存器与共享内存固定，过度融合压低驻留线程束或溢出到本地显存时反而减速。",
+   "when_it_bites": "小批解码与验证单核仅几微秒而核间空隙超 30%；自定义算子含主机回读打断静态图；或巨型融合核触发 `local memory` 寄存器溢出与共享内存超限。",
+   "levers": [
+    "清除前向、草稿、采样与惩罚链全部主机同步，用定长槽位实现全图或分段（Piecewise）CUDA Graph 捕获预热。",
+    "内联融合访存链（残差 + RMSNorm + RoPE + 量化，或重排 + SwiGLU + 归约），单次入寄存器完成变换。",
+    "小批解码用持久化大核（Megakernel）或邮箱加 PDL 压低跨核切换至亚微秒，大批回退高占用率标准核。",
+    "跨词维与头维同时融合超资源上限时，在轻量边界拆为两核经热 L2 衔接，严守零溢出。"
+   ],
+   "pitfalls": [
+    "静态图分桶过密（如每 8 行一档），耗数 GiB 私有缓冲挤占 KV 池反降总吞吐。",
+    "核内残留运行时调优重配或主机分支致捕图死锁，或大批算力饱和区常开低占用率持久化巨核。"
+   ],
+   "topics": [
+    "comm.collectives",
+    "comm.compute_comm_overlap",
+    "comm.interconnect_runtime",
+    "comm.moe_a2a",
+    "decode.batching_and_graph",
+    "decode.execution_paradigm",
+    "decode.sampling_and_constraints",
+    "e2e.deploy_and_benchmark",
+    "kernels.attention_dense",
+    "kernels.fusion_and_memory",
+    "kernels.gemm_quant",
+    "kernels.linear_hybrid",
+    "kernels.moe",
+    "kernels.toolchain_and_agents",
+    "prefill.scheduling_and_execution",
+    "serving.frontend",
+    "specdec.draft_and_memory",
+    "specdec.verify_and_control"
+   ],
+   "evidence": [
+    "rn_dec_vllm_cudagraph_modes",
+    "rn2_dec_trtllm_blog20_buckets",
+    "rn_dec_sgl_nvidia_mega"
+   ]
+  },
+  {
+   "id": "P07",
+   "name": "通信延迟-带宽与拓扑瓶颈",
+   "law": "跨卡传输耗时等于固定启动同步延迟加上字节数除以路径最窄有效带宽；小包靠单边直写与核内门铃压延迟，大包靠零拷贝、亲和拓扑与压缩提带宽。",
+   "formula": "T_comm(V) = alpha_hop + gamma_alg*V/BW_min，分界载荷 V_cross = alpha_hop*BW_min/gamma_alg（V:字节[B], alpha_hop:启动往返固定延迟[s], BW_min:路径最窄有效带宽[B/s], gamma_alg:流量系数[NVLS/SHARP 约 1, 环 AllReduce 为 2*(p-1)/p]）。",
+   "intuition": "跨卡传输由与字节无关的固定起步延迟和受最窄物理链路限制的带宽时间相加而成。解码期几 KB 至几百 KB 的归约与稀疏派发主要卡在代理唤醒和协议往返上。百 MB 级 KV 搬运与大预填通信则取决于零拷贝直通、拓扑亲和与字节压缩。",
+   "when_it_bites": "纯 PCIe 跑高频 TP 归约占半数步时；宽 EP 跨机动态 All-to-All 卡在主机代理；跨 NUMA 根端口或漏配 GPUDirect RDMA 致网卡带宽折半；或全词表汇总拖慢验证。",
+   "levers": [
+    "NVSwitch / NVL72 MNNVL 域用对称内存单边直写与 NVLS 多播归约，跨机用 IBGDA / NCCL GIN 核内直敲网卡门铃降 alpha_hop。",
+    "对准 GPU-Switch-NIC-NUMA 同根亲和（或 Grace Direct NIC），启用 DMA-BUF/peermem 零拷贝 GDR 并合并连续块传 KV。",
+    "跨卡前先求分片词表极值或注意力对数和指数（LSE），并将 All-to-All / AllGather / KV 载荷压为 FP8/NVFP4。",
+    "当逐层同步延迟与跨界带宽耗时超过流水气泡及副本缓存分裂代价时，跨纯 PCIe 或以太网边界改用独立副本（DP）或段边界点对点流水（Chunked PP）。"
+   ],
+   "pitfalls": [
+    "RDMA 节点开 `expandable_segments` 破坏内存注册或漏装 GDR 驱动，静默退回主机拷贝甚至 TCP。",
+    "无多播纯 PCIe 照搬高 TP 触发交换机写拥塞，或未在 `NCCL_IB_HCA` 剔除慢速管理网口拖慢整组。"
+   ],
+   "topics": [
+    "comm.collectives",
+    "comm.compute_comm_overlap",
+    "comm.interconnect_runtime",
+    "comm.kv_transfer",
+    "comm.moe_a2a",
+    "decode.execution_paradigm",
+    "decode.parallelism",
+    "decode.sampling_and_constraints",
+    "kvcache.tiering_offload",
+    "prefill.parallelism",
+    "serving.architecture",
+    "serving.frontend",
+    "serving.routing",
+    "serving.scaling_and_failover",
+    "sizing.capacity_and_pd_planning",
+    "specdec.verify_and_control",
+    "tools.health_and_comm_probes"
+   ],
+   "evidence": [
+    "rn2_cm_nccl227_nvls_symm_ll",
+    "rn_cm_nccl_device_api_modes",
+    "rn_cm_mooncake_ibgda_devx_transport"
+   ]
+  },
+  {
+   "id": "P08",
+   "name": "流量守恒与重尾排队",
+   "law": "稳态在途并发等于到达率乘平均停留时间；利用率逼近满载或请求长度方差大时排队急剧上升，须靠分块预算、阶段隔离或准入限流稳住尾延迟。",
+   "formula": "L = lambda*(W_q + TTFT_exec + OSL*TPOT)；rho = lambda*E[S] < 1 时 W_q ≈ (rho/(1 - rho))*((C_a^2 + C_s^2)/2)*E[S]；混部预填比 rho_P 放大解码步时约 1/(1 - rho_P)（lambda:到达率[req/s], E[S]:均服时间[s], C_a^2/C_s^2:到达与服务变异系数平方）。",
+   "intuition": "按流量守恒，单请求变慢会等比推高占槽并发，进一步挤压显存与批处理。排队等待与空闲余量 `1 - rho` 成反比，且与服务时长方差 `C_s^2` 成正比。长短悬殊流量按先来先服务混排时，少数十万词冷预填就会堵住大批短热请求，令首字 p99 成十倍恶化。",
+   "when_it_bites": "开环突发、长短混杂（`C_s^2 > 10`）或高命中流量在利用率 75%–85% 时 TTFT p99 超标；混部长预填拉高解码 TPOT；或分离部署过早占满解码槽引发跨池互等。",
+   "levers": [
+    "设页对齐分块预填预算，用最短未命中优先加老化（SPF-Aging / HRRN / LPM 子块抢占）消除队头阻塞。",
+    "混部干扰超标且有高速互联时实施阶段物理隔离（P/D 或 E/P/D 分离），各池独立选配并行度。",
+    "按水位执行过载早拒与租户公平排队，预填末块再申领解码槽，超时断连跨全层即时回收资源。",
+    "据离散事件仿真或重尾公式预留 `1 - rho` 安全余量配卡，按队列与缓存水位前馈扩缩容。"
+   ],
+   "pitfalls": [
+    "拿固定并发闭环压测直接承诺线上开环突发流量的 p99 尾延迟。",
+    "分块过碎推高总利用率 `rho`，或老化系数过大令长冷请求频繁插队恶化中位延迟。"
+   ],
+   "topics": [
+    "audit.stats_and_accuracy_gates",
+    "comm.kv_transfer",
+    "decode.batching_and_graph",
+    "e2e.deploy_and_benchmark",
+    "prefill.scheduling_and_execution",
+    "serving.admission_and_slo",
+    "serving.architecture",
+    "serving.frontend",
+    "serving.routing",
+    "serving.scaling_and_failover",
+    "sizing.capacity_and_pd_planning",
+    "sizing.workload_and_calibration"
+   ],
+   "evidence": [
+    "rn2_sz_littles_law_conc_to_qps",
+    "rn2_sz_bursty_arrival_kingman_tail",
+    "rn2_prefill_local_dsv41_lpm_preempt"
+   ]
+  },
+  {
+   "id": "P09",
+   "name": "缓存复用与以存代算损益",
+   "law": "只有当命中概率乘省下的预填计算时间严格大于查找、搬运、空间占用与一致性维护成本之和时，缓存复用或分级卸载才有净收益。",
+   "formula": "E[Delta_T] = p_hit*(T_recompute(L_hit) - T_load(L_hit)) - T_lookup - T_maint > 0；换入带宽门槛 BW_tier > (L_hit*b_state)/T_recompute(L_hit)（p_hit:命中率[0..1], L_hit:复用词数, T_recompute/T_load:重算与加载耗时[s], T_lookup/T_maint:查找与维护开销[s]）。",
+   "intuition": "缓存复用是用存储容量和读取带宽换取预填算力。注意力预填算力随长度超线性增长而读缓存仅线性增长，前缀越长、命中率越高越划算。若请求无公共前缀、外存过慢或同步写回阻塞主链路，缓存维护反而赔本。",
+   "when_it_bites": "多轮智能体、共享提示、多模态追问与 RAG 场景（命中率 60%–98%）；或跨副本无亲和路由重复冷算、换入未重叠计算、异构状态单子池先淘汰致前缀失效。",
+   "levers": [
+    "网关结合块缓存事件与排队水位将请求导向最长匹配且未过载副本，同批同前缀做领航-跟随合并。",
+    "贯通 HBM(L1) → Grace C2C/锁页主存(L2) → GPUDirect NVMe/共享池(L3)，提前发预取票据并与计算重叠。",
+    "按重建算力代价而非纯 LRU 保护高值前缀与检查点，并行组仅主秩写共享层省带宽。",
+    "缓存键编入父块哈希、词元、LoRA 确定性标识、多模态哈希与租户盐值，防止跨租户错用。"
+   ],
+   "pitfalls": [
+    "网关只追最高命中率不限单实例水位，导致单台热副本严重排队过载。",
+    "漏配宿主机 `memlock` 或误走多次主机拷贝致换入慢于重算，以及轮间漏清共享 L3 测出假高吞吐。"
+   ],
+   "topics": [
+    "comm.kv_transfer",
+    "decode.batching_and_graph",
+    "e2e.deploy_and_benchmark",
+    "kvcache.compression_eviction",
+    "kvcache.hybrid_state",
+    "kvcache.reuse_and_events",
+    "kvcache.tiering_offload",
+    "prefill.scheduling_and_execution",
+    "serving.admission_and_slo",
+    "serving.architecture",
+    "serving.routing",
+    "serving.scaling_and_failover",
+    "sizing.workload_and_calibration"
+   ],
+   "evidence": [
+    "rn2_kv_exp_glm53f_hicache_l2l3",
+    "rn_kv_hicache_tier_scope",
+    "rn_kv_sgl_state_cost_evict"
+   ]
+  },
+  {
+   "id": "P10",
+   "name": "投机解码接受率与验证损益",
+   "law": "仅当单轮期望接受词数除以起草加批量验证总耗时高于单步自回归速度时投机解码才划算；高并发占满单波算力或长文接受率下跌会使收益反转。",
+   "formula": "Omega = 1 + sum_{k=1..gamma} prod_{j=1..k} alpha_j；解码净加速比 S_dec = Omega/(rho_verify(B*q, S) + gamma*c_draft(B)) > 1；分离总卡加速比 S_sys = 1/(f_P + (1 - f_P)/S_dec)（gamma:起草步数, q:验证词数, alpha_j:自然接受率, rho_verify:验证膨胀比, c_draft:草稿相对开销, f_P:预填卡占比）。",
+   "intuition": "中小并发解码受读权重或长 KV 带宽限制，张量核大量闲置。轻量草稿猜词交主模型单次读权重批量验证，靠无损拒绝采样每步产多词。一旦高并发使验证总行数 `B*q` 越过算力拐点或单波上限，被拒词就会拉长步时导致倒挂。",
+   "when_it_bites": "紧延迟（TPOT <= 15–20ms）中低并发解码，或 >=32K 长文 KV 带宽受限区收益显著；高并发算力饱和、宽专家汇聚过载、检索跨度超草稿视野或混部紧显存时易亏本。",
+   "levers": [
+    "用共享主干隐状态的单层多词头或块并行草稿，配高频子词表与草稿量化压低 `c_draft`。",
+    "随在线批次 B 动态收窄或关停宽度 q，保持 `B*q` 留在单波 SM 容量与算力拐点内。",
+    "草稿、共享 KV 验证与拒绝采样同入静态图，无多播链路用分片词表归约，线性状态用环槽延迟回滚。",
+    "长文草稿改用滑窗环形 KV 或目标注意力召回短工作集，省显存并防远距证据超有效视野。"
+   ],
+   "pitfalls": [
+    "开 `ignore_eos` 强生填充词、漏扣预填首词，或改量化精度与 DP 路径后未重测自然接受率。",
+    "激进变长裁剪破坏胶水静态图或误裁可接受词，闭环实测反输定宽整图验证。"
+   ],
+   "topics": [
+    "decode.sampling_and_constraints",
+    "specdec.draft_and_memory",
+    "specdec.verify_and_control",
+    "specdec.viability_and_calibration"
+   ],
+   "evidence": [
+    "rn_sd_leviathan_rejection_sampling",
+    "rn2_sd_dsv41f_t37_block_sweep",
+    "rn_sd_magicdec_kv_inflection"
+   ]
+  },
+  {
+   "id": "P11",
+   "name": "有限精度量化与误差传播",
+   "law": "量化误差正比于分组极值除以编码档位数，并随深层累加、指数放大或递推状态跨步累积；缩块、平滑离群值、单次 FP32 归约与保护敏感层是保精根本。",
+   "formula": "delta_g = max_{i in g}(|x_i|)/Q_max，E[e_g^2] ≈ delta_g^2/12；跨 T 步递推误差上界 ||E_T|| <= sum_{t=1..T}(prod_{j=t+1..T}||A_j||)*||eps_t||（g:组宽[128/32/16], Q_max:编码正极值[FP8 E4M3=448, INT8=127, FP4=6], A_j:状态转移矩阵, eps_t:单步扰动）。",
+   "intuition": "低比特编码档位少，组内单个大离群值就会撑大步长 `delta_g` 抹平正常小数。普通前馈近似单步平均，而指数归一化、窄路由门和跨千步连乘的递推状态会持续放大偏差。浮点归约树随批大小改变还会引发输出非确定性。",
+   "when_it_bites": "将权重、激活、KV 或通信载荷压至 FP8、MXFP8、NVFP4、MXFP4 或 INT4 时，出现长文掉点、尾部复读、投机接受率下滑、偶发 `NaN` 或不同并发同题答案漂移。",
+   "levers": [
+    "用 Hopper 128×128 / 1×128 块缩放，或 Blackwell 微缩块 MXFP8/MXFP4（g32 UE8M0）与 NVFP4（g16 E4M3 + 全局 FP32）隔离局部离群值。",
+    "离线按通道平滑迁移激活峰值，或施加正交随机 Hadamard 旋转（`Y = (XH)(H^T W^T)`）均摊尖峰能量。",
+    "SM90 `wgmma` 每 128 维提至 FP32 乘缩放、SM100 `tcgen05` 用 TMEM FP32 累加，跨卡保单级 FP32 LSE，需复现时固定归约树。",
+    "豁免词表头、MoE 门控、线性递推衰减门、MLA 旋转位置维（RoPE）及序列首尾词元（Sink 与近邻窗）为高精度。"
+   ],
+   "pitfalls": [
+    "UE8M0 缩放缓冲未清零致残留 `0xFF` 解码为 `NaN`，或对已块缩放权重二次异构重定量化损精。",
+    "Split-K 矩阵乘融合激活函数时，误在跨块部分和归约完成前提前乘门控或非线性函数。"
+   ],
+   "topics": [
+    "audit.stats_and_accuracy_gates",
+    "comm.collectives",
+    "comm.kv_transfer",
+    "comm.moe_a2a",
+    "decode.sampling_and_constraints",
+    "kernels.attention_dense",
+    "kernels.fusion_and_memory",
+    "kernels.gemm_quant",
+    "kernels.linear_hybrid",
+    "kernels.mla_sparse",
+    "kernels.moe",
+    "kvcache.compression_eviction",
+    "kvcache.hybrid_state",
+    "kvcache.reuse_and_events",
+    "specdec.draft_and_memory",
+    "specdec.verify_and_control",
+    "specdec.viability_and_calibration",
+    "tools.profiling_bench_and_debug"
+   ],
+   "evidence": [
+    "rn2_kc_fp8_hopper_wgmma_promotion",
+    "rn_kc_nvfp4_pretrain_rht",
+    "rn2_kv_trtllm_mixed_prec_kv"
+   ]
+  },
+  {
+   "id": "P12",
+   "name": "稳态测量与统计显著性",
+   "law": "真实性能比较必须固定全物理卡分母、热电稳态与缓存初态，扣除冷热漂移后净收益显著大于随机波动且成对客观精度不退化，结论才成立。",
+   "formula": "Y_good = N_tok_SLO/(N_GPU_all*Delta_t_steady)；四臂 ABBA 保守净收益 (mean(B) - mean(A) - |A_2 - A_1|)/mean(A) >= 0.5% 且净增益 > 2*sigma_A；满并发成对精度 Acc_cand/Acc_base >= 0.98（N_tok_SLO:稳态达标词数, N_GPU_all:参战物理卡总数, sigma_A:基线标准差与底噪较大值）。",
+   "intuition": "高功耗 GPU 频率随结温与功耗上限浮动，多级缓存、编译与排队也需预热才达热平衡。试次间休眠降温、全零输入省电、预热污染缓存或漏算辅助卡，都会制造虚假提速。只有固定稳态口径并通过对称交替检验与逐题客观评测，结论才成立。",
+   "when_it_bites": "单点 1%–5% 微调辨真伪、700W–1000W+ GPU 满载触发功耗降频、微基准与端到端背离、高 QPS 单进程发压端受 GIL 限制，或合流前独立盲审签章时。",
+   "levers": [
+    "上机前核验全卡零显存空闲、无 ECC/Xid、逐口测准 NVLink 与 RDMA 线速，关闭高频调试日志与剖析堆栈。",
+    "微测用真实分布权重并刷清 L2，端到端全桶预热后清空全层缓存（或加随机盐），取稳态全窗禁截峰。",
+    "用多进程压测器（AIPerf）去客户端瓶颈，以对称 ABBA 或双机交叉抵消温漂，严禁向未测高并发外推。",
+    "计入全部计算、路由与缓存物理卡，满并发逐题对比冻结基线（分列主集、长文集与 `zlib` 复读率）。"
+   ],
+   "pitfalls": [
+    "喂全零张量测算子（低翻转功耗低致频率虚高）或试次间休眠把连续稳态变成突发冷态。",
+    "评测只产首词或开 `ignore_eos` 漏检后续步错位，以及拿锁频清缓存单核重放直接对比端到端时间线。"
+   ],
+   "topics": [
+    "audit.compliance_and_ceilings",
+    "audit.stats_and_accuracy_gates",
+    "decode.execution_paradigm",
+    "e2e.deploy_and_benchmark",
+    "e2e.profiling_and_anatomy",
+    "kernels.toolchain_and_agents",
+    "kvcache.reuse_and_events",
+    "sizing.capacity_and_pd_planning",
+    "sizing.workload_and_calibration",
+    "specdec.verify_and_control",
+    "specdec.viability_and_calibration",
+    "tools.health_and_comm_probes",
+    "tools.profiling_bench_and_debug"
+   ],
+   "evidence": [
+    "rn_ea_stats_abba_gate",
+    "rn_ea_acc_paired_gate_thresholds",
+    "rn_ea_phys_power_cap_overrides_lgc"
+   ]
+  }
+ ]
+}

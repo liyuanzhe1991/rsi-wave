@@ -1,0 +1,54 @@
+[
+ {
+  "id": "T18-01",
+  "check": "索引确定性与新鲜度一致（`rsi kb index --check`）：重扫 `domains/**` 与 `refs/*.json` 内存重算索引，与落盘 `kb_index.json` 的 `index_manifest_sha256` 及全部节点的 `id / level / parent_id / sha256 / bytes` 100% 逐项一致，零未入库孤儿文件。"
+ },
+ {
+  "id": "T18-02",
+  "check": "全量节点入索引且零硬编码领域/数量：动态发现所有领域的 L0 `OVERVIEW.md`、L1 `TOPIC.md`、L2 `GUIDE.md`、L3 `cards/*.md`、`scripts/*`（tool）以及 `refs/*.json` 中的全部 `ref` 与 `refnote`，断言 100% 均已入 `kb_index.json` 且全局 `id` 唯一；测试不写死领域名列表或固定卡片数。"
+ },
+ {
+  "id": "T18-03",
+  "check": "四级树与外链字节硬预算：断言全部 L0 `OVERVIEW.md <= 3072 B`（3KB）、L1 `TOPIC.md <= 6144 B`（6KB）、L2 `GUIDE.md <= 8192 B`（8KB）、单条 `ref` 元数据 `<= 1024 B`（1KB）、单条 `refnote <= 600 B`（且 `quotes <= 3` 条、单条 `<= 200` 字，禁存原文全文）、`kb_index.json` 单节点序列化 `<= 400 B`、全部 `summary <= 120` 字符。"
+ },
+ {
+  "id": "T18-04",
+  "check": "CLI 查询输出预算与按需展示契约：用多组画像与过滤条件调用 `rsi kb find` 与 `rsi kb route`，断言返回 JSON/文本字节数严格 `<= 4096 B`（4KB）且仅含紧凑索引摘要与路径；调用 `rsi kb show <id> --level summary|full` 返回内容哈希与索引登记的 `sha256` 一致。"
+ },
+ {
+  "id": "T18-05",
+  "check": "Trait 词表与画像键合法性：校验 L0 `routing_rules`、L2 `requires_traits`、L3 卡片 front matter 与 `refnote.traits` 出现的全部 `key:value` 标签及数值条件变量名，100% 属于 `kb_contract` 注册的 `trait_vocabulary` 与 `profile_schema`；无拼写漂移、无同单值轴互斥并列、无退回旧版空 `applicable_regimes` 子串猜测。"
+ },
+ {
+  "id": "T18-06",
+  "check": "零悬空引用与链接完整性：全量扫描 Markdown 相对路径链接、L0→L1→L2→L3 层级父子边、L2 `handoffs[].target`（指向他域 `<d>.<topic>.<method>`）、优化点与避雷的 `evidence`（`rn_*` / `card:<id>`）及 `refnote.ref_id -> refs/<ref_id>.json`，断言 100% 可解析且目标存在。"
+ },
+ {
+  "id": "T18-07",
+  "check": "角色注册表绑定与单一归属校验：校验每个领域的 `owner_role`、优化点 `owner_role` 与交接 `to_role` 均在 `flow_spec` 角色注册表中定义（含 `comm`），跨岗 `handoff` 的 `to_role` 必须等于 `target` 方法所属域的 `owner_role`，且同一方法 ID 不跨领域重复撰写正文。"
+ },
+ {
+  "id": "T18-08",
+  "check": "开放世界与反封条规则扫描：校验所有 L2 实现表固定包含「已证实支持的平台与精度」「已验证模型」列；静态扫描全库文本，凡含「仅支持/只支持 SMxx」「某架构不可行」等排他断言却未登记为带物理公式/硬件缺失依据的 `PHYSICAL_WALL` 者判失败；源码 `assert/ValueError`/未接线/缺 cubin 必须标为 `VERSION_TRAP` 并附 `file:line` 或版本。"
+ },
+ {
+  "id": "T18-09",
+  "check": "状态枚举与 `LEGACY_BRANCH` 硬隔离：校验 `status`、`track`、`pitfall.type` 100% 属于标准枚举；扫描历史定制分支专属标识符（`SGLANG_SM120_FP4_MEGA_MOE`、`sm120_fp4_mega.py`、`DSEF`、`ACCSEF`、`flashinfer_rdma`、`SGLANG_X_*`），凡引用者必须标 `status=\"LEGACY_BRANCH\"`，且严禁挂载于原装 `quick_cherry_pick`。"
+ },
+ {
+  "id": "T18-10",
+  "check": "L3 卡片元数据契约与零内网泄露：校验每张 `cards/*.md` 的 JSON front matter 合法、`card_id == 文件名 stem`、含非空结构化 `traits` 与来源溯源（`MEASURED_LOCAL` 卡必含四键溯源及审计/统计回执 SHA256 或可核实实验路径），且全库通过 `scan_text_for_leaks`（零内网主机名/IP/个人私有路径）。"
+ },
+ {
+  "id": "T18-11",
+  "check": "物理上限模型与方法谱系完备性：校验每个 L1 `TOPIC.md` 具备非空物理公式、变量定义、拐点 `crossovers` 与横向对比表；每个 L2 `GUIDE.md` 具备物理天花板描述、`>=1` 条带出处实现或理论依据、以及 `>=1` 条带明确 `trigger` 的优化点。"
+ },
+ {
+  "id": "T18-12",
+  "check": "路由区分度与防 P0 饱和烟测：在异构对照画像集（如 SM120 PCIe 细粒度 MoE + DSA/KDA vs SM90 NVSwitch 稠密 GQA）上运行 `rsi kb route`，断言不满足 `requires_traits` 的方法 100% 被硬过滤剔除，且单画像推荐的首选方法集合紧凑（杜绝旧排序器 85%+ 卡片同时落入 P0 的饱和退化）。"
+ },
+ {
+  "id": "T18-13",
+  "check": "归因措辞 lint：正文把框架/库的版本守卫写成模型属性时报错（如“模型禁 PP”“模型不支持 PD”），应改写为“<框架 版本> 禁用/不支持 X（file:line）”；type=PHYSICAL_WALL 的避雷若引用 file:line、assert 或版本号则报错（应为 VERSION_TRAP 或 CONFIG_TRAP）。"
+ }
+]

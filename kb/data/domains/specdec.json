@@ -1,0 +1,314 @@
+{
+ "id": "specdec",
+ "title": "投机解码",
+ "owner_role": "specdec",
+ "mission": "在不改变目标模型输出分布（或仅在合同显式允许放宽精度门禁时对中间思考段做有界近似）的前提下，用低开销候选词生成配合目标模型单步并行验证，减少串行读取目标模型权重的步数以降低解码延迟并提升有效吞吐；同时定量控制高并发算力饱和退化、长上下文草稿 KV 显存占用、跨卡词表校验通信与接受率测量偏差。",
+ "routing_rules": [
+  {
+   "when": "首开标定、改量化/图或接受率异常（不保证全面）",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "tpot_ms<=50",
+   "then_topics": [
+    "specdec.viability_and_calibration"
+   ],
+   "first_methods": [
+    "specdec.viability_and_calibration.natural_eos_and_recalibration_gate",
+    "specdec.viability_and_calibration.breakeven_and_topology_viability"
+   ]
+  },
+  {
+   "when": "细粒度 MoE 评开关与宽度（不保证全面）",
+   "traits_all": [
+    "moe:fine"
+   ],
+   "traits_any": [],
+   "numeric": "tpot_ms<=25 && nodes>=1",
+   "then_topics": [
+    "specdec.viability_and_calibration"
+   ],
+   "first_methods": [
+    "specdec.viability_and_calibration.breakeven_and_topology_viability",
+    "specdec.viability_and_calibration.wave_budget_and_longctx_viability"
+   ]
+  },
+  {
+   "when": "长文或多步宽、置信度头评视野与裁剪（不保证全面）",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "isl_p50>=32768 && tpot_ms<=25",
+   "then_topics": [
+    "specdec.viability_and_calibration"
+   ],
+   "first_methods": [
+    "specdec.viability_and_calibration.wave_budget_and_longctx_viability",
+    "specdec.viability_and_calibration.stratified_and_confidence_calibration"
+   ]
+  },
+  {
+   "when": "有特征/块并行草稿且低中并发",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "concurrency<=24 && tpot_ms<=30",
+   "then_topics": [
+    "specdec.draft_and_memory"
+   ],
+   "first_methods": [
+    "specdec.draft_and_memory.feature_and_block_parallel_drafters"
+   ]
+  },
+  {
+   "when": "无内置草稿头，低并发",
+   "traits_all": [
+    "draft:none"
+   ],
+   "traits_any": [],
+   "numeric": "concurrency<=16 && tpot_ms<=35",
+   "then_topics": [
+    "specdec.draft_and_memory"
+   ],
+   "first_methods": [
+    "specdec.draft_and_memory.standalone_parallel_and_mm_drafters"
+   ]
+  },
+  {
+   "when": "高重复子串或无显存余量",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "osl_p50>=512 && prefix_hit>=0.3",
+   "then_topics": [
+    "specdec.draft_and_memory"
+   ],
+   "first_methods": [
+    "specdec.draft_and_memory.retrieval_lookahead_and_hybrid_draft"
+   ]
+  },
+  {
+   "when": "长文草稿 KV 占池",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "isl_p50>=16384",
+   "then_topics": [
+    "specdec.draft_and_memory"
+   ],
+   "first_methods": [
+    "specdec.draft_and_memory.draft_kv_ring_sparse_and_pp_relay"
+   ]
+  },
+  {
+   "when": "动态稀疏注意力超长文（含设想）",
+   "traits_all": [
+    "attn:dsa"
+   ],
+   "traits_any": [],
+   "numeric": "isl_p50>=32768",
+   "then_topics": [
+    "specdec.draft_and_memory"
+   ],
+   "first_methods": [
+    "specdec.draft_and_memory.draft_kv_ring_sparse_and_pp_relay",
+    "specdec.draft_and_memory.dsa_zero_cost_landmark_ring"
+   ]
+  },
+  {
+   "when": "低并发紧 TPOT（不保证穷举）",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "concurrency<=8 && tpot_ms<=20",
+   "then_topics": [
+    "specdec.verify_and_control"
+   ],
+   "first_methods": [
+    "specdec.verify_and_control.tree_chain_verify_and_mq_dispatch",
+    "specdec.verify_and_control.adaptive_step_and_ragged_verify"
+   ]
+  },
+  {
+   "when": "PCIe 多卡 TP、大词表",
+   "traits_all": [
+    "intra:pcie_pxb"
+   ],
+   "traits_any": [],
+   "numeric": "vocab>=100000 && gpus_per_node>=4",
+   "then_topics": [
+    "specdec.verify_and_control"
+   ],
+   "first_methods": [
+    "specdec.verify_and_control.sharded_vocab_and_full_cudagraph_verify",
+    "specdec.verify_and_control.sharded_gumbel_residual_verify"
+   ]
+  },
+  {
+   "when": "混合线性注意力模型",
+   "traits_all": [
+    "attn:hybrid_linear"
+   ],
+   "traits_any": [],
+   "numeric": "",
+   "then_topics": [
+    "specdec.verify_and_control"
+   ],
+   "first_methods": [
+    "specdec.verify_and_control.recurrent_state_rollback_and_async_spec"
+   ]
+  },
+  {
+   "when": "开放到达、并发波动",
+   "traits_all": [
+    "arrival:open_qps"
+   ],
+   "traits_any": [],
+   "numeric": "concurrency>=32",
+   "then_topics": [
+    "specdec.verify_and_control"
+   ],
+   "first_methods": [
+    "specdec.verify_and_control.adaptive_step_and_ragged_verify"
+   ]
+  }
+ ],
+ "routing_disclaimer": "重要声明：本领域路由规则仅覆盖目前已整理的常见画像与方法，不保证全面。规则按「已验证（verified）→ 有明确支持（supported）→ 理论推导（theory）」分层并在层内按预估收益排序；各专题内的设想方案（kind=proposal）单独排在理论推导层之后，落地前必须先按其 validation_plan 执行零卡时估算或单卡最小微测。若遇到以下任一情况，必须启动全面文献/源码检索与第一性原理瓶颈重分析（light 抓读 + heavy 建模），并将验证通过的新发现按知识提交规范补充入库：（1）画像含未覆盖硬件架构、新型量化组合或新草稿结构；（2）命中的候选方法预估净收益均低于 5%；（3）单实例 20 步算子拆解显示主要耗时不在现有候选覆盖范围内；（4）实测接受长度或验证耗时偏离物理公式预期。",
+ "glossary": [
+  {
+   "term": "TPOT",
+   "plain": "每生成一个输出词平均消耗的解码时间（毫秒），近似等于稳态单步耗时除以每步有效接受词数。"
+  },
+  {
+   "term": "验证膨胀比 rho(B, q)",
+   "plain": "并发数为 B 时，目标模型并行验证 q 个词的单步耗时与纯自回归解码 1 个词单步耗时的比值。"
+  },
+  {
+   "term": "accept_len_token_mean 与 accept_len_req_p50",
+   "plain": "扣除预填首词并关闭强制忽略结束符后，用于核算系统总吞吐的词加权平均接受长度与用于卡控单请求延迟中位数的请求级中位接受长度。"
+  },
+  {
+   "term": "One-Model 投机架构",
+   "plain": "将目标模型与草稿头放在同一引擎进程和同一套静态计算图内顺序执行，省去跨引擎通信与主机调度等待的实现方式。"
+  },
+  {
+   "term": "分片词表校验（Sharded Vocab Verify）",
+   "plain": "多卡张量并行切分词表时，各卡先在本地词表分片内算出局部最大值与词号，再仅交换数字节局部结果完成贪心校验，避免汇总完整词表。"
+  }
+ ],
+ "north_star_metrics": [
+  "请求级解码延迟中位数与分位数 TPOT p50/p90 (ms) ≈ steady_step_ms(B, q) / accept_len_req_p50",
+  "满足延迟与精度门禁的单卡有效解码吞吐 goodput (tok/s/GPU) = B * accept_len_token_mean / steady_step_ms(B, q) / N_GPU",
+  "扣除预填首词且关闭 ignore_eos 的自然接受长度双指标：吞吐口径 accept_len_token_mean 与延迟口径 accept_len_req_p50",
+  "验证膨胀比 rho(B, q) = T_verify(B, q) / T_nospec(B)、草稿单步相对开销 c = T_draft(B) / T_nospec(B) 与净加速比 S = E[accept_len] / (rho(B, q) + gamma * c)",
+  "草稿附加显存总占用 M_draft_total = M_draft_weights + M_draft_kv_pool + M_spec_cudagraph (GiB/GPU)"
+ ],
+ "owns": [
+  "投机解码盈亏平衡核算（期望接受长度方程、高并发计算受限关停判据、长上下文 KV 访存主导拐点、草稿有效检索距离 R）与验证块宽选型",
+  "起草方法谱系选型与引擎接线（内置 MTP/NextN、EAGLE-3、半自回归块起草 DSpark、块扩散 DFlash/DSpine、独立小草稿模型、跨目标 PARD、层旁扩散 UNO、多头 Medusa/Hydra、无模型双后缀树 SuffixDecoding/SAM/N-gram/Lookahead、多模态与长输出推理混合起草）及草稿量化损益评估",
+  "在线自适应步长与预算控制（按批大小阶梯与吞吐滑动均值切换步数含零步关停、接受率窗口回退保护、逐位生存率变长紧缩验证、起草与验证异步解耦服务）",
+  "草稿显存占用控制与预填阶段冗余裁剪（局部滑窗草稿定长环形 KV 缓冲、草稿稀疏 KV、流水线并行末段挂载草稿与尾窗隐状态中继、分块预填跳过滑窗外中间块草稿投影）",
+  "验证与采样接受执行机制（无损拒绝采样、无多播拓扑分片词表校验与安全回退、草稿-验证-采样静态图覆盖与空闲数据并行秩占位、混合线性递归层跨步延迟状态归并）",
+  "自然接受率双口径标定规程（真实语料关闭 ignore_eos 扣除预填首词标定、防范合成随机输入诱发复读虚高、修改量化精度或采样温度后的重标定校验）"
+ ],
+ "not_owns": [
+  {
+   "what": "草稿与主模型底层的通用矩阵乘、BF16/FP8/INT8/W4A16/W4A8/MXFP8/MXFP4/NVFP4 量化计算核及分组或持久化 MoE 算子实现",
+   "handoff_to": "kernels"
+  },
+  {
+   "what": "草稿小查询行数稠密/滑窗注意力核、低秩压缩与稀疏索引注意力核、以及线性注意力与状态空间底层扫描递推核",
+   "handoff_to": "kernels"
+  },
+  {
+   "what": "分片词表校验底层的跨卡 PCIe P2P 单播写或 NVLink 多播原语、对称内存窗口及预填至解码跨机草稿 KV 传输通道",
+   "handoff_to": "comm"
+  },
+  {
+   "what": "主模型解码并行拓扑选型（TP/Wide-EP/Hybrid/DCP/Helix）、全局静态图档位表与并发槽上限控制、异步语法掩码生成",
+   "handoff_to": "decode"
+  },
+  {
+   "what": "长序列预填并行切分、分块调度与抢占策略、以及主模型中间分块词表头与滑窗层裁剪",
+   "handoff_to": "prefill"
+  },
+  {
+   "what": "主模型多级 KV 缓存卸载（HBM/DRAM/NVMe/远端内存池）、全局前缀索引树与混合状态池容量驱逐管理",
+   "handoff_to": "kvcache"
+  },
+  {
+   "what": "混部与预填-解码分离部署形态裁定、多模态编码器分离池编排及多租户适配器路由隔离",
+   "handoff_to": "serving"
+  },
+  {
+   "what": "多机预填与解码实例配比整数寻优、重尾排队仿真与 SLA 并发选点（直接消费本领域标定的双口径接受率与步时曲线）",
+   "handoff_to": "sizing"
+  },
+  {
+   "what": "集群健康体检、可复现容器覆盖部署与性能剖析/压测工具链日常使用规范",
+   "handoff_to": "e2e"
+  },
+  {
+   "what": "全栈成对客观真题准确率核验、至少 2 个解码词防预填首词掩盖检查、zlib 压缩率复读检测与四臂 ABBA 统计盲审",
+   "handoff_to": "audit"
+  }
+ ],
+ "input_axes": [
+  {
+   "axis": "hardware",
+   "why": "算力与显存带宽比值（tflops / mem_tbps）决定目标模型进入计算受限区的临界词数 B*，低算力高带宽卡更早饱和而高算力卡容许更大验证并发；sm_count 决定单波并行验证上限 floor(sm_count/(block_size+1))；mem_gb 约束独立草稿与多档静态图预算；arch 与 cap 决定草稿 FP8/INT8/MXFP4/NVFP4 原生核可用性；l2_mb 决定微测冷态冲刷阈值。",
+   "routes_to": [
+    "specdec.viability_and_calibration",
+    "specdec.draft_and_memory"
+   ]
+  },
+  {
+   "axis": "network",
+   "why": "无硬件多播的 PCIe 机内互联下，多卡张量并行每步全词表 AllGather 随验证词数线性放大至数毫秒，需切换为分片词表局部归约加点对点小包交换；机柜级大域 NVLink（mnnvl）高并发下易接近算力上限需动态缩步；机间 RDMA 带宽影响跨节点草稿滑窗 KV 移交。",
+   "routes_to": [
+    "specdec.verify_and_control",
+    "specdec.draft_and_memory"
+   ]
+  },
+  {
+   "axis": "storage",
+   "signal": "host:{numa1,numa2,grace_c2c} · store:{nvme,pfs,object,remote_dram} · host_dram_gb, c2c_gbps",
+   "why": "启用多级主机内存或远端内存池缓存卸载及混合状态快照时，约束草稿环形 KV 缓冲、延迟写草稿 KV 与外部传输插件的页对齐和兼容性；高带宽主机内存（如 NVLink-C2C 或双路 DDR5）支撑大规模后缀检索树常驻 CPU。",
+   "routes_to": [
+    "specdec.draft_and_memory"
+   ]
+  },
+  {
+   "axis": "software",
+   "signal": "engine:{sglang,vllm,trtllm,lmdeploy,tgi} · engine_version, cuda_version, nccl_version, 容器内算子库版本",
+   "why": "不同推理引擎与版本对同进程捕图、Attention-DP 挂载独立草稿、草稿流水线并行、多模态辅助层偏移及特定架构低比特专家核存在不同版本守卫，须先核对源码区分框架未接线与硬件物理限制。",
+   "routes_to": [
+    "specdec.draft_and_memory",
+    "specdec.verify_and_control"
+   ]
+  },
+  {
+   "axis": "model",
+   "signal": "draft:{none,mtp,dspark,dflash,eagle3,ngram} · attn:{mha,gqa,mla,dsa,swa,kda,gdn,mamba,hybrid_linear} · moe:{dense,fine,coarse} · wq:{bf16,fp16,fp8,int8,int4,fp6,nvfp4,mxfp4,mxfp8} · aq:{bf16,fp16,fp8,int8,mxfp8,nvfp4,mxfp4} · kvq:{bf16,fp8,int8,int4,nvfp4} · qscale:{per_tensor,per_channel,per_token,block128,group32,group16,group128} · extra:{engram,vit,lora} · params_b, active_params_b, kv_bytes_per_tok, vocab",
+   "why": "决定内置或外挂草稿路线；params_b 与 wq/aq 决定主干单步权重访存耗时（大参数模型访存重、投机收益大，单卡极小参数 W4A16 模型主干极快、重草稿易负收益）；主模型为低字节稀疏/混合结构而草稿为全长注意力时须用环形草稿 KV；extra:vit 触发多模态位置与隐藏层对齐；含线性递归层触发跨步状态延迟写回。",
+   "routes_to": [
+    "specdec.viability_and_calibration",
+    "specdec.draft_and_memory",
+    "specdec.verify_and_control"
+   ]
+  },
+  {
+   "axis": "task",
+   "signal": "work:{agentic_multiturn,chat,rag,code,longctx,batch_offline} · arrival:{closed_loop,open_qps} · isl_p50, isl_p99, osl_p50, osl_p99, prefix_hit, lcp_tokens, concurrency, qps",
+   "why": "多轮工具调用、代码改写与文档问答具有高文本重复度，利好零显存后缀检索与高接受率；长输入（isl_p50>=32K）使大并发因 KV 读取主导仍能获益，但需核查有效检索距离；长输出（osl_p50>=2048）放大每步接受率收益；开环突发流量需自适应升降推测步数。",
+   "routes_to": [
+    "specdec.viability_and_calibration",
+    "specdec.draft_and_memory",
+    "specdec.verify_and_control"
+   ]
+  },
+  {
+   "axis": "sla",
+   "signal": "tpot_ms, ttft_p50_s, ttft_p99_s · acc_gate:{strict,relaxed}",
+   "why": "严格的 TPOT 门槛（如 <=25ms）限制了单卡并发上限使系统处于显存带宽受限区，是投机解码收益最高的场景；宽松延迟或离线批跑宜降步或关停投机；acc_gate:strict 要求严格无损拒绝采样并在改动任何数值精度后关闭 ignore_eos 重标定，acc_gate:relaxed 允许评估思考段有界近似接受。",
+   "routes_to": [
+    "specdec.viability_and_calibration",
+    "specdec.draft_and_memory"
+   ]
+  }
+ ]
+}

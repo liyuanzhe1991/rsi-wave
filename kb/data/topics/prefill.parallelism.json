@@ -1,0 +1,1107 @@
+{
+ "id": "prefill.parallelism",
+ "category": "parallelism_and_execution",
+ "owner_role": "prefill",
+ "title": "预填跨卡并行切分：副本、流水线、张量、专家与上下文并行",
+ "summary": "按显存、跨卡带宽与首字延迟目标，在独立副本、分块流水线、张量与序列并行、注意力-专家解耦及上下文并行间选型。",
+ "principles": [
+  "P01",
+  "P02",
+  "P03",
+  "P07"
+ ],
+ "core_idea": "建立多卡预填（Prefill）的耗时与状态显存账本：围绕独立副本数（DP）、流水线切分段数 P_p（PP）、注意力张量并行度 P_a（TP）、专家并行（EP）与序列并行度 C_seq（CP）五个正交切分旋钮，权衡跨卡通信、流水线气泡与状态跨卡复制开销。",
+ "model": {
+  "objective": "在单条冷请求无排队 TTFT 不超预算、单卡显存装得下权重与运行时状态且输出数值等价的前提下，最大化每张卡每秒处理的扣除前缀缓存命中后的新增预填 token 吞吐。",
+  "equations": [
+   "单步与流水线耗时：单步耗时 T_step = max_r(T_r) + max(0, T_comm - T_ovl)，其中 T_r 为第 r 张卡的计算与显存访存时间，T_comm = α + V/BW 为跨卡通信时间，T_ovl 为被计算掩盖的时长；当模型切成 P_p 段 PP、单条冷请求切成 K 个 chunk 依次流经各段时，填满加排空共需 (K + P_p - 1) 步，多出的 (P_p - 1) 步为流水线气泡。",
+   "状态跨卡复制与唯一容量：记某类按 token 存储的状态张量 s 沿注意力头维度的独立状态组数为 G_s，注意力组内总卡数为 P_a，沿序列长度切分的卡数为 C_seq，则跨卡复制倍数 R_dup(s) = P_a / (min(P_a, G_s) · C_seq)；集群可容纳的唯一状态容量与 Σ_s b_s · R_dup(s) 成反比。"
+  ],
+  "tradeoffs": [
+   "拆独立副本（DP）vs 扩大单实例卡数：跨副本零同步通信，但每个副本都要放一份权重并切碎前缀缓存池（依赖缓存亲和路由维持命中率）；只有单副本显存装不下、单条冷请求 TTFT 超标，或扩卡带来的算术强度与唯一容量收益超过通信和偏斜损耗时，扩大单实例才更省卡。",
+   "层内张量切分（增大 P_a）vs 层间分块流水（增大 P_p）：增大 P_a 无流水线气泡且按 1/P_a 分摊单层计算，但每层要付 2 次 AllReduce 归约，且一旦 P_a > G_s · C_seq 就会触发状态跨卡复制；当慢互联上的逐层 AllReduce 暴露时间超过 PP 的 (P_p - 1)/K 气泡与段边界 P2P 传激活之和时，切分块 PP 吞吐更高。",
+   "请求维注意力并行 + 宽 EP（缩小 P_a 至 1）vs 注意力 TP：不同卡处理不同请求的注意力可令 R_dup(s) 归 1，并把多卡 token 凑到一起送入稀疏专家层、推高每个专家分到的矩阵行数以越过带宽受限拐点；代价是每层专家需做跨卡 All-to-All 分发回收，且受各卡请求长度不均与热点专家偏斜制约。",
+   "序列并行 CP（增大 C_seq）：把同一条超长请求的计算与状态平摊到 C_seq 张卡上，使单条冷 TTFT 与单卡状态占用按约 1/C_seq 下降；但总计算量不变且新增跨卡交换 KV 或局部注意力统计量的通信，未超 TTFT 与显存上限时开启 CP 会拉低每卡吞吐。"
+  ],
+  "breaks_when": [
+   "并发不足或短请求为主导致在途块数 K < P_p、各 DP 秩空闲，此时流水线气泡与慢卡等待主导耗时，稳态吞吐公式不再适用。",
+   "通信 kernel 占用 SM 与满载矩阵乘争抢计算资源使重叠变为负收益，或 GPUDirect RDMA 未生效静默退回主机内存拷贝导致实测带宽远低于标称。",
+   "局部切分过细使每卡注意力头数或矩阵维度跌破底层高性能算子的对齐门限，静默回退至低效通用核。"
+  ]
+ },
+ "physics": "单步与流水线耗时：单步耗时 T_step = max_r(T_r) + max(0, T_comm - T_ovl)，其中 T_r 为第 r 张卡的计算与显存访存时间，T_comm = α + V/BW 为跨卡通信时间，T_ovl 为被计算掩盖的时长；当模型切成 P_p 段 PP、单条冷请求切成 K 个 chunk 依次流经各段时，填满加排空共需 (K + P_p - 1) 步，多出的 (P_p - 1) 步为流水线气泡。；状态跨卡复制与唯一容量：记某类按 token 存储的状态张量 s 沿注意力头维度的独立状态组数为 G_s，注意力组内总卡数为 P_a，沿序列长度切分的卡数为 C_seq，则跨卡复制倍数 R_dup(s) = P_a / (min(P_a, G_s) · C_seq)；集群可容纳的唯一状态容量与 Σ_s b_s · R_dup(s) 成反比。",
+ "glossary": [
+  {
+   "term": "DEP / TBO / SBO",
+   "plain": "注意力数据并行加专家并行；两微批（TBO）与同批共享专家（SBO）掩盖专家通信。"
+  },
+  {
+   "term": "Chunked PP (CPP)",
+   "plain": "长输入切微块层间流水推进、仅段边界点对点传激活。"
+  },
+  {
+   "term": "LayerNorm-SP / DWDP",
+   "plain": "拆归约为融合 RS+AG 省残差显存；经 NVLink 双缓冲预取专家权重。"
+  },
+  {
+   "term": "MLA / DSA",
+   "plain": "将 KV 压为跨头共享潜向量；用索引器筛前 k 位置算稀疏注意力。"
+  },
+  {
+   "term": "Ulysses / Ring / USP / Star / LayerSplit",
+   "plain": "切头、环传 KV、两级混合、首块锚点近似；按层分摊预填缓存。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "单机 NVSwitch 稠密 GQA 或追求极低 TTFT（不保证全面）",
+   "requires_traits": [
+    "intra:nvswitch",
+    "moe:dense"
+   ],
+   "num": {
+    "nodes": 1,
+    "nvlink_gbps": ">=200"
+   },
+   "first_methods": [
+    "prefill.parallelism.tp_and_sequence_norm_sp",
+    "prefill.parallelism.dp_and_chunked_pp"
+   ]
+  },
+  {
+   "when": "细粒度 MoE 部署于 NVSwitch、1:1 GDR 或纯 PCIe（不保证全面）",
+   "requires_traits": [
+    "moe:fine"
+   ],
+   "num": {
+    "experts": ">=64",
+    "concurrency": ">=8"
+   },
+   "first_methods": [
+    "prefill.parallelism.dep_wide_ep_and_dwdp",
+    "prefill.parallelism.dp_and_chunked_pp"
+   ]
+  },
+  {
+   "when": "64K+ 冷单超 TTFT、单卡 KV 不足或重尾（不保证全面）",
+   "requires_traits": [
+    "work:longctx"
+   ],
+   "num": {
+    "isl_p99": ">=65536"
+   },
+   "first_methods": [
+    "prefill.parallelism.context_parallel_pcp_usp",
+    "prefill.parallelism.elastic_length_sp"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "prefill.parallelism.dp_and_chunked_pp",
+   "kind": "established",
+   "title": "独立副本数据并行与非均匀分块流水线切分（DP / Chunked PP）",
+   "summary": "优先按装得下权重与缓存且满足首字延迟的最小卡数拆成独立副本；跨 PCIe 或跨机扩卡导致逐层通信过高时，改为按层耗时非均匀切分流水线并将输入分块推进。",
+   "principles": [
+    "P02",
+    "P03",
+    "P07"
+   ],
+   "merged_from": [
+    "prefill.parallelism.dp",
+    "prefill.parallelism.pp"
+   ],
+   "variants": [
+    {
+     "name": "独立副本（DP）",
+     "when": "总卡数大于最小可行卡数 k_min，且 k_min 张卡装得下权重与 KV 缓存并满足冷请求 TTFT",
+     "note": "副本之间无需跨卡同步通信，可天然隔离慢请求；网关需开启 cache_aware 前缀亲和路由与 kv-events 状态上报以保住缓存命中率。"
+    },
+    {
+     "name": "机内非均匀 CPP",
+     "when": "机内仅有纯 PCIe 总线、无网卡 GPUDirect RDMA，且在途分块微批数不少于流水线阶段数 P_pp",
+     "note": "整次前向仅在阶段边界做 P_pp-1 次点对点激活传输，避开逐层归约；末段少分 2–3 层骨干层以抵消输出投影头与草稿头的额外计算耗时。"
+    },
+    {
+     "name": "跨机 PP×机内 TP",
+     "when": "单机显存装不下全量权重或超长上下文 KV 缓存，必须跨多机联合部署",
+     "note": "机内用适度张量并行保住每卡最小注意力头数以命中原生高性能算子，跨机慢网沿层间做流水线切分，并将边界对齐全量注意力或稀疏索引层。"
+    }
+   ],
+   "idea": {
+    "problem": "在纯 PCIe 总线或跨机网络上盲目拉大张量并行（TP）或专家并行（EP）时，每层两次集合通信叠加慢卡同步等待，往往占掉单步预填一半以上的耗时。",
+    "insight": "只要最小卡数 k_min 装得下权重与 KV 缓存且单请求冷延迟达标，优先横向拆成独立副本即可让跨实例通信归零。若必须在慢互联上扩卡，改用分块流水线并行（Chunked PP）可将 2L 次逐层集合通信减为阶段边界的 P_pp-1 次点对点激活传输，再按单层实测耗时做非均匀分层即可消除末段输出与草稿头造成的慢段等待。",
+    "how": [
+     "先核算满足显存与冷延迟预算的最小卡数 k_min，将卡池拆成独立副本，并在网关启用 cache_aware 亲和路由与 kv-events 事件同步。",
+     "慢互联确需扩卡时开启 --pp-size P_pp（跨机用机间 PP × 机内 TP 保住每卡头数），将分块长度设为 2048–8192 token 以保证在途微批数不少于 P_pp。",
+     "实测单层与末段输出头、草稿头耗时，通过 SGLANG_PP_LAYER_PARTITION 拉平各阶段耗时，并将切分边界落在全量注意力或稀疏索引层。"
+    ],
+    "when_to_think": "当可用总卡数大于最小可行卡数 k_min，或纯 PCIe 与跨机预填中 TP/EP 集合通信占比超过单步耗时 35% 时，优先评估本方案。"
+   },
+   "physics": "TPS=(N_gpu/k_min)*TPS(k_min)；PP 下 T_comm=(P_pp-1)*(alpha_net+L_c*H*b/B_net)，T_cold=(K+P_pp-1)*max_s T_stage,s。",
+   "ceiling": "副本效率 100%，CPP 降流量 2L/(P_pp-1) 倍；损耗来自非亲和重算或 (K+P_pp-1)/K 气泡。",
+   "gain_sources": [
+    {
+     "source": "将大实例拆分为多个独立副本并配合前缀亲和路由",
+     "why": "彻底免除跨副本的逐层集合通信与同步等待，同时靠亲和路由把同前缀请求派往同一副本以维持高前缀命中率。",
+     "typical": "双机拆成 2×TP8 较跨机单实例吞吐提升 170.21%，单机纯 PCIe 拆成 2×PP4 吞吐提升 15%；开启 cache_aware 后前缀命中率达 90.18%，吞吐达随机路由的 3.27 倍。",
+     "observed_in": [
+      "GLM-5.3@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_pf_exp_glm53_2xtp8_l1_bound",
+      "rn2_prefill_reanchor_dsv41_roofline"
+     ]
+    },
+    {
+     "source": "用非均匀分块流水线的阶段边界点对点传输替代逐层集合通信",
+     "why": "将单步跨卡通信量降低约两个数量级，跨机时保住机内注意力头数以维持算子效率，并通过末段减层消除最慢环节等待。",
+     "typical": "纯 PCIe 8 卡采用非均匀 PP8 较纯 TP8 吞吐提升 282.96%，双机 PP2×TP8 吞吐提升 152.86%；4 机 H100 跑 128K 预填时 TTFT 从 40.5s 降至 13.0s。",
+     "observed_in": [
+      "GLM-5.3@RTX PRO 6000D(SM120)",
+      "LongCtx-LLM@H100(SM90)"
+     ],
+     "evidence": [
+      "rn2_prefill_local_glm53_pp8_part",
+      "rn_pf_mooncake_cpp_128k"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "拆小副本后单实例显存池缩水导致超长单越界，或短请求低并发下流水线气泡偏大",
+     "symptom": "接近 1M token 的冷请求因单副本显存 KV 池不足被拒单；16K 以下短请求在低并发下切块过少，开启深流水线后 TTFT 反升。",
+     "cause": "拆小副本压缩了单实例显存 KV 池上限；而短请求或低并发使在途微批数 K 偏小，放大了 (P_pp-1)/K 的流水线气泡占比。",
+     "mitigation": "超长上下文场景开启主机内存卸载或扩为跨机 PP2×TP8；短请求低并发负载则缩减流水线深度（如改为 2×PP4）以压低气泡。",
+     "evidence": [
+      "rn_pf_exp_glm53_2xtp8_l1_bound",
+      "rn_pf_mooncake_cpp_128k"
+     ]
+    },
+    {
+     "issue": "部分引擎版本尚未打通多流残差在跨流水线阶段边界的状态交接",
+     "symptom": "为含多流残差结构的模型配置 --pp-size > 1 启动时，初始化阶段直接抛出 ValueError 或断言失败。",
+     "cause": "跨阶段点对点通信仅打包了单一主残差张量，尚未编写多流残差中间状态的跨段打包与交接代码。",
+     "mitigation": "具备网卡 GPUDirect RDMA 时优先改用注意力数据并行加专家并行（DEP）；纯 PCIe 无 RDMA 场景则立项补齐多流残差的跨段 P2P 传输。",
+     "evidence": [
+      "rn_pf_src_dsv4_pp_assert"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 15,
+    "high_pct": 283,
+    "assumption": "拆副本，或慢互联通信>35% 且微批>=P_pp 切非均匀 CPP",
+    "basis": "verified",
+    "evidence": [
+     "rn_pf_exp_glm53_2xtp8_l1_bound",
+     "rn2_prefill_local_glm53_pp8_part"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "够放权重与 KV 且开亲和路由",
+    "PP 微批>=P_pp 且已接 P2P"
+   ],
+   "implementations": [
+    {
+     "name": "SGLang/vLLM 副本 & 非均匀 PP / Mooncake CPP",
+     "where": "sgl-router cache_aware; SGLANG_PP_LAYER_PARTITION; FAST'25",
+     "verified_platforms_dtypes": "SM90/100/120 · wq:{bf16,fp8,nvfp4}×aq:{bf16,fp8,nvfp4,mxfp8}×kvq:{bf16,fp8}",
+     "verified_models": "GLM-5.3, DeepSeek-V4.1-Flash, 128K LLM",
+     "perf_and_pitfalls": "2×TP8 +170.21%，PP8 +282.96%；4 机 H100 流量 515GB→2.1GB。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "GLM-5.3@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn_pf_exp_glm53_2xtp8_l1_bound",
+      "rn2_prefill_local_glm53_pp8_part",
+      "rn_pf_mooncake_cpp_128k"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_prefill_parallelism_pp_nonuniform_and_dp",
+     "title": "拆最小 k_min 副本并在慢互联配非均匀 PP",
+     "track": "quick_cherry_pick",
+     "trigger": "k_min<N_gpu，或通信>35% 且微批>=P_pp",
+     "gain_estimate": {
+      "low_pct": 15,
+      "high_pct": 283,
+      "metric": "吞吐",
+      "assumption": "配亲和路由或对齐末段头与索引层",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "prefill",
+     "handoffs": [
+      "serving",
+      "comm"
+     ],
+     "evidence": [
+      "rn2_prefill_local_glm53_pp8_part"
+     ]
+    },
+    {
+     "id": "op_prefill_parallelism_wire_multistream_pp",
+     "title": "补齐多流残差跨 PP 阶段 P2P 交接",
+     "track": "long_term",
+     "trigger": "纯 PCIe 无 GDR 多流残差限 pp_size==1",
+     "gain_estimate": {
+      "low_pct": 40,
+      "high_pct": 55,
+      "metric": "TTFT",
+      "assumption": "跨段 P2P 加等待<=20%，对比纯 PCIe TP8",
+      "basis": "theory"
+     },
+     "effort": "高",
+     "owner_role": "prefill",
+     "handoffs": [
+      "comm",
+      "kernels"
+     ],
+     "evidence": [
+      "rn_pf_src_dsv4_pp_assert"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "serving",
+     "target": "serving.routing.prefix_and_dp_watermark_routing",
+     "ask": "开启 cache_aware 与 kv-events",
+     "contract": "命中率>=单实例 95%，负载比<=1.25x"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "SGLang 特定版本对含 pre-mix 多流残差的模型硬性拦截 pp_size > 1",
+     "type": "VERSION_TRAP",
+     "detail": "SGLang 25c1c439 版本的 deepseek_v4.py 第 4139 行因尚未接入多流残差的跨阶段传递而加了断言守卫，并非流水线并行在物理上当前难以落地。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_pf_src_dsv4_pp_assert"
+     ]
+    },
+    {
+     "title": "用流水线末段完成日志直接减去首段当前入队时间会导致归因错位",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "深度为 P_pp 的流水线中，末段当前步跑完的微批实际对应首段 P_pp-1 个微批之前送入的请求，剖析耗时必须按请求序号跨段对齐。",
+     "evidence": [
+      "rn2_prefill_reanchor_glm53f_2xpp4"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_pf_exp_glm53_2xtp8_l1_bound",
+    "rn2_prefill_reanchor_glm53f_2xpp4",
+    "rn2_prefill_reanchor_dsv41_roofline",
+    "rn2_prefill_local_glm53_pp8_part",
+    "rn_pf_mooncake_cpp_128k",
+    "rn_pf_src_dsv4_pp_assert"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_prefill",
+   "topic": "prefill.parallelism",
+   "domain": "prefill"
+  },
+  {
+   "id": "prefill.parallelism.tp_and_sequence_norm_sp",
+   "kind": "established",
+   "title": "层内张量并行与对称内存归一化序列并行（TP + LayerNorm-SP）",
+   "summary": "在高带宽互联下按列与按行切分权重和注意力头，实现无气泡的单层协同预填；配合对称内存将全归约拆为包住归一化层的融合 ReduceScatter 与 AllGather，把残差显存降至 1/TP。",
+   "principles": [
+    "P01",
+    "P02",
+    "P03",
+    "P07"
+   ],
+   "merged_from": [
+    "prefill.parallelism.tp",
+    "prefill.parallelism.layernorm_sp"
+   ],
+   "variants": [
+    {
+     "name": "机内 TP 配低精度核",
+     "when": "部署在 NVSwitch 或 MNNVL 高带宽域内的稠密及 GQA 模型，且张量并行度不超过 KV 头数",
+     "note": "层内直接协同计算、无流水线气泡；头维度不超过 128 时可配合全 FP8 FlashAttention-3 与预编译 DeepGEMM 进一步降低耗时。"
+    },
+    {
+     "name": "对称内存 LayerNorm-SP",
+     "when": "纯张量并行度不少于 4，且大分块预填的重复残差激活明显挤压可用 KV 缓存池",
+     "note": "利用对称内存把全归约拆成包住归一化层的融合 ReduceScatter 与 AllGather，在不增通信量的前提下将残差激活显存压至 1/TP。"
+    },
+    {
+     "name": "无 NVLink 大包归约走机内 GDR",
+     "when": "在无 NVLink 但具备同 PCIe Switch（PXB）与 1:1 400G GPUDirect RDMA 的节点上跑纯 TP",
+     "note": "单次归约消息达到 4 MiB 及以上时，关闭主机共享内存（SHM）中转并切到网卡机内 RDMA 环路，绕开跨双 CPU 根桥的内存带宽瓶颈。"
+    }
+   ],
+   "idea": {
+    "problem": "追求极低首字延迟或跑稠密模型时需要多卡无气泡算完单层，但在慢总线上逐层两次全归约耗时极高，大分块下各卡重复存残差浪费显存，且 TP 过大还会使每卡头数跌破算子门限或引起共享状态复制。",
+    "insight": "在 NVSwitch 高带宽域内按列、按行配对切分线性层与注意力头，可将归约占比压到 10% 以内，使计算耗时接近按 1/P 缩短。把层尾 AllReduce 等价拆为包住归一化层的融合 ReduceScatter 与 AllGather（LayerNorm-SP），即可零额外通信把残差激活显存降至 1/P；无 NVLink 但有 1:1 GPUDirect RDMA 时，让大包归约改走网卡机内 RDMA 也能大幅提高归约带宽。",
+    "how": [
+     "在 NVSwitch 域内将 TP 控制在 KV 头数以内并保证每卡不少于 8 个查询头，开启全 FP8 FlashAttention-3 并提前执行 compile_deep_gemm。",
+     "纯 TP 不少于 4、采用大分块预填且支持 NVLink 对称内存（symmetric memory）时，开启 --enable-layernorm-sp 消除重复残差激活。",
+     "在 PXB 加 1:1 400G GPUDirect RDMA 节点上跑纯 TP 时，将 4 MiB 及以上的大包归约切离主机 SHM，改走网卡机内 RDMA。"
+    ],
+    "when_to_think": "当在 NVSwitch 节点跑稠密 GQA 模型、单条 TTFT 目标极严，或纯 TP 挤压 KV 池、PCIe 节点大包归约占比超 30% 时，优先采用本方案。"
+   },
+   "physics": "纯 TP（P_a=P）：T_step=T_comp(L_c)/P+2*L*(alpha_net+2*((P-1)/P)*L_c*H*b/B_net)；LN-SP 下 M_ln=1/P；R_dup(s)=P/min(P,G_s)。",
+   "ceiling": "NVSwitch 通信<10%、计算近 1/P，LN-SP 压激活至 1/P；纯 PCIe SHM 归约 26–30 GB/s，占步长>50%。",
+   "gain_sources": [
+    {
+     "source": "NVLink 无气泡层内计算分摊配合全 FP8 注意力核与 LayerNorm-SP",
+     "why": "层内切分免除了流水线气泡，FP8 将注意力访存减半，而融合 ReduceScatter 与 AllGather 省去了重复的残差激活显存。",
+     "typical": "SM90 上头维度不超过 128 时 FlashAttention-3 全 FP8 快于 BF16 并省近半 KV 显存；LayerNorm-SP 将残差显存稳定压至 1/TP。",
+     "observed_in": [
+      "GQA-FP8@H100(SM90)"
+     ],
+     "evidence": [
+      "rn2_prefill_vllm_fp8_fa3_perf",
+      "rn_pf_sglang_layernorm_sp_pr30915"
+     ]
+    },
+    {
+     "source": "在 1:1 GPUDirect RDMA 节点让大包归约旁路主机共享内存改走机内 RDMA",
+     "why": "避开了跨双 CPU 根复合体的主机内存拷贝，直接吃满同 PCIe Switch 下的网卡直通带宽。",
+     "typical": "84 MB 全归约耗时从 5.56 ms 降至 3.09 ms（缩短 44.5%），带动 131K 冷请求预填 TTFT 下降 21.65%。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_prefill_reanchor_t23_nccl_shm"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "张量并行度过大触发慢速注意力核回退，或头维度 256 下开启 FP8 注意力未提速",
+     "symptom": "扩至 TP16 后注意力耗时反而翻倍；头维度 256 模型开启 FlashAttention-3 FP8 后实测略慢于 BF16。",
+     "cause": "每卡注意力头数跌破 8 头门限导致算子静默回退至通用 Triton 核；头维度 256 在 FP8 下寄存器压力高、流水效率下降。",
+     "mitigation": "封顶机内 TP 保住每卡最少头数（跨机改为 PP × TP）；头维度为 256 时先实测比选 BF16 与 FP8 注意力核。",
+     "evidence": [
+      "rn2_ka_exp_glm53_heads8_gate",
+      "rn2_prefill_vllm_fp8_fa3_perf"
+     ]
+    },
+    {
+     "issue": "无对称内存时拆解归约反而增延迟，或在注意力数据并行模式下误开 LayerNorm-SP 无效",
+     "symptom": "慢总线或小分块下开启 LayerNorm-SP 后单步略变慢；在已开 DEP 的实例上开启后没有任何显存收益。",
+     "cause": "缺少对称内存融合时会拆成两次独立通信核发射、多付一轮启动延迟；而 DEP 下注意力 TP=1，原本就没有跨卡归约。",
+     "mitigation": "仅在硬件支持 NVLink 对称内存、纯注意力 TP 不少于 4 且使用大分块预填时开启 --enable-layernorm-sp。",
+     "evidence": [
+      "rn_pf_sglang_layernorm_sp_pr30915"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TTFT",
+    "low_pct": 10,
+    "high_pct": 35,
+    "assumption": "NVSwitch 开 FA3 FP8/DeepGEMM，或 1:1 GDR 切机内 RoCE 归约（LN-SP 省 10%–35% 激活）",
+    "basis": "verified",
+    "evidence": [
+     "rn2_prefill_reanchor_t23_nccl_shm",
+     "rn2_prefill_vllm_fp8_fa3_perf"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "有 NVSwitch/MNNVL 或 1:1 GDR",
+    "每卡头数达门限且缓存够用"
+   ],
+   "implementations": [
+    {
+     "name": "SGLang/vLLM/TRT-LLM TP + FA3 FP8 & LayerNorm-SP",
+     "where": "--tp-size P; vLLM #14570; SGLang #30915",
+     "verified_platforms_dtypes": "SM90/100 · wq:{bf16,fp8}×aq:{bf16,fp8}×kvq:{bf16,fp8}; SM120 · wq:nvfp4×aq:{nvfp4,mxfp8}×kvq:bf16",
+     "verified_models": "稠密 GQA、MoE+GQA/MLA",
+     "perf_and_pitfalls": "FA3+LN-SP 压残差至 1/TP；SM120 机内 GDR 降 131K TTFT 21.65%。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn2_prefill_reanchor_t23_nccl_shm",
+      "rn2_prefill_vllm_fp8_fa3_perf",
+      "rn_pf_sglang_layernorm_sp_pr30915"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_prefill_parallelism_tp_gdr_and_lnsp",
+     "title": "保头数封顶 TP，NVSwitch 开 LN-SP，1:1 GDR 切机内 RoCE",
+     "track": "quick_cherry_pick",
+     "trigger": "TP>=4 大分块挤激活，或 1:1 GDR 归约>30%",
+     "gain_estimate": {
+      "low_pct": 18,
+      "high_pct": 25,
+      "metric": "TTFT",
+      "assumption": "1:1 GDR 旁路 SHM 或对称内存生效",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "prefill",
+     "handoffs": [
+      "comm",
+      "kernels"
+     ],
+     "evidence": [
+      "rn2_prefill_reanchor_t23_nccl_shm",
+      "rn_pf_sglang_layernorm_sp_pr30915"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "comm",
+     "target": "comm.collectives.topology_algo_and_quantized_ar",
+     "ask": "配 >=4 MiB NVLS/对称内存或机内 GDR 归约",
+     "contract": "80 MB 归约>=42 GB/s 且 RS+AG<=原归约"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "多头潜在注意力（MLA）在纯 TP 模式下会让每卡与二级缓存重复存压缩 KV",
+     "type": "PHYSICAL_WALL",
+     "detail": "MLA 潜在向量跨所有头共享（G_s=1），纯 TP=P 会让每张卡与主机二级缓存都存一份相同 KV，使唯一缓存容量缩水为 1/P（如 1150 GiB 仅装 2.86M 词）。",
+     "observed_in": [
+      "GLM-5.3@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_kv_glm53_tp8_l2_dup_trap"
+     ]
+    },
+    {
+     "title": "FlashAttention-3 融合输出 FP8 量化与级联注意力及解码上下文并行互斥",
+     "type": "VERSION_TRAP",
+     "detail": "Cascade Attention 或 DCP 需跨分块归并局部注意力输出，提前量化为 FP8 会引入明显精度损失，vLLM（#31636）会直接抛出 NotImplementedError。",
+     "evidence": [
+      "rn2_prefill_vllm_fa3_out_quant_trap"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_prefill_reanchor_t23_nccl_shm",
+    "rn2_ka_exp_glm53_heads8_gate",
+    "rn2_prefill_vllm_fp8_fa3_perf",
+    "rn2_prefill_vllm_fa3_out_quant_trap",
+    "rn_kv_glm53_tp8_l2_dup_trap",
+    "rn_pf_sglang_layernorm_sp_pr30915"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_prefill",
+   "topic": "prefill.parallelism",
+   "domain": "prefill"
+  },
+  {
+   "id": "prefill.parallelism.dep_wide_ep_and_dwdp",
+   "kind": "established",
+   "title": "注意力-专家解耦并行与全互联权重预取（DEP / Wide-EP / DWDP）",
+   "summary": "让稀疏 MoE 的注意力层走数据并行以免除归约并成倍扩充唯一 KV 容量，专家层按互联与批量选用双平面 RDMA、微批重叠宽 EP 或 NVLink 双缓冲权重预取。",
+   "principles": [
+    "P01",
+    "P02",
+    "P03",
+    "P07"
+   ],
+   "merged_from": [
+    "prefill.parallelism.dep",
+    "prefill.parallelism.nvlink_wide_ep",
+    "prefill.parallelism.dwdp"
+   ],
+   "variants": [
+    {
+     "name": "纯 DEP + 1:1 GDR",
+     "when": "单卡装得下注意力权重，且节点具备 NVLink 或同 PCIe Switch（PXB）加 1:1 400G GPUDirect RDMA",
+     "note": "注意力在各卡本地独立计算、归约通信归零，唯一 KV 容量扩大 P 倍；1:1 GDR 加 PXB 下建议每秩分块设为 4096 token。"
+    },
+    {
+     "name": "混合宽 EP（TP×DP×EP + TBO/SBO）",
+     "when": "在单机 NVSwitch 或多机柜 NVL72 超节点上部署超大规模细粒度 MoE 模型",
+     "note": "注意力用小 TP 控冷延迟、外层叠 DP 扩唯一 KV，专家层铺开宽 EP，大批用双微批（TBO）、中小批用共享专家（SBO）掩盖 All-to-All。"
+    },
+    {
+     "name": "双缓冲权重预取（DWDP）",
+     "when": "处于单机 NVSwitch 高带宽域内，且大批量专家矩阵乘耗时不少于跨卡拉取权重耗时（T_moe_gemm >= T_fetch）",
+     "note": "激活留在本地显存，后台经 NVLink 点对点双缓冲预取远端专家权重，彻底消除动态 All-to-All 屏障与热门专家偏斜等待。"
+    }
+   ],
+   "idea": {
+    "problem": "细粒度 MoE 用大 TP 时归约重且各卡重复存共享 KV；若直接开专家并行（EP），每层又会暴露两次跨卡 All-to-All 通信，并受热门专家过载与各 DP 秩词数不均拖累。",
+    "insight": "将注意力与专家并行解耦：注意力走 DP（或小 TP × DP）省去跨卡归约、按复制倍数释放唯一 KV 容量，并汇集多卡 token 推高专家矩阵行数。专家层按带宽与批量选路：1:1 高速网卡启用 GPUDirect RDMA 双平面；NVSwitch 用 TBO/SBO 计算重叠掩盖 All-to-All；大批量矩阵乘足以盖住拉取权重耗时时改用双缓冲权重预取（DWDP），免除传激活与专家偏斜等待。",
+    "how": [
+     "NVSwitch 域开启 --enable-dp-attention 组 DEP 或 TP4×DP4×宽 EP（大批开 TBO、小批切 SBO）；满足 T_moe_gemm >= T_fetch 时实测 --dwdp-size P。",
+     "无 NVLink 的 1:1 400G GDR 加 PXB 节点启用基于 DMA-BUF 的双平面 All-to-All，并将每秩分块固定为 4096 token。",
+     "线上挂载 dp-aware 水位感知路由，纯冷压测改用 round_robin 轮询防偏斜；分层缓存开 early 提前分配时保持 HiCache write_through 直写。"
+    ],
+    "when_to_think": "当部署细粒度稀疏 MoE（尤其含 MLA 或 DSA 结构），且节点具备 NVSwitch/MNNVL 或 1:1 400G GPUDirect RDMA 时，优先采用解耦并行。"
+   },
+   "requires_traits": [
+    "moe:fine"
+   ],
+   "physics": "P=D_attn*P_a=E_moe，K_unique=P*M_kv_gpu/R_dup。TBO 段 2*max(T_comp(L_c/2),T_a2a(L_c/2))；DWDP T_fetch=((P-1)*W_moe/P)/B_net，T_moe_gemm>=T_fetch 时暴露通信为 0。",
+   "ceiling": "唯一 KV 扩 R_dup 倍，TBO/DWDP 暴露通信近零；差距来自秩倾斜、小批 TBO 64 行空转或慢链路。",
+   "gain_sources": [
+    {
+     "source": "注意力走数据并行省归约并扩充唯一 KV，配合双平面 RDMA 或微批重叠掩盖专家通信",
+     "why": "注意力完全本地计算且共享 KV 不再跨卡复制，专家层 All-to-All 则被网卡双平面直通带宽或计算重叠吸收。",
+     "typical": "SM120 启用 1:1 GDR DEP8 后 100K 吞吐较 TP8 提升 51.49%，200K 达 49.6K 对比 22.0K tok/s（显存 KV 池扩至 4.99 倍）；GB200 达 26,156 tok/s/GPU。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)",
+      "DeepSeek-V3/R1@GB200 NVL72(SM100)"
+     ],
+     "evidence": [
+      "rn2_prefill_reanchor_dsv41_dep8_roce_gdr",
+      "rn2_prefill_gb200_fp8_attn_nvfp4_moe"
+     ]
+    },
+    {
+     "source": "在 NVSwitch 大批量预填下用 DWDP 权重预取替代动态激活 All-to-All",
+     "why": "省去了动态路由的跨卡同步屏障与热门专家慢卡等待，固定大小的权重块经 NVLink 预取可被大矩阵乘完全掩盖。",
+     "typical": "4×B200 在输入 8K 时吞吐达 DEP4 的 1.54 倍（506K 对比 329K tok/s），输入 32K 时提升至 1.92 倍。",
+     "observed_in": [
+      "gpt-oss-120b@4xB200(SM100)"
+     ],
+     "evidence": [
+      "rn_pf_sglang_dwdp_pr29778"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "在纯 PCIe 节点误开 DWDP 致耗时升至秒级，或无 RDMA 的纯 PCIe 强开 DEP 通信受限",
+     "symptom": "纯 PCIe 开启 DWDP 后单步约 4 秒；无 GPUDirect RDMA 的纯 PCIe 8 卡跑 DEP8 吞吐低于拆成 2×PP4。",
+     "cause": "PCIe 带宽远不够在矩阵乘内拉完数 GB 专家权重；缺少网卡 RDMA 时经主机内存转发的全交换带宽极低。",
+     "mitigation": "DWDP 严格限 NVLink 大批量场景开启；无 GPUDirect RDMA 的纯 PCIe 节点优先改用非均匀分块流水线（Chunked PP）。",
+     "evidence": [
+      "rn_pf_exp_dsv41_dwdp_pcie_infeasible",
+      "rn2_prefill_reanchor_glm53f_2xpp4"
+     ]
+    },
+    {
+     "issue": "小批量开 TBO 引发专家矩阵对齐空转，或 DP 秩负载偏斜与路由退化拉低吞吐",
+     "symptom": "小批量开 TBO 不提速；冷压测各 DP 秩词数相差 3–4 倍；编排或路由组件升级后宽 EP 吞吐跌 47%。",
+     "cause": "TBO 劈半批次后每专家行数跌破 64 行 Tensor Core 对齐门限而空转；水位滞后或路由退化则引发跨秩最慢环节等待。",
+     "mitigation": "中小批量将 TBO 换为同批共享专家重叠（SBO）；纯冷测用 round_robin 轮询，线上用 dp-aware 路由并监控秩间偏斜。",
+     "evidence": [
+      "rn2_prefill_sglang_sbo_9660",
+      "rn2_prefill_gb200_wide_ep_tp4_dp4"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 25,
+    "high_pct": 125,
+    "assumption": "细粒度 MoE 在 NVLink（TBO/SBO/DWDP）或 1:1 400G GDR+PXB 对比纯 TP 或未重叠基线",
+    "basis": "verified",
+    "evidence": [
+     "rn2_prefill_reanchor_dsv41_dep8_roce_gdr",
+     "rn_pf_sglang_dwdp_pr29778"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "有 NVSwitch/MNNVL 或 1:1 GDR",
+    "配均衡路由；DWDP 够双缓冲"
+   ],
+   "implementations": [
+    {
+     "name": "SGLang/TRT-LLM Wide-EP (TBO/SBO/GDR) & DWDP",
+     "where": "--enable-dp-attention; SGLang #29778 (--dwdp-size); TRT-LLM",
+     "verified_platforms_dtypes": "SM90/100 · wq:{fp8,nvfp4,mxfp4}×aq:{fp8,nvfp4,mxfp8}×kvq:{bf16,fp8}; SM120 · wq:nvfp4×aq:{nvfp4,mxfp8}×kvq:bf16",
+     "verified_models": "DeepSeek-V3/R1/V4.1-Flash, gpt-oss-120b",
+     "perf_and_pitfalls": "GB200 26,156 tok/s/GPU；SM120 DEP8 +51.49%；4×B200 DWDP 1.54×–1.92×（禁 PCIe）。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)",
+      "gpt-oss-120b@4xB200(SM100)"
+     ],
+     "refnotes": [
+      "rn2_prefill_gb200_fp8_attn_nvfp4_moe",
+      "rn2_prefill_reanchor_dsv41_dep8_roce_gdr",
+      "rn_pf_sglang_dwdp_pr29778"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_prefill_parallelism_dep_nvl_or_gdr",
+     "title": "NVLink 开宽 EP（TBO/SBO/DWDP），1:1 GDR 开双平面与均衡路由",
+     "track": "quick_cherry_pick",
+     "trigger": "moe:fine 有 NVLink 或 1:1 GDR，通信>15%",
+     "gain_estimate": {
+      "low_pct": 25,
+      "high_pct": 125,
+      "metric": "吞吐",
+      "assumption": "NVLink 配重叠/DWDP，或 1:1 GDR 配 4K/rank 分块",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "prefill",
+     "handoffs": [
+      "comm",
+      "serving"
+     ],
+     "evidence": [
+      "rn2_prefill_reanchor_dsv41_dep8_roce_gdr",
+      "rn_pf_sglang_dwdp_pr29778"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "comm",
+     "target": "comm.moe_a2a.deepep_and_nccl_gin_slotted_a2a",
+     "ask": "配 DeepEP 或 GDR+PXB 双平面并协同 dp-aware",
+     "contract": "返回 A2A 毫秒数且 DP 秩倾斜<=1.15"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "在纯 PCIe 节点上开启 DWDP 权重预取会导致单步耗时飙升至秒级",
+     "type": "PHYSICAL_WALL",
+     "detail": "按约 55 GB/s 的 PCIe 有效带宽拉取各层累计约 5.9 GB 专家权重仅传输就需约 4 秒/步，远超本地矩阵乘可掩盖的上限。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_pf_exp_dsv41_dwdp_pcie_infeasible"
+     ]
+    },
+    {
+     "title": "分层缓存开启 early 提前分配时误配 write_back 会引发显存池写满停顿",
+     "type": "CONFIG_TRAP",
+     "detail": "early 路径下若配 write_back，一级显存池（L1）写满逐出时会触发同步阻塞回写主机内存；线上应保持 write_through 异步直写。",
+     "evidence": [
+      "rn2_prefill_reanchor_trap_wb_shtp1"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_prefill_reanchor_dsv41_dep8_roce_gdr",
+    "rn2_prefill_reanchor_trap_wb_shtp1",
+    "rn2_prefill_reanchor_glm53f_2xpp4",
+    "rn2_prefill_gb200_fp8_attn_nvfp4_moe",
+    "rn2_prefill_gb200_wide_ep_tp4_dp4",
+    "rn2_prefill_sglang_sbo_9660",
+    "rn_pf_sglang_dwdp_pr29778",
+    "rn_pf_exp_dsv41_dwdp_pcie_infeasible"
+   ],
+   "group": "G_prefill",
+   "topic": "prefill.parallelism",
+   "domain": "prefill"
+  },
+  {
+   "id": "prefill.parallelism.context_parallel_pcp_usp",
+   "kind": "established",
+   "title": "超长序列上下文并行与缓存按层分片（Zigzag / Interleave / USP / LayerSplit）",
+   "summary": "当 64K–1M+ 超长冷请求超出首字延迟预算或撑爆单卡 KV 显存时，沿序列做首尾配对或交错切分均衡因果算力，并按头数与互联选用头切分、环传混合通信及缓存按层分片。",
+   "principles": [
+    "P01",
+    "P02",
+    "P03",
+    "P07"
+   ],
+   "merged_from": [
+    "prefill.parallelism.pcp",
+    "prefill.parallelism.ring_ulysses_star"
+   ],
+   "variants": [
+    {
+     "name": "Zigzag/Interleave + LayerSplit",
+     "when": "稠密或 GQA 模型用 Zigzag 首尾配对；动态稀疏注意力（DSA）用 Interleave 交错切分并在分离预填端叠 LayerSplit",
+     "note": "消除因果下三角掩码造成的前闲后忙负载倾斜；叠加 LayerSplit 可将预填端跨卡冗余的 KV 与稀疏索引按层压至 1/C。"
+    },
+    {
+     "name": "Ulysses / Ring / USP",
+     "when": "NVSwitch 域内 KV 头数可被并行度整除时选 Ulysses；少头架构或跨机分层网络选用混合 USP",
+     "note": "Ulysses 借头维转置将单卡通信压至 O(L·H/C)；Ring Attention 用环传 KV 与本地注意力计算流水重叠，且不受头数限制。"
+    },
+    {
+     "name": "Star 近似与 ESP 阶段伸缩",
+     "when": "跨慢网跑百万级上下文且允许经验证的稀疏近似时测 Star Attention；混部需按阶段缩卡时用弹性序列并行（ESP）",
+     "note": "Star 第一阶段仅拼首块锚点做纯本地编码、免跨机环传；各方案单卡分块长度均需保持 2048 token 以上以防碎核开销。"
+    }
+   ],
+   "idea": {
+    "problem": "64K–1M+ 冷请求的二次方注意力极易突破 TTFT 上限，且单请求 KV 与稀疏索引常撑爆单卡显存；继续扩 TP 既受 KV 头数上限限制，在跨头共享潜在向量架构上还会造成全卡重复存缓存。",
+    "insight": "将同一条超长输入沿序列拆给 C 张卡协同算注意力，把单请求算力与缓存同步摊为 1/C。用首尾配对（Zigzag）或交错切分（Interleave）抹平因果掩码算力倾斜；头数够用时选 Ulysses 省通信字节，少头或跨机用 Ring 环传重叠计算。无损 CP 不省总算量，仅在冷延迟超标或单卡显存越界时开启。",
+    "how": [
+     "仅当单条冷请求延迟超出 ttft_p99_s 或单卡 KV/索引显存越界时才开启 CP，否则保持 DEP 或分块 PP 以保住每卡吞吐。",
+     "NVSwitch 且头数整除时选 Ulysses 加 Zigzag，少头或跨机选机内 Ulysses × 机间 Ring 的 USP，保证单卡分块不少于 2048 token。",
+     "DSA 模型设 --enable-prefill-cp 与 --cp-strategy interleave，预填解码分离时在预填端加 --enable-dsa-cache-layer-split。"
+    ],
+    "when_to_think": "当 64K–1M+ 冷请求超出首字延迟预算，或模型因少头、共享潜在向量而无法靠扩 TP 分摊单请求 KV 与索引显存时，启用上下文并行。"
+   },
+   "physics": "C_seq=C_ulysses*C_ring，LayerSplit 下 M_kv_gpu=M_kv_total/C_seq；Ulysses 通信 4*L_c*H*b/C_ulysses，Ring 在 T_attn>=T_p2p 时掩盖；T_cold(C_seq)≈T_cold(1)/C_seq+T_comm_cp。",
+   "ceiling": "无损 CP 压冷延迟与分片缓存向 1/C_seq（实测 0.65C–0.88C），不提并发吞吐；Star 最高快 11×，受精度约束。",
+   "gain_sources": [
+    {
+     "source": "多卡因果均衡切分超长注意力，配合 USP 混合通信与 LayerSplit 按层缓存分片",
+     "why": "均衡切分消除了因果三角倾斜，Ulysses 压缩字节数、Ring 隐藏跨机传输，LayerSplit 则消除了预填卡间的缓存与索引冗余。",
+     "typical": "可将 64K–1M+ 冷请求 TTFT 按近 1/C 压缩（实测加速 0.65C–0.88C），LayerSplit 将预填单卡 KV 与索引占用压至 1/C。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn_pf_sglang_cp_layersplit",
+      "rn2_prefill_ulysses_vs_ring_hybrid"
+     ]
+    },
+    {
+     "source": "用 ESP 在解码阶段收缩并行卡数，或用 Star 首块锚点近似免除跨机环传",
+     "why": "ESP 预填聚卡降延迟、解码缩卡省小包通信；Star 第一阶段仅拼首块锚点在本地独立编码，省去跨机 KV 环传。",
+     "typical": "Star 预填较全局 Ring 最高提速 11 倍（适配任务保持 97%–100% 精度）；ESP 在混部负载下显著减少解码跨卡通信。",
+     "observed_in": [
+      "Dense-MHA@H100(SM90)"
+     ],
+     "evidence": [
+      "rn2_prefill_loongserve_esp",
+      "rn2_prefill_star_attention_two_phase"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "在慢速 PCIe、冷延迟已达标或 chunk=32 极碎分块下盲目开 CP 导致变慢",
+     "symptom": "纯 PCIe 8 卡常开 CP8 吞吐低于 PP 或 DEP；设 chunk=32 会使 1M 预填耗时反而变慢 1.75 倍。",
+     "cause": "慢总线无法掩盖跨卡 KV 交换耗时；极碎分块则拉低计算占用率并放大内核发射与在线归一化归并开销。",
+     "mitigation": "仅在超 SLA 或显存越界时开 CP，保持分块不少于 2048 token，并用单实例微测标定开启 CP 的长度拐点。",
+     "evidence": [
+      "rn2_prefill_reanchor_t32_cp8",
+      "rn2_prefill_medha_adaptive_chunk_spp"
+     ]
+    },
+    {
+     "issue": "少 KV 头限制纯 Ulysses 并行度，且当前引擎对 DSA 上下文并行组合有限制",
+     "symptom": "并行度 C 大于 KV 头数时直接报错；SGLang 当前跑 DSA CP 强制要求 interleave 加 DP=1，且自动禁用预填 CUDA Graph。",
+     "cause": "Ulysses 要求每秩至少分到 1 个 KV 头；引擎尚未接入 DSA 索引器在 zigzag 及 Attention-DP > 1 下的同步逻辑。",
+     "mitigation": "少头模型改用混合 USP；DSA 现阶段用 interleave，若需兼顾高并发唯一 KV 则立项打通外层 DP × 子组 CP。",
+     "evidence": [
+      "rn_pf_sglang_cp_dsa_interleave_req"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "TTFT",
+    "low_pct": 35,
+    "high_pct": 85,
+    "assumption": "64K–1M+ 冷请求在匹配互联开无损均衡 CP/USP（C=2–8）对比串行",
+    "basis": "verified",
+    "evidence": [
+     "rn2_prefill_ring_attention_overlap",
+     "rn_pf_sglang_cp_layersplit"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    ">=64K 冷单超 TTFT 或单卡 KV 不足",
+    "LayerSplit 限 P/D prefill+PP=1；近似须过门禁"
+   ],
+   "implementations": [
+    {
+     "name": "SGLang Prefill CP & TRT-LLM CP / USP",
+     "where": "srt/layers/cp/base.py; TRT-LLM context_parallel_size; USP/Star/ESP",
+     "verified_platforms_dtypes": "SM90/100/120 · wq:{bf16,fp8,nvfp4}×aq:{bf16,fp8,nvfp4}×kvq:{bf16,fp8}",
+     "verified_models": "DeepSeek-V3.2/V4.1-Flash, GLM-5, Llama-3.1, Qwen3",
+     "perf_and_pitfalls": "SGLang DSA 限 interleave+DP=1；TRT-LLM 分块对齐 KV 块（32/64/128）整数倍。",
+     "status": "MEASURED_LOCAL",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "refnotes": [
+      "rn_pf_sglang_cp_layersplit",
+      "rn2_prefill_reanchor_t32_cp8",
+      "rn2_prefill_trtllm_chunk_block_align"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_prefill_parallelism_pcp_probe",
+     "title": "超长冷单超 TTFT 或显存不足时开均衡 CP 与 LayerSplit",
+     "track": "quick_cherry_pick",
+     "trigger": "isl_p99>=65536 超 SLA 或单卡 KV 越界",
+     "gain_estimate": {
+      "low_pct": 35,
+      "high_pct": 75,
+      "metric": "TTFT",
+      "assumption": "高带宽互联开 C=2–8 对比串行",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "owner_role": "prefill",
+     "handoffs": [
+      "comm",
+      "kvcache"
+     ],
+     "evidence": [
+      "rn_pf_sglang_cp_layersplit",
+      "rn2_prefill_reanchor_t32_cp8"
+     ]
+    },
+    {
+     "id": "op_prefill_parallelism_dsa_dp_cp_compose",
+     "title": "接通 DSA 模型 Attention-DP × 子组 CP 组合",
+     "track": "long_term",
+     "trigger": "DSA 兼顾唯一 KV 与长单低 TTFT，受限 DP==1",
+     "gain_estimate": {
+      "low_pct": 20,
+      "high_pct": 45,
+      "metric": "吞吐",
+      "assumption": "8 卡 D_attn=4×C=2 对比全组 C=8",
+      "basis": "theory"
+     },
+     "effort": "高",
+     "owner_role": "prefill",
+     "handoffs": [
+      "kernels",
+      "comm"
+     ],
+     "evidence": [
+      "rn_pf_sglang_cp_dsa_interleave_req"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "comm",
+     "target": "comm.kv_transfer.hetero_layout_mapping",
+     "ask": "核验 LayerSplit 按层分片异构拼装",
+     "contract": "跨机按层传 KV 零错位且 CP>1 过门禁"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "冷请求延迟已达标时常开无损上下文并行反而会拉低集群总吞吐",
+     "type": "PHYSICAL_WALL",
+     "detail": "无损 CP 不减少整条请求的总浮点计算量，却额外增加跨卡转置或环传归并通信；冷延迟达标且显存够用时常开只会拉低每卡吞吐。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)"
+     ],
+     "evidence": [
+      "rn2_prefill_reanchor_t32_cp8"
+     ]
+    },
+    {
+     "title": "Star 首块锚点稀疏近似在跨远距离分块的多跳推理任务上存在掉点风险",
+     "type": "ACCURACY_TRAP",
+     "detail": "第一阶段编码时各中间分块彼此不可见，依赖跨中间块线索的多跳任务可能丢信息；上线前必须通过长文多跳真题精度门禁。",
+     "evidence": [
+      "rn2_prefill_star_attention_two_phase"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn_pf_sglang_cp_zigzag_vs_interleave",
+    "rn_pf_sglang_cp_dsa_interleave_req",
+    "rn_pf_sglang_cp_layersplit",
+    "rn2_prefill_reanchor_t32_cp8",
+    "rn2_prefill_ring_attention_overlap",
+    "rn2_prefill_ulysses_vs_ring_hybrid",
+    "rn2_prefill_star_attention_two_phase",
+    "rn2_prefill_trtllm_chunk_block_align",
+    "rn2_prefill_loongserve_esp",
+    "rn2_prefill_medha_adaptive_chunk_spp"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_prefill",
+   "topic": "prefill.parallelism",
+   "domain": "prefill"
+  },
+  {
+   "id": "prefill.parallelism.elastic_length_sp",
+   "kind": "proposal",
+   "title": "按当步未命中缓存的输入 token 数动态伸缩上下文并行子组",
+   "summary": "启动期预建多级嵌套的上下文并行子通信组，运行期按当步请求扣除前缀命中后的未命中缓存的输入 token 数，在零通信纯数据并行（C=1）与子组上下文并行（C>1）间按步切换。",
+   "principles": [
+    "P02",
+    "P03",
+    "P07"
+   ],
+   "merged_from": [
+    "prefill.parallelism.elastic_length_sp"
+   ],
+   "variants": [
+    {
+     "name": "双档 DEP / 全组 CP 切换",
+     "when": "单机 8 卡部署稀疏 MoE 模型，线上呈大量短请求夹杂少量超长冷请求的双峰负载",
+     "note": "启动时预建 C=1（纯 DEP）与 C=8（全组 CP）两套注意力通信组句柄，保持权重与 EP=8 不变，步间仅切换组指针。"
+    },
+    {
+     "name": "多级子组配共享缓存统一视图",
+     "when": "预填解码分离部署，且预填端挂载了主机 DRAM、C2C 内存或远端共享二级/三级缓存池",
+     "note": "按未命中长度选最小可行 C*，多卡算完预填后将分片 KV 异步汇聚写入共享 L2/L3 池生成统一视图，供后续 C=1 轮次直接拉取。"
+    }
+   ],
+   "idea": {
+    "problem": "在长短混合负载中，全局常开 CP 会让占多数的短请求白付跨卡注意力通信，而全局只开纯 DEP 又会让偶发超长冷单独占单秩缓慢计算、突破首字延迟上限。",
+    "insight": "稀疏 MoE 的全组专家并行（EP=P）与注意力通信分组彼此正交且共用同一权重布局。启动期预建嵌套子组后，调度器可按扣除前缀命中后的未命中长度 L_uncached 按步选档：占比 1-p_long 的短请求走 C=1 保持零注意力通信，仅对预计超 TTFT 的长冷单切最小 C* > 1 协同切分，兼顾高吞吐与尾延迟。",
+    "how": [
+     "启动期一次性预建 C ∈ {1, 2, 4, P} 嵌套注意力子通信组，运行期保持权重切分与专家并行度 EP=P 不变。",
+     "用单压耗时表建 T_cold(L_uncached, C) 查出最小达标 C* 并按档分步组批，C* > 1 算完后异步汇聚写入共享 L2/L3 池。",
+     "先用已有 DEP 与 CP 耗时曲线做零卡时轨迹仿真，通过后再跑单机 8 卡长短混合微测对比静态 DEP 与静态 CP。"
+    ],
+    "when_to_think": "当未命中长度重尾明显（p99 / p50 >= 8），静态 DEP 超出 p99 TTFT 而全局静态 CP 又使吞吐下跌超过 15% 时，评估动态子组伸缩。"
+   },
+   "physics": "固定 E_moe=P，按步取 D_attn=P/C*,C_seq=C*；长冷单词比 p_long 时，期望通信为 p_long*T_comm_cp(C*)+T_switch，且 T_cold(L_max,1)/C*+T_comm_cp(C*)<=ttft_p99_s。",
+   "ceiling": "p_long<=0.2 时理论保纯 DEP >95% 吞吐并获 CP=P 延迟上界；损耗来自分步空隙与跨分片归一化。",
+   "gain_sources": [
+    {
+     "source": "理论推导：免除占多数的短未命中请求在全局静态 CP 下的跨卡通信",
+     "why": "常规短请求在 C=1 下完全本地独立计算注意力，仅由少数超长冷请求按需支付 C* 子组内的切分通信开销。",
+     "typical": "在超长冷单词数占 10%–30% 的稀疏 MoE 分离预填场景下，预计综合吞吐较静态全局 CP 提升 15%–40%（理论推导）。",
+     "evidence": [
+      "rn2_prefill_loongserve_esp"
+     ]
+    },
+    {
+     "source": "理论推导：按需聚拢多卡协同计算超长冷请求，消除单秩独占排队",
+     "why": "超长冷单由 C* 张卡并行分摊二次方注意力并快速释放槽位，避免单个 DP 秩被长单长时间阻塞。",
+     "typical": "预计可将 128K–512K 超长冷请求的 TTFT 按近 1/C* 较静态纯 DEP 压缩 45%–70%（理论推导）。",
+     "evidence": [
+      "rn_pf_sglang_cp_zigzag_vs_interleave"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "潜在风险：C > 1 多卡生成的序列分片 KV 与次轮 C=1 单卡续接时的缓存归属不一致",
+     "symptom": "首轮以 C=4 切分算完后，次轮短追加输入按 C=1 落到单卡时，本地显存缺少其余 3 张卡上的历史 KV 分片。",
+     "cause": "上下文并行将同一请求的历史 KV 沿序列分散在子组多卡本地显存中，未形成单卡可直接读取的完整前缀。",
+     "mitigation": "在 C > 1 预填完成后异步将各卡分片 KV 汇聚写入共享 L2/L3 缓存池生成连续统一视图，供后续 C=1 轮次直接预取。",
+     "evidence": [
+      "rn_pf_sglang_cp_layersplit"
+     ]
+    },
+    {
+     "issue": "潜在风险：按并行度档位 C* 拆步组批在浅队列下可能产生小批空隙",
+     "symptom": "低并发时将不同 C* 请求拆成前后两步执行会导致单步总词数偏少，拉低专家层算力利用率。",
+     "cause": "同一前向步内的注意力算子通常绑定单一通信组拓扑，不同 C* 档位的请求难以塞进同一步合批。",
+     "mitigation": "采用惰性切换策略：默认停留在 C=1 合批执行，仅当队列中出现单卡预计突破 SLA 的超长冷单时才切出 C* > 1 专步。",
+     "evidence": [
+      "rn2_prefill_loongserve_esp"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "吞吐",
+    "low_pct": 15,
+    "high_pct": 40,
+    "assumption": "混合负载超长冷单词占 10%–30% 且 ttft_p99_s 严格，对比静态全局 CP",
+    "basis": "theory",
+    "evidence": [
+     "rn2_prefill_loongserve_esp",
+     "rn_pf_sglang_cp_zigzag_vs_interleave"
+    ]
+   },
+   "evidence_tier": "theory",
+   "preconditions": [
+    "未命中 p99/p50>=8，静态 DEP 超 TTFT 且静态 CP 跌>15%",
+    "配共享 L2/L3 池或动态分片描述符"
+   ],
+   "implementations": [],
+   "opt_points": [
+    {
+     "id": "op_prefill_parallelism_elastic_cp_proto",
+     "title": "实现按未命中阈值的预建组 DEP 与子组 CP 切换原型",
+     "track": "long_term",
+     "trigger": "静态 DEP 超 p99 TTFT 且静态 CP 吞吐跌>15%",
+     "gain_estimate": {
+      "low_pct": 15,
+      "high_pct": 40,
+      "metric": "吞吐",
+      "assumption": "长冷单词占 10%–30%，预建组切换开销小",
+      "basis": "theory"
+     },
+     "effort": "高",
+     "owner_role": "prefill",
+     "handoffs": [
+      "comm",
+      "kvcache"
+     ],
+     "evidence": [
+      "rn2_prefill_loongserve_esp"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "kvcache",
+     "target": "kvcache.tiering_offload.host_dram_and_grace_c2c_offload",
+     "ask": "将 C>1 分片 KV 异步汇聚写 L2/L3 统一视图",
+     "contract": "切换后命中率不降且零错位"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "在运行期动态调用 init_process_group 新建通信组会导致秒级阻塞与显存泄漏",
+     "type": "CONFIG_TRAP",
+     "detail": "NCCL 建组涉及跨卡握手与缓冲区分配，严禁在请求到达时临时初始化；须在启动期一次性建好 2 的幂次嵌套子组，步间仅切换通信组句柄。",
+     "evidence": [
+      "rn_pf_sglang_cp_zigzag_vs_interleave"
+     ]
+    }
+   ],
+   "validation_plan": {
+    "minimal_experiment": "0 卡时代入 DEP8/CP8 耗时表核算；通过后单机 8 卡跑 80% 4K + 20% 128K 微测。",
+    "success_criteria": "同 TTFT p99 下较静态 CP8 净吞吐>=+12%，64 题一致。",
+    "kill_criteria": "需开 CP 请求<2% 或 >80%，或空隙抵消>70% 收益时放弃。",
+    "effort": "低"
+   },
+   "risks": [
+    "未经共享池归一化时同卡复用复杂",
+    "固定 EP=P 切 C* 需对齐进 MoE 前词元排布"
+   ],
+   "refnotes": [
+    "rn2_prefill_loongserve_esp",
+    "rn_pf_sglang_cp_zigzag_vs_interleave",
+    "rn_pf_sglang_cp_layersplit"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_prefill",
+   "topic": "prefill.parallelism",
+   "domain": "prefill"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "prefill.parallelism.quant_precision_dispatch",
+   "why": "重复且含旧平台：低比特注意力与矩阵乘已归入 kernels。"
+  },
+  {
+   "v2_method": "prefill.parallelism.layer_hetero_topo",
+   "why": "价值低：仅限跨层共享 KV 加晚层滑窗，收益窄（2%–10%）。"
+  }
+ ],
+ "domain": "prefill"
+}

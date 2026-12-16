@@ -1,0 +1,217 @@
+{
+ "id": "sizing",
+ "title": "容量规划",
+ "owner_role": "sizing",
+ "mission": "从完整硬件、互联、主机存储、软件栈、三维量化与模型结构、任务负载及 SLA 画像出发，结合压测客户端 0 卡时轨迹回放与受控单实例实测标定（零自由参数回代误差 <= 15%），建立持续态 Roofline 拐点、系统五项容量守恒上限、等交互速率吞吐与每百万 token 成本（$/M tokens）前沿及重尾排队模型，在不做越界并发外推、不引入经验修正系数的前提下，定量求解混部/P-D 分离/多模态 EPD 形态、同构或异构整数配比、多级缓存与缓冲槽容量及安全并发度，并在正式压测前后完成事前登记与分块对账。注意：本领域路由规则按“已验证 → 有明确支持 → 理论推导”分层并按预估收益排序（设想方案单独标注且须先做最小验证），不保证全面；遇到未覆盖的新硬件、新精度组合、新状态结构，或实测对账偏差 > 15% 且不在五项已知上限内时，必须触发全面文献/源码检索与第一性原理推导。",
+ "routing_rules": [
+  {
+   "when": "闭环长文或多轮定容（不保证全面；末项为设想）",
+   "traits_all": [
+    "arrival:closed_loop"
+   ],
+   "traits_any": [],
+   "numeric": "prefix_hit>=0.5 && isl_p50>=16384",
+   "then_topics": [
+    "sizing.workload_and_calibration"
+   ],
+   "first_methods": [
+    "sizing.workload_and_calibration.trace_replay_and_arrival_modeling",
+    "sizing.workload_and_calibration.controlled_pd_stress_calibration",
+    "sizing.workload_and_calibration.dp_skew_and_grid_interpolation",
+    "sizing.workload_and_calibration.backsub_error_gate",
+    "sizing.workload_and_calibration.capacity_aware_eviction_co_replay"
+   ]
+  },
+  {
+   "when": "在线开环或多模态定容（不保证全面）",
+   "traits_all": [
+    "arrival:open_qps"
+   ],
+   "traits_any": [],
+   "numeric": "ttft_p99_s<=5.0",
+   "then_topics": [
+    "sizing.workload_and_calibration"
+   ],
+   "first_methods": [
+    "sizing.workload_and_calibration.trace_replay_and_arrival_modeling",
+    "sizing.workload_and_calibration.controlled_pd_stress_calibration",
+    "sizing.workload_and_calibration.backsub_error_gate"
+   ]
+  },
+  {
+   "when": "细粒度 MoE 多卡同步标定（不保证全面）",
+   "traits_all": [
+    "moe:fine"
+   ],
+   "traits_any": [],
+   "numeric": "gpus_per_node>=4 && tpot_ms<=50",
+   "then_topics": [
+    "sizing.workload_and_calibration"
+   ],
+   "first_methods": [
+    "sizing.workload_and_calibration.controlled_pd_stress_calibration",
+    "sizing.workload_and_calibration.dp_skew_and_grid_interpolation",
+    "sizing.workload_and_calibration.backsub_error_gate"
+   ]
+  },
+  {
+   "when": "紧词间延迟且总卡数>=8（不保证全面）",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "tpot_ms<=40 && gpus_per_node>=8",
+   "then_topics": [
+    "sizing.capacity_and_pd_planning"
+   ],
+   "first_methods": [
+    "sizing.capacity_and_pd_planning.five_ceilings_and_kv_capacity",
+    "sizing.capacity_and_pd_planning.goodput_pareto_and_tco",
+    "sizing.capacity_and_pd_planning.pd_and_multistage_ratio_allocation"
+   ]
+  },
+  {
+   "when": "高复用或突发严卡首词延迟（不保证全面）",
+   "traits_all": [],
+   "traits_any": [],
+   "numeric": "prefix_hit>=0.7 && ttft_p99_s<=15",
+   "then_topics": [
+    "sizing.capacity_and_pd_planning"
+   ],
+   "first_methods": [
+    "sizing.capacity_and_pd_planning.heavytail_des_queueing",
+    "sizing.capacity_and_pd_planning.config_search_and_reconciliation"
+   ]
+  },
+  {
+   "when": "离线跑批最短完工（不保证全面）",
+   "traits_all": [
+    "work:batch_offline"
+   ],
+   "traits_any": [],
+   "numeric": "",
+   "then_topics": [
+    "sizing.capacity_and_pd_planning"
+   ],
+   "first_methods": [
+    "sizing.capacity_and_pd_planning.config_search_and_reconciliation",
+    "sizing.capacity_and_pd_planning.five_ceilings_and_kv_capacity"
+   ]
+  }
+ ],
+ "routing_disclaimer": "本路由规则不保证全面，仅覆盖目前已知的容量与配比规律，并按“已验证（verified）→ 有明确支持（supported）→ 理论推导（theory）”分层及层内预估收益排序（设想方案 proposal 单独成层，上线前须先完成最小验证）。当画像含未覆盖特征（如新型加速器、未测低比特量化或新型递归/稀疏状态）、全部候选预估收益偏低但实测步时远高于硬件持续态下界、或端到端预测对账残差 > 15% 时，必须执行全面检索与独立物理建模，并将验证通过的新规律按提交规范反哺入库。",
+ "north_star_metrics": [
+  "SLA-Constrained Goodput (req/s/GPU & tok/s/GPU)：同时满足合同全部 TTFT 分位数与 TPOT 上限，且含超时与报错请求分母的达标率（good_request_fraction）合格时，除以全部参与计算、编码和分布式缓存物理卡数的单卡有效产出",
+  "Iso-Interactivity Throughput & Cost ($/M tokens)：在目标用户生成速率 1 / TPOT（tok/s/user）处沿实测非支配前沿内插的单卡有效吞吐，以及按单卡小时总拥有成本（含折旧或租赁、网络与机房电力）折算的每百万 token 成本",
+  "Zero-Fudge Single-Stress Back-Substitution Error (%)：所有缩放系数固定为 1.0 时，将多档受控单实例压测点代回容量与排队方程所得的最大相对误差（准入门禁 <= 15%）",
+  "Pre-Registered E2E Reconciliation Error (%)：正式端到端压测启动前冻结登记的零参数预测指标（吞吐、TPOT、TTFT 分位数）与计分窗实测结果的相对偏差"
+ ],
+ "owns": [
+  "负载分类、0 卡时轨迹回放与开闭环换算（区分开环 arrival:open_qps 突发到达与闭环 arrival:closed_loop 固定池，回放客户端源码提取输入/输出长度分布、真实未命中词数 L_miss、步数加权解码上下文 L_dec_ctx 与完整窗口思考间隔 E[think]，并用 Little's Law 换算在途槽位需求）",
+  "受控单实例曲线标定与 <= 15% 回代自检门禁（在同构多级缓存与解码平均活跃批 >= 0.95 倍目标批的充足供流条件下，实测预填饱和吞吐、解码步长曲线及多 DP 共享通信的双分量步时律 (b_mean, b_max)，零参数回代校验通过后方可进入多机规划）",
+  "跨硬件/精度 Roofline 初筛、五项容量上限守恒与等交互速率 Pareto / TCO 建模（按 wq×aq×kvq 三维位宽与持续态算力/带宽计算拐点 M*；联立预填算力、解码并发带宽、跨机 KV 传输带宽 R_KV_net、前端请求率与多级缓存唯一词数 C_unique 五项上限，拆分线性 KV 与固定状态 S_state，构建吞吐-交互速率-每百万 token 成本包络）",
+  "部署形态交叉判据与同构/异构多阶段整数配比（定量对比分块预填混部、P-D 分离与多模态 EPD 三池解耦在阶段互扰、缓存驱逐放大及跨网传输成本间的盈亏交叉点，在同构或跨代异构 GPU 池内求解整数配比 (n_E, n_P, n_D)、统一路由池规模与单波并发加突发缓冲槽）",
+  "重尾排队解析与迭代级离散事件仿真（针对冷热混合预填的高方差服务时间 Cv^2 >= 3 及到达突发，采用 Kingman / Cobham 优先级解析式或逐请求/迭代级离散事件仿真预测 TTFT p50/p90/p99 与安全队列利用率）",
+  "离线配置搜索、离线批量吞吐规划、在线 SLA 自动扩缩与事前对账（串联算子级先验/仿真剪枝与硅基标定网格搜索，覆盖在线低延迟寻优及离线批量无 TPOT 门槛下的前缀排序与零抢占高水位规划，衔接在线 FPM 预测-响应双轨扩缩，并执行事前预测登记与跑后分块对账）"
+ ],
+ "not_owns": [
+  {
+   "what": "前缀感知路由器一致性哈希、在途挂起前缀跟踪、跨阶段占槽时机（early vs prefill_complete）、动态角色切换控制面与多 LoRA/EPD 服务编排代码实现",
+   "handoff_to": "serving"
+  },
+  {
+   "what": "预填并行拓扑（DP/PP/TP/DEP/PCP/DWDP）引擎代码接线、分块调度算法（LPM/SPF/HRRN）与预填前向重叠实现",
+   "handoff_to": "prefill"
+  },
+  {
+   "what": "解码并行拓扑（TP+EP/Wide-EP/Hybrid/DCP/Helix）实现、CUDA/HIP Graph 档位捕获、异步执行范式与结构化输出采样核实现",
+   "handoff_to": "decode"
+  },
+  {
+   "what": "跨机 KV 传输连接器（Mooncake TE / NIXL）底层协议、GPUDirect RDMA / IBGDA 链路调优及机内/机间集合通信底座实现",
+   "handoff_to": "comm"
+  },
+  {
+   "what": "低比特与混合输入矩阵乘核（FP8/INT8/W4A16/W4A8/NVFP4/MXFP4）、MoE 融合核、注意力与线性状态算子开发及单核微基准调优",
+   "handoff_to": "kernels"
+  },
+  {
+   "what": "多级缓存（HiCache / LMCache / MooncakeStore）读写驱逐实现、前缀与非前缀块索引、低比特 KV 压缩及混合状态检查点生命周期实现",
+   "handoff_to": "kvcache"
+  },
+  {
+   "what": "投机解码草稿头选型、分片词表拒绝采样实现、动态步长控制及关闭 ignore_eos 的自然文本双口径接受率实验测量",
+   "handoff_to": "specdec"
+  },
+  {
+   "what": "集群空卡与时钟/RDMA 体检执行、容器覆盖复现部署、压测前全层缓存清空预检与长稳时间分块遥测采集",
+   "handoff_to": "e2e"
+  },
+  {
+   "what": "四臂 ABBA 统计显著性复算、千题成对客观精度与复读门禁核验、物理 GPU 全分母防作弊扫描与上限归因独立盲审",
+   "handoff_to": "audit"
+  },
+  {
+   "what": "Nsight Systems / Nsight Compute / Kineto / ib_write_bw / aiperf 等分析与压测工具的最小可用命令与读数防误用规范",
+   "handoff_to": "tools"
+  }
+ ],
+ "input_axes": [
+  {
+   "axis": "task",
+   "signal": "arrival:{open_qps,closed_loop} · work:{chat,rag,code,agentic_multiturn,longctx,batch_offline} · isl_p50, isl_p99, osl_p50, osl_p99, prefix_hit, lcp_tokens, concurrency, qps, think_gap_s",
+   "why": "决定开环突发排队还是闭环占空比约束、真实未命中词数 L_miss、步数加权解码上下文 L_dec_ctx 以及输入与输出算力耗时比例；静态语料均值或短时间探针会产生倍级容量偏差",
+   "routes_to": [
+    "sizing.workload_and_calibration",
+    "sizing.capacity_and_pd_planning"
+   ]
+  },
+  {
+   "axis": "sla",
+   "signal": "tpot_ms, ttft_p50_s, ttft_p99_s · acc_gate:{strict,relaxed}",
+   "why": "决定等交互速率目标点 1 / TPOT、单秩最大允许解码并发与重尾排队利用率安全余量；无实时延迟门槛的离线任务则转为纯吞吐与成本最优化",
+   "routes_to": [
+    "sizing.capacity_and_pd_planning"
+   ]
+  },
+  {
+   "axis": "model",
+   "signal": "attn:{mha,gqa,mla,dsa,swa,kda,gdn,mamba,hybrid_linear} · moe:{dense,fine,coarse} · wq:{bf16,fp16,fp8,int8,int4,fp6,nvfp4,mxfp4,mxfp8} · aq:{bf16,fp16,fp8,int8,mxfp8,nvfp4,mxfp4} · kvq:{bf16,fp8,int8,int4,nvfp4} · qscale:{per_tensor,per_channel,per_token,block128,group32,group16,group128} · draft:{none,mtp,dspark,dflash,eagle3,ngram} · xlayer:{kv_share,indexer_share,none} · extra:{engram,vit,lora} · params_b, active_params_b, layers, heads_kv, kv_bytes_per_tok, experts, topk, max_ctx",
+   "why": "权重×激活×KV 三维量化决定显存静态占用与 Roofline 拐点批大小 M*；注意力与状态结构决定每请求线性 KV 与固定状态体积账；MoE、多模态编码器与投机草稿决定多秩耦合步长及三阶段配比敏感度",
+   "routes_to": [
+    "sizing.workload_and_calibration",
+    "sizing.capacity_and_pd_planning"
+   ]
+  },
+  {
+   "axis": "hardware",
+   "why": "持续态算力与显存带宽决定预填算力上限、解码权重/KV 读取下界与异构卡分工方向；SM/CU 总数决定单波并发容量边界；单卡显存容量决定扣除权重与图缓冲后的可用 KV 槽位数",
+   "routes_to": [
+    "sizing.workload_and_calibration",
+    "sizing.capacity_and_pd_planning"
+   ]
+  },
+  {
+   "axis": "network",
+   "why": "决定机内张量并行效率、机柜级 MNNVL 宽专家并行跨度以及 P→D 跨机 KV 传输带宽上限 R_KV_net，直接影响混部与分离的盈亏交叉边界",
+   "routes_to": [
+    "sizing.capacity_and_pd_planning"
+   ]
+  },
+  {
+   "axis": "storage",
+   "signal": "host:{numa1,numa2,grace_c2c} · store:{nvme,pfs,object,remote_dram} · host_dram_gb, host_mem_tbps, c2c_gbps, nvme_gbps, pfs_gbps",
+   "why": "决定主机内存 L2（含 Grace C2C 一致性内存）与分布式存储 L3 在包容式或独占式策略下的唯一可缓存词数上限 C_unique，约束长窗口多轮工作集是否在中途发生大量驱逐重算",
+   "routes_to": [
+    "sizing.capacity_and_pd_planning"
+   ]
+  },
+  {
+   "axis": "software",
+   "signal": "engine:{sglang,vllm,trtllm,lmdeploy,tgi} · engine_version, cuda_version, nccl_version",
+   "why": "不同引擎与算子库版本的静态图显存开销、分块调度效率与跨架构内核成熟度差异显著，离线算子先验只能作初筛，最终配比必须以当前软件栈的真机受控单压标定为准",
+   "routes_to": [
+    "sizing.workload_and_calibration",
+    "sizing.capacity_and_pd_planning"
+   ]
+  }
+ ]
+}

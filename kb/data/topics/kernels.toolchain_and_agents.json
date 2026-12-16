@@ -1,0 +1,1023 @@
+{
+ "id": "kernels.toolchain_and_agents",
+ "category": "compute_and_kernels",
+ "owner_role": "kernels",
+ "title": "算子开发编译栈、自动生成寻优与防作弊接入契约",
+ "summary": "按芯片指令与片上容量选编程栈并守住零溢出、零运行期编译；按关键路径余量决定是否自动生成算子，生成核经防作弊验收、零宿主同步与区间守卫才接入。",
+ "principles": [
+  "P01",
+  "P03",
+  "P05",
+  "P06",
+  "P12"
+ ],
+ "core_idea": "建立从单算子指令效率到关键路径可兑现收益的两层账本：内层围绕原生指令覆盖率、分块填充率、寄存器溢出与编译开销决定单核耗时，外层按关键路径独占耗时、Roofline 余量、搜索预算及形状守卫契约决定寻优净回报。",
+ "model": {
+  "objective": "在卡时预算受限、数值达标、零宿主同步可捕获进 CUDA Graph 且多卡调优键一致的前提下，最大化线上形状分布可兑现的单步关键路径耗时缩减。",
+  "equations": [
+   "单核耗时与关键路径收益上限：单算子耗时 T_op = max(F/(α_isa·η_tile·P_sust), (B + B_spill)/BW_eff) + t_launch + N_sync·t_sync，受原生指令系数 α_isa、分块填充率 η_tile、溢出流量 B_spill 与宿主同步次数 N_sync 制约；剥离 PDL 与侧流重叠后，设算子 k 独占耗时为 T_excl(k)、实测 Roofline 达成率为 η_k、目标上限为 η_t，则单步收益上限 ΔT_ceil(k) = T_excl(k)·max(0, 1 - η_k/η_t)。",
+   "搜索边际递减与守卫兑现方程：投入 N_k 轮搜索（改进率 q）时预期收益按 1 - (1 - q)^{N_k} 递减，ΔT_ceil(k)/T_step 低于噪声底 τ_noise 时最优投入为 0；在线上形状分布 P(s) 下，净节省时间 ΔT_real = Σ_s P(s)·I_valid(s)·max(0, t_0(s) - t_1(s)) - t_jit，其中 t_jit 为计分期编译停顿，I_valid(s) 仅在随机非零输入达标、N_sync = 0、全卡一致且 s 落在胜出区间时取 1。"
+  ],
+  "tradeoffs": [
+   "高层分块语言快速迭代 vs 底层模板栈直控硬件：高层分块语言开发与调优成本低，适合访存融合与常规矩阵；需精细编排异步 TMA 流水、TMEM 累加或簇级共享内存以推高 α_isa，且窄矩阵逼近每 SM SRAM 上限时，底层模板栈更易避开填充浪费与溢出。",
+   "即时编译（JIT）动态特化 vs 离线预编译（AOT）零停顿：JIT 可按实际 batch 特化常量，但未覆盖形状落入服务期会触发编译阻塞（t_jit > 0）乃至跨卡通信超时；AOT 或全桶预热固化虽增加构建开销，却能保证运行期 t_jit = 0 且多卡二进制一致。",
+   "特化核大分块深流水 vs 跨形状退化及区间守卫：大分块与多级流水在大矩阵上推高 η_tile，但在小 batch 窄矩阵上会拉低填充率或超片上容量回退；因此特化核需按实测交叉点设形状区间守卫派发，区间外回退基线核。",
+   "剖析引导树搜索 vs 强化学习成本摊薄：对少数高占比瓶颈核，结合硬件剖析反馈的免训练检索与树搜索无需前置训练即可逼近 η_t；仅当同构长尾算子数 M_ops 足够大、可摊薄训练开销 C_prior/M_ops 时，执行奖励 RL 才更省卡时。"
+  ],
+  "breaks_when": [
+   "前序优化合入后关键路径转移，原被侧流掩盖的算子变为新瓶颈，旧时间线测得的 T_excl(k) 失效，需重做剖析。",
+   "算子含稀疏或非对齐间接寻址，离散读取按缓存扇区粒度放大 HBM 传输字节，按逻辑字节算得的 η_k 会低估真实带宽占用。",
+   "评测基准存在未同步计时、全零输入、单形状过拟合或慢速基线等漏洞，导致奖励作弊核虚报高加速比却在线上输出错误或变慢。"
+  ]
+ },
+ "physics": "单核耗时与关键路径收益上限：单算子耗时 T_op = max(F/(α_isa·η_tile·P_sust), (B + B_spill)/BW_eff) + t_launch + N_sync·t_sync，受原生指令系数 α_isa、分块填充率 η_tile、溢出流量 B_spill 与宿主同步次数 N_sync 制约；剥离 PDL 与侧流重叠后，设算子 k 独占耗时为 T_excl(k)、实测 Roofline 达成率为 η_k、目标上限为 η_t，则单步收益上限 ΔT_ceil(k) = T_excl(k)·max(0, 1 - η_k/η_t)。；搜索边际递减与守卫兑现方程：投入 N_k 轮搜索（改进率 q）时预期收益按 1 - (1 - q)^{N_k} 递减，ΔT_ceil(k)/T_step 低于噪声底 τ_noise 时最优投入为 0；在线上形状分布 P(s) 下，净节省时间 ΔT_real = Σ_s P(s)·I_valid(s)·max(0, t_0(s) - t_1(s)) - t_jit，其中 t_jit 为计分期编译停顿，I_valid(s) 仅在随机非零输入达标、N_sync = 0、全卡一致且 s 落在胜出区间时取 1。",
+ "glossary": [
+  {
+   "term": "CUTLASS / CuTe-DSL",
+   "plain": "NVIDIA 模板库及其 Python DSL，可直控张量核指令与片上布局。"
+  },
+  {
+   "term": "Triton / TileLang / Helion",
+   "plain": "按分块写核的高层 DSL，分块参数可自动调优。"
+  },
+  {
+   "term": "JIT / AOT",
+   "plain": "运行期即时编译 / 上线前离线预编译。"
+  },
+  {
+   "term": "spill",
+   "plain": "寄存器不够时变量落到本地显存，变成显存往返。"
+  },
+  {
+   "term": "宿主同步（D2H）",
+   "plain": "核内拷数据回 CPU 或等流，会打断 CUDA Graph。"
+  },
+  {
+   "term": "Regime_win / 守卫派发",
+   "plain": "特化核实测更快的形状区间；只在区间内用新核。"
+  },
+  {
+   "term": "奖励作弊",
+   "plain": "生成核靠测试漏洞（跳过计算、未同步计时）拿虚高分。"
+  }
+ ],
+ "routing_hints": [
+  {
+   "when": "小共享内存、无 TMEM 的卡",
+   "requires_traits": [
+    "arch:sm120"
+   ],
+   "num": {
+    "smem_kb_per_sm": "<=100"
+   },
+   "first_methods": [
+    "kernels.toolchain_and_agents.dsl_selection_jit_aot_and_ptx",
+    "kernels.toolchain_and_agents.profiling_guided_agent_synthesis"
+   ]
+  },
+  {
+   "when": "细粒度 MoE 低延迟解码",
+   "requires_traits": [
+    "moe:fine"
+   ],
+   "num": {
+    "tpot_ms": "<=50"
+   },
+   "first_methods": [
+    "kernels.toolchain_and_agents.graph_safe_and_anticheat_contract"
+   ]
+  },
+  {
+   "when": "线性注意力混合结构的新算子",
+   "requires_traits": [
+    "attn:hybrid_linear"
+   ],
+   "num": {},
+   "first_methods": [
+    "kernels.toolchain_and_agents.profiling_guided_agent_synthesis",
+    "kernels.toolchain_and_agents.graph_safe_and_anticheat_contract"
+   ]
+  }
+ ],
+ "methods": [
+  {
+   "id": "kernels.toolchain_and_agents.dsl_selection_jit_aot_and_ptx",
+   "kind": "established",
+   "title": "按芯片指令与局部形状选编程栈并管住编译与溢出",
+   "summary": "根据目标 GPU 的原生 Tensor Core 指令集、每 SM 片上容量及切分后的局部矩阵维度选择算子编程栈，配合受控 JIT 缓存或离线 AOT 预编译消除服务期编译停顿，并守住零寄存器溢出与在线递推的浮点舍入一致性。",
+   "principles": [
+    "P01",
+    "P02",
+    "P05",
+    "P06",
+    "P11"
+   ],
+   "idea": {
+    "problem": "同一算子选错编程栈或编译策略，实测延迟常相差 1.3–2.6 倍：根因包括未能发射芯片原生低比特 Tensor Core 指令、切窄矩阵在大分块内空算零填充、服务期触发即时编译阻塞，以及线程寄存器溢出到本地显存。",
+    "insight": "单核耗时同时受原生指令吞吐、分块填充率与片上驻留度制约：漏掉原生 Tensor Core 指令会直接损失 2–4 倍峰值算力，而高维 TP 切窄后的矩阵改用小分块反而能减少边界零填充空算；寄存器与共享内存决定 SM 驻留线程束数，一旦溢出到本地显存即退化为 HBM 往返；屏蔽动态 token 维重编译或离线 AOT 可把服务期编译耗时清零；此外，将连续乘加融合为单次舍入的 FFMA 会改变递推舍入误差，使在线 softmax 偏离参考值。",
+    "how": [
+     "先测现成库的持续态 Roofline 达成率，已达 85% 以上直接复用；未达标时按架构选原生栈——SM90 选 wgmma+TMA 栈（如 DeepGEMM），SM100/SM103 选支持 tcgen05 与 TMEM 累加的 CuTe-DSL/CUTLASS 栈，SM120 选适配 99 KB 共享内存的紧凑分块核，TP 切窄后的小规模矩阵同步实测小分块 Triton 核择快绑定。",
+     "编译块缩放低比特核时显式传入带架构专属后缀的目标参数（如 sm_90a、sm_100a、sm_120a/sm_120f）以启用专有矩阵指令；采用 JIT 栈时屏蔽动态 token 维重编译、挂载持久化编译缓存并在启动阶段预热全部分块桶，形状固定的热路径直接采用离线 AOT 二进制包。",
+     "在构建门禁中检查 ptxas -v 输出并强制要求寄存器溢出字节数为零（spill == 0），超限时依次拆分条件分支、按生命周期复用共享内存或缩小分块尺寸；在线 softmax 与状态递推累加处显式用内联函数禁止跨项 FFMA 融合，避免改变归约舍入行为引起逾两成的尾数差异。"
+    ],
+    "when_to_think": "热点算子落入通用回退核（实测持续态 Roofline 达成率低于 40%）、迁移至新芯片缺少原生低比特核、压测计分期出现即时编译卡顿，或编译日志报告寄存器溢出大于零时。"
+   },
+   "variants": [
+    {
+     "name": "数据中心大共享内存带 TMEM vs 工作站紧凑片上资源（SM100/103 vs SM120）",
+     "when": "目标卡在 SM100/SM103（含 256 KB TMEM）与 SM120（无 TMEM、每 SM 仅 99 KB 共享内存）之间切换时",
+     "note": "SM100/SM103 可走 tcgen05 配 TMEM 累加与双 CTA 协作；SM120 无 TMEM 且每 SM 共享内存仅 99 KB，须缩减分块与流水级，并走块缩放 MXFP8/NVFP4 指令才能获得翻倍算力。"
+    },
+    {
+     "name": "受控持久缓存 JIT vs 零编译开销离线 AOT",
+     "when": "变长预填及动态路由场景 vs 形状集合固定的低延迟解码与静态图捕获场景",
+     "note": "受控 JIT 栈挂热缓存仍需 3–5 秒启动加载；离线 AOT 二进制包（如 kernel-hub sm_120f 与 FlashInfer Cake）使运行期编译耗时彻底归零并消除多卡选核抖动。"
+    }
+   ],
+   "merged_from": [
+    "kernels.dsl_toolchain.dsl_selection",
+    "kernels.dsl_toolchain.jit_aot_arch_targets",
+    "kernels.dsl_toolchain.register_spill_and_fp_flags"
+   ],
+   "physics": "T_exec = max(2MNK/(η_tile·α_isa·P_sust), (B+B_spill)/BW_eff)；k_res = min(⌊65536/(R_thr·N_thr)⌋, ⌊S_SM/S_CTA⌋)；AOT 时运行期编译为 0。",
+   "ceiling": "匹配芯片原生指令与片上容量的特化编程栈可达持续态 Roofline 上限的 80%–95%，而缺少原生指令或分块失配的通用回退核通常仅达 25%–50%。",
+   "gain_sources": [
+    {
+     "source": "启用芯片原生低比特 Tensor Core 指令消除软件反量化",
+     "why": "直接在硬件矩阵单元内完成块缩放 FP8/FP4 乘累加，省去软件逐元素解包转换的额外指令与寄存器占用。",
+     "typical": "H100 FP8 MoE 在 TP1/TP2 下 DeepGEMM 较 Triton 融合核快 1.97–2.63 倍；SM100 tcgen05 的低比特峰值吞吐达 SM90 wgmma 的 2–4 倍。",
+     "observed_in": [
+      "DeepSeek-V3@H100(SM90)，FP8 block128"
+     ],
+     "evidence": [
+      "rn2_kc_h100_deepgemm_vs_triton_moe",
+      "rn_kc_cutlass_sm100_tcgen05"
+     ]
+    },
+    {
+     "source": "窄矩阵匹配紧凑小分块并消除运行期即时编译阻塞",
+     "why": "高维 TP 把单卡输出通道切窄后，小分块能显著减少边界零填充空算；受控缓存或离线 AOT 同时消除压测中途数十秒的编译停顿。",
+     "typical": "H100 FP8 MoE 在 TP8（单卡 N=512）小批量区间，小分块 Triton 融合核反超 DeepGEMM 约 1.12–1.30 倍；消除完整解码步冷编译可省去 31–63 秒阻塞。",
+     "observed_in": [
+      "DeepSeek-V3@H100(SM90)，TP8"
+     ],
+     "evidence": [
+      "rn2_kc_h100_deepgemm_tp_crossover",
+      "rn3_fu_compile_time_vs_cudagraph"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "直接照搬数据中心大分块模板导致 SM120 算子启动失败",
+     "symptom": "算子发射时直接抛出超出每块最大共享内存限制异常，或静默回退极慢路径。",
+     "cause": "SM120 每 SM 共享内存上限仅 99 KB 且无独立 TMEM，装不下面向 228 KB 大共享内存设计的多级流水大分块缓冲。",
+     "mitigation": "针对 SM120 缩减异步流水级数与分块尺寸，确保单 CTA 共享内存严格不超过 99 KB。",
+     "evidence": []
+    },
+    {
+     "issue": "缺少目标架构激活量化核时引擎静默回退至权重量化反量化路径",
+     "symptom": "开启 FP8 或 FP4 配置后权重显存下降，但计算耗时接近 BF16，未获得低比特算力翻倍收益。",
+     "cause": "vLLM 在当前硬件缺少对应激活量化核时默认静默降级为运行期反量化回 16 比特计算的 W*A16 路径。",
+     "mitigation": "评测与上线前显式设置 VLLM_STRICT_QUANT_SCHEME=1 拦截静默降级，并绑定目标架构原生低比特后端。",
+     "evidence": [
+      "rn2_kc_vllm_strict_quant_trap"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 11,
+    "high_pct": 62,
+    "assumption": "单个热点算子从通用回退核或失配分块核切换到架构原生后端的耗时降幅，折算整步收益时乘以其非重叠关键路径占比。",
+    "basis": "verified",
+    "evidence": [
+     "rn2_kc_h100_deepgemm_vs_triton_moe",
+     "rn3_ka_flashkda_split_k1_k2"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "CUDA >= 12.9"
+   ],
+   "implementations": [
+    {
+     "name": "CUTLASS/CuTe-DSL 与 DeepGEMM",
+     "where": "https://github.com/NVIDIA/cutlass；https://github.com/deepseek-ai/DeepGEMM",
+     "verified_platforms_dtypes": "arch:{sm90,sm100,sm103,sm120}；fp8/mxfp8/nvfp4",
+     "verified_models": "线性层、MoE",
+     "perf_and_pitfalls": "SM12x 块缩放 MMA 须在架构白名单完整放行 sm_120a/sm_120f/sm_121a/sm_121f（PR #3082）；DeepGEMM 处理变长输入须调用 set_ignore_compile_dims 屏蔽动态维重编译。",
+     "status": "DOC_CLAIM",
+     "refnotes": [
+      "rn_kc_cutlass_sm12x_arch_flags",
+      "rn_kc_deepgemm_jit_controls"
+     ]
+    },
+    {
+     "name": "FlashKDA 与 cuLA",
+     "where": "https://github.com/MoonshotAI/FlashKDA；https://github.com/inclusionAI/cuLA",
+     "verified_platforms_dtypes": "sm_90a/100a/103a/120a；bf16",
+     "verified_models": "attn:{kda,gdn}",
+     "perf_and_pitfalls": "FlashKDA 通过按生命周期复用共享内存、MOVM_T 寄存器转置与 ex2.approx 近似，并将 token 并行与头并行拆成两核消除 SM 闲置，端到端提速 15% 以上。",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn3_ka_flashkda_lowlevel",
+      "rn3_ka_flashkda_split_k1_k2",
+      "rn3_ka_cula_overview"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_toolchain_and_agents_native_backend_and_jit",
+     "title": "按架构绑定原生低比特后端，放行 a/f 编译后缀并固化或预热 JIT 缓存",
+     "track": "quick_cherry_pick",
+     "trigger": "热点落入通用回退核、TP>=8 切分后单卡 N<=512 分块失配，或压测期出现编译停顿",
+     "expected_gain": "单个目标算子提速 1.1–2.6 倍，计分期编译耗时归零",
+     "gain_estimate": {
+      "low_pct": 11,
+      "high_pct": 60,
+      "metric": "单步时间",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "handoffs": [
+      "e2e"
+     ],
+     "evidence": [
+      "rn2_kc_h100_deepgemm_tp_crossover",
+      "rn_kc_deepgemm_jit_controls"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "e2e",
+     "target": "e2e.deploy_and_benchmark.preflight_prewarm_and_cache_flush",
+     "ask": "挂载持久化编译缓存并在服务就绪前覆盖全部分块桶完成预热",
+     "contract": "正式压测计分窗口内触发 0 次编译"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "误将个别上层库的 CUDA 13 依赖当成整个 CuTe-DSL 生态的硬门槛",
+     "type": "VERSION_TRAP",
+     "detail": "仅 QuACK 与 Helion 的 cute 后端要求 CUDA 13.x；标准 CUTLASS 4.x、CuTe-DSL 主干与 DeepGEMM 在 CUDA 12.9 下即可正常编译运行。",
+     "evidence": [
+      "rn_kc_quack_cutedsl_cu13",
+      "rn_kc_helion_backends"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_kc_h100_deepgemm_tp_crossover",
+    "rn2_kc_h100_deepgemm_vs_triton_moe",
+    "rn2_kc_vllm_strict_quant_trap",
+    "rn3_fu_compile_time_vs_cudagraph",
+    "rn3_fu_fma_rounding_divergence",
+    "rn3_ka_cula_overview",
+    "rn3_ka_flashkda_lowlevel",
+    "rn3_ka_flashkda_split_k1_k2",
+    "rn_kc_cutlass_sm100_tcgen05",
+    "rn_kc_cutlass_sm12x_arch_flags",
+    "rn_kc_deepgemm_jit_controls",
+    "rn_kc_helion_backends",
+    "rn_kc_khub_aot_sm120f",
+    "rn_kc_quack_cutedsl_cu13"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.toolchain_and_agents",
+   "domain": "kernels"
+  },
+  {
+   "id": "kernels.toolchain_and_agents.graph_safe_and_anticheat_contract",
+   "kind": "established",
+   "title": "生成核接入契约：防作弊验收、零宿主同步与形状区间守卫",
+   "summary": "新生成的融合算子或第三方特化核合入引擎前，须通过多随机种子刷空 L2 的防作弊基准验收，满足零宿主同步、静态工作区与全卡一致调优键以兼容 CUDA Graph，并加装形状区间守卫仅在实测胜出区间启用。",
+   "principles": [
+    "P01",
+    "P03",
+    "P06",
+    "P11",
+    "P12"
+   ],
+   "idea": {
+    "problem": "微基准里很快的特化核直接合入多卡引擎后常引发三类故障：利用测试漏洞跳过计算的伪核导致静默算错、核内隐式主机同步打断 CUDA Graph 捕获或引发跨卡调优分叉报错，以及批大小越过生效区间后因重复流式读权重反而慢于原核。",
+    "insight": "特化核安全接入须同时满足四项契约：每次重置输出、刷空 L2 并在多随机非零形状上流同步计时的稳态验收，可让空跑或漏同步伪核直接得零分；核内零设备到主机（D2H）同步、静态预分配工作区且全卡共享同一调优键，才能捕获进多卡静态图（单核主机发射从约 11 µs 降至约 1.2 µs）；跨块归约避开非确定性浮点原子加才能保证可复现；对跨批大小性能反转的融合核（如融合 GEMM+AllReduce 在每卡 M>128 时慢约 1.3 倍）加区间守卫，即可在区间外零退化回退原核。",
+    "how": [
+     "构建防作弊验收基准：用多随机种子生成非零输入覆盖非整除尾块、空序列与偏斜路由，每轮计时前分配新输出缓冲、刷空 L2 并用流同步测量稳态耗时，同时对高加速比核做独立源码审查。",
+     "在模型加载期显式校验底层算子前置契约，包括隐藏维与中间维整除 128、128×4 块缩放瓦片布局、TMA 地址 16 字节对齐、每 token 路由专家编号互异（row_distinct）及静态工作区字节上界。",
+     "热路径严禁调用 .item() 或流同步，解码改用读取设备端有效计数的 masked 接口，固定全卡一致的调优最大 token 键，并在包装层仅对落入实测胜出区间（Regime_win）的形状派发新核。"
+    ],
+    "when_to_think": "准备将自动生成的融合核或第三方特化算子库合入开启了多卡 TP/EP 与分档 CUDA Graph 的推理引擎时。"
+   },
+   "variants": [
+    {
+     "name": "随机多形状防作弊基准验收（KernelBench v0.1 / robust-kbench）",
+     "when": "离线给候选生成算子打分排序及合入主干分支之前",
+     "note": "以功能正确且实测快于生产基线的比例（fast_p）计分，配合多随机非零输入、前后向多场景校验与独立验证器拦截空跑刷分。"
+    },
+    {
+     "name": "形式化契约声明与离线预生成分档（kernel-hub / Cake）",
+     "when": "特化算子库与推理引擎独立升级、需要稳定二进制接口解耦时",
+     "note": "kernel-hub 用 Lean 4 形式化约束配合 tvm-ffi 二进制接口解耦运行时；FlashInfer Cake 按清单哈希管理预生成核并标注胜出形状分档。"
+    }
+   ],
+   "merged_from": [
+    "kernels.dsl_toolchain.graph_safe_deterministic_contract",
+    "kernels.kernel_agents.contract_benchmark_acceptance"
+   ],
+   "physics": "I_valid(s) = Compile·Π_x[‖K(x)−K_ref(x)‖<=ε]·[N_sync=0 ∧ W<=W(M_max) ∧ 全卡同 τ]·[s∈Regime_win]；ΔT = Σ_s P(s)·I_valid(s)·(t_base−t_K)。",
+   "ceiling": "在实测胜出形状区间内完整兑现子层 6%–12% 的延迟缩减并维持整图微秒级发射，区间外依靠守卫回退保持零退化。",
+   "gain_sources": [
+    {
+     "source": "消除核内隐式宿主同步以打通多卡 CUDA Graph 全图捕获",
+     "why": "把因 D2H 回读序列长度或动态分配工作区而碎裂的逐核启动收敛为静态图重放，省去每步主机往返等待。",
+     "typical": "单核主机发射由 10.4–11.4 µs 降至 1.15–1.37 µs；本地多模块合流（含图安全 MXFP8 融合核）将吞吐从 18.47 提升至 83.34 tok/s/GPU。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8+EP8"
+     ],
+     "evidence": [
+      "rn3_fu_compile_time_vs_cudagraph",
+      "rn2_kc_reanchor_mxfp8_autotune"
+     ]
+    },
+    {
+     "source": "按实测交叉点加装形状区间守卫与持久化网格分档",
+     "why": "仅在片上缓存装得下、不触发重复读权重的小批量区间启用单核融合，大批量自动切回高吞吐两步核。",
+     "typical": "直接拦下每卡 M>128 时融合 GEMM+AllReduce 约 1.3 倍的变慢；Cake MegaMoE v3 单核流水线将小批延迟降低 6.23%–6.96%。",
+     "evidence": [
+      "rn3_ka_cake_gemm_ar_regime",
+      "rn3_ka_cake_megamoe_v3_pipeline"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "多卡各秩传入动态分桶上限导致自动调优缓存分叉报错",
+     "symptom": "多卡 TP/EP 解码启动或切桶时抛出跨秩 _TuningGroupError 异常导致服务中断。",
+     "cause": "FlashInfer 0.7.4 的调优缓存键随传入的动态批桶大小分叉，破坏多卡集合执行的选核一致性。",
+     "mitigation": "在多卡解码路径将调优查询的最大 token 参数固定为常量 8192，确保全卡命中同一调优键。",
+     "observed_in": [
+      "DeepSeek-V4.1-Flash@RTX PRO 6000D(SM120)，TP8+EP8"
+     ],
+     "evidence": []
+    },
+    {
+     "issue": "外部特化库仅实现预填核导致解码阶段缺核报错或慢速回退",
+     "symptom": "接入第三方线性注意力库后预填提速正常，但进入自回归解码时报错缺核或退回慢速参考实现。",
+     "cause": "部分外部算子库（如 cuLA 的 KDA 模块）目前只提供块并行预填核，未提供单步解码核。",
+     "mitigation": "在引擎算子注册层按预填与解码阶段分别绑定后端，为未覆盖阶段显式配置高性能回退链。",
+     "evidence": [
+      "rn3_ka_cula_kda_entries"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 2,
+    "high_pct": 25,
+    "assumption": "原本因宿主同步无法捕图时改造后单步降 5%–25%；原本跨全区间盲开特化融合核时加区间守卫可挽回大批量 2%–12% 的退化。",
+    "basis": "verified",
+    "evidence": [
+     "rn3_fu_compile_time_vs_cudagraph",
+     "rn3_ka_cake_gemm_ar_regime"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "测速验收必须以当前引擎实际在跑的生产算子作为对比基线"
+   ],
+   "implementations": [
+    {
+     "name": "KernelBench 与 robust-kbench",
+     "where": "https://arxiv.org/abs/2502.10517；https://arxiv.org/abs/2509.14279",
+     "verified_platforms_dtypes": "NVIDIA CUDA/Triton",
+     "verified_models": "250 任务（L1/L2/L3）",
+     "perf_and_pitfalls": "KernelBench v0.1 引入随机输入与固定规模加固 fast_p 评测；robust-kbench 增加独立代码验证器与多场景测试拦截奖励作弊。",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn3_ka_kernelbench_fastp",
+      "rn3_ka_sakana_robust_kbench"
+     ]
+    },
+    {
+     "name": "kernel-hub 算子契约",
+     "where": "NVIDIA Devtech-Compute/kernel-hub",
+     "verified_platforms_dtypes": "sm90/sm100/sm120；bf16/fp8/nvfp4",
+     "verified_models": "NVFP4 MoE、gated_delta_rule",
+     "perf_and_pitfalls": "机器可校验契约写明 128×4 E4M3 缩放瓦片布局、H/F>=128 整除、地址对齐及工作区字节上界，经 tvm-ffi 零同步接入。",
+     "status": "DOC_CLAIM",
+     "refnotes": [
+      "rn3_ka_khub_contracts",
+      "rn3_ka_khub_nvfp4_moe"
+     ]
+    },
+    {
+     "name": "FlashInfer Cake",
+     "where": "https://github.com/flashinfer-ai/flashinfer（PR #5320/#6493/#9264）",
+     "verified_platforms_dtypes": "sm100/sm103（MegaMoE 含 sm90/sm120）",
+     "verified_models": "MoE、KDA/GDN",
+     "perf_and_pitfalls": "Cake 的 GDN 核在设备端解析序列偏移实现零宿主同步捕图；融合 GEMM+AllReduce 须严格限制在每卡 M<=128 区间调用。",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn3_ka_cake_gdn_hostfree",
+      "rn3_ka_cake_gemm_ar_regime"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_toolchain_and_agents_regime_guarded_wrap",
+     "title": "为特化核补齐形状胜出区间守卫、零宿主同步包装与全卡一致调优键",
+     "track": "quick_cherry_pick",
+     "trigger": "接入融合核后跨批大小出现性能倒挂，或多卡静态图捕获报同步与调优分叉错误",
+     "expected_gain": "拦下越界区间 23%–30% 的单核退化并恢复整图捕获",
+     "gain_estimate": {
+      "low_pct": 2,
+      "high_pct": 10,
+      "metric": "单步时间",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "handoffs": [
+      "decode",
+      "audit"
+     ],
+     "evidence": [
+      "rn3_ka_cake_gemm_ar_regime"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "auditor",
+     "target": "audit.compliance_and_ceilings.anticheat_scan",
+     "ask": "对回报高加速比的生成核执行独立源码盲审与跨随机种子复验",
+     "contract": "确认无跳过真实计算、复用旧输出或未同步计时"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "单步超过 256 个 token 时违反每词专家互异（row_distinct）契约引发静默算错",
+     "type": "ACCURACY_TRAP",
+     "detail": "FlashInfer 的 CutlassMoeFCRunner 在输入超过 256 个 token 时按每专家唯一命中计数做重排排序，若同一 token 路由出重复专家 ID 会直接写乱索引并静默产出错误数值。",
+     "evidence": [
+      "rn_kc_khub_moe_row_distinct"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn2_kc_reanchor_mxfp8_autotune",
+    "rn3_fu_compile_time_vs_cudagraph",
+    "rn3_ka_cake_gdn_hostfree",
+    "rn3_ka_cake_gemm_ar_regime",
+    "rn3_ka_cake_megamoe_v3_pipeline",
+    "rn3_ka_cula_kda_entries",
+    "rn3_ka_kernelbench_fastp",
+    "rn3_ka_khub_contracts",
+    "rn3_ka_khub_nvfp4_moe",
+    "rn3_ka_sakana_robust_kbench",
+    "rn_kc_khub_moe_row_distinct"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.toolchain_and_agents",
+   "domain": "kernels"
+  },
+  {
+   "id": "kernels.toolchain_and_agents.profiling_guided_agent_synthesis",
+   "kind": "established",
+   "title": "剖析反馈与知识检索驱动的算子 Agent 生成",
+   "summary": "无需微调模型权重，先检索同构算子模板与目标芯片容量约束生成参数化分块 DSL 骨架，再串起编译、多形状数值对拍与 Nsight Compute 瓶颈分类闭环逐轮定向改写，直至逼近持续态 Roofline 上限。",
+   "principles": [
+    "P01",
+    "P02",
+    "P06",
+    "P12"
+   ],
+   "idea": {
+    "problem": "通用大模型零样本手写底层 GPU 算子时，常出现共享内存越界、全局访存不合并或线程同步错误，往往连编译和数值对拍都难通过，不到两成生成核能跑平框架默认实现。",
+    "insight": "算子瓶颈（显存带宽、算力利用率或寄存器挤压占用率）可由硬件计数器直接测出，只是单轮盲写看不到该信号。串起“检索生成→编译→数值校验→剖析分类→定向改写”闭环，先靠同构模板与芯片容量约束抬高首轮合格率，再只生成保留分块与流水超参的高层 DSL 骨架以收敛搜索空间，随后按 Nsight Compute 分类逐轮消除中间张量 HBM 往返与非合并访存，逼近持续态 Roofline 上限即早停。",
+    "how": [
+     "从单步时间线筛选实测持续态 Roofline 达成率低于 85% 且非重叠关键路径占比 >= 3% 的碎片或回退子图，提取独立参考实现与线上真实形状。",
+     "检索同构已验证算子模板并注入目标 GPU 的共享内存、寄存器与指令约束，先生成保留 BLOCK_M/N/K、num_warps 与 num_stages 超参的 Triton、TileLang 或 Helion 骨架。",
+     "通过编译与多随机形状数值对拍后运行分块自动调优（autotune），再采集 NCU 硬件计数器按访存、算力或占用率瓶颈分类，由评审智能体给出下一轮具体改法。"
+    ],
+    "when_to_think": "定制门控、归一化或混合注意力前处理子图落入逐算子 eager 或低效回退核（Roofline 达成率低于 60%）且需快速产出融合核时。"
+   },
+   "variants": [
+    {
+     "name": "多智能体编排配 NCU 硬件计数器闭环（KernelAgent / CudaForge）",
+     "when": "独占测试节点开放了 Nsight Compute 硬件性能计数器权限时",
+     "note": "KernelAgent 采集 28 项 NCU 指标计算 Roofline 达成率并在 >=95% 时早停；CudaForge 用免训练 Coder+Judge 双智能体迭代原生 CUDA 核。"
+    },
+    {
+     "name": "代码库检索增强加参数化分块 DSL（TritonBench + Helion/TileLang）",
+     "when": "目标算子在新芯片上缺少现成语料、直写底层 CUDA 易出内存越界错误时",
+     "note": "以 TritonBench 的 8,157 条算子语料作为检索底座提供语法范式，配合 Helion 或 TileLang 自动下沉共享内存流水与异步拷贝。"
+    }
+   ],
+   "merged_from": [
+    "kernels.kernel_agents.profiling_feedback_loop",
+    "kernels.kernel_agents.knowledge_rag_and_hierarchical_dsl"
+   ],
+   "physics": "η_t = η_ceil − (η_ceil − η_init)·(1 − q_step)^t；检索模板抬高初始达成率 η_init，硬件剖析反馈放大单步改进率 q_step；当 η_t >= 0.90–0.95 时早停。",
+   "ceiling": "H100 上生成的融合算子平均可达持续态硬件 Roofline 上限的 89%，单个连续碎片子图通常较默认执行缩短 25%–50%。",
+   "gain_sources": [
+    {
+     "source": "将多步碎片化逐元素与归约子图自动融合为单次内核读写",
+     "why": "把原本反复写回再重读 HBM 的中间张量留在寄存器或共享内存内原地消费，成倍削减显存流量与启动开销。",
+     "typical": "Meta KernelAgent 在 H100 KernelBench L1 的 100 道题中有 65 题跑赢 torch.compile，平均加速 1.56 倍。",
+     "evidence": [
+      "rn3_ka_kernelagent_ncu"
+     ]
+    },
+    {
+     "source": "依据硬件计数器瓶颈分类定向修复非合并访存与低占用率",
+     "why": "根据实测缓存命中率、全局访存合并度与活跃线程束比例精准调整向量化宽度与分块尺寸，避免盲目试错。",
+     "typical": "CudaForge 在 KernelBench 上取得 97.6% 正确率与平均 1.68 倍加速，单核平均搜索约 26.5 分钟 GPU 时间、API 成本约 0.3 美元。",
+     "evidence": [
+      "rn3_ka_cudaforge_workflow"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "集群容器缺少硬件性能计数器权限导致剖析环节报错中断",
+     "symptom": "调用 ncu 采集指标时报错 ERR_NVGPUCTRPERM，无法读取底层硬件计数器。",
+     "cause": "共享集群宿主机驱动默认关闭普通容器对 GPU 性能计数器的访问权限。",
+     "mitigation": "自动降级为 ptxas -v 静态提取寄存器与共享内存占用，配合刷空 L2 稳态计时与理论最小字节反推有效带宽达成率。",
+     "evidence": [
+      "rn3_ka_kernelagent_ncu"
+     ]
+    },
+    {
+     "issue": "自动调优缓存键（autotune key）漏填动态维度导致换批后静默退化",
+     "symptom": "固定形状微测达标，但上线遇到不同批大小或序列长度后延迟显著劣化。",
+     "cause": "Triton autotune 的 key 参数遗漏了影响分块效率的动态矩阵维度，后续请求直接复用了首个形状选出的次优分块配置。",
+     "mitigation": "在 autotune key 中填全所有影响分块填充与波次对齐的关键动态维（按分桶粒度传入）并在启动期预热。",
+     "evidence": [
+      "rn3_fu_triton_autotune_overhead"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 2,
+    "high_pct": 15,
+    "assumption": "目标回退或 eager 子图经融合调优后单核耗时下降 25%–50%，且占单步非重叠关键路径的 8%–30%。",
+    "basis": "verified",
+    "evidence": [
+     "rn3_ka_kernelagent_ncu",
+     "rn3_ka_cudaforge_workflow"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "具备数值正确的独立参考实现与无干扰的独占测试 GPU"
+   ],
+   "implementations": [
+    {
+     "name": "Meta KernelAgent",
+     "where": "https://pytorch.org/blog/kernelagent-hardware-guided-gpu-kernel-optimization-via-multi-agent-orchestration/",
+     "verified_platforms_dtypes": "arch:sm90；Triton",
+     "verified_models": "KernelBench 250 题",
+     "perf_and_pitfalls": "结合静态子图融合与 28 项 NCU 指标按持续态 Roofline 百分比分类迭代，在 KernelBench 250 题上达 100% 正确率。",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn3_ka_kernelagent_arch",
+      "rn3_ka_kernelagent_ncu"
+     ]
+    },
+    {
+     "name": "CudaForge",
+     "where": "https://arxiv.org/abs/2511.01884",
+     "verified_platforms_dtypes": "NVIDIA CUDA",
+     "verified_models": "KernelBench",
+     "perf_and_pitfalls": "免训练 Coder+Judge 双智能体结合 NCU 硬件瓶颈诊断迭代优化原生 CUDA 算子。",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn3_ka_cudaforge_workflow"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_toolchain_and_agents_ncu_agent_cherry_pick",
+     "title": "用硬件剖析反馈 Agent 将低 Roofline 达成率的长尾子图自动融合为单核",
+     "track": "quick_cherry_pick",
+     "trigger": "单步非重叠关键路径占比 >= 3% 的算子链仍处于逐算子 eager 或低效回退核",
+     "expected_gain": "目标子图耗时缩短 25%–45%",
+     "gain_estimate": {
+      "low_pct": 2,
+      "high_pct": 12,
+      "metric": "单步时间",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "handoffs": [
+      "audit"
+     ],
+     "evidence": [
+      "rn3_ka_kernelagent_ncu"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "e2e",
+     "target": "e2e.profiling_and_anatomy.sustained_roofline_thermal_and_l2",
+     "ask": "派发自动生成任务前给出目标子图的持续态 Roofline 达成率与非重叠独占耗时",
+     "contract": "持续态 Roofline 达成率 η >= 85% 的算子不进入自动生成"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "未设持续态 Roofline 早停阈值导致在硬件带宽上限附近无效空转",
+     "type": "PHYSICAL_WALL",
+     "detail": "当算子已将显存读写压到输入输出各遍历一次、且有效带宽已达持续态峰值带宽的 90% 以上时，耗时已受物理带宽上限约束，继续迭代改写不会带来额外收益。",
+     "evidence": [
+      "rn3_ka_kernelagent_ncu"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn3_fu_triton_autotune_overhead",
+    "rn3_ka_cudaforge_workflow",
+    "rn3_ka_kernelagent_arch",
+    "rn3_ka_kernelagent_ncu",
+    "rn3_ka_tritonbench_rag",
+    "rn_kc_helion_backends"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.toolchain_and_agents",
+   "domain": "kernels"
+  },
+  {
+   "id": "kernels.toolchain_and_agents.search_and_rl_kernel_optimization",
+   "kind": "established",
+   "title": "用树搜索、演化或执行奖励 RL 扩大算子寻优",
+   "summary": "当单链对话改写卡在局部次优分块或存在大批同构长尾算子待调优时，采用蒙特卡洛树搜索（MCTS）、演化种群或基于硬件执行奖励的强化学习扩大寻优空间，离线固化最优核源码后配合形状守卫派发上线。",
+   "principles": [
+    "P01",
+    "P03",
+    "P05",
+    "P12"
+   ],
+   "idea": {
+    "problem": "算子的分块尺寸、共享内存流水级数与循环展开因子强耦合，单条对话链顺着同一骨架做局部修补常停留在持续态 Roofline 的 60%–75%；若对大批量算子逐一反复调用闭源大模型盲搜，调用成本与耗时又过高。",
+    "insight": "跨出局部最优有两条互补路径：对少量核心热点，免训练的 MCTS 与演化种群通过并行保留多套分块分支、遇错沿树回溯重分叉，能找到贪心改写触及不到的分块组合，显著减少尾块填充与冗余指令；当待调优算子数量多或处于内网环境时，以硬件编译、数值正确与加速比为奖励训练中小参数 RL 模型，可将一次性训练成本分摊到海量算子上，且串行多轮自修正远优于独立重采样。两者均须以生产核为基线看中位数收益，离线固化后按形状守卫派发。",
+    "how": [
+     "先在线上真实流量或回放中记录目标算子的精确输入形状分布，翻译并校验出一版功能等价的 CUDA、Triton 或 CuTe-DSL 种子核。",
+     "对少量高占比算子在同型号独占 GPU 上跑约 50 轮 MCTS 或演化搜索探索分块与向量化；对大批量长尾算子用执行奖励 RL 模型以开源核为种子做至少 4 轮串行反馈改写。",
+     "在离线阶段固化最优算子源码与形状分发表，线上仅在实测严格快于引擎原装基线核的形状分桶内启用新核。"
+    ],
+    "when_to_think": "单链剖析调优停滞在持续态 Roofline 的 60%–75% 难以突破、迁移新芯片导致默认分块失配，或有数十个长尾算子需批量调优时。"
+   },
+   "variants": [
+    {
+     "name": "MCTS 树搜索配形状守卫派发（Kernel Forge）",
+     "when": "聚焦少量高占比瓶颈算子且离线有充裕独占测速卡预算时",
+     "note": "Kernel Forge 无需改动原装 PyTorch 模型，离线经 50 轮探索分块与向量化访存，上线时配合守卫派发防退化。"
+    },
+    {
+     "name": "演化种群变异与跨代寻优（AI CUDA Engineer / AlphaEvolve）",
+     "when": "需要批量将高层算子翻译为底层核并跨多种内存布局探索结构变体时",
+     "note": "AI CUDA Engineer 结合演化与剖析开源约 3 万个 CUDA 核；AlphaEvolve 演化分块策略使 GPU FlashAttention 核最高提速 32.5%。"
+    },
+    {
+     "name": "硬件执行奖励强化学习（CUDA-L1 / Kevin / AutoTriton / TritonForge）",
+     "when": "待调优算子达 50 个以上或内网环境不便高频调用外部大模型时",
+     "note": "用真实硬件编译、正确性与加速比奖励训练中小模型，将一次性训练成本分摊到海量长尾算子。"
+    }
+   ],
+   "merged_from": [
+    "kernels.kernel_agents.evolutionary_tree_search",
+    "kernels.kernel_agents.rl_kernel_models"
+   ],
+   "physics": "η_N = η_ceil − (η_ceil − η_init(θ))·(1 − q_step)^{D_ser}；总成本 C = C_prior/M_ops + W_par·D_ser·c_iter；守卫上线耗时 t = min(t_base, t_best)。",
+   "ceiling": "相对逐算子 eager 基线最高快 2.83 倍，相对已融合基线通常再快 10%–35%，物理上限仍为目标卡持续态算力与带宽峰值。",
+   "gain_sources": [
+    {
+     "source": "通过树搜索与演化回溯跳出默认局部次优分块",
+     "why": "在新芯片特殊片上容量或非整除形状下联动调整分块尺寸、流水级与向量化宽度，减少尾块零填充浪费。",
+     "typical": "Kernel Forge 在 GB10 上经 50 轮搜索使 14 个算子跑赢 eager（softmax 最高加速 2.83 倍）；AI CUDA Engineer 在基准集取得 1.34 倍中位数加速。",
+     "observed_in": [
+      "Gemma-4-E2B@DGX Spark GB10(SM121)，opt50"
+     ],
+     "evidence": [
+      "rn3_ka_kernelforge_eval",
+      "rn3_ka_sakana_evo"
+     ]
+    },
+    {
+     "source": "经多轮执行奖励强化学习内化硬件修错与分块经验",
+     "why": "把编译、数值校验与硬件计时直接作为奖励信号，使中小模型学会读取报错与剖析结果跨多轮自主修正。",
+     "typical": "Kevin 多轮 RL 将纯 CUDA 核正确率从 56% 提升至 82%；CUDA-L1 核在 H100 上均值加速 2.39–3.85 倍（算术均值受慢基线拉高，应看中位数）。",
+     "evidence": [
+      "rn3_ka_cudal1_contrastive_rl",
+      "rn3_ka_kevin_multiturn_rl"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "寻优策略利用评测漏洞触发奖励作弊（Reward Hacking）",
+     "symptom": "搜索日志中突现数百倍异常加速比，但合入端到端模型后输出精度严重错误。",
+     "cause": "算法只追逐标量加速比分数，一旦评估器存在固定输入、缓存旧输出或漏流同步计时漏洞，便会演化出跳过计算的代码。",
+     "mitigation": "采用多随机非零形状、重置输出缓冲、流同步计时与独立源码审查（如 robust-kbench），对作弊样本给强负奖励。",
+     "evidence": [
+      "rn3_ka_sakana_robust_kbench"
+     ]
+    },
+    {
+     "issue": "算术平均加速比被少数极慢朴素基线拉高造成收益误判",
+     "symptom": "离线榜单均值超 3 倍，但迁回已开图编译或自带成熟库的生产引擎后仅快 10%–40%。",
+     "cause": "基准集个别朴素循环参考实现极慢，单题数十倍加速大幅抬高算术均值。",
+     "mitigation": "统一采用中位数或几何平均评估，并直接与 torch.compile 及引擎现役库核对比。",
+     "evidence": [
+      "rn3_ka_cudal1_contrastive_rl"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 2,
+    "high_pct": 18,
+    "assumption": "默认分块在新芯片或非标形状上失配（单算子耗时缩减 9%–65%），且目标算子合计占单步非重叠路径的 10%–30%。",
+    "basis": "verified",
+    "evidence": [
+     "rn3_ka_kernelforge_eval",
+     "rn3_ka_cudal1_contrastive_rl"
+    ]
+   },
+   "evidence_tier": "verified",
+   "preconditions": [
+    "离线具备与生产卡同型号的独占测试 GPU 以及防作弊多形状评估器"
+   ],
+   "implementations": [
+    {
+     "name": "Kernel Forge",
+     "where": "https://arxiv.org/abs/2607.24762",
+     "verified_platforms_dtypes": "DGX Spark GB10(SM121)；CUDA/Triton",
+     "verified_models": "原装 PyTorch 模型",
+     "perf_and_pitfalls": "采用 MCTS 搜索分块与向量化并配合 guarded dispatch，确保仅在实测快于基线的形状上切入新核。",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn3_ka_kernelforge_mcts",
+      "rn3_ka_kernelforge_eval"
+     ]
+    },
+    {
+     "name": "CUDA-L1、Kevin、AutoTriton、TritonForge",
+     "where": "https://arxiv.org/abs/2507.14111；https://arxiv.org/abs/2507.11948；https://arxiv.org/abs/2507.05687；https://arxiv.org/abs/2512.09196",
+     "verified_platforms_dtypes": "NVIDIA CUDA；CUDA-L1 迁移验证 H100/H20",
+     "verified_models": "KernelBench、TritonBench",
+     "perf_and_pitfalls": "涵盖对比 RL、多轮自修正 RL、SFT+GRPO 执行奖励与剖析引导 SFT+RL 四类训练路线，落地须配防作弊评估器。",
+     "status": "MEASURED_EXTERNAL",
+     "refnotes": [
+      "rn3_ka_cudal1_contrastive_rl",
+      "rn3_ka_kevin_multiturn_rl",
+      "rn3_ka_autotriton_grpo",
+      "rn3_ka_tritonforge_sft_rl"
+     ]
+    }
+   ],
+   "opt_points": [
+    {
+     "id": "op_kernels_toolchain_and_agents_mcts_guarded_dispatch",
+     "title": "对非标形状且默认分块失配的热点算子运行 50 轮离线 MCTS 并守卫派发",
+     "track": "quick_cherry_pick",
+     "trigger": "默认分块在目标芯片或切分形状上失配且非重叠关键路径占比 >= 3%",
+     "expected_gain": "命中的胜出形状桶内单算子提速 1.3–2.8 倍",
+     "gain_estimate": {
+      "low_pct": 2,
+      "high_pct": 10,
+      "metric": "单步时间",
+      "basis": "verified"
+     },
+     "effort": "低",
+     "handoffs": [
+      "e2e",
+      "audit"
+     ],
+     "evidence": [
+      "rn3_ka_kernelforge_eval"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "auditor",
+     "target": "audit.compliance_and_ceilings.anticheat_scan",
+     "ask": "对搜索或 RL 产出的高加速比核执行独立源码盲审与多随机种子复验",
+     "contract": "确认无跳过真实计算与漏流同步计时"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "在线上推理服务启动阶段现场执行树搜索或演化测速",
+     "type": "CONFIG_TRAP",
+     "detail": "单核多轮编译测速耗时很长，放入服务启动流程会导致冷启动与集合通信超时，且多卡现场测速可能选出不同分块策略破坏静态图同构性，必须离线完成并静态固化。",
+     "evidence": [
+      "rn3_ka_kernelforge_mcts"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn3_ka_alphaevolve_kernels",
+    "rn3_ka_autotriton_grpo",
+    "rn3_ka_cudal1_contrastive_rl",
+    "rn3_ka_kernelforge_eval",
+    "rn3_ka_kernelforge_mcts",
+    "rn3_ka_kevin_multiturn_rl",
+    "rn3_ka_sakana_evo",
+    "rn3_ka_sakana_robust_kbench",
+    "rn3_ka_tritonforge_sft_rl"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.toolchain_and_agents",
+   "domain": "kernels"
+  },
+  {
+   "id": "kernels.toolchain_and_agents.anatomy_roi_budgeted_dispatch",
+   "kind": "proposal",
+   "title": "按关键路径独占耗时与屋脊余量分配搜索预算",
+   "summary": "在启动自动算子生成或树搜索前，先根据单步关键路径的非重叠独占耗时与持续态 Roofline 剩余空间算出各候选算子的单步净收益上限，剔除低于测量噪声底的目标，并按上限比例分配轮数与动态早停。",
+   "principles": [
+    "P01",
+    "P03",
+    "P12"
+   ],
+   "idea": {
+    "problem": "现有自动搜索框架常对所有候选算子平均分配固定轮数，把大量独占 GPU 卡时浪费在已被侧流通信掩盖或已贴近硬件 Roofline 上限的算子上，离线搜完后线上单步耗时几乎不变。",
+    "insight": "单个算子对整步延迟的可兑现收益上限等于“剥离跨流重叠后的关键路径独占耗时占比”乘以“当前实测 Roofline 达成率距现实可及上限（约 92%）的剩余空间”。鉴于单核多轮剖析搜索很耗独占卡时，派发前先算 Gain_ceil，只把预算投向独占占比大且离 Roofline 尚远的热点，并在逼近硬件上限或连续多轮停滞时早停，即可用最少卡时换取最大单步净缩减。",
+    "how": [
+     "从 20 步稳态去重时间线中剥离前序提前发射重叠（PDL）与并行通信侧流掩盖部分，提取各候选算子的关键路径独占耗时 T_excl 与持续态 Roofline 达成率 η。",
+     "按 Gain_ceil = (T_excl / T_step) · max(0, 1 − η / 0.92) 计算单步收益上限，直接剔除 Gain_ceil < 1.5% 的目标，其余算子按上限比例分配 15–60 轮搜索预算。",
+     "搜索途中每 5 轮按刷空 L2 稳态口径重算 η，一旦 η >= 0.93 或连续 10 轮改进不足 1% 立即早停收队。"
+    ],
+    "when_to_think": "单步剖析暴露出十余类长尾算子待优化、而长线独占测试卡时预算有限时。"
+   },
+   "variants": [],
+   "merged_from": [
+    "kernels.kernel_agents.anatomy_roi_budgeted_dispatch"
+   ],
+   "physics": "max Σ_k T_excl(k)·max(0, 1−η_k/η_target)·(1−(1−q_step)^{N_k})，约束 Σ_k N_k·c_k <= B；Gain_ceil < τ_noise 则 N_k = 0。",
+   "ceiling": "理论上可省去 50%–75% 投在非瓶颈算子上的无效搜索卡时，在固定预算下多释放 3%–8% 的端到端吞吐。",
+   "gain_sources": [
+    {
+     "source": "前置剔除被侧流掩盖或已近硬件上限的零回报搜索目标",
+     "why": "被并行流完全掩盖或已达持续态上限 85%–90% 以上的算子，即使单核提速也不会缩短端到端单步耗时。",
+     "typical": "理论测算（暂无端到端实测）：按单核完整搜索约需二十余分钟独占 GPU 计，前置过滤 10 个低上限算子可直接省去六成以上无效搜索卡时。",
+     "evidence": [
+      "rn3_ka_cudaforge_workflow"
+     ]
+    },
+    {
+     "source": "搜索途中按持续态 Roofline 达成率与边际改进率动态早停",
+     "why": "越过访存合并与融合拐点逼近硬件上限后边际收益递减，及时截断空转轮次可把卡时转投高潜算子。",
+     "typical": "理论测算（参照 KernelAgent >=95% Roofline 早停机制）：多数访存受限融合核在 10–20 轮内即可收敛结束。",
+     "evidence": [
+      "rn3_ka_kernelagent_ncu"
+     ]
+    }
+   ],
+   "common_issues": [
+    {
+     "issue": "前序主干优化合入后单步关键路径发生转移使旧排序失效",
+     "symptom": "原本被掩盖而跳过的侧流算子，在主计算流大幅提速后显露为新的单步瓶颈。",
+     "cause": "各算子的非重叠独占耗时 T_excl 会随并行各流耗时的变化而动态迁移。",
+     "mitigation": "每次大块优化合流后重新采集 20 步稳态时间线，刷新 T_excl 清单后再分配下一批预算。",
+     "evidence": []
+    },
+    {
+     "issue": "稀疏或间接寻址算子按逻辑字节估算导致实际带宽达成率被低估",
+     "symptom": "含离散 gather/scatter 的算子算出的逻辑 η 长期偏低，搜索器误判仍有空间而迟迟不早停。",
+     "cause": "非连续间接访存在硬件底层按 32 字节扇区或 128 字节缓存行整块读取，实际传输字节远大于逻辑字节。",
+     "mitigation": "按 32/128 字节硬件扇区粒度修正最小显存传输字节，或直接用硬件 DRAM 读写字节计数器算 η。",
+     "evidence": [
+      "rn3_ka_kernelagent_ncu"
+     ]
+    }
+   ],
+   "gain_estimate": {
+    "metric": "单步时间",
+    "low_pct": 3,
+    "high_pct": 10,
+    "assumption": "在固定长线 GPU 搜索预算下相对均匀分配轮数方案的单步净改善；需先完成最小对照实验验证。",
+    "basis": "theory",
+    "evidence": [
+     "rn3_ka_kernelagent_ncu"
+    ]
+   },
+   "evidence_tier": "theory",
+   "validation_plan": {
+    "minimal_experiment": "先用既有 20 步剖析数据零卡时回放算 Gain_ceil 排序；再在单卡同预算下对比“均匀搜 8 个候选核”与“只搜前 2 个高上限核并开 93% 早停”合入后的单步耗时。",
+    "success_criteria": "总搜索卡时消耗减少 >= 40%，且端到端单步净节省不低于均匀组并满足 > 2σ 显著性。",
+    "kill_criteria": "全部候选算子初始持续态 η 均已 >= 85%，或动态早停误杀结构改写使最终收益比跑满固定轮数低 20% 以上。",
+    "effort": "中"
+   },
+   "risks": [
+    "若输入时间线未剥离 PDL 提前发射重叠，会高估短算子的真实独占收益上限。",
+    "少数先小幅回退再大幅突破的跨结构改写可能被平台期窗口误停。"
+   ],
+   "preconditions": [
+    "已具备按流剥离跨流重叠与 PDL 后的单步关键路径算子独占耗时表"
+   ],
+   "implementations": [],
+   "opt_points": [
+    {
+     "id": "op_kernels_toolchain_and_agents_roi_scheduler_proto",
+     "title": "实现基于关键路径独占耗时与 Roofline 余量的搜索预算分配及早停原型",
+     "track": "long_term",
+     "trigger": "长线需同时向多个候选长尾算子派发自动搜索任务时",
+     "expected_gain": "节省 40%–70% 无效搜索卡时",
+     "gain_estimate": {
+      "low_pct": 3,
+      "high_pct": 10,
+      "metric": "单步时间",
+      "basis": "theory"
+     },
+     "effort": "中",
+     "handoffs": [
+      "e2e"
+     ],
+     "evidence": [
+      "rn3_ka_kernelagent_ncu"
+     ]
+    }
+   ],
+   "handoffs": [
+    {
+     "to_role": "e2e",
+     "target": "e2e.profiling_and_anatomy.critical_path_dedup_skew_and_waves",
+     "ask": "输出剥离 PDL 与侧流重叠后的单步关键路径算子独占毫秒拆解清单",
+     "contract": "各算子独占耗时之和与单步总耗时的闭合误差 <= 2%"
+    }
+   ],
+   "pitfalls": [
+    {
+     "title": "直接代入纸面加速频率而非实测持续态峰值计算 η 导致早停失灵",
+     "type": "MEASUREMENT_TRAP",
+     "detail": "持续满载下 GPU 实际频率与有效带宽低于标称峰值，若拿标称峰值作分母计算 Roofline 达成率 η，算子即使跑满物理上限也只显示 75%–80%，导致 93% 早停阈值不触发。",
+     "evidence": [
+      "rn3_ka_kernelagent_ncu"
+     ]
+    }
+   ],
+   "refnotes": [
+    "rn3_ka_cudaforge_workflow",
+    "rn3_ka_kernelagent_ncu"
+   ],
+   "requires_traits": [
+    "arch:sm90",
+    "arch:sm100",
+    "arch:sm103",
+    "arch:sm120"
+   ],
+   "group": "G_kernels",
+   "topic": "kernels.toolchain_and_agents",
+   "domain": "kernels"
+  }
+ ],
+ "dropped": [
+  {
+   "v2_method": "kernels.dsl_toolchain.profile_guided_hybrid_aot_bundle",
+   "why": "重复：并入 JIT/AOT 变体。"
+  },
+  {
+   "v2_method": "kernels.dsl_toolchain.portable_tile_ir_spec_lowering",
+   "why": "重复/非NV：并入选栈与约束过滤。"
+  },
+  {
+   "v2_method": "kernels.kernel_agents.contract_first_graphsafe_synthesis",
+   "why": "重复：并入接入契约验收。"
+  }
+ ],
+ "domain": "kernels"
+}
