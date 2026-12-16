@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
 import operator
 import re
 import zlib
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -31,7 +32,7 @@ _FEV1 = "worker_result.json launch_delta.json handoff_manifest.json wave_manifes
 _FEV2 = "abba_verdict.json case_spec.json loop_state.json sizing_recommendation.json"
 _FEV3 = "failure_receipt.json audit_receipt.json meta_and_git.json run_invocation.json"
 _FORBIDDEN_EV = words(f"{_FEV1} {_FEV2} {_FEV3}")
-_TEXT_EXT = frozenset((".log", ".txt", ".prof", ".trace", ".csv", ".out", ".err", ""))
+_TEXT_EXT = frozenset((".log", ".txt", ".prof", ".trace", ".csv", ".out", ".err", ".jsonl", ""))
 _EXCL_ST = words("SHELVED DROPPED REJECTED FAILED TIMED_OUT")
 _EXPLICIT_APPR_ST = words("APPROVED_FOR_S3 APPROVED")
 _COMPAT_PASS_ST = words("PASSED PASS")
@@ -288,6 +289,99 @@ def _load_wave_task(run_path: Path, wr: Mapping[str, Any] | None = None) -> dict
     return None
 
 
+def _collect_allowed_evidence(rp: Path) -> tuple[list[Path], list[Path]]:
+    text_files: list[Path] = []
+    json_files: list[Path] = []
+    seen: set[Path] = set()
+    for root in (rp / "engine_logs", rp / "profiler", rp / "client_raw", rp):
+        if not root.is_dir():
+            continue
+        entries = sorted(root.rglob("*") if root != rp else root.iterdir())
+        for p in entries:
+            if p.is_file() and p not in seen and _is_allowed_ev(p, rp):
+                seen.add(p)
+                if (suf := p.suffix.lower()) == ".json":
+                    json_files.append(p)
+                elif suf in _TEXT_EXT:
+                    text_files.append(p)
+    return text_files, json_files
+
+
+def _scan_forbidden_fallbacks(
+    fallbacks: Iterable[str],
+    rjsons: Sequence[dict[str, Any]],
+    tblobs: Sequence[str],
+) -> list[str]:
+    matched: list[str] = []
+    seen_fb: set[str] = set()
+    for raw_fb in fallbacks:
+        if not isinstance(raw_fb, str) or not (fb := raw_fb.strip()) or fb in seen_fb:
+            continue
+        seen_fb.add(fb)
+        hit = False
+        for d in rjsons:
+            ok, val = _dot(d, fb)
+            for c in [val] if ok else _find_rec(d, fb):
+                dn = c.get("avg") or c.get("value") or c.get("count") if isinstance(c, dict) else 0
+                pos = (_num(c) and float(c) > 0) or (_num(dn) and float(dn) > 0)
+                if c is True or pos or (isinstance(c, list) and c):
+                    hit = True
+                    break
+            if hit:
+                break
+        if not hit:
+            if fb.startswith("regex:"):
+                hit = any(re.search(fb[6:], b) for b in tblobs)
+            else:
+                kv_re = re.compile(rf"\b{re.escape(fb)}\s*[:=]\s*([-+]?\d+(?:\.\d+)?)\b")
+                for b in tblobs:
+                    if fb in b and (not (kv := kv_re.findall(b)) or any(float(x) > 0 for x in kv)):
+                        hit = True
+                        break
+        if hit:
+            matched.append(fb)
+    return matched
+
+
+def check_forbidden_fallbacks_only(
+    run_dir: Path,
+    proof_specs: Iterable[Mapping[str, Any] | str] | Mapping[str, Any] | str | None,
+) -> C.ActivationProofResult:
+    """Scan allowed evidence in `run_dir` for `forbidden_fallbacks` without checking `locator`."""
+    rp = Path(run_dir)
+    if proof_specs is None:
+        return _act(True)
+    if isinstance(proof_specs, (str, Mapping)):
+        items: Iterable[Any] = [proof_specs]
+    else:
+        items = proof_specs
+    fallbacks: list[str] = []
+    for item in items:
+        if isinstance(item, str):
+            if fb := item.strip():
+                fallbacks.append(fb)
+        elif isinstance(item, Mapping):
+            raw_fbs = item.get("forbidden_fallbacks")
+            if isinstance(raw_fbs, list):
+                fallbacks.extend(
+                    fb for raw_fb in raw_fbs if isinstance(raw_fb, str) and (fb := raw_fb.strip())
+                )
+    if not fallbacks or not rp.is_dir():
+        return _act(True)
+    tfiles, jfiles = _collect_allowed_evidence(rp)
+    rjsons = [d for jf in jfiles for d, e in [_load_obj(jf)] if e is None and d is not None]
+    tblobs = [_read_text(tf) for tf in tfiles]
+    matched = _scan_forbidden_fallbacks(fallbacks, rjsons, tblobs)
+    if matched:
+        return _act(
+            False,
+            None,
+            matched,
+            f"Forbidden fallback(s) triggered in formal run: {', '.join(matched)}",
+        )
+    return _act(True)
+
+
 def verify_activation_proof(
     run_dir: Path | dict[str, Any], proof_spec: dict[str, Any] | None = None
 ) -> C.ActivationProofResult:
@@ -330,42 +424,10 @@ def verify_activation_proof(
     )
     if err_m := next((msg for bad, msg in chk if bad), None):
         return _act(False, rsn=err_m)
-    tfiles, jfiles, seen = [], [], set()
-    for root in (rp / "engine_logs", rp / "profiler", rp / "client_raw", rp):
-        for p in sorted(root.rglob("*") if root != rp else root.iterdir()) if root.is_dir() else ():
-            if p.is_file() and p not in seen and _is_allowed_ev(p, rp):
-                seen.add(p)
-                if (suf := p.suffix.lower()) == ".json":
-                    jfiles.append(p)
-                elif suf in _TEXT_EXT:
-                    tfiles.append(p)
+    tfiles, jfiles = _collect_allowed_evidence(rp)
     rjsons = [d for jf in jfiles for d, e in [_load_obj(jf)] if e is None and d is not None]
-    tblobs, mfb = [_read_text(tf) for tf in tfiles], []
-    for raw_fb in fbs:
-        if not (fb := raw_fb.strip()):
-            continue
-        hit = False
-        for d in rjsons:
-            ok, val = _dot(d, fb)
-            for c in [val] if ok else _find_rec(d, fb):
-                dn = c.get("avg") or c.get("value") or c.get("count") if isinstance(c, dict) else 0
-                pos = (_num(c) and float(c) > 0) or (_num(dn) and float(dn) > 0)
-                if c is True or pos or (isinstance(c, list) and c):
-                    hit = True
-                    break
-            if hit:
-                break
-        if not hit:
-            if fb.startswith("regex:"):
-                hit = any(re.search(fb[6:], b) for b in tblobs)
-            else:
-                kv_re = re.compile(rf"\b{re.escape(fb)}\s*[:=]\s*([-+]?\d+(?:\.\d+)?)\b")
-                for b in tblobs:
-                    if fb in b and (not (kv := kv_re.findall(b)) or any(float(x) > 0 for x in kv)):
-                        hit = True
-                        break
-        if hit:
-            mfb.append(fb)
+    tblobs = [_read_text(tf) for tf in tfiles]
+    mfb = _scan_forbidden_fallbacks(fbs, rjsons, tblobs)
     tfile, key = (None, loc.strip())
     if "::" in loc:
         tf_s, key = (x.strip() for x in loc.split("::", 1))
@@ -751,6 +813,223 @@ def _chk_mismatch_conc(comp: dict[str, Any] | None) -> list[str]:
     return v
 
 
+_POOL_KEY_ALIAS = {
+    "tp": "tp",
+    "tp_size": "tp",
+    "tensor_parallel": "tp",
+    "tensor_parallel_size": "tp",
+    "dp": "dp",
+    "dp_size": "dp",
+    "data_parallel": "dp",
+    "data_parallel_size": "dp",
+    "pp": "pp",
+    "pp_size": "pp",
+    "pipeline_parallel": "pp",
+    "pipeline_parallel_size": "pp",
+    "ep": "ep",
+    "ep_size": "ep",
+    "expert_parallel": "ep",
+    "expert_parallel_size": "ep",
+}
+
+
+def _norm_pool_val(val: Any) -> Any:
+    if isinstance(val, bool):
+        return val
+    if _num(val):
+        f = float(val)
+        return int(f) if f.is_integer() else f
+    if isinstance(val, str):
+        s = val.strip()
+        if re.fullmatch(r"[-+]?\d+", s):
+            return int(s)
+        return s.lower()
+    if isinstance(val, Mapping):
+        return _norm_pool_map(val)
+    return val
+
+
+def _norm_pool_map(raw: Mapping[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, val in raw.items():
+        if val is None:
+            continue
+        lk = str(k).strip().lower().replace("-", "_")
+        nk = _POOL_KEY_ALIAS.get(lk, lk)
+        out[nk] = _norm_pool_val(val)
+    return out
+
+
+def _extract_pool_from_dict(
+    data: Mapping[str, Any], extra_keys: Iterable[str] = ()
+) -> tuple[dict[str, Any], bool]:
+    """Extract normalized pool_config from a dict; returns `(norm_map, is_explicit_pool_obj)`."""
+    for sub in (
+        data.get("pool_config"),
+        data.get("effective_pool_config"),
+        data.get("observed_pool_config"),
+        as_dict(data.get("operating_point")).get("pool_config"),
+    ):
+        if isinstance(sub, Mapping) and sub:
+            return _norm_pool_map(sub), True
+    allowed = set(_POOL_KEY_ALIAS) | {
+        str(k).strip().lower().replace("-", "_") for k in extra_keys if str(k).strip()
+    }
+    found: dict[str, Any] = {}
+    for k, val in data.items():
+        if val is None:
+            continue
+        lk = str(k).strip().lower().replace("-", "_")
+        if lk in allowed:
+            found[_POOL_KEY_ALIAS.get(lk, lk)] = _norm_pool_val(val)
+    return found, False
+
+
+def _pool_mismatch(
+    locked_norm: dict[str, Any], obs_norm: dict[str, Any], *, explicit: bool
+) -> bool:
+    if not locked_norm or not obs_norm:
+        return False
+    for k, lv in locked_norm.items():
+        if k in obs_norm and obs_norm[k] != lv:
+            return True
+    return explicit and obs_norm != locked_norm
+
+
+def verify_effective_pool_config(
+    run_dir: Path,
+    locked_operating_point: Mapping[str, Any] | None = None,
+    *,
+    locked_pool: Mapping[str, Any] | None = None,
+    locked_concurrency: int | None = None,
+) -> list[str]:
+    """Verify runtime effective pool_config across run_dir artifacts against locked contract."""
+    rp = Path(run_dir)
+    lop = as_dict(locked_operating_point)
+    raw_lp = (
+        locked_pool if isinstance(locked_pool, Mapping) and locked_pool else lop.get("pool_config")
+    )
+    locked_norm = _norm_pool_map(raw_lp) if isinstance(raw_lp, Mapping) and raw_lp else {}
+    lc = (
+        locked_concurrency
+        if locked_concurrency is not None
+        else _fpos((lop,), "candidate_concurrency concurrency concurrency_c_star")
+    )
+    if not locked_norm and lc is None:
+        return []
+    extra_keys = tuple(locked_norm.keys())
+    v: list[str] = []
+
+    def _chk_obs(src: str, obs: dict[str, Any], explicit: bool) -> None:
+        if locked_norm and _pool_mismatch(locked_norm, obs, explicit=explicit):
+            v.append(
+                f"effective pool_config mismatch in {src}: observed={obs!r} != locked={locked_norm!r}"
+            )
+
+    eff_p = rp / "effective_config.json"
+    if eff_p.is_file():
+        ed, eerr = _load_obj(eff_p)
+        if eerr is not None or ed is None:
+            v.append(f"invalid effective_config.json: {eerr}")
+        else:
+            pm, exp = _extract_pool_from_dict(ed, extra_keys)
+            _chk_obs("effective_config.json", pm, exp)
+            ec = _fpos(
+                (ed, as_dict(ed.get("operating_point"))), "concurrency candidate_concurrency"
+            )
+            if lc is not None and ec is not None and ec != lc:
+                v.append(f"effective_config.json concurrency mismatch: {ec} != locked {lc}")
+
+    if not locked_norm:
+        return v
+
+    ep_p = rp / "health_endpoints.json"
+    if ep_p.is_file():
+        with contextlib.suppress(OSError, UnicodeDecodeError, json.JSONDecodeError):
+            ep_raw = json.loads(ep_p.read_text(encoding="utf-8"))
+            ep_objs: list[Mapping[str, Any]] = []
+            if isinstance(ep_raw, dict):
+                ep_objs.append(ep_raw)
+                for lk in ("endpoints", "instances", "urls"):
+                    if isinstance(sub_l := ep_raw.get(lk), list):
+                        ep_objs.extend(x for x in sub_l if isinstance(x, Mapping))
+            elif isinstance(ep_raw, list):
+                ep_objs.extend(x for x in ep_raw if isinstance(x, Mapping))
+            for eo in ep_objs:
+                pm, exp = _extract_pool_from_dict(eo, extra_keys)
+                _chk_obs("health_endpoints.json", pm, exp)
+
+    craw = rp / "client_raw"
+    if craw.is_dir():
+        meta_ks = (
+            "metadata",
+            "config",
+            "input_config",
+            "server_config",
+            "engine_config",
+            "operating_point",
+            "effective_config",
+        )
+        for jf in sorted(craw.rglob("*.json")):
+            if not jf.is_file() or jf.name.lower() in _FORBIDDEN_EV:
+                continue
+            jd, jerr = _load_obj(jf)
+            if jerr is not None or jd is None:
+                continue
+            rel = jf.relative_to(rp).as_posix()
+            for pc in _find_rec(jd, "pool_config"):
+                if isinstance(pc, Mapping) and pc:
+                    _chk_obs(rel, _norm_pool_map(pc), True)
+            for sub in (jd, *(as_dict(jd.get(mk)) for mk in meta_ks)):
+                if sub:
+                    pm, exp = _extract_pool_from_dict(sub, extra_keys)
+                    _chk_obs(rel, pm, exp)
+
+    elog = rp / "engine_logs"
+    if elog.is_dir():
+        for lf in sorted(elog.rglob("*")):
+            if not lf.is_file() or lf.name.lower() in _FORBIDDEN_EV:
+                continue
+            if lf.suffix.lower() not in (_TEXT_EXT | {".json", ".jsonl"}):
+                continue
+            rel = lf.relative_to(rp).as_posix()
+            for line in _read_text(lf).splitlines():
+                s = line.strip()
+                if (b0 := s.find("{")) >= 0 and (b1 := s.rfind("}")) > b0:
+                    with contextlib.suppress(json.JSONDecodeError):
+                        if isinstance(parsed := json.loads(s[b0 : b1 + 1]), dict):
+                            pm, exp = _extract_pool_from_dict(parsed, extra_keys)
+                            if _pool_mismatch(locked_norm, pm, explicit=exp):
+                                _chk_obs(rel, pm, exp)
+                                break
+
+    return v
+
+
+def _resolve_locked_pool(
+    run_invocation: dict[str, Any] | None, meta_data: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    cands: list[Any] = []
+    for src in (run_invocation, meta_data):
+        if not isinstance(src, dict):
+            continue
+        cands.extend(
+            (
+                as_dict(src.get("locked_operating_point")).get("pool_config"),
+                as_dict(src.get("operating_point")).get("pool_config"),
+                src.get("locked_pool_config"),
+                src.get("pool_config"),
+            )
+        )
+        env_d = as_dict(src.get("env"))
+        if isinstance(raw_ep := env_d.get("RSI_LOCKED_POOL_CONFIG_JSON"), str) and raw_ep.strip():
+            with contextlib.suppress(json.JSONDecodeError):
+                parsed = json.loads(raw_ep)
+                if isinstance(parsed, dict) and parsed:
+                    cands.append(parsed)
+    return _first_map(*cands)
+
+
 def verify_formal_contract(
     export: C.NormalizedBenchExport,
     pre_score_cache_zero: dict[str, Any] | None,
@@ -761,6 +1040,7 @@ def verify_formal_contract(
     user_confirmed_short_drill: bool = False,
     reported_device_count: int | None = None,
     baseline_comparison: dict[str, Any] | None = None,
+    run_dir: Path | None = None,
 ) -> C.BundleVerificationResult:
     """Verify formal benchmark contract authenticity (`G15_FORMAL_CONTRACT_VIOLATION`)."""
     exp_dev, v = _exp_devs(spec), []
@@ -838,11 +1118,34 @@ def verify_formal_contract(
         if isinstance(s, dict):
             lc_srcs.extend((s.get("locked_operating_point"), s.get("operating_point"), s))
     lc_ks = "candidate_concurrency concurrency concurrency_c_star selected_concurrency locked_concurrency expected_concurrency"
-    if (lc := _fpos(lc_srcs, lc_ks)) is not None:
+    lc = _fpos(lc_srcs, lc_ks)
+    if lc is not None:
         if export.concurrency <= 0:
             v.append(f"formal concurrency missing (expected locked={lc})")
         elif export.concurrency != lc:
             v.append(f"formal concurrency mismatch: {export.concurrency} != locked {lc}")
+    locked_pool = _resolve_locked_pool(run_invocation, meta_data)
+    if run_dir is not None:
+        v.extend(
+            verify_effective_pool_config(
+                Path(run_dir),
+                locked_pool=locked_pool,
+                locked_concurrency=lc,
+            )
+        )
+    elif locked_pool is not None:
+        locked_norm = _norm_pool_map(locked_pool)
+        for src in (run_invocation, meta_data):
+            if not isinstance(src, dict):
+                continue
+            for key in ("effective_config", "observed_pool_config", "effective_pool_config"):
+                if isinstance(obs_d := src.get(key), Mapping) and obs_d:
+                    pm, exp = _extract_pool_from_dict(obs_d, locked_norm.keys())
+                    if _pool_mismatch(locked_norm, pm, explicit=exp or key != "effective_config"):
+                        v.append(
+                            f"effective pool_config mismatch in {key}: "
+                            f"observed={pm!r} != locked={locked_norm!r}"
+                        )
     v.extend(_chk_mismatch_conc(baseline_comparison))
     if isinstance(run_invocation, dict):
         v.extend(_chk_mismatch_conc(run_invocation.get("baseline_comparison")))
@@ -1041,17 +1344,46 @@ def verify_audit_and_commit_binding(
 ) -> C.BundleVerificationResult:
     """Verify 40-hex `commit_c` binding and fail-closed `files_sha256` integrity (`G16`)."""
     rp, v, commit_c = Path(run_dir), [], ""
-    meta, merr = _load_obj(rp / "meta_and_git.json")
-    if merr is not None or meta is None:
-        v.append(f"invalid or missing meta_and_git.json: {merr}")
-    else:
-        commit_c = _req_hex40(meta, "commit_c commit_sha", "meta_and_git commit", v)
+    meta_path, manifest_path = rp / "meta_and_git.json", rp / "handoff_manifest.json"
+    meta_commit = manifest_commit = ""
+    manifest_doc: dict[str, Any] | None = None
+    src_label = "meta_and_git"
+
+    if meta_path.is_file():
+        meta, merr = _load_obj(meta_path)
+        if merr is not None or meta is None:
+            v.append(f"invalid or missing meta_and_git.json: {merr}")
+        else:
+            meta_commit = _req_hex40(meta, "commit_c commit_sha", "meta_and_git commit", v)
+    if manifest_path.is_file():
+        hm, herr = _load_obj(manifest_path)
+        if herr is not None or hm is None:
+            v.append(f"invalid handoff_manifest.json: {herr}")
+        else:
+            manifest_doc = hm
+            manifest_commit = _req_hex40(
+                hm, "commit_sha commit_c base_commit", "handoff_manifest commit", v
+            )
+    if not meta_path.is_file() and not manifest_path.is_file():
+        v.append(f"invalid or missing meta_and_git.json: missing file: {meta_path}")
+    elif meta_commit and manifest_commit and meta_commit.lower() != manifest_commit.lower():
+        v.append(
+            f"commit mismatch: meta_and_git={meta_commit} != handoff_manifest={manifest_commit}"
+        )
+    if meta_commit:
+        commit_c, src_label = meta_commit, "meta_and_git"
+    elif manifest_commit:
+        commit_c, src_label = manifest_commit, "handoff_manifest"
+
+    exp_norm: str | None = None
     if expected_commit is not None:
         exp = expected_commit.strip()
         if not _HEX40.match(exp):
             v.append(f"expected_commit invalid 40-hex: {exp!r}")
-        elif commit_c and commit_c.lower() != exp.lower():
-            v.append(f"commit mismatch: meta_and_git={commit_c} != expected={exp}")
+        else:
+            exp_norm = exp
+            if commit_c and commit_c.lower() != exp.lower():
+                v.append(f"commit mismatch: {src_label}={commit_c} != expected={exp}")
     rpath = rp / "audit_receipt.json"
     if not rpath.is_file():
         if require_receipt:
@@ -1062,10 +1394,17 @@ def verify_audit_and_commit_binding(
         return _bres(v + [f"invalid audit_receipt.json: {rerr}"], _G16, commit_c)
     if (vd := str(rdata.get("verdict") or "").strip().upper()) != "PASS":
         v.append(f"auditor verdict {vd!r} != 'PASS'")
+    source_commit = commit_c
     if ac := _req_hex40(rdata, "commit_c commit_sha", "audit_receipt commit", v):
-        if commit_c and ac.lower() != commit_c.lower():
-            v.append(f"commit mismatch: audit_receipt={ac} != meta_and_git={commit_c}")
-        elif not commit_c:
+        if source_commit and ac.lower() != source_commit.lower():
+            v.append(f"commit mismatch: audit_receipt={ac} != {src_label}={source_commit}")
+        if (
+            exp_norm is not None
+            and ac.lower() != exp_norm.lower()
+            and (not source_commit or source_commit.lower() != exp_norm.lower())
+        ):
+            v.append(f"commit mismatch: audit_receipt={ac} != expected={exp_norm}")
+        if not commit_c:
             commit_c = ac
     th = rdata.get("audit_token_sha256") or rdata.get("token_sha256")
     if th is not None and not _HEX64.match(str(th).strip()):
@@ -1090,13 +1429,45 @@ def verify_audit_and_commit_binding(
         except ValueError:
             v.append(f"audited artifact escapes run_dir: {rs}")
             continue
-        if not target.is_file():
+        if target.is_symlink():
+            v.append(f"audited artifact must not be symlink: {rs}")
+        elif not target.is_file():
             v.append(f"audited artifact missing: {rs}")
         elif _sha256(target) != exp_sha.strip().lower():
             v.append(f"audited artifact SHA-256 drift: {rs}")
-    for req in ("run_invocation.json", "meta_and_git.json"):
+    required_artifacts = (
+        "run_invocation.json",
+        "meta_and_git.json",
+        "pre_score_cache_zero.json",
+        "handoff_manifest.json",
+        "engine_launch.sh",
+        "client_bench.sh",
+    )
+    for req in required_artifacts:
         if (rp / req).is_file() and req not in covered:
             v.append(f"files_sha256 missing required artifact: {req}")
+    if isinstance(manifest_doc, dict) and isinstance(
+        manifest_checksums := manifest_doc.get("sha256_checksums"), dict
+    ):
+        for rel_script, exp_sum in manifest_checksums.items():
+            if not isinstance(rel_script, str) or not (rs := rel_script.strip()):
+                continue
+            if not isinstance(exp_sum, str) or not _HEX64.match(exp_sum.strip()):
+                continue
+            rel_p = Path(rs)
+            if rel_p.is_absolute():
+                continue
+            target = rp / rel_p
+            try:
+                target.resolve(strict=False).relative_to(res_run)
+            except ValueError:
+                continue
+            if target.is_symlink():
+                v.append(f"bundle script must not be symlink: {rs}")
+            elif not target.is_file():
+                v.append(f"bundle script missing: {rs}")
+            elif _sha256(target) != exp_sum.strip().lower():
+                v.append(f"bundle script SHA-256 drift vs handoff_manifest: {rs}")
     return _bres(v, _G16, commit_c)
 
 
@@ -1743,6 +2114,39 @@ def _verify_s3_gate(
     return _bres(v, gate or _G15, commit_c, exp_dev, metrics, act=act_ok, acc=acc_ok)
 
 
+def verify_formal_measurement_only(
+    run_dir: Path,
+    spec: dict[str, Any],
+) -> C.BundleVerificationResult:
+    """Verify formal benchmark raw measurement & contract without inspecting `audit_receipt.json`."""
+    rp = Path(run_dir)
+    v, exp_dev, commit_c = [], _exp_devs(spec), ""
+    meta, merr = _load_obj(rp / "meta_and_git.json")
+    if merr is None and meta is not None:
+        commit_c = _req_hex40(meta, "commit_c commit_sha", "meta_and_git.json commit_c", v)
+    else:
+        v.append(f"missing/invalid meta_and_git.json: {merr}")
+    run_inv = _load_obj(rp / "run_invocation.json")[0]
+    cache_z = _load_obj(rp / "pre_score_cache_zero.json")[0]
+    if exp_dev <= 0:
+        return _bres(v + ["physical_device_count must be > 0"], _G15, commit_c)
+    craw = rp / "client_raw" if (rp / "client_raw").is_dir() else rp
+    try:
+        export = parse_aiperf_export(craw, physical_device_count=exp_dev)
+    except C.AdapterSchemaError as exc:
+        return _bres(v + [f"adapter error ({exc.code}): {exc.detail}"], _G15, commit_c, exp_dev)
+    rep_dev = _fpos((run_inv, meta), "physical_device_count")
+    fkw = {
+        "run_invocation": run_inv,
+        "meta_data": meta,
+        "reported_device_count": rep_dev,
+        "run_dir": rp,
+    }
+    fres = verify_formal_contract(export, cache_z, spec, **fkw)
+    v.extend(fres.violations)
+    return _bres(v, _G15, commit_c, exp_dev, fres.metrics)
+
+
 def verify_bundle(
     run_dir: Path,
     spec: dict[str, Any],
@@ -1759,33 +2163,16 @@ def verify_bundle(
         return _verify_s3_gate(rp, spec, loop_state, cp)
     if mode != "formal_e2e":
         raise ValueError(f"Unsupported verify_bundle mode: {mode!r}")
-    v, exp_dev, commit_c, gate = [], _exp_devs(spec), "", None
-    meta, merr = _load_obj(rp / "meta_and_git.json")
-    if merr is None and meta is not None:
-        commit_c = _req_hex40(meta, "commit_c commit_sha", "meta_and_git.json commit_c", v)
-    else:
-        v.append(f"missing/invalid meta_and_git.json: {merr}")
-    run_inv = _load_obj(rp / "run_invocation.json")[0]
-    cache_z = _load_obj(rp / "pre_score_cache_zero.json")[0]
-    if exp_dev <= 0:
-        return _bres(v + ["physical_device_count must be > 0"], _G15, commit_c)
-    craw = rp / "client_raw" if (rp / "client_raw").is_dir() else rp
-    try:
-        export = parse_aiperf_export(craw, physical_device_count=exp_dev)
-    except C.AdapterSchemaError as exc:
-        return _bres(v + [f"adapter error ({exc.code}): {exc.detail}"], _G15, commit_c, exp_dev)
-    rep_dev = _fpos((run_inv, meta), "physical_device_count")
-    fkw = {"run_invocation": run_inv, "meta_data": meta, "reported_device_count": rep_dev}
-    fres = verify_formal_contract(export, cache_z, spec, **fkw)
-    v.extend(fres.violations)
-    gate = _G15 if not fres.passed else None
+    mres = verify_formal_measurement_only(rp, spec)
+    v, commit_c, exp_dev = list(mres.violations), mres.commit_c, mres.physical_device_count
+    gate = _G15 if not mres.passed else None
     if (rp / "audit_receipt.json").is_file():
         akw = {"expected_commit": commit_c or None, "require_receipt": True}
         ares = verify_audit_and_commit_binding(rp, **akw)
         if not ares.passed:
             v.extend(ares.violations)
             gate = gate or _G16
-    return _bres(v, gate or _G15, commit_c, exp_dev, fres.metrics)
+    return _bres(v, gate or _G15, commit_c, exp_dev, mres.metrics)
 
 
 def _iter_sla(tiers: Any) -> list[tuple[str, str, Any, str]]:
@@ -1886,7 +2273,7 @@ def recover_uncommitted_export(
 ) -> dict[str, Any] | None:
     """Recover a valid completed formal export that exited before ledger append."""
     rp, cp = Path(run_dir), Path(case_dir)
-    res = verify_bundle(rp, spec, loop_state, mode="formal_e2e", case_dir=cp)
+    res = verify_formal_measurement_only(rp, spec)
     if not res.passed:
         return None
     ri = _load_obj(rp / "run_invocation.json")[0] or {}
@@ -1899,6 +2286,12 @@ def recover_uncommitted_export(
         asha, ad = _sha256(ap), _load_obj(ap)[0]
         raw_v = ad.get("verdict") if ad else None
         av = raw_v.strip().upper() if isinstance(raw_v, str) else "PENDING_AUDIT"
+        if av == "PASS":
+            ares = verify_audit_and_commit_binding(
+                rp, expected_commit=res.commit_c or None, require_receipt=True
+            )
+            if not ares.passed:
+                av = "PENDING_AUDIT"
         et_m = {"PASS": "S4_FORMAL_PASS", "REJECT": "S4_FORMAL_REJECTED"}
         etype = et_m.get(av, "S4_FORMAL_PENDING_AUDIT")
     else:

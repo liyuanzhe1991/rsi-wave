@@ -262,7 +262,7 @@ def _cmd_resume(args: argparse.Namespace) -> int:
             val = res.get("action") if isinstance(res, dict) else val
             action = str(val) if val else action
     ls, _ = _load_loop_and_instance(cdir)
-    ls.update({"stopped_by_user": False, "quarantined_nodes": [], "updated_at": now})
+    ls.update({"stopped_by_user": False, "updated_at": now})
     S.atomic_write_json(cdir / "loop_state.json", ls)
     S.seal_case(cdir, seal, inst)
     build_board_state(cdir)

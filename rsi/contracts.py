@@ -440,7 +440,7 @@ DELIVERABLE_SCHEMAS: dict[str, dict[str, Any]] = {
             "attempt": "int (>=1)",
             "s2_mode": "str ('DEV_OPT'|'DEBUG_FIX')",
             "round_intent": "str ('architecture_bringup'|'perf_optimization')",
-            "base_trunk": "dict (commit, commit_sha: 40-hex)",
+            "base_trunk": "dict (commit: 40-hex)",
             "approved_task_ids": "list[str] (optional, explicit S3 whitelist)",
             "tasks": "list[dict] (task_id, role, status, node_count_requested, pixelwise_exact, activation_proof)",
         },
@@ -459,28 +459,70 @@ DELIVERABLE_SCHEMAS: dict[str, dict[str, Any]] = {
             "task_id",
             "round",
             "attempt",
-            "base_commit_sha",
-            "result_commit_sha",
             "status",
-            "pixelwise_exact",
-            "activation_verified",
-            "activation_proof",
             "performance_summary",
-            "counter_evidence",
         ],
+        "required_by_role": {
+            "worker": [
+                "case_id",
+                "task_id",
+                "round",
+                "attempt",
+                "base_commit_sha",
+                "result_commit_sha",
+                "status",
+                "pixelwise_exact",
+                "activation_verified",
+                "activation_proof",
+                "performance_summary",
+                "counter_evidence",
+            ],
+            "profiler": [
+                "case_id",
+                "task_id",
+                "round",
+                "attempt",
+                "status",
+                "performance_summary",
+            ],
+        },
+        "role_notes": {
+            "worker": (
+                "role=='worker' requires base_commit_sha, result_commit_sha, pixelwise_exact, "
+                "activation_verified, activation_proof, counter_evidence, and launch_delta.json"
+            ),
+            "profiler": (
+                "role=='profiler' targeted measurement requires case_id, task_id, round, attempt, "
+                "status, performance_summary (does not require result_commit_sha or launch_delta.json)"
+            ),
+        },
         "types": {
             "case_id": "str",
             "task_id": "str",
             "round": "int (>=1)",
             "attempt": "int (>=1)",
-            "base_commit_sha": "str (40-hex)",
-            "result_commit_sha": "str (40-hex)",
+            "base_commit_sha": "str (40-hex; required for role=='worker')",
+            "result_commit_sha": (
+                "str (40-hex; required for role=='worker'; not required for role=='profiler')"
+            ),
             "status": "str ('PASS'|'FAIL')",
-            "pixelwise_exact": "bool",
-            "activation_verified": "bool",
-            "activation_proof": "dict (proof_type, locator, expected_predicate, forbidden_fallbacks)",
-            "performance_summary": "dict (concurrency, measured_tok_s_per_unit)",
-            "counter_evidence": "dict | None",
+            "pixelwise_exact": "bool (required for role=='worker')",
+            "activation_verified": "bool (required for role=='worker')",
+            "activation_proof": (
+                "dict (proof_type, locator, expected_predicate, forbidden_fallbacks; "
+                "required for role=='worker')"
+            ),
+            "performance_summary": (
+                "dict (non-empty measured metrics, e.g. concurrency, measured_tok_s_per_unit; "
+                "required for role=='worker' and role=='profiler')"
+            ),
+            "counter_evidence": (
+                "dict | None (required for role=='worker'; optional for role=='profiler')"
+            ),
+            "evidence_paths": (
+                "list[str] (optional for role=='profiler'; declared files must exist and be "
+                "non-empty; launch_delta.json not required for role=='profiler')"
+            ),
         },
     },
     "launch_delta.json": {

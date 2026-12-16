@@ -14,7 +14,7 @@
 3. **绝对权限红线（纯文本 I/O 隔离）**：
    - **严禁修改任何引擎源码**或 `cases/<case_id>/wt_<task_id>/`（`G05`/`G09`）；
    - **严禁连接集群或执行任何远端命令**、严禁调用任何集群执行工具（`G08`）；
-   - 严禁**修改或写入**受保护状态文件（`case_spec.json`、`loop_state.json`、`e2e_ledger.jsonl` 等，`G05`；允许只读摘录 `e2e_ledger.jsonl`）或访问仓外 `architect_notes.md`（`G07_ARCH_NOTE_ISOLATION`）、严禁读取内核防作弊源码（`G06`）；
+   - **严禁修改或写入受保护状态文件与框架代码**（`case_spec.json`、`loop_state.json`、`e2e_ledger.jsonl`、`rsi/` 等，`G05`；允许只读摘录 `e2e_ledger.jsonl`），严禁访问仓外 `architect_notes.md`（`G07_ARCH_NOTE_ISOLATION`）或仓外密封密钥库（`G06`）；
    - **严禁嵌套拉起二级子 Agent**（`G10_SUBAGENT_NESTING_BLOCKED`）；
    - **严禁对性能归因、瓶颈定位或架构选型做主观拍板**，仅做客观事实提取与结构化排版。
 

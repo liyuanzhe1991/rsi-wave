@@ -264,8 +264,7 @@
   "s2_mode": "DEV_OPT",
   "round_intent": "perf_optimization",
   "base_trunk": {
-    "commit": "<40-hex>",
-    "commit_sha": "<40-hex>"
+    "commit": "<40-hex>"
   },
   "approved_task_ids": [],
   "drop_and_shelve_task_ids": [],

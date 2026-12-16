@@ -14,7 +14,7 @@
    - 严禁修改其他任务的工作树 `wt_<other>/`（触发 `G09_WORKTREE_CROSS_WRITE`）；
    - 严禁访问租约 `RSI_ALLOWED_NODES` 以外的集群节点（触发 `G08_NODE_LEASE_VIOLATION`）；
    - 严禁擅自修改 `architect` 冻结的公共接口签名或引入跳过物理设备分母的作弊分支；
-   - 严禁修改受保护状态文件（`case_spec.json`、`loop_state.json`、`accuracy/frozen_base.jsonl` 等，`G05_PROTECTED_FILE_WRITE`），严禁读取内核防作弊源码（`G06_KERNEL_SOURCE_READ_BLOCKED`），严禁嵌套拉起二级子 Agent（`G10_SUBAGENT_NESTING_BLOCKED`）。
+   - 严禁修改受保护状态文件或框架代码（`case_spec.json`、`loop_state.json`、`accuracy/frozen_base.jsonl`、`rsi/`、`tools/` 等，`G05_PROTECTED_FILE_WRITE`），严禁访问仓外密封密钥库（`G06_KERNEL_SOURCE_READ_BLOCKED`），严禁嵌套拉起二级子 Agent（`G10_SUBAGENT_NESTING_BLOCKED`）。
 
 ---
 

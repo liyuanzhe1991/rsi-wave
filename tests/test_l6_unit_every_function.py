@@ -720,7 +720,8 @@ class TestCliMainUnit:
         assert "resumed_at" in resumed_stop
         resumed_ls = json.loads((cdir / "loop_state.json").read_text("utf-8"))
         assert resumed_ls["stopped_by_user"] is False
-        assert resumed_ls["quarantined_nodes"] == []
+        # resume MUST preserve quarantined_nodes until daemon reprobes all devices clean!
+        assert resumed_ls["quarantined_nodes"] == ["node-b"]
         SS.verify_hmac_seal(cdir, seal, inst)
 
         # tamper loop_state.json -> resume fails with G02 (rc=10)
@@ -2066,28 +2067,42 @@ class TestManagedClusterExecUnit:
 
         # 6) probe_active: custom JSON/bool/plain/rc modes + default ps/awk mode
         assert local_ctx.probe_active("""printf '{"run_active": true}'""") == (True, True)
+        assert local_ctx.probe_active("""printf '{"run_active": false}'""") == (False, True)
+        assert local_ctx.probe_active("""printf '{"run_active": false}'; exit 2""") == (
+            False,
+            False,
+        )
+        assert local_ctx.probe_active("""printf '{"run_active": false}'; exit 255""") == (
+            False,
+            False,
+        )
         assert local_ctx.probe_active("""printf '{"probe_succeeded": false}'""") == (False, False)
-        assert local_ctx.probe_active("printf '2'") == (True, True)
-        assert local_ctx.probe_active("printf 'false'") == (False, True)
-        assert local_ctx.probe_active("printf 'running'") == (True, True)
-        assert local_ctx.probe_active("true") == (True, True)
-        assert local_ctx.probe_active("exit 1") == (False, True)
         assert local_ctx.probe_active("exit 2") == (False, False)
 
-        # Default mode: absent then present with real child process carrying unique tag
+        # Default mode: works both on normal hosts and restricted sandboxes where `ps` is blocked
         uniq_tag = f"rsi_probe_uniq_{os.getpid()}_{time.time_ns()}"
         tag_ctx = mce._Ctx(["n0"], None, dict(os.environ), uniq_tag, "c1")
-        assert tag_ctx.probe_active(None) == (False, True)
-        sleeper = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(15)", uniq_tag],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+        ps_check = subprocess.run(
+            ["ps", "-eo", "pid=,ppid=,args="], capture_output=True, text=True, check=False
         )
-        try:
+        if ps_check.returncode == 0 and ps_check.stdout.strip():
+            assert tag_ctx.probe_active(None) == (False, True)
+            sleeper = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(15)", uniq_tag],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                assert tag_ctx.probe_active(None) == (True, True)
+            finally:
+                sleeper.terminate()
+                sleeper.wait(timeout=5)
+        else:
+            # Restricted sandbox without host `ps`: exercise `_def` deterministically via `run`
+            tag_ctx.run = lambda *_a, **_k: subprocess.CompletedProcess(["sh"], 0, "", "")  # type: ignore[method-assign]
+            assert tag_ctx.probe_active(None) == (False, True)
+            tag_ctx.run = lambda *_a, **_k: subprocess.CompletedProcess(["sh"], 0, "ACTIVE\n", "")  # type: ignore[method-assign]
             assert tag_ctx.probe_active(None) == (True, True)
-        finally:
-            sleeper.terminate()
-            sleeper.wait(timeout=5)
 
     def test_main_cli_gates_and_modes(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
@@ -3622,7 +3637,16 @@ class TestWaveSchedulerRemainingUnit:
             if tid == "t_alive":
                 # Sleep longer than heartbeat_timeout_s=0.15 so survival proves _pump keepalive works.
                 await asyncio.sleep(0.28)
-                _write_json(tdir / "worker_result.json", {"task_id": tid, "status": "PASSED"})
+                (tdir / "engine_logs").mkdir(parents=True, exist_ok=True)
+                (tdir / "engine_logs" / "prof.log").write_text("measured bw=1800 GB/s\n", "utf-8")
+                _write_json(
+                    tdir / "worker_result.json",
+                    {
+                        "task_id": tid,
+                        "status": "PASSED",
+                        "performance_summary": {"measured_bw_gb_s": 1800.0},
+                    },
+                )
                 return C.SessionResult("sess_alive", "COMPLETED", 0, 2, True, None, 0.28)
             try:
                 await asyncio.sleep(5.0)
@@ -3883,6 +3907,14 @@ class TestDaemonRemainingUnit:
         def _handle_s1_y0_fix_ok(req: dict[str, Any]) -> dict[str, Any]:
             fix1_seen["resume_id"] = req.get("resume_id")
             fix1_seen["prompt_text"] = req.get("prompt_text") or ""
+            # Realistically modify engine_launch.sh & refresh sha256_checksums in handoff_manifest.json
+            y0b = h1.case_dir / "y0_bundle"
+            lsh_p = y0b / "engine_launch.sh"
+            lsh_p.write_text("#!/usr/bin/env bash\n# fixed --broken-opt\nexit 0\n", "utf-8")
+            hm_p = y0b / "handoff_manifest.json"
+            hm_d = json.loads(hm_p.read_text("utf-8"))
+            hm_d.setdefault("sha256_checksums", {})["engine_launch.sh"] = SS._sha256_file(lsh_p)
+            SS.atomic_write_json(hm_p, hm_d)
             return {"tool_calls_count": 2, "artifacts_ready": True}
 
         h1.set_task_handler("s1_e2e_y0_fix", _handle_s1_y0_fix_ok)
@@ -4110,3 +4142,1076 @@ class TestDaemonRemainingUnit:
         assert ls_after["stage"] == C.S2_OPTIMIZE
         assert ls_after["current_round"] == 2
         SS.verify_hmac_seal(harness.case_dir, harness.seal_root, ls_after["case_instance_id"])
+
+
+class TestRound4MutationsAndInvariants:
+    """Explicit discriminative tests killing _add_p, _verify_s3_pool_config, and _rank mutations."""
+
+    def test_s3_gate_kills_add_p_and_pool_config_and_rank_mutations(self, tmp_path: Path) -> None:
+        from rsi import verifier as V
+        from tests.conftest import build_case_spec, build_loop_state, build_subset_lock
+        from tests.fake_cluster_harness import write_aiperf_export
+
+        case_dir = tmp_path / "cases" / "mut_case"
+        att_dir = case_dir / "rounds" / "r1" / "attempt_1"
+        mod_dir = att_dir / "module_runs" / "t_01"
+        s3_dir = att_dir / "s3_bundle"
+        (mod_dir / "engine_logs").mkdir(parents=True)
+        (s3_dir / "engine_logs").mkdir(parents=True)
+
+        sha = "a" * 40
+        spec = build_case_spec(
+            case_id="mut_case",
+            sla_tiers=[{"metric": "ttft_ms", "op": "lte", "threshold": 1000.0, "unit": "ms"}],
+        )
+        ls = build_loop_state(case_id="mut_case")
+        lock = build_subset_lock(full_count=8, min_count=4, long_ctx_count=2)
+        SS.atomic_write_json(case_dir / "accuracy_subset_lock.json", lock)
+        acc_rows = [
+            {
+                "question_id": q["question_id"],
+                "response_text": f"Final answer: {q['expected_answer']}",
+                "decode_tokens": 12,
+                "correct": True,
+            }
+            for q in lock["questions"]
+        ]
+        fbase = case_dir / "accuracy" / "frozen_base.jsonl"
+        fbase.parent.mkdir(parents=True, exist_ok=True)
+        fbase.write_text("\n".join(json.dumps(r) for r in acc_rows) + "\n", encoding="utf-8")
+        (s3_dir / "full_accuracy.jsonl").write_text(fbase.read_text("utf-8"), encoding="utf-8")
+
+        # Worker passed cleanly
+        (mod_dir / "engine_logs" / "w.log").write_text("NEW_KERNEL_HIT=10\n", encoding="utf-8")
+        write_aiperf_export(
+            mod_dir / "client_raw", tok_s_per_unit=140.0, physical_device_count=16, concurrency=12
+        )
+        SS.atomic_write_json(mod_dir / "launch_delta.json", {"env_vars": {}})
+        proof = {
+            "proof_type": "log_marker",
+            "locator": "NEW_KERNEL_HIT",
+            "expected_predicate": "count > 0",
+            "forbidden_fallbacks": ["FALLBACK_TRIGGERED"],
+        }
+        SS.atomic_write_json(
+            mod_dir / "worker_result.json",
+            {
+                "case_id": "mut_case",
+                "task_id": "t_01",
+                "round": 1,
+                "attempt": 1,
+                "base_commit_sha": sha,
+                "result_commit_sha": sha,
+                "status": "PASS",
+                "pixelwise_exact": True,
+                "activation_verified": True,
+                "activation_proof": proof,
+            },
+        )
+        SS.atomic_write_json(
+            att_dir / "wave_manifest.json",
+            {
+                "case_id": "mut_case",
+                "round": 1,
+                "attempt": 1,
+                "s2_mode": "DEV_OPT",
+                "round_intent": "perf_optimization",
+                "base_trunk": {"commit": sha},
+                "approved_task_ids": ["t_01"],
+                "tasks": [
+                    {
+                        "task_id": "t_01",
+                        "role": "worker",
+                        "status": "APPROVED_FOR_S3",
+                        "node_count_requested": 1,
+                        "pixelwise_exact": True,
+                        "activation_proof": proof,
+                    }
+                ],
+            },
+        )
+
+        lsh, bsh = s3_dir / "engine_launch.sh", s3_dir / "client_bench.sh"
+        lsh.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        bsh.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        sums = {
+            "engine_launch.sh": SS._sha256_file(lsh),
+            "client_bench.sh": SS._sha256_file(bsh),
+        }
+
+        # Two C12 points: slow/violating row FIRST, fast/compliant TP4/DP8 row SECOND (kills _rank mutation!)
+        probed = [
+            {
+                "concurrency": 12,
+                "pool_config": {"tp": 8, "dp": 4},
+                "tok_s_per_unit": 200.0,
+                "metrics": {"ttft_ms": 2500.0},  # Violates 1000ms SLA!
+            },
+            {
+                "concurrency": 12,
+                "pool_config": {"tp": 4, "dp": 8},
+                "tok_s_per_unit": 165.0,
+                "metrics": {"ttft_ms": 400.0},  # Passes SLA!
+            },
+        ]
+        SS.atomic_write_json(
+            s3_dir / "abba_verdict.json",
+            {
+                "passed": True,
+                "abba_verified": True,
+                "selection_method": "narrow_sweep",
+                "selected_concurrency": 12,
+                "pool_config": {"tp": 4, "dp": 8},
+                "measured_tok_s_per_unit": 165.0,
+                "metrics": {"ttft_ms": 400.0},
+                "probed_points": probed,
+            },
+        )
+
+        # Mutation Check 1 (_verify_s3_pool_config): mismatched locked pool_config (TP8/DP4 vs TP4/DP8) MUST FAIL!
+        (s3_dir / "engine_logs" / "abba.log").write_text("NEW_KERNEL_HIT=5\n", encoding="utf-8")
+        SS.atomic_write_json(
+            s3_dir / "handoff_manifest.json",
+            {
+                "commit_sha": sha,
+                "merged_task_ids": ["t_01"],
+                "locked_operating_point": {
+                    "candidate_concurrency": 12,
+                    "pool_config": {"tp": 8, "dp": 4},
+                },
+                "sha256_checksums": sums,
+            },
+        )
+        r_bad_pool = V.verify_bundle(s3_dir, spec, ls, mode="s3_gate", case_dir=case_dir)
+        assert r_bad_pool.passed is False
+        assert r_bad_pool.gate_code == C.G15_FORMAL_CONTRACT_VIOLATION
+
+        # Fix locked pool_config to TP4/DP8 -> now passes (also proving _rank picked the compliant TP4/DP8 row!)
+        SS.atomic_write_json(
+            s3_dir / "handoff_manifest.json",
+            {
+                "commit_sha": sha,
+                "merged_task_ids": ["t_01"],
+                "locked_operating_point": {
+                    "candidate_concurrency": 12,
+                    "pool_config": {"tp": 4, "dp": 8},
+                },
+                "sha256_checksums": sums,
+            },
+        )
+        r_ok = V.verify_bundle(s3_dir, spec, ls, mode="s3_gate", case_dir=case_dir)
+        assert r_ok.passed is True, r_ok.violations
+
+        # Mutation Check 2 (_add_p): FALLBACK_TRIGGERED=1 appearing ONLY in s3_bundle/engine_logs MUST FAIL G13!
+        (s3_dir / "engine_logs" / "abba.log").write_text(
+            "NEW_KERNEL_HIT=5 FALLBACK_TRIGGERED=1\n", encoding="utf-8"
+        )
+        r_fb = V.verify_bundle(s3_dir, spec, ls, mode="s3_gate", case_dir=case_dir)
+        assert r_fb.passed is False
+        assert r_fb.gate_code == C.G13_ACTIVATION_PROOF_UNMET
+
+
+# ===========================================================================
+# 11. rsi/adapters/aiperf.py (5 new helpers + #7766829999 4-group layout/order parity)
+# ===========================================================================
+
+
+class TestAiperfRecordsAnd7766829999Unit:
+    """Direct behavior tests for aiperf record/timestamp/outcome helpers and #7766829999 parity."""
+
+    def test_descriptor_row_ts_seconds_span_outcome_counts_and_normalize_records(self) -> None:
+        from rsi.adapters import aiperf as AP
+
+        # 1. _is_descriptor_row
+        assert AP._is_descriptor_row(
+            {"metric": "time_to_first_token", "value": 120.0, "unit": "ms"}
+        )
+        assert AP._is_descriptor_row({"name": "ttft", "p99": 250.0})
+        assert AP._is_descriptor_row({"metric": "itl", "unit": "ms"})
+        assert not AP._is_descriptor_row({"metric": "   ", "value": 1.0})
+        assert not AP._is_descriptor_row({"value": 1.0, "unit": "ms"})
+        assert not AP._is_descriptor_row({"metric": "ttft", "note": "meta"})
+
+        # 2. _parse_ts_seconds (scaled numeric, ISO strings with Z/+00:00, {value, unit} dicts)
+        assert AP._parse_ts_seconds(1_500_000_000, 1e-9) == pytest.approx(1.5)
+        assert AP._parse_ts_seconds("not_num", 1e-9) is None
+        t0 = AP._parse_ts_seconds("2026-01-01T00:00:00Z", None)
+        t1 = AP._parse_ts_seconds("2026-01-01T00:01:40+00:00", None)
+        assert t0 is not None and t1 is not None
+        assert (t1 - t0) == pytest.approx(100.0)
+        assert AP._parse_ts_seconds("not-an-iso-ts", None) is None
+        assert AP._parse_ts_seconds({"value": 2500.0, "unit": "ms"}, None) == pytest.approx(2.5)
+        assert AP._parse_ts_seconds({"avg": 2.0, "unit": "min"}, None) == pytest.approx(120.0)
+        assert AP._parse_ts_seconds({"value": 10.0, "unit": "unknown_unit"}, None) is None
+
+        # 3. _measured_timestamp_span (dict layers + records fallback + empty/inverted)
+        assert AP._measured_timestamp_span(
+            ({"started_at": "2026-01-01T00:00:00Z", "ended_at": "2026-01-01T00:01:40Z"},), []
+        ) == pytest.approx(100.0)
+        assert AP._measured_timestamp_span(
+            (
+                {
+                    "start_time": {"value": 10.0, "unit": "s"},
+                    "end_time": {"value": 70000.0, "unit": "ms"},
+                },
+            ),
+            [],
+        ) == pytest.approx(60.0)
+        assert AP._measured_timestamp_span(({"start_ms": 1000, "end_ms": 51000},), []) == (
+            pytest.approx(50.0)
+        )
+        rec_ts = [
+            {"timing": {"start_time_s": 20.0, "end_time_s": 40.0}},
+            {"metrics": {"start_time_s": 10.0, "end_time_s": 90.0}},
+        ]
+        assert AP._measured_timestamp_span(({},), rec_ts) == pytest.approx(80.0)
+        assert AP._measured_timestamp_span(({"start_s": 50.0, "end_s": 50.0},), []) == 0.0
+
+        # 4. _record_outcome_counts
+        assert AP._record_outcome_counts(
+            [{"is_error": False}, {"is_error": True}, {"is_error": False}]
+        ) == (2, 1)
+        assert AP._record_outcome_counts(
+            [
+                {"status": "ok"},
+                {"error": "HTTP 500"},
+                {"status": "failed"},
+                {"status": "succeeded"},
+            ]
+        ) == (2, 2)
+        assert AP._record_outcome_counts([{"status": "pending"}, {"error": "timeout"}]) == (None, 1)
+        assert AP._record_outcome_counts([{"ttft": 10.0}]) == (None, None)
+        assert AP._record_outcome_counts([]) == (None, None)
+
+        # 5. _normalize_records direct unit conversion, additive sum, non-dict skip & conflict guard
+        vals, units = AP._normalize_records(
+            [
+                "ignored-non-dict",
+                {"metric": "output_token_throughput", "value": 1.6, "unit": "ktok/s"},
+                {"completion_tokens": 40, "time_to_first_token": {"value": 3.0, "unit": "s"}},
+                {"completion_tokens": 60, "time_to_first_token": {"value": 3000.0, "unit": "ms"}},
+            ],
+            {},
+        )
+        assert vals["output_token_throughput"] == pytest.approx(1600.0)
+        assert vals["time_to_first_token"] == pytest.approx(3000.0)
+        assert vals["completion_tokens_sum"] == pytest.approx(100.0)
+        assert "ktok/s" in units["output_token_throughput"]
+        assert set(units["time_to_first_token"].split(",")) == {"ms", "s"}
+
+        with pytest.raises(C.AdapterSchemaError) as exc_conf:
+            AP._normalize_records(
+                [
+                    {"metric": "output_token_throughput", "value": 1600.0, "unit": "tokens/sec"},
+                    {"metric": "output_token_throughput", "value": 2.0, "unit": "ktok/s"},
+                ],
+                {},
+            )
+        assert exc_conf.value.code == AP.SCHEMA_CONFLICTING_METRICS
+
+    @pytest.mark.parametrize("layout", ["flat", "nested", "mixed"])
+    def test_7766829999_group1_duration_submission_invalid_and_error_rate(
+        self, tmp_path: Path, layout: str
+    ) -> None:
+        from rsi.adapters import aiperf as AP
+
+        base: dict[str, Any] = {
+            "schema_version": "1.4",
+            "aiperf_version": "0.13.0",
+            "is_complete": True,
+            "was_cancelled": False,
+            "cancelled_request_count": 0,
+            "in_flight_at_exit": 0,
+            "input_config": {
+                "phases": [
+                    {"name": "profiling", "kind": "profiling", "duration": 600, "concurrency": 16}
+                ]
+            },
+            "metadata": {"submission_valid": True},
+        }
+        tps_leaf = {"avg": 1600.0, "unit": "tokens/sec"}
+        dur_leaf = {"avg": 510.0, "unit": "sec"}
+        err_leaf = {"avg": 2.0, "unit": "%"}
+
+        if layout == "flat":
+            payload = {
+                **base,
+                "output_token_throughput": tps_leaf,
+                "benchmark_duration": dur_leaf,
+                "request_error_rate": err_leaf,
+            }
+        elif layout == "nested":
+            payload = {
+                **base,
+                "metrics": {
+                    "output_token_throughput": tps_leaf,
+                    "benchmark_duration": dur_leaf,
+                    "request_error_rate": err_leaf,
+                },
+            }
+        else:
+            # Mixed: move output_token_throughput to top level while keeping duration=510s & 2% error nested
+            payload = {
+                **base,
+                "output_token_throughput": tps_leaf,
+                "metrics": {
+                    "benchmark_duration": dur_leaf,
+                    "request_error_rate": err_leaf,
+                },
+            }
+
+        raw_dir = tmp_path / f"g1_{layout}"
+        _write_json(raw_dir / "profile_export_aiperf.json", payload)
+        exp = AP.parse_aiperf_export(raw_dir, physical_device_count=8)
+        assert exp.concurrency == 16
+        assert exp.duration_s == pytest.approx(510.0)
+        assert exp.submission_valid is False
+        assert exp.error_rate == pytest.approx(0.02)
+        assert exp.tok_s_per_unit == pytest.approx(200.0)
+
+    @pytest.mark.parametrize(
+        ("row_kind", "reversed_order"),
+        [
+            ("request_rows", False),
+            ("request_rows", True),
+            ("descriptor_rows", False),
+            ("descriptor_rows", True),
+        ],
+    )
+    def test_7766829999_group2_records_order_independent_units_and_descriptors(
+        self, tmp_path: Path, row_kind: str, reversed_order: bool
+    ) -> None:
+        from rsi.adapters import aiperf as AP
+
+        if row_kind == "request_rows":
+            rows: list[dict[str, Any]] = [
+                {
+                    "output_token_throughput": {"value": 1600.0, "unit": "tokens/sec"},
+                    "time_to_first_token": {"value": 3000.0, "unit": "ms"},
+                    "is_error": False,
+                },
+                {
+                    "output_token_throughput": {"value": 1.6, "unit": "ktok/s"},
+                    "time_to_first_token": {"value": 3.0, "unit": "s"},
+                    "is_error": False,
+                },
+            ]
+        else:
+            rows = [
+                {"metric": "output_token_throughput", "value": 1600.0, "unit": "tokens/sec"},
+                {"name": "output_token_throughput", "value": 1.6, "unit": "ktok/s"},
+                {"metric": "time_to_first_token", "value": 3000.0, "unit": "ms", "p99": 3200.0},
+                {"name": "time_to_first_token", "value": 3.0, "unit": "s", "p99": 3.2},
+            ]
+        if reversed_order:
+            rows = list(reversed(rows))
+
+        payload = {
+            "schema_version": "1.4",
+            "aiperf_version": "0.13.0",
+            "is_complete": True,
+            "was_cancelled": False,
+            "start_time": "2026-01-01T00:00:00Z",
+            "end_time": "2026-01-01T00:10:00Z",
+            "records": rows,
+        }
+        raw_dir = tmp_path / f"g2_{row_kind}_{reversed_order}"
+        _write_json(raw_dir / "profile_export_aiperf.json", payload)
+        exp = AP.parse_aiperf_export(raw_dir, physical_device_count=8)
+        assert exp.tok_s_per_unit == pytest.approx(200.0)
+        assert exp.ttft_ms == pytest.approx(3000.0)
+        assert exp.duration_s == pytest.approx(600.0)
+        if row_kind == "descriptor_rows":
+            assert exp.metrics["ttft_p99_ms"] == pytest.approx(3200.0)
+
+    @pytest.mark.parametrize("layout", ["flat", "nested"])
+    def test_7766829999_group3_error_rate_counts_and_missing_evidence_nan(
+        self, tmp_path: Path, layout: str
+    ) -> None:
+        from rsi.adapters import aiperf as AP
+
+        def _wrap(metrics_fields: dict[str, Any], extra_top: dict[str, Any] | None = None) -> Path:
+            base: dict[str, Any] = {
+                "schema_version": "1.4",
+                "aiperf_version": "0.13.0",
+                "is_complete": True,
+                "was_cancelled": False,
+                **(extra_top or {}),
+            }
+            core = {
+                "output_token_throughput": {"avg": 1600.0, "unit": "tokens/sec"},
+                "benchmark_duration": {"avg": 600.0, "unit": "sec"},
+                **metrics_fields,
+            }
+            payload = {**base, **core} if layout == "flat" else {**base, "metrics": core}
+            d = tmp_path / f"g3_{layout}_{len(list(tmp_path.iterdir()))}"
+            _write_json(d / "profile_export_aiperf.json", payload)
+            return d
+
+        # Case A: 99 completed + 1 error -> 0.01
+        d_99_1 = _wrap(
+            {"completed_request_count": {"avg": 99, "unit": "requests"}},
+            extra_top={"error_summary": [{"error": "timeout", "count": 1}]},
+        )
+        exp_a = AP.parse_aiperf_export(d_99_1, physical_device_count=8)
+        assert exp_a.error_rate == pytest.approx(0.01)
+        assert exp_a.metrics["error_rate"] == pytest.approx(0.01)
+
+        # Case B: 98 completed + error_request_count=2 -> 0.02
+        d_98_2 = _wrap(
+            {
+                "completed_request_count": {"avg": 98, "unit": "requests"},
+                "error_request_count": 2,
+            }
+        )
+        exp_b = AP.parse_aiperf_export(d_98_2, physical_device_count=8)
+        assert exp_b.error_rate == pytest.approx(0.02)
+        assert exp_b.metrics["error_rate"] == pytest.approx(0.02)
+
+        # Case C: missing error evidence -> NaN and excluded from metrics dict
+        d_none = _wrap({"completed_request_count": {"avg": 100, "unit": "requests"}})
+        exp_c = AP.parse_aiperf_export(d_none, physical_device_count=8)
+        assert math.isnan(exp_c.error_rate)
+        assert "error_rate" not in exp_c.metrics
+
+    @pytest.mark.parametrize("layout", ["flat", "nested"])
+    @pytest.mark.parametrize("duration_src", ["explicit_metric", "iso_timestamps"])
+    def test_7766829999_group4_strict_output_throughput_ignores_combined_180(
+        self, tmp_path: Path, layout: str, duration_src: str
+    ) -> None:
+        from rsi.adapters import aiperf as AP
+
+        # Input=100, Output=80 (via 8000 total_output_tokens / 100s), Combined=180 -> MUST yield 80, NEVER 180
+        metrics_body: dict[str, Any] = {
+            "input_token_throughput": {"avg": 100.0, "unit": "tokens/sec"},
+            "total_token_throughput": {"avg": 180.0, "unit": "tokens/sec"},
+            "token_throughput": {"avg": 180.0, "unit": "tokens/sec"},
+            "total_output_tokens": {"value": 8000, "unit": "tokens"},
+        }
+        top: dict[str, Any] = {
+            "schema_version": "1.4",
+            "aiperf_version": "0.13.0",
+            "is_complete": True,
+            "was_cancelled": False,
+        }
+        if duration_src == "explicit_metric":
+            metrics_body["benchmark_duration"] = {"avg": 100.0, "unit": "sec"}
+        else:
+            top["start_time"] = "2026-01-01T00:00:00Z"
+            top["end_time"] = "2026-01-01T00:01:40Z"
+
+        payload = {**top, **metrics_body} if layout == "flat" else {**top, "metrics": metrics_body}
+        raw_dir = tmp_path / f"g4_{layout}_{duration_src}"
+        _write_json(raw_dir / "profile_export_aiperf.json", payload)
+        exp = AP.parse_aiperf_export(raw_dir, physical_device_count=1)
+        assert exp.duration_s == pytest.approx(100.0)
+        assert exp.total_tok_s == pytest.approx(80.0)
+        assert exp.tok_s_per_unit == pytest.approx(80.0)
+
+
+# ===========================================================================
+# 12. rsi/verifier.py (5 pool_config functions + #7766862636 attribution & fallback checks)
+# ===========================================================================
+
+
+class TestVerifierPoolConfigAnd7766862636Unit:
+    """Direct unit tests for effective pool_config helpers, G15 pool mismatch, G13 fallback-only, and _base_commit."""
+
+    def test_pool_config_norm_extract_and_mismatch_helpers(self) -> None:
+        # _norm_pool_val
+        assert V._norm_pool_val(True) is True
+        assert V._norm_pool_val(4.0) == 4 and isinstance(V._norm_pool_val(4.0), int)
+        assert V._norm_pool_val(1.5) == pytest.approx(1.5)
+        assert V._norm_pool_val(" 8 ") == 8
+        assert V._norm_pool_val("-2") == -2
+        assert V._norm_pool_val(" Prefill ") == "prefill"
+        assert V._norm_pool_val({"TP-Size": "4", "dp_size": 8.0, "skip": None}) == {
+            "tp": 4,
+            "dp": 8,
+        }
+        assert V._norm_pool_val(["raw"]) == ["raw"]
+
+        # _norm_pool_map
+        assert V._norm_pool_map(
+            {
+                "tensor_parallel_size": "4",
+                "data-parallel-size": 8.0,
+                "pipeline_parallel": 1,
+                "ep_size": "2",
+                "unused": None,
+            }
+        ) == {"tp": 4, "dp": 8, "pp": 1, "ep": 2}
+
+        # _extract_pool_from_dict (explicit pool object vs implicit flat keys)
+        assert V._extract_pool_from_dict({"pool_config": {"TP": "4", "DP": 8}, "tp": 99}) == (
+            {"tp": 4, "dp": 8},
+            True,
+        )
+        assert V._extract_pool_from_dict(
+            {"operating_point": {"pool_config": {"tensor_parallel_size": 8, "dp_size": 4}}}
+        ) == ({"tp": 8, "dp": 4}, True)
+        assert V._extract_pool_from_dict(
+            {"tensor_parallel_size": 8, "dp_size": 4, "custom_role": "Decode", "ignored": 123},
+            extra_keys=("custom_role",),
+        ) == ({"tp": 8, "dp": 4, "custom_role": "decode"}, False)
+
+        # _pool_mismatch
+        assert V._pool_mismatch({}, {"tp": 8}, explicit=True) is False
+        assert V._pool_mismatch({"tp": 4, "dp": 8}, {}, explicit=True) is False
+        assert V._pool_mismatch({"tp": 4, "dp": 8}, {"tp": 8, "dp": 4}, explicit=False) is True
+        assert V._pool_mismatch({"tp": 4, "dp": 8}, {"tp": 4, "dp": 8, "ep": 2}, explicit=True)
+        assert not V._pool_mismatch({"tp": 4, "dp": 8}, {"tp": 4, "dp": 8, "ep": 2}, explicit=False)
+        assert not V._pool_mismatch({"tp": 4, "dp": 8}, {"tp": 4, "dp": 8}, explicit=True)
+
+    @pytest.mark.parametrize(
+        "artifact_kind",
+        ["effective_config", "health_endpoints", "client_raw", "engine_logs"],
+    )
+    def test_verify_effective_pool_config_conflict_g15_and_match_pass(
+        self, tmp_path: Path, artifact_kind: str
+    ) -> None:
+        from rsi.adapters import aiperf as AP
+
+        locked_pool = {"tp": 4, "dp": 8}
+        wrong_pool = {"tp": 8, "dp": 4}
+        spec = build_case_spec(case_id="pool_chk", node_count=4, devices_per_node=8)
+        run_dir = tmp_path / f"run_{artifact_kind}"
+        write_formal_run_bundle(
+            run_dir,
+            commit_c=DEFAULT_BASE_COMMIT,
+            reported_device_count=32,
+            concurrency=16,
+            duration_s=600.0,
+        )
+        export = AP.parse_aiperf_export(run_dir / "client_raw", physical_device_count=32)
+        cache_z = read_json(run_dir / "pre_score_cache_zero.json")
+        run_inv = read_json(run_dir / "run_invocation.json")
+        run_inv["locked_operating_point"] = {
+            "pool_config": locked_pool,
+            "candidate_concurrency": 16,
+        }
+
+        def _write_artifact(pool: dict[str, int]) -> None:
+            if artifact_kind == "effective_config":
+                _write_json(
+                    run_dir / "effective_config.json", {"pool_config": pool, "concurrency": 16}
+                )
+            elif artifact_kind == "health_endpoints":
+                payload: Any = (
+                    {"endpoints": [{"url": "http://127.0.0.1:8000", "pool_config": pool}]}
+                    if pool == wrong_pool
+                    else [{"url": "http://127.0.0.1:8000", "pool_config": pool}]
+                )
+                _write_json(run_dir / "health_endpoints.json", payload)
+            elif artifact_kind == "client_raw":
+                _write_json(
+                    run_dir / "client_raw" / "server_meta.json",
+                    {"metadata": {"pool_config": pool}},
+                )
+            else:
+                lp = run_dir / "engine_logs" / "startup.jsonl"
+                lp.parent.mkdir(parents=True, exist_ok=True)
+                lp.write_text(
+                    json.dumps({"event": "engine_boot", "pool_config": pool}) + "\n",
+                    encoding="utf-8",
+                )
+
+        # Mismatched observed pool_config (TP8/DP4 vs locked TP4/DP8) -> violation + G15
+        _write_artifact(wrong_pool)
+        viols_bad = V.verify_effective_pool_config(
+            run_dir, locked_pool=locked_pool, locked_concurrency=16
+        )
+        assert viols_bad and any("effective pool_config mismatch" in msg for msg in viols_bad)
+        fres_bad = V.verify_formal_contract(
+            export, cache_z, spec, run_invocation=run_inv, run_dir=run_dir
+        )
+        assert fres_bad.passed is False
+        assert fres_bad.gate_code == C.G15_FORMAL_CONTRACT_VIOLATION
+
+        # Matching observed pool_config (TP4/DP8 == locked TP4/DP8) -> empty violations + PASS
+        _write_artifact(locked_pool)
+        assert (
+            V.verify_effective_pool_config(run_dir, locked_pool=locked_pool, locked_concurrency=16)
+            == []
+        )
+        fres_ok = V.verify_formal_contract(
+            export, cache_z, spec, run_invocation=run_inv, run_dir=run_dir
+        )
+        assert fres_ok.passed is True, fres_ok.violations
+
+        # Early return when no locked pool/concurrency provided & concurrency mismatch branch
+        assert V.verify_effective_pool_config(run_dir) == []
+        if artifact_kind == "effective_config":
+            _write_json(
+                run_dir / "effective_config.json", {"pool_config": locked_pool, "concurrency": 32}
+            )
+            c_viols = V.verify_effective_pool_config(
+                run_dir, locked_pool=locked_pool, locked_concurrency=16
+            )
+            assert any("concurrency mismatch" in m for m in c_viols)
+            (run_dir / "effective_config.json").write_text("{bad-json", encoding="utf-8")
+            j_viols = V.verify_effective_pool_config(
+                run_dir, locked_pool=locked_pool, locked_concurrency=16
+            )
+            assert any("invalid effective_config.json" in m for m in j_viols)
+
+    def test_7766862636_check_forbidden_fallbacks_only_and_base_commit_conflict(
+        self, tmp_path: Path
+    ) -> None:
+        run_dir = tmp_path / "formal_fb_run"
+        elog = run_dir / "engine_logs" / "formal.log"
+        elog.parent.mkdir(parents=True, exist_ok=True)
+
+        proof_spec = {
+            "proof_type": "log_marker",
+            "locator": "POSITIVE_KERNEL_MARKER_NOT_LOGGED",
+            "expected_predicate": "count > 0",
+            "forbidden_fallbacks": ["FALLBACK_SLOW"],
+        }
+
+        # No positive locator log present & no fallback triggered -> PASS
+        elog.write_text("INFO engine ready steady_state=1 FALLBACK_SLOW=0\n", encoding="utf-8")
+        res_clean = V.check_forbidden_fallbacks_only(run_dir, [proof_spec])
+        assert res_clean.activated is True
+        assert res_clean.matched_fallbacks == []
+        assert res_clean.gate_code is None
+        assert V.check_forbidden_fallbacks_only(run_dir, None).activated is True
+
+        # FALLBACK_SLOW=1 appears -> MUST block with G13_ACTIVATION_PROOF_UNMET
+        elog.write_text("WARN kernel degraded FALLBACK_SLOW=1\n", encoding="utf-8")
+        res_hit = V.check_forbidden_fallbacks_only(run_dir, [proof_spec])
+        assert res_hit.activated is False
+        assert res_hit.gate_code == C.G13_ACTIVATION_PROOF_UNMET
+        assert res_hit.matched_fallbacks == ["FALLBACK_SLOW"]
+
+        # String-form spec also detects FALLBACK_SLOW
+        res_str = V.check_forbidden_fallbacks_only(run_dir, "FALLBACK_SLOW")
+        assert res_str.activated is False
+        assert res_str.gate_code == C.G13_ACTIVATION_PROOF_UNMET
+
+        # daemon._base_commit conflict (commit != commit_sha) MUST raise G15_FORMAL_CONTRACT_VIOLATION
+        wm_conflict = {
+            "base_trunk": {"commit": DEFAULT_BASE_COMMIT, "commit_sha": DEFAULT_CAND_COMMIT}
+        }
+        with pytest.raises(C.GateError) as exc_info:
+            daemon._base_commit(wm_conflict, {}, {})
+        assert exc_info.value.gate_code == C.G15_FORMAL_CONTRACT_VIOLATION
+
+        # Consistent commit / commit_sha (case-insensitive) & fallback section resolution succeed
+        wm_same = {
+            "base_trunk": {
+                "commit": DEFAULT_BASE_COMMIT.lower(),
+                "commit_sha": DEFAULT_BASE_COMMIT.upper(),
+            }
+        }
+        assert daemon._base_commit(wm_same, {}, {}) == DEFAULT_BASE_COMMIT.lower()
+        assert (
+            daemon._base_commit({}, {"working_trunk": {"commit": DEFAULT_CAND_COMMIT}}, {})
+            == DEFAULT_CAND_COMMIT
+        )
+
+
+# ===========================================================================
+# 13. rsi/wave_scheduler.py (2 profiler ref helpers + #7767182958 8-GPU 4-row quarantine & resume)
+# ===========================================================================
+
+
+class TestWaveSchedulerProfilerAnd7767182958Unit:
+    """Direct tests for _collect_declared_paths, _resolve_profiler_ref, and #7767182958 8-GPU quarantine."""
+
+    def test_collect_declared_paths_and_resolve_profiler_ref(self, tmp_path: Path) -> None:
+        # 1. _collect_declared_paths
+        assert WS._collect_declared_paths(None) == []
+        assert WS._collect_declared_paths("client_raw/out.json") == ["client_raw/out.json"]
+        assert WS._collect_declared_paths("   ") is None
+        assert WS._collect_declared_paths(["a.json", " b.json "]) == ["a.json", "b.json"]
+        assert WS._collect_declared_paths(["a.json", ""]) is None
+        assert WS._collect_declared_paths([123]) is None
+        assert WS._collect_declared_paths({"raw": "a.json", "extra": ["b.json"], "opt": None}) == [
+            "a.json",
+            "b.json",
+        ]
+        assert WS._collect_declared_paths({"bad": ""}) is None
+        assert WS._collect_declared_paths(42) is None
+
+        # 2. _resolve_profiler_ref
+        repo_root = tmp_path / "repo"
+        case_dir = repo_root / "cases" / "c_prof"
+        task_dir = case_dir / "rounds" / "r1" / "attempt_1" / "module_runs" / "p_01"
+        task_dir.mkdir(parents=True)
+
+        task_ev = task_dir / "client_raw" / "trace.json"
+        task_ev.parent.mkdir(parents=True)
+        task_ev.write_text('{"ok": true}\n', encoding="utf-8")
+
+        case_ev = case_dir / "workload_replay.json"
+        case_ev.write_text('{"ok": true}\n', encoding="utf-8")
+
+        outside_ev = tmp_path / "outside_secret.txt"
+        outside_ev.write_text("secret\n", encoding="utf-8")
+
+        sym_ev = task_dir / "client_raw" / "sym.json"
+        sym_ev.symlink_to(task_ev)
+
+        assert (
+            WS._resolve_profiler_ref("", task_dir=task_dir, case_dir=case_dir, repo_root=repo_root)
+            is None
+        )
+        assert (
+            WS._resolve_profiler_ref(
+                "bad\x00path", task_dir=task_dir, case_dir=case_dir, repo_root=repo_root
+            )
+            is None
+        )
+        assert (
+            WS._resolve_profiler_ref(
+                "client_raw/trace.json", task_dir=task_dir, case_dir=case_dir, repo_root=repo_root
+            )
+            == task_ev.resolve()
+        )
+        assert (
+            WS._resolve_profiler_ref(
+                "workload_replay.json", task_dir=task_dir, case_dir=case_dir, repo_root=repo_root
+            )
+            == case_ev.resolve()
+        )
+        assert (
+            WS._resolve_profiler_ref(
+                str(task_ev), task_dir=task_dir, case_dir=case_dir, repo_root=repo_root
+            )
+            == task_ev.resolve()
+        )
+        # Missing, symlink, relative escape, and outside absolute paths all rejected
+        assert (
+            WS._resolve_profiler_ref(
+                "client_raw/missing.json", task_dir=task_dir, case_dir=case_dir, repo_root=repo_root
+            )
+            is None
+        )
+        assert (
+            WS._resolve_profiler_ref(
+                "client_raw/sym.json", task_dir=task_dir, case_dir=case_dir, repo_root=repo_root
+            )
+            is None
+        )
+        assert (
+            WS._resolve_profiler_ref(
+                str(sym_ev), task_dir=task_dir, case_dir=case_dir, repo_root=repo_root
+            )
+            is None
+        )
+        assert (
+            WS._resolve_profiler_ref(
+                str(outside_ev), task_dir=task_dir, case_dir=case_dir, repo_root=repo_root
+            )
+            is None
+        )
+        assert (
+            WS._resolve_profiler_ref(
+                "../../../../../../../outside_secret.txt",
+                task_dir=task_dir,
+                case_dir=case_dir,
+                repo_root=repo_root,
+            )
+            is None
+        )
+
+    def test_execute_wave_profiler_evidence_paths_valid_vs_invalid(self, tmp_path: Path) -> None:
+        repo_root = tmp_path / "repo"
+        case_dir = repo_root / "cases" / "c_prof_wave"
+        round_dir = case_dir / "rounds" / "r1" / "attempt_1"
+        round_dir.mkdir(parents=True)
+        outside_ev = tmp_path / "outside_escape.log"
+        outside_ev.write_text("external data\n", encoding="utf-8")
+
+        spec = build_case_spec(case_id="c_prof_wave", node_count=5, devices_per_node=1)
+        _write_json(case_dir / "case_spec.json", spec)
+        ls = build_loop_state(case_id="c_prof_wave")
+        _write_json(case_dir / "loop_state.json", ls)
+
+        task_specs = [
+            {"task_id": "p_valid", "role": C.ROLE_PROFILER},
+            {"task_id": "p_missing", "role": C.ROLE_PROFILER},
+            {"task_id": "p_empty_file", "role": C.ROLE_PROFILER},
+            {"task_id": "p_escape", "role": C.ROLE_PROFILER},
+            {"task_id": "p_empty_json", "role": C.ROLE_PROFILER},
+        ]
+        pools = [
+            C.NodePool(f"pool_{i}", t["task_id"], [f"node-{i + 1:02d}"], 1, [])
+            for i, t in enumerate(task_specs)
+        ]
+
+        def _invoke(task: dict[str, Any], round_dir: Path, client_raw_dir: Path, **_kw: Any):
+            tid = str(task["task_id"])
+            tdir = round_dir / "module_runs" / tid
+            raw_ok = client_raw_dir / "raw_ok.json"
+            raw_ok.write_text('{"bw_gb_s": 900.0}\n', encoding="utf-8")
+
+            if tid == "p_empty_json":
+                _write_json(tdir / "worker_result.json", {})
+                return {"status": "COMPLETED", "exit_code": 0}
+
+            ev_paths: list[str]
+            if tid == "p_valid":
+                ev_paths = ["client_raw/raw_ok.json"]
+            elif tid == "p_missing":
+                ev_paths = ["client_raw/does_not_exist.json"]
+            elif tid == "p_empty_file":
+                empty_f = client_raw_dir / "zero_bytes.json"
+                empty_f.write_text("", encoding="utf-8")
+                ev_paths = ["client_raw/zero_bytes.json"]
+            else:
+                ev_paths = [str(outside_ev)]
+
+            _write_json(
+                tdir / "worker_result.json",
+                {
+                    "status": "PASS",
+                    "performance_summary": {"bw_gb_s": 900.0},
+                    "evidence_paths": ev_paths,
+                },
+            )
+            return {"status": "COMPLETED", "exit_code": 0}
+
+        def _clean_ok(nodes: list[str], **_kw: Any) -> dict[str, Any]:
+            return {
+                "logs_pulled": True,
+                "postrun_devices": [
+                    {
+                        "node_id": n,
+                        "device_index": 0,
+                        "mem_used_mib": 0,
+                        "active_pids": [],
+                        "health_ok": True,
+                        "clean_verified": True,
+                    }
+                    for n in nodes
+                ],
+            }
+
+        report = asyncio.run(
+            WS.execute_wave(
+                case_dir,
+                round_dir,
+                task_specs,
+                pools,
+                invoke_fn=_invoke,
+                cluster_exec_fn=_clean_ok,
+                spec=spec,
+                loop_state=ls,
+                repo_root=repo_root,
+            )
+        )
+        assert report.succeeded == ["p_valid"]
+        assert set(report.failed) == {"p_missing", "p_empty_file", "p_escape", "p_empty_json"}
+
+    @pytest.mark.parametrize(
+        "row_case",
+        [
+            "row1_8th_gpu_busy",
+            "row2_no_pid_nonzero_mem",
+            "row3_only_7_idle_missing_8th",
+            "row4_all_8_idle",
+        ],
+    )
+    def test_7767182958_eight_gpu_four_row_quarantine_and_resume_dispatch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, row_case: str
+    ) -> None:
+        def _device_rows(node_id: str, mode: str) -> list[dict[str, Any]]:
+            idle = [
+                {
+                    "node_id": node_id,
+                    "device_index": idx,
+                    "mem_used_mib": 0,
+                    "active_pids": [],
+                    "health_ok": True,
+                    "clean_verified": True,
+                }
+                for idx in range(7)
+            ]
+            if mode == "row3_only_7_idle_missing_8th":
+                return idle
+            if mode == "row1_8th_gpu_busy":
+                last = {
+                    "node_id": node_id,
+                    "device_index": 7,
+                    "mem_used_mib": 4096,
+                    "active_pids": [4242],
+                    "health_ok": True,
+                    "clean_verified": False,
+                }
+            elif mode == "row2_no_pid_nonzero_mem":
+                last = {
+                    "node_id": node_id,
+                    "device_index": 7,
+                    "mem_used_mib": 512,
+                    "active_pids": [],
+                    "health_ok": True,
+                    "clean_verified": False,
+                }
+            else:
+                last = {
+                    "node_id": node_id,
+                    "device_index": 7,
+                    "mem_used_mib": 0,
+                    "active_pids": [],
+                    "health_ok": True,
+                    "clean_verified": True,
+                }
+            return [*idle, last]
+
+        case_id = f"case_q8_{row_case}"
+        h = FakeClusterHarness(
+            tmp_path / row_case,
+            case_id=case_id,
+            node_ids=("node-01", "node-02"),
+            devices_per_node=8,
+        )
+        init_res = daemon.run_s0_freeze(h.case_dir, h.build_seed_spec_file(), h.seal_root)
+        hooks = h.make_daemon_hooks()
+
+        # Run S1 cleanly so cluster_model_recon.json (2 nodes x 8 GPUs) and Y0 baseline exist
+        asyncio.run(
+            daemon.run_s1_prepare(
+                h.case_dir,
+                init_res["case_spec"],
+                init_res["loop_state"],
+                repo_root=h.repo_root,
+                seal_root=h.seal_root,
+                hooks=hooks,
+            )
+        )
+
+        # Seed node-02 as initially quarantined in loop_state.json and re-seal HMAC
+        ls = read_json(h.case_dir / "loop_state.json")
+        ls["quarantined_nodes"] = ["node-02"]
+        SS.atomic_write_json(h.case_dir / "loop_state.json", ls)
+        SS.seal_case(h.case_dir, h.seal_root, ls["case_instance_id"])
+
+        # Schedule 2 single-node worker tasks per S2 wave so healthy vs recovered node dispatch is observable
+        def _plan_two_workers(req: dict[str, Any]) -> dict[str, Any]:
+            tid_plan = str(req["task_id"])
+            parts = tid_plan.split("_")
+            rnd, att = int(parts[0][1:]), int(parts[1][1:])
+            rdir = h.case_dir / "rounds" / f"r{rnd}" / f"attempt_{att}"
+            proof = {
+                "proof_type": "metric_counter",
+                "locator": "ACTIVATION_HIT",
+                "expected_predicate": "> 0",
+                "forbidden_fallbacks": ["FALLBACK_TRIGGERED"],
+            }
+            manifest = {
+                "schema_version": "rsi.wave_manifest.v1",
+                "case_id": case_id,
+                "round": rnd,
+                "attempt": att,
+                "s2_mode": C.S2_MODE_DEV_OPT,
+                "round_intent": C.INTENT_PERF_OPT,
+                "base_trunk": {"commit": h.base_commit},
+                "tasks": [
+                    {
+                        "task_id": f"r{rnd}_a{att}_t01",
+                        "role": C.ROLE_WORKER,
+                        "tier": C.TIER_MEDIUM,
+                        "status": "PENDING",
+                        "node_count_requested": 1,
+                        "pixelwise_exact": True,
+                        "activation_proof": proof,
+                        "kb_domains": ["decode"],
+                        "kb_ids": [],
+                    },
+                    {
+                        "task_id": f"r{rnd}_a{att}_t02",
+                        "role": C.ROLE_WORKER,
+                        "tier": C.TIER_MEDIUM,
+                        "status": "PENDING",
+                        "node_count_requested": 1,
+                        "pixelwise_exact": True,
+                        "activation_proof": proof,
+                        "kb_domains": ["decode"],
+                        "kb_ids": [],
+                    },
+                ],
+            }
+            _write_json(rdir / "wave_manifest.json", manifest)
+            return {"tool_calls_count": 2, "artifacts_ready": True}
+
+        h.set_task_handler("r1_a1_architect_plan", _plan_two_workers)
+        h.set_task_handler("r1_a2_architect_plan", _plan_two_workers)
+
+        probe_calls: list[tuple[str, list[str]]] = []
+
+        def _cluster_exec(
+            *,
+            nodes: list[str],
+            case_id: str,
+            run_tag: str,
+            engine_log_dir: Path,
+            action: str = "cleanup_and_probe",
+        ) -> dict[str, Any]:
+            _ = (case_id, run_tag)
+            engine_log_dir.mkdir(parents=True, exist_ok=True)
+            probe_calls.append((action, list(nodes)))
+            rows: list[dict[str, Any]] = []
+            for nid in nodes:
+                mode = row_case if nid == "node-02" else "row4_all_8_idle"
+                rows.extend(_device_rows(nid, mode))
+            return {"logs_pulled": True, "postrun_devices": rows}
+
+        hooks.cluster_exec_fn = _cluster_exec
+
+        # Wave 1: normal reprobe + S2 dispatch
+        inv_before_1 = len(h.invocations)
+        s2_a1 = asyncio.run(
+            daemon.run_s2_wave(
+                h.case_dir,
+                1,
+                1,
+                s2_mode=C.S2_MODE_DEV_OPT,
+                repo_root=h.repo_root,
+                seal_root=h.seal_root,
+                hooks=hooks,
+            )
+        )
+        assert ("probe_only", ["node-02"]) in probe_calls
+        w1 = [r for r in h.invocations[inv_before_1:] if r.role == C.ROLE_WORKER]
+        assert len(w1) == 2
+        assert len(s2_a1.approved_task_ids) == 2
+        ls_after_1 = read_json(h.case_dir / "loop_state.json")
+
+        if row_case == "row4_all_8_idle":
+            # Row 4: all 8 GPUs zeroed -> node-02 auto-unquarantined and receives real worker dispatch
+            assert ls_after_1["quarantined_nodes"] == []
+            dispatched_nodes = {tuple(r.allowed_nodes) for r in w1}
+            assert dispatched_nodes == {("node-01",), ("node-02",)}
+            return
+
+        # Rows 1, 2, 3: node-02 stays quarantined; all workers dispatched ONLY to healthy node-01
+        assert ls_after_1["quarantined_nodes"] == ["node-02"]
+        assert all(r.allowed_nodes == ["node-01"] for r in w1)
+
+        # Now run real `cli.main(["resume", ...])` and launch the next S2 wave -> node-02 STILL quarantined
+        monkeypatch.setenv("RSI_REPO_ROOT", str(h.repo_root))
+        monkeypatch.setenv("RSI_SEAL_ROOT", str(h.seal_root))
+        monkeypatch.delenv(C.ENV_ROLE, raising=False)
+        rc_resume = cli.main(["resume", "--case", case_id])
+        assert rc_resume == 0
+        assert read_json(h.case_dir / "loop_state.json")["quarantined_nodes"] == ["node-02"]
+
+        inv_before_2 = len(h.invocations)
+        s2_a2 = asyncio.run(
+            daemon.run_s2_wave(
+                h.case_dir,
+                1,
+                2,
+                s2_mode=C.S2_MODE_DEV_OPT,
+                repo_root=h.repo_root,
+                seal_root=h.seal_root,
+                hooks=hooks,
+            )
+        )
+        w2 = [r for r in h.invocations[inv_before_2:] if r.role == C.ROLE_WORKER]
+        assert len(w2) == 2
+        assert len(s2_a2.approved_task_ids) == 2
+        assert read_json(h.case_dir / "loop_state.json")["quarantined_nodes"] == ["node-02"]
+        assert all(r.allowed_nodes == ["node-01"] for r in w2)

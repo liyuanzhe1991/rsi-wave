@@ -809,13 +809,14 @@ def test_rev06_pre_audit_interrupt_resumes_audit_without_double_bench(tmp_path: 
             "postrun_devices": [
                 {
                     "node_id": n,
-                    "device_index": 0,
+                    "device_index": di,
                     "mem_used_mib": 0,
                     "active_pids": [],
                     "health_ok": True,
                     "clean_verified": True,
                 }
                 for n in kwargs["nodes"]
+                for di in range(8)
             ],
         }
 
@@ -825,9 +826,19 @@ def test_rev06_pre_audit_interrupt_resumes_audit_without_double_bench(tmp_path: 
                 interrupt_auditor_once["interrupt"] = False
                 raise KeyboardInterrupt("Simulated host interrupt before auditor finished!")
             out_p = Path(req["output_paths"][0])
+            rdir_a = out_p.parent
+            fsha = {
+                fn: daemon._sha256_file(rdir_a / fn)
+                for fn in ("meta_and_git.json", "run_invocation.json", "pre_score_cache_zero.json")
+                if (rdir_a / fn).is_file()
+            }
+            if (rdir_a / "client_raw").is_dir():
+                for fp in sorted((rdir_a / "client_raw").rglob("*")):
+                    if fp.is_file():
+                        fsha[fp.relative_to(rdir_a).as_posix()] = daemon._sha256_file(fp)
             state_store.atomic_write_json(
                 out_p,
-                {"verdict": "PASS", "commit_c": cand_sha},
+                {"verdict": "PASS", "commit_c": cand_sha, "files_sha256": fsha},
             )
             return SessionResult(
                 session_id="aud-1",

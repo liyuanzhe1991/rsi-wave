@@ -27,6 +27,8 @@ ClusterExecFn = Callable[
 
 _WORKER_PASS = frozenset({"PASS", "PASSED", "SUCCEEDED", "COMPLETED"})
 _PROFILER_FAIL = frozenset({"FAIL", "FAILED", "ERROR", "CRASHED", "ABORTED"})
+_PROFILER_METRIC_KEYS = ("performance_summary", "measurements", "metrics")
+_PROFILER_PATH_KEYS = ("evidence_paths", "raw_export_paths", "artifact_paths")
 _BAD_STATUS = frozenset({"QUARANTINED", "UNHEALTHY", "DOWN", "OFFLINE"})
 _PROBE_KEYS = ("device_idle_probe_cmd", "idle_probe_cmd", "device_probe_cmd")
 DEFAULT_CLEANUP_TIMEOUT_S = 60.0
@@ -185,6 +187,8 @@ def reap_stalled_workers(
             if engine_log_dirs and (ld := engine_log_dirs.get(tid)) is not None:
                 ld.mkdir(parents=True, exist_ok=True)
                 argv.extend(["--engine-log-dir", str(ld)])
+                if (dpn := _extract_devices_per_node(engine_log_dir=ld)) is not None:
+                    argv.extend(["--devices-per-node", str(dpn)])
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 subprocess.run(
                     argv,
@@ -196,12 +200,19 @@ def reap_stalled_workers(
     return stalled
 
 
-def _eval_cleanup(nodes: Sequence[str], payload: C.CleanupReceipt | dict[str, Any], q: set[str]):
+def _eval_cleanup(
+    nodes: Sequence[str],
+    payload: C.CleanupReceipt | dict[str, Any],
+    q: set[str],
+    *,
+    expected_devices_per_node: int | None = None,
+):
     if isinstance(payload, C.CleanupReceipt):
         q.update(payload.newly_quarantined)
         gc = C.G12_POSTRUN_DEVICE_NOT_IDLE if payload.newly_quarantined else payload.gate_code
         cn, nq = list(payload.clean_nodes), list(payload.newly_quarantined)
         return C.CleanupReceipt(payload.logs_pulled, cn, nq, gc)
+    req_dpn = expected_devices_per_node if (expected_devices_per_node or 0) > 0 else 1
 
     def _ok(d: dict[str, Any]) -> bool:
         m0 = float(d.get("mem_used_mib", 0) or 0) <= 0 and not (d.get("active_pids") or [])
@@ -211,6 +222,24 @@ def _eval_cleanup(nodes: Sequence[str], payload: C.CleanupReceipt | dict[str, An
             and d.get("clean_verified", True) is not False
         )
 
+    def _distinct_devs(items: list[dict[str, Any]]) -> int:
+        seen_idx: set[str] = set()
+        anon = 0
+        for item in items:
+            did = next(
+                (
+                    str(item[k]).strip()
+                    for k in ("device_index", "device_id", "gpu_id", "index", "uuid")
+                    if item.get(k) is not None and str(item[k]).strip()
+                ),
+                None,
+            )
+            if did is not None:
+                seen_idx.add(did)
+            else:
+                anon += 1
+        return len(seen_idx) + anon
+
     clean, dirty = [], []
     if isinstance(devs := payload.get("postrun_devices"), list):
         by_n: dict[str, list[dict[str, Any]]] = {n: [] for n in nodes}
@@ -218,11 +247,32 @@ def _eval_cleanup(nodes: Sequence[str], payload: C.CleanupReceipt | dict[str, An
             if isinstance(d, dict) and (nid := str(d.get("node_id") or "")) in by_n:
                 by_n[nid].append(d)
         for nid in nodes:
-            (clean if (by_n[nid] and all(_ok(d) for d in by_n[nid])) else dirty).append(nid)
+            rows = by_n[nid]
+            node_ok = bool(rows) and all(_ok(d) for d in rows) and _distinct_devs(rows) >= req_dpn
+            (clean if node_ok else dirty).append(nid)
     elif isinstance(nmap := payload.get("node_status"), dict):
         for nid in nodes:
-            (clean if (isinstance(st := nmap.get(nid), dict) and _ok(st)) else dirty).append(nid)
-    elif payload.get("all_devices_clean") is True:
+            st = nmap.get(nid)
+            if not isinstance(st, dict):
+                dirty.append(nid)
+                continue
+            if isinstance(nd := st.get("devices"), list):
+                rows = [d for d in nd if isinstance(d, dict)]
+                node_ok = (
+                    bool(rows) and all(_ok(d) for d in rows) and _distinct_devs(rows) >= req_dpn
+                )
+            else:
+                cnt = next(
+                    (
+                        v
+                        for k in ("idle_device_count", "clean_device_count", "device_count")
+                        if isinstance(v := st.get(k), int) and not isinstance(v, bool)
+                    ),
+                    None,
+                )
+                node_ok = _ok(st) and (cnt >= req_dpn if cnt is not None else req_dpn <= 1)
+            (clean if node_ok else dirty).append(nid)
+    elif payload.get("all_devices_clean") is True and req_dpn <= 1:
         clean.extend(nodes)
     else:
         dirty.extend(nodes)
@@ -231,16 +281,12 @@ def _eval_cleanup(nodes: Sequence[str], payload: C.CleanupReceipt | dict[str, An
     return C.CleanupReceipt(bool(payload.get("logs_pulled", False)), clean, dirty, gc)
 
 
-def _resolve_cluster_exec_options(
+def _resolve_spec_and_case_dir(
     *,
     spec: dict[str, Any] | None = None,
     case_dir: Path | None = None,
     engine_log_dir: Path | None = None,
-    exec_config_path: Path | None = None,
-    jump_cmd_template: str | None = None,
-    idle_probe_cmd: str | None = None,
-    cleanup_cmd_template: str | None = None,
-) -> tuple[Path | None, str | None, str | None, str | None, bool]:
+) -> tuple[dict[str, Any] | None, Path | None]:
     rs, rc = spec if isinstance(spec, dict) else None, case_dir
     if rs is None and case_dir is not None:
         rs, rc = _rjson_dict(Path(case_dir) / "case_spec.json"), Path(case_dir)
@@ -253,6 +299,49 @@ def _resolve_cluster_exec_options(
             if cur.parent == cur:
                 break
             cur = cur.parent
+    return rs, rc
+
+
+def _extract_devices_per_node(
+    *,
+    spec: dict[str, Any] | None = None,
+    case_dir: Path | None = None,
+    engine_log_dir: Path | None = None,
+) -> int | None:
+    rs, _ = _resolve_spec_and_case_dir(spec=spec, case_dir=case_dir, engine_log_dir=engine_log_dir)
+    if not isinstance(rs, dict):
+        return None
+    for src in (rs.get("target"), rs.get("cluster"), rs.get("hardware"), rs):
+        if isinstance(src, dict):
+            for key in ("devices_per_node", "gpus_per_node"):
+                raw = src.get(key)
+                if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+                    return raw
+            pdc, nc = src.get("physical_device_count"), src.get("node_count")
+            if (
+                isinstance(pdc, int)
+                and not isinstance(pdc, bool)
+                and isinstance(nc, int)
+                and not isinstance(nc, bool)
+                and nc > 0
+                and pdc >= nc
+                and pdc % nc == 0
+            ):
+                return pdc // nc
+    return None
+
+
+def _resolve_cluster_exec_options(
+    *,
+    spec: dict[str, Any] | None = None,
+    case_dir: Path | None = None,
+    engine_log_dir: Path | None = None,
+    exec_config_path: Path | None = None,
+    jump_cmd_template: str | None = None,
+    idle_probe_cmd: str | None = None,
+    cleanup_cmd_template: str | None = None,
+) -> tuple[Path | None, str | None, str | None, str | None, bool]:
+    rs, rc = _resolve_spec_and_case_dir(spec=spec, case_dir=case_dir, engine_log_dir=engine_log_dir)
     cc = c if (isinstance(rs, dict) and isinstance(c := rs.get("cluster"), dict)) else {}
     tc = t if (isinstance(rs, dict) and isinstance(t := rs.get("target"), dict)) else {}
     cfg_p = exec_config_path
@@ -289,10 +378,16 @@ async def verify_node_clean_or_quarantine(
     ldir.mkdir(parents=True, exist_ok=True)
     if not nodes:
         return C.CleanupReceipt(True, [], [], None)
+    dpn = _extract_devices_per_node(spec=spec, case_dir=case_dir, engine_log_dir=ldir)
     if cluster_exec_fn is not None:
         ckw = {"nodes": list(nodes), "case_id": case_id, "run_tag": run_tag}
         ckw |= {"engine_log_dir": ldir, "action": action}
-        return _eval_cleanup(nodes, await _maybe_await(cluster_exec_fn(**ckw)), quarantined_nodes)
+        return _eval_cleanup(
+            nodes,
+            await _maybe_await(cluster_exec_fn(**ckw)),
+            quarantined_nodes,
+            expected_devices_per_node=dpn,
+        )
     tool = (repo_root or _repo_root_default()).resolve() / "tools/managed_cluster_exec.py"
     rcpt_p = ldir / "exec_receipt.json"
     okw = {"spec": spec, "case_dir": case_dir, "engine_log_dir": ldir}
@@ -304,6 +399,8 @@ async def verify_node_clean_or_quarantine(
     argv = [sys.executable, str(tool), mode_flag, "--nodes", ",".join(nodes)]
     argv += ["--run-tag", run_tag, "--case-id", case_id, "--timeout-s", f"{eff_to:.1f}"]
     argv += ["--engine-log-dir", str(ldir), "--out-json", str(rcpt_p)]
+    if dpn is not None and dpn > 0:
+        argv.extend(["--devices-per-node", str(dpn)])
     opts = (("--config", str(cfg_p) if cfg_p else None), ("--jump-cmd-template", jt))
     for fl, val in (*opts, ("--idle-probe-cmd", pc), ("--cleanup-cmd-template", ct)):
         if val:
@@ -335,6 +432,136 @@ async def verify_node_clean_or_quarantine(
 async def cleanup_wave_nodes(nodes: list[str], **kwargs: Any) -> C.CleanupReceipt:
     """Convenience wrapper cleaning a batch of wave nodes and isolating any dirty ones."""
     return await verify_node_clean_or_quarantine(nodes, **kwargs)
+
+
+def _is_raw_artifact_file(path: Path, root: Path) -> bool:
+    if path.is_symlink() or not path.is_file():
+        return False
+    if path.name == "exec_receipt.json" or path.name.startswith("exec_receipt.json."):
+        return False
+    try:
+        if not path.resolve(strict=False).is_relative_to(root):
+            return False
+        return path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _dir_has_nonempty_raw_file(directory: Path, root: Path) -> bool:
+    if not directory.is_dir() or directory.is_symlink():
+        return False
+    return any(_is_raw_artifact_file(p, root) for p in directory.rglob("*"))
+
+
+def _collect_declared_paths(value: Any) -> list[str] | None:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        s = value.strip()
+        return [s] if s else None
+    if isinstance(value, (list, tuple)):
+        out: list[str] = []
+        for item in value:
+            if not isinstance(item, str) or not item.strip():
+                return None
+            out.append(item.strip())
+        return out
+    if isinstance(value, dict):
+        out = []
+        for v in value.values():
+            if v is None:
+                continue
+            sub = _collect_declared_paths(v)
+            if sub is None:
+                return None
+            out.extend(sub)
+        return out
+    return None
+
+
+def _resolve_profiler_ref(
+    raw: str,
+    *,
+    task_dir: Path,
+    case_dir: Path,
+    repo_root: Path | None,
+) -> Path | None:
+    if not raw or "\x00" in raw:
+        return None
+    t_real = task_dir.resolve(strict=False)
+    c_real = case_dir.resolve(strict=False)
+    r_real = (repo_root or _repo_root_default()).resolve(strict=False)
+    allowed_roots = (t_real, c_real, r_real)
+    cand_p = Path(os.path.expanduser(raw))
+    if cand_p.is_absolute():
+        if cand_p.is_symlink():
+            return None
+        try:
+            res = cand_p.resolve(strict=True)
+        except OSError:
+            return None
+        return res if any(res.is_relative_to(rt) for rt in allowed_roots) else None
+    for anchor in (t_real, c_real, r_real):
+        joined = anchor / cand_p
+        if not joined.exists():
+            continue
+        if joined.is_symlink():
+            return None
+        try:
+            res = joined.resolve(strict=True)
+        except OSError:
+            continue
+        if res.is_relative_to(anchor):
+            return res
+    return None
+
+
+def _verify_profiler_deliverable(
+    task_dir: Path,
+    worker_data: dict[str, Any] | None,
+    *,
+    case_dir: Path,
+    repo_root: Path | None = None,
+) -> bool:
+    if not isinstance(worker_data, dict) or not worker_data:
+        return False
+    wst = str(worker_data.get("status", "")).strip().upper()
+    if wst not in _WORKER_PASS:
+        return False
+    if not any(
+        isinstance(worker_data.get(k), dict) and bool(worker_data[k]) for k in _PROFILER_METRIC_KEYS
+    ):
+        return False
+    t_real = task_dir.resolve(strict=False)
+    has_raw = _dir_has_nonempty_raw_file(task_dir / "client_raw", t_real) or (
+        _dir_has_nonempty_raw_file(task_dir / "engine_logs", t_real)
+    )
+    if not has_raw:
+        return False
+    for key in _PROFILER_PATH_KEYS:
+        if key not in worker_data or worker_data[key] is None:
+            continue
+        declared = _collect_declared_paths(worker_data[key])
+        if declared is None:
+            return False
+        for raw in declared:
+            resolved = _resolve_profiler_ref(
+                raw, task_dir=task_dir, case_dir=case_dir, repo_root=repo_root
+            )
+            if resolved is None:
+                return False
+            if resolved.is_file():
+                try:
+                    if resolved.stat().st_size <= 0:
+                        return False
+                except OSError:
+                    return False
+            elif resolved.is_dir():
+                if not _dir_has_nonempty_raw_file(resolved, resolved):
+                    return False
+            else:
+                return False
+    return True
 
 
 async def execute_wave(
@@ -456,7 +683,7 @@ async def execute_wave(
             vb = verifier.verify_bundle(tdir, espec, els, mode="module_bench", case_dir=cdir)
             ok = sok and wd is not None and wst in _WORKER_PASS and vb.passed
         elif role == C.ROLE_PROFILER:
-            ok = sok and wd is not None and wst not in _PROFILER_FAIL
+            ok = sok and _verify_profiler_deliverable(tdir, wd, case_dir=cdir, repo_root=repo_root)
         else:
             ok = sok and (wd is None or wst in _WORKER_PASS)
         (rep.succeeded if ok else rep.failed).append(tid)

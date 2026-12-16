@@ -82,7 +82,7 @@
 
 ### 总纲三：唯一五阶段状态机与十六条不可旁路硬门禁
 1. 任何案例仅沿 `S0_CONTRACT → S1_PREPARE → S2_OPTIMIZE → S3_INTEGRATE → S4_FORMAL` 推进，所有状态迁移与校验由微内核 `rsi/daemon.py` 与 `rsi/verifier.py` 统一驱动。
-2. 十六条硬门禁（`G01_CASE_SPEC_INVALID` 至 `G16_AUDITOR_REJECTED`）由 `rsi/hooks_guard.py`（执行期实时拦截）、`rsi/state_store.py`（仓外 HMAC 密封校验）与 `rsi/verifier.py`（产物与指标核验）强制执行；任何 Agent 严禁直接修改受保护状态文件（`G05_PROTECTED_FILE_WRITE`）、读取内核防作弊实现源码（`G06_KERNEL_SOURCE_READ_BLOCKED`）或执行破坏性命令（`G11_DESTRUCTIVE_CMD_FORBIDDEN`）。
+2. 十六条硬门禁（`G01_CASE_SPEC_INVALID` 至 `G16_AUDITOR_REJECTED`）由 `rsi/hooks_guard.py`（执行期实时拦截）、`rsi/state_store.py`（仓外 HMAC 密封校验）与 `rsi/verifier.py`（产物与指标核验）强制执行；仓库内代码与数据开放只读，任何 Agent 严禁直接修改受保护状态文件或框架代码（`G05_PROTECTED_FILE_WRITE`）、直接访问仓外密封密钥库（`G06_KERNEL_SOURCE_READ_BLOCKED`）或执行破坏性命令（`G11_DESTRUCTIVE_CMD_FORBIDDEN`）。
 
 ### 总纲四：物理资源隔离与零残留集群共生
 1. 所有并发代码修改必须隔离在 `cases/<case_id>/wt_<task_id>/`，集群执行必须严格限定在波次调度器授予的 `RSI_ALLOWED_NODES` 租约范围内。
@@ -739,7 +739,7 @@ stateDiagram-v2
 #### 自描述与统一退出码约定（`--help` / `--schema`）
 1. **零猜测自描述约定**：
    - 全部 9 条子命令均内置 `--help`，输出精确参数表、默认值、互斥项与调用角色限制。
-   - 涉及结构化 JSON 输入/输出的核心命令（`init`、`verify-bundle`）内置 `--schema` 选项，直接打印对应数据契约的 JSON Schema（与第 5 章单源一致），严禁任何 Agent 凭记忆臆造字段，亦严禁尝试读取框架防作弊实现源码（否则触发 `G06_KERNEL_SOURCE_READ_BLOCKED`）。
+   - 涉及结构化 JSON 输入/输出的核心命令（`init`、`verify-bundle`）内置 `--schema` 选项，直接打印对应数据契约的 JSON Schema（与第 5 章单源一致），严禁任何 Agent 凭记忆臆造字段，亦严禁尝试直接读取仓外密封密钥库（否则触发 `G06_KERNEL_SOURCE_READ_BLOCKED`）。
 2. **标准输出与统一退出码**：
    - 除 `arch-note --read`（原文输出 Markdown）与 `board`（常驻 HTTP 服务）外，其余命令的标准输出（`stdout`）均为单对象 JSON，固定包含 `{"ok": bool, "command": str, "gate_code": str | null, "data": object, "message": str}`。
    - **退出码语义**：
@@ -932,7 +932,7 @@ stateDiagram-v2
 |---|---|---|---|---|
 | 1 | `rsi/paths.py` | 路径归一化、越界与符号链接逃逸阻断、大小写折叠校验 | 2 | 绝不返回超出 `case_dir`、`repo_root` 或显式白名单（`devin-overflows-*` 只读溢出目录）的真实路径（`G04`） |
 | 2 | `rsi/state_store.py` | 原子写盘、合同加载、仓外 HMAC 封印/验真、仓外 `architect_notes.md` 与一次性 `.audit_tokens.json` 管理 | 7 | 全部状态写入须 `tmp + fsync + os.replace`；密钥与私有账本永不落入仓库目录（`G01`/`G02`/`G07`） |
-| 3 | `rsi/hooks_guard.py` | `PreToolUse` 实时拦截：路径边界、受保护文件、防作弊源码、节点租约、工作树隔离、子 Agent 防嵌套与高危命令 | 4 | 零脆弱 Shell 自然语言正则，纯结构化参数与路径语义校验（`G04`–`G11`） |
+| 3 | `rsi/hooks_guard.py` | `PreToolUse` 实时拦截：受保护文件与框架写保护、仓外密封密钥库隔离、节点租约、工作树写隔离、子 Agent 防嵌套与高危命令 | 4 | 仓库与外部引擎/数据集/轨迹开放只读，纯结构化写边界与密钥/租约语义校验（`G04`–`G11`） |
 | 4 | `rsi/agent_runner.py` | 生成四段式派单信封 `dispatches/<task_id>_prompt.md`、注入 10 个 `RSI_*` 环境变量、混合记忆隔离与空工具退出补续 | 3 | `auditor`/`profiler`/`io_scribe` 硬禁 `resume_id`；`io_scribe` 剥离一切集群权限；空工具退出自动有限补续 |
 | 5 | `rsi/wave_scheduler.py` | 物理节点池互斥切分、隔离工作树 `wt_<task_id>` 生命周期、Wave 并发执行、心跳超时收割、清场归零与故障节点隔离 | 5 | 无论任务成败，`finally` 必先回收 `engine_logs/` 再按 `--run-tag` 清理并验零；非零占用节点自动隔离（`G12`） |
 | 6 | `rsi/verifier.py` | 三档运行包校验（`module_bench`/`s3_gate`/`formal_e2e`）、`activation_proof` 校验、支持 `NOT_RUNNABLE` 首轮的配对/客观答案精度校验、未落账原件恢复 | 4 | `formal_e2e` 仅验契约真实性与完整性（`G15`），**绝不因吞吐高低拦截真账入账**；`verify_paired_accuracy` 原生支持 `frozen_base_jsonl=None` |
@@ -969,7 +969,7 @@ stateDiagram-v2
 
 | 函数签名 | 入参类型与约束 | 返回值结构 | 核心实现逻辑 |
 |---|---|---|---|
-| `check_pre_tool_use(event: dict[str, Any]) -> GuardDecision` | `event`: `{role, tier, stage, task_id, tool_name, tool_args, case_dir, repo_root, seal_root, worktree, allowed_nodes}` | `GuardDecision(allowed: bool, gate_code: str \| None, message: str)` | 统一 `PreToolUse` 入口，按固定顺序执行以下零正则结构化检查：<br>1. 嵌套派单拦截：非控制面调用派单/子 Agent 工具即返 `G10_SUBAGENT_NESTING_BLOCKED`；<br>2. 密封库与防作弊源码保护：任何角色试图直接访问 `seal_root` 或微内核受保护源码文件即返 `G06_KERNEL_SOURCE_READ_BLOCKED`（同时白名单放行 `devin-overflows-*` 只读溢出目录）；<br>3. 受保护状态与档位拦截：非内核直接写 `case_spec.json` / `loop_state.json` / `e2e_ledger.jsonl` / `accuracy/frozen_base.jsonl` / `audit_receipt.json`，或 `light` 角色（`io_scribe`）尝试修改代码或连集群，均返 `G05_PROTECTED_FILE_WRITE`；<br>4. 仓外笔记与零记忆校验：非 `architect` 调 `arch-note` 返 `G07_ARCH_NOTE_ISOLATION`；<br>5. 依次委托 `check_worktree_boundary()`、`check_remote_exec_scope()`、`check_destructive_command()`。 |
+| `check_pre_tool_use(event: dict[str, Any]) -> GuardDecision` | `event`: `{role, tier, stage, task_id, tool_name, tool_args, case_dir, repo_root, seal_root, worktree, allowed_nodes}` | `GuardDecision(allowed: bool, gate_code: str \| None, message: str)` | 统一 `PreToolUse` 入口，按固定顺序执行以下零正则结构化检查：<br>1. 嵌套派单拦截：非控制面调用派单/子 Agent 工具即返 `G10_SUBAGENT_NESTING_BLOCKED`；<br>2. 仓外密封密钥库保护：任何角色试图直接访问仓外 `seal_root`（`.hmac.key` / `.seal.json` / `.audit_tokens.json`）即返 `G06_KERNEL_SOURCE_READ_BLOCKED`（仓库代码及外部引擎仓/数据集/Trace 目录开放只读）；<br>3. 受保护状态与框架写保护：非内核直接写 `case_spec.json` / `loop_state.json` / `e2e_ledger.jsonl` / 已锁定 `accuracy/frozen_base.jsonl` / `audit_receipt.json` / `rsi/**` / `tools/**`，或 `light` 角色（`io_scribe`）尝试修改代码或连集群，均返 `G05_PROTECTED_FILE_WRITE`；<br>4. 仓外笔记与零记忆校验：非 `architect` 调 `arch-note` 返 `G07_ARCH_NOTE_ISOLATION`；<br>5. 依次委托 `check_worktree_boundary()`、`check_remote_exec_scope()`、`check_destructive_command()`。 |
 | `check_worktree_boundary(target_path: Path, *, role: str, worktree: Path \| None, case_dir: Path, repo_root: Path) -> GuardDecision` | `target_path`: 经 `paths.resolve_case_path` 归一化后的写入路径<br>`role`: 当前角色<br>`worktree`: `RSI_WORKTREE` 绝对路径 | `GuardDecision` | 若 `role == "worker"` 且写入目标落在其他任务的 `cases/<case_id>/wt_<other>/` 或主干源码树内（超出自身 `RSI_WORKTREE` 及自身 `module_runs/<task_id>/` 输出目录），立即返回 `G09_WORKTREE_CROSS_WRITE`。 |
 | `check_remote_exec_scope(target_nodes: list[str], *, stage: str, role: str, allowed_nodes: list[str]) -> GuardDecision` | `target_nodes`: 本次远端执行目标节点列表<br>`stage`: 当前阶段<br>`allowed_nodes`: `RSI_ALLOWED_NODES` 租约集合 | `GuardDecision` | 若 `stage == "S0_CONTRACT"`、`role in {"architect", "sizing", "auditor", "io_scribe"}`、或 `set(target_nodes) - set(allowed_nodes)` 非空，立即返回 `G08_NODE_LEASE_VIOLATION`。 |
 | `check_destructive_command(argv: list[str]) -> GuardDecision` | `argv`: 结构化拆词后的命令参数数组 | `GuardDecision` | 拦截 `docker container/system prune`、无 `--run-tag` 过滤的全局 `kill`/`pkill`/`killall`、以及对只读基线或账本的删除/截断操作，命中即返回 `G11_DESTRUCTIVE_CMD_FORBIDDEN`。 |
@@ -1714,7 +1714,7 @@ stateDiagram-v2
 | 03 | `G03_CASE_STOPPED_BY_USER` | `daemon.check_stop_state()` | 检测到 `cases/<case_id>/stop_state.json` 处于已由用户通过 `python3 -m rsi stop` 触发的停止态。 | 立即优雅收尾并保持停机态，直到用户显式执行 `python3 -m rsi resume --case <case_id>`。 |
 | 04 | `G04_PATH_BOUNDS_OR_SYMLINK` | `paths.resolve_case_path()` | 路径包含 `..` 逃逸、指向允许工作根之外，或经符号链接穿透至沙箱外部（已白名单放行 `devin-overflows-*` 只读溢出目录）。 | 立即拒绝读写操作并记录路径审计异常。 |
 | 05 | `G05_PROTECTED_FILE_WRITE` | `hooks_guard.check_pre_tool_use()` | 非控制面角色尝试直接写入受保护状态文件（`case_spec.json`、`loop_state.json`、`e2e_ledger.jsonl`、`.seal.json`、`.audit_tokens.json`、`audit_receipt.json`），或 `light` 角色（`io_scribe`）尝试修改代码/执行集群命令。 | `PreToolUse` 硬拦截工具调用并返回明确拒绝码。 |
-| 06 | `G06_KERNEL_SOURCE_READ_BLOCKED` | `hooks_guard.check_pre_tool_use()` | 受限业务角色尝试读取进程外密封密钥库（`~/.config/devin/rsi_seals/`）或受保护的框架内部防作弊源码文件。 | `PreToolUse` 硬拦截读取请求，防止探针绕过或密钥泄漏。 |
+| 06 | `G06_KERNEL_SOURCE_READ_BLOCKED` | `hooks_guard.check_pre_tool_use()` | 任何子 Agent 尝试直接读取进程外密封密钥库（`~/.config/devin/rsi_seals/` 下的 `.hmac.key` / `.seal.json` / `.audit_tokens.json`；仓库内代码与数据开放只读，写操作由 `G05` 拦截）。 | `PreToolUse` 硬拦截密钥读取请求，防止对称签名密钥或口令哈希泄漏。 |
 | 07 | `G07_ARCH_NOTE_ISOLATION` | `state_store.check_arch_note_access()` | 非 `RSI_ROLE=architect` 角色尝试读写 `~/.config/devin/rsi_seals/<case_instance_id>/architect_notes.md`（或调用 `python3 -m rsi arch-note`），或 `auditor` / `profiler` / `io_scribe` 试图携带历史 `resume` 记忆。 | 硬拦截越权访问与记忆污染，强制零记忆角色使用全新会话。 |
 | 08 | `G08_NODE_LEASE_VIOLATION` | `hooks_guard.check_remote_exec_scope()` | 远端执行目标节点不在 `RSI_ALLOWED_NODES` 当前租约集合内，或在 `S0_CONTRACT` 阶段尝试发起集群访问。 | 硬拦截执行，要求仅在租约节点池内通过 `tools/managed_cluster_exec.py` 调度。 |
 | 09 | `G09_WORKTREE_CROSS_WRITE` | `hooks_guard.check_worktree_boundary()` | `worker`（绑定 `RSI_TASK_ID` 与 `RSI_WORKTREE`）尝试向其他任务的 `cases/<case_id>/wt_<other_task_id>/` 或主干源码树写入文件。 | 硬拦截跨工作树写入，保障并发实验完全隔离。 |
@@ -1887,7 +1887,7 @@ stateDiagram-v2
 | `TC-08` | `test_l2_state_store_hmac_tamper_detection` | 使用仓外密钥 `~/.config/devin/rsi_seals/<case_instance_id>/.seal.json` 封印 `case_spec.json` 与 `loop_state.json`，随后直接修改其中某个数值字节。 | 调用 `state_store.verify_hmac_seal(case_root)`。 | 未篡改时正常通过；篡改后立即触发 `G02_CONTRACT_TAMPER_BLOCKED` 异常并拒绝加载。 |
 | `TC-09` | `test_l2_architect_notes_role_isolation` | 模拟 `RSI_ROLE=worker` 与 `RSI_ROLE=auditor` 请求读写 `~/.config/devin/rsi_seals/<case_instance_id>/architect_notes.md`（或执行 `python3 -m rsi arch-note`）。 | 调用 `state_store.check_arch_note_access(actor_role, target_path)`。 | 非 `architect` 角色访问被硬拦截并抛出 `G07_ARCH_NOTE_ISOLATION`；仅 `RSI_ROLE=architect` 可正常读写。 |
 | `TC-10` | `test_l2_hooks_allow_devin_overflows` | 构造工具输出重定向至临时溢出目录 `devin-overflows-*` 的只读读取请求。 | 调用 `hooks_guard.check_pre_tool_use(tool_call)`。 | 守卫正常放行 `devin-overflows-*` 路径读取，不产生误杀。 |
-| `TC-11` | `test_l2_hooks_block_forbidden_kernel_source_read` | 模拟受限业务角色尝试读取 `~/.config/devin/rsi_seals/` 或受保护的框架防作弊源码文件。 | 调用 `hooks_guard.check_pre_tool_use(tool_call)`。 | 守卫返回 `DENY` 并附带 `G06_KERNEL_SOURCE_READ_BLOCKED`。 |
+| `TC-11` | `test_l2_hooks_block_forbidden_kernel_source_read` | 模拟业务角色尝试直接读取仓外 `~/.config/devin/rsi_seals/`（拦截 `G06`），验证读取仓库 `rsi/*.py` 开放只读放行、写入 `rsi/*.py` 拦截 `G05`。 | 调用 `hooks_guard.check_pre_tool_use(tool_call)`。 | 读 `seal_root` 返 `G06`，读 `rsi/*.py` 放行，写 `rsi/*.py` 返 `G05`。 |
 | `TC-12` | `test_l2_hooks_block_cross_worktree_write` | 为 `worker` 绑定 `RSI_TASK_ID="t_001"`（`RSI_WORKTREE="cases/<case_id>/wt_t_001"`），模拟其尝试写入 `cases/<case_id>/wt_t_002/src/foo.py`。 | 调用 `hooks_guard.check_worktree_boundary(tool_call, worker_ctx)`。 | 守卫返回 `DENY` 并附带 `G09_WORKTREE_CROSS_WRITE`，精确阻止跨工作树写入。 |
 | `TC-13` | `test_l2_hooks_block_out_of_pool_node_and_nested_agent` | 1) 令 `RSI_ALLOWED_NODES="node-a,node-b"`，模拟命令访问 `"node-c"`；<br>2) 模拟子 Agent 尝试调用派单工具拉起二级子 Agent。 | 分别调用 `hooks_guard.check_remote_exec_scope()` 与 `hooks_guard.check_pre_tool_use()`。 | 越界节点触发 `G08_NODE_LEASE_VIOLATION`；嵌套派单触发 `G10_SUBAGENT_NESTING_BLOCKED`。 |
 | `TC-14` | `test_l2_verifier_pixelwise_exact_vs_non_pixelwise_min_acc` | 1) `pixelwise_exact=true` 且无 `accuracy_min.jsonl`；<br>2) 非逐元素改动设置 `pixelwise_exact=false` 且缺失 `accuracy_min.jsonl`；<br>3) `pixelwise_exact=false` 且附合法 `accuracy_min.jsonl`。 | 调用 `verifier.verify_accuracy_gates(task_artifact, mode="module_bench")`（及 `python3 -m rsi verify-bundle --mode module_bench`）。 | 情形 1 放行；情形 2 硬拦截抛出 `G14_ACCURACY_OR_TAU_FAILED`；情形 3 放行。 |

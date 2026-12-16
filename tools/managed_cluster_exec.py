@@ -4,7 +4,7 @@
   Generic node-leased concurrent executor, fail-closed JSON device prober, log
   collector, and --run-tag scoped cleanup manager. Zero hardcoded constants.
 [CLI Flags, Config JSON & Units]
-  --config <json> / --nodes <csv> / --run-tag / --case-id / --cmd / --script
+  --config <json> / --nodes <csv> / --run-tag / --case-id / --cmd / --script / --devices-per-node <int>
   --jump-cmd-template / --idle-probe-cmd / --active-probe-cmd / --cleanup-cmd-template
   --log-pull-cmd-template / --log-dir (--engine-log-dir) / --out-json / --timeout-s / --grace-s / --probe-only / --cleanup-only
 [Output Files & Exact Schema]
@@ -21,6 +21,7 @@ import argparse
 import contextlib
 import glob
 import json
+import math
 import os
 import re
 import shlex
@@ -93,6 +94,7 @@ class _Ctx:
     case_id: str
     aux_timeout_s: float = DEFAULT_AUX_TIMEOUT_S
     log_dir: Path | None = None
+    devices_per_node: int = 0
 
     @property
     def cname(self) -> str:
@@ -232,9 +234,15 @@ class _Ctx:
         errs = [e for e in _map_nodes(rendered, _one) if e]
         return (False, f"Scoped cleanup failed: {'; '.join(errs)}") if errs else (True, None)
 
-    def probe_devices(self, probe_cmd: str | None):
-        """Concurrently probe devices per node; fail-closed on empty or non-JSON stdout."""
+    def probe_devices(
+        self,
+        probe_cmd: str | None,
+        *,
+        devices_per_node: int | None = None,
+    ):
+        """Concurrently probe devices per node; fail-closed on empty, incomplete, or non-JSON stdout."""
         eff = probe_cmd.strip() if isinstance(probe_cmd, str) else ""
+        expected_dpn = self.devices_per_node if devices_per_node is None else int(devices_per_node)
         if not eff:
             return [_dev(n, 0, -1, [], False, False) for n in self.nodes], False, False, False
 
@@ -255,22 +263,59 @@ class _Ctx:
             )
             if not isinstance(raw, list) or not raw:
                 return fail
-            devs, clean, ok, healthy = [], True, True, True
+            devs: list[dict[str, Any]] = []
+            seen_indices: set[int] = set()
+            valid_count = 0
+            clean, ok, healthy = True, True, True
             for idx, item in enumerate(raw):
                 if not isinstance(item, dict):
                     clean = ok = healthy = False
                     continue
+                raw_nid = str(item.get("node_id") or "").strip()
+                if raw_nid and raw_nid != node:
+                    clean = ok = False
+                    continue
+                raw_didx = item.get("device_index", idx)
+                if isinstance(raw_didx, bool):
+                    clean = ok = healthy = False
+                    continue
+                try:
+                    didx = int(raw_didx)
+                except (TypeError, ValueError):
+                    clean = ok = healthy = False
+                    continue
+                if didx < 0 or didx in seen_indices:
+                    clean = ok = False
+                    continue
                 rm, rp = item.get("mem_used_mib"), item.get("active_pids")
-                is_num = isinstance(rm, (int, float)) and not isinstance(rm, bool)
-                mem, mem_ok = (float(rm), float(rm) == 0.0) if is_num else (-1.0, False)
+                is_num = (
+                    isinstance(rm, (int, float))
+                    and not isinstance(rm, bool)
+                    and math.isfinite(float(rm))
+                    and float(rm) >= 0.0
+                )
+                if is_num:
+                    mem, mem_ok = float(rm), float(rm) == 0.0
+                    valid_count += 1
+                else:
+                    mem, mem_ok = -1.0, False
+                    clean = ok = False
                 pids = [] if rp is None else (list(rp) if isinstance(rp, list) else [rp])
                 pids_ok = rp is None or (isinstance(rp, list) and not rp)
                 h_ok = item.get("health_ok", True) is True
                 c_ok = mem_ok and pids_ok and h_ok and (item.get("clean_verified", True) is True)
                 healthy, clean = healthy and h_ok, clean and c_ok
-                nid, didx = str(item.get("node_id") or node), int(item.get("device_index", idx))
+                nid = raw_nid or node
+                seen_indices.add(didx)
                 devs.append(_dev(nid, didx, mem, pids, h_ok, c_ok))
-            return (devs, clean, ok, healthy) if devs else fail
+            if not devs:
+                return fail
+            if expected_dpn > 0 and valid_count < expected_dpn:
+                clean = ok = False
+            if not ok:
+                for d in devs:
+                    d["clean_verified"] = False
+            return devs, clean, ok, healthy
 
         rows = _map_nodes(self.nodes, _one)
         all_devs = [d for ds, _, _, _ in rows for d in ds]
@@ -283,24 +328,27 @@ class _Ctx:
             def _custom(node: str) -> tuple[bool, bool]:
                 cmd = _render(eff, node=node, run_tag=self.run_tag, container_name=self.cname)
                 res = self.run(node, cmd, timeout=self.aux_timeout_s)
-                if res is None:
+                if res is None or res.returncode != 0:
                     return False, False
                 out = res.stdout.strip()
-                with contextlib.suppress(json.JSONDecodeError):
-                    parsed = json.loads(out) if out else None
+                if out:
+                    try:
+                        parsed = json.loads(out)
+                    except json.JSONDecodeError:
+                        return out.lower() not in {"false", "0", "no", "inactive", "none"}, True
                     if isinstance(parsed, dict):
                         if parsed.get("probe_succeeded") is False:
                             return False, False
-                        for k in ("run_active", "active", "alive"):
-                            if k in parsed:
-                                return bool(parsed[k]), True
-                    elif isinstance(parsed, (bool, int, list)) and res.returncode == 0:
-                        return (parsed > 0 if type(parsed) is int else bool(parsed)), True
-                if res.returncode == 0:
-                    if out:
-                        return out.lower() not in {"false", "0", "no", "inactive", "none"}, True
-                    return not bool(re.search(r"\b(?:docker|podman|nerdctl|ctr)\b", cmd)), True
-                return (False, True) if res.returncode == 1 else (False, False)
+                        ra = parsed.get("run_active")
+                        return (ra, True) if isinstance(ra, bool) else (False, False)
+                    if isinstance(parsed, bool):
+                        return parsed, True
+                    if isinstance(parsed, int):
+                        return parsed > 0, True
+                    if isinstance(parsed, list):
+                        return bool(parsed), True
+                    return False, False
+                return not bool(re.search(r"\b(?:docker|podman|nerdctl|ctr)\b", cmd)), True
 
             rows = _map_nodes(self.nodes, _custom)
             return any(a for a, _ in rows), all(ok for _, ok in rows)
@@ -336,6 +384,7 @@ def build_parser() -> argparse.ArgumentParser:
     for f in ("--config", "--script", "--out-json"):
         p.add_argument(f, type=Path)
     p.add_argument("--log-dir", "--engine-log-dir", dest="log_dir", type=Path)
+    p.add_argument("--devices-per-node", type=int)
     p.add_argument("--timeout-s", type=float)
     p.add_argument("--grace-s", type=float, default=0.0)
     p.add_argument("--probe-only", action="store_true")
@@ -387,12 +436,44 @@ def main(argv: list[str] | None = None) -> int:
     if case_id:
         env["RSI_CASE_ID"] = case_id
     jump = args.jump_cmd_template or cfg.get("jump_cmd_template")
+    cfg_dpn = cfg.get("devices_per_node")
+    if cfg_dpn is None and isinstance(cfg.get("target"), dict):
+        cfg_dpn = cfg["target"].get("devices_per_node")
+    raw_dpn = args.devices_per_node if args.devices_per_node is not None else cfg_dpn
+    if raw_dpn is None or raw_dpn == "":
+        devices_per_node = 0
+    elif isinstance(raw_dpn, bool):
+        return _fail("G01_CASE_SPEC_INVALID", "Invalid devices_per_node.", EXIT_G01)
+    else:
+        try:
+            devices_per_node = int(raw_dpn)
+        except (TypeError, ValueError):
+            return _fail(
+                "G01_CASE_SPEC_INVALID",
+                f"Invalid devices_per_node: {raw_dpn!r}.",
+                EXIT_G01,
+            )
+        if devices_per_node < 0:
+            return _fail(
+                "G01_CASE_SPEC_INVALID",
+                f"devices_per_node must be >= 0, got {devices_per_node}.",
+                EXIT_G01,
+            )
     aux_timeout_s = (
         float(args.timeout_s)
         if (args.timeout_s is not None and args.timeout_s > 0)
         else DEFAULT_AUX_TIMEOUT_S
     )
-    ctx = _Ctx(nodes, jump, env, run_tag, case_id, aux_timeout_s=aux_timeout_s, log_dir=log_dir)
+    ctx = _Ctx(
+        nodes,
+        jump,
+        env,
+        run_tag,
+        case_id,
+        aux_timeout_s=aux_timeout_s,
+        log_dir=log_dir,
+        devices_per_node=devices_per_node,
+    )
     pkeys = ("device_probe_cmd", "device_idle_probe_cmd", "idle_probe_cmd")
     probe_cmd = args.idle_probe_cmd or next((cfg[k] for k in pkeys if cfg.get(k)), None)
     akeys = ("active_probe_cmd", "run_active_probe_cmd")

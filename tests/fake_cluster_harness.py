@@ -2424,6 +2424,23 @@ class FakeClusterHarness:
                     commit_c=commit_c,
                     token=audit_token,
                 )
+            files_sha256: dict[str, str] = {}
+            for fn in (
+                "meta_and_git.json",
+                "run_invocation.json",
+                "pre_score_cache_zero.json",
+                "handoff_manifest.json",
+                "engine_launch.sh",
+                "client_bench.sh",
+            ):
+                fp = run_dir / fn
+                if fp.is_file():
+                    files_sha256[fn] = sha256_file(fp)
+            if (run_dir / "client_raw").is_dir():
+                for fp in sorted((run_dir / "client_raw").rglob("*")):
+                    if fp.is_file():
+                        files_sha256[fp.relative_to(run_dir).as_posix()] = sha256_file(fp)
+
             write_json(
                 run_dir / "audit_receipt.json",
                 {
@@ -2433,7 +2450,9 @@ class FakeClusterHarness:
                     "run_dir": str(run_dir.relative_to(case_dir)),
                     "commit_c": commit_c.lower(),
                     "verdict": verdict,
+                    "files_sha256": files_sha256,
                     "token_sha256": token_hash,
+                    "notes_excerpt": f"Zero-memory independent audit verdict: {verdict}",
                     "notes": f"Zero-memory independent audit verdict: {verdict}",
                     "signed_at": utc_now_iso(),
                 },

@@ -25,7 +25,7 @@
 
 ### 总纲三：唯一五阶段状态机与十六条不可旁路硬门禁
 1. 任何案例仅沿 `S0_CONTRACT → S1_PREPARE → S2_OPTIMIZE → S3_INTEGRATE → S4_FORMAL` 推进，所有状态迁移与校验由微内核 `rsi/daemon.py` 与 `rsi/verifier.py` 统一驱动。
-2. 十六条硬门禁（`G01_CASE_SPEC_INVALID` 至 `G16_AUDITOR_REJECTED`）由 `rsi/hooks_guard.py`（执行期实时拦截）、`rsi/state_store.py`（仓外 HMAC 密封校验）与 `rsi/verifier.py`（产物与指标核验）强制执行；任何 Agent 严禁直接修改受保护状态文件（`G05_PROTECTED_FILE_WRITE`）、读取内核防作弊实现源码（`G06_KERNEL_SOURCE_READ_BLOCKED`）或执行破坏性命令（`G11_DESTRUCTIVE_CMD_FORBIDDEN`）。
+2. 十六条硬门禁（`G01_CASE_SPEC_INVALID` 至 `G16_AUDITOR_REJECTED`）由 `rsi/hooks_guard.py`（执行期实时拦截）、`rsi/state_store.py`（仓外 HMAC 密封校验）与 `rsi/verifier.py`（产物与指标核验）强制执行；仓库内代码与数据开放只读，任何 Agent 严禁直接修改受保护状态文件或框架代码（`G05_PROTECTED_FILE_WRITE`）、严禁直接访问仓外密封密钥库 `seal_root`（`G06_KERNEL_SOURCE_READ_BLOCKED`）或执行破坏性命令（`G11_DESTRUCTIVE_CMD_FORBIDDEN`）。
 
 ### 总纲四：物理资源隔离与零残留集群共生
 1. 所有并发代码修改必须隔离在 `cases/<case_id>/wt_<task_id>/`，集群执行必须严格限定在波次调度器授予的 `RSI_ALLOWED_NODES` 租约范围内。
@@ -53,7 +53,7 @@
 ## 3. 全量 9 条 `python3 -m rsi <subcmd>` CLI 速查索引
 
 ### 3.1 自描述、标准输出与统一退出码约定
-- **零猜测自描述**：全部 9 条子命令均内置 `--help`；涉及结构化 JSON 契约的核心命令（`init`、`verify-bundle`）内置 `--schema` 直接打印唯一合法 JSON Schema，严禁凭记忆臆造字段，严禁读取微内核防作弊源码（`G06_KERNEL_SOURCE_READ_BLOCKED`）。
+- **零猜测自描述**：全部 9 条子命令均内置 `--help`；涉及结构化 JSON 契约的核心命令（`init`、`verify-bundle`）内置 `--schema` 直接打印唯一合法 JSON Schema，严禁凭记忆臆造字段，严禁直接访问仓外密封密钥库（`G06_KERNEL_SOURCE_READ_BLOCKED`）。
 - **标准输出格式**：除 `arch-note --read`（输出 Markdown 原文）与 `board`（常驻 HTTP 服务）外，其余命令 `stdout` 固定为单对象 JSON：`{"ok": bool, "command": str, "gate_code": str | null, "data": object, "message": str}`。
 - **统一退出码**：`0` 成功；`1` 未分类运行时/I/O 异常；`2` CLI 语法或参数错误；`10` 合同或封印完整性拦截（`G01`/`G02`）；`11` 用户主动停机（`G03`）；`12` 路径/权限/角色隔离拦截（`G04`–`G11`）；`13` 设备清场或产物验证失败（`G12`–`G15`）；`14` 独立盲审拒签或口令异常（`G16`）。
 
