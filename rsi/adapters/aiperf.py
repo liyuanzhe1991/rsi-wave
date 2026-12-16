@@ -122,7 +122,7 @@ _GROUPS = _kv_toks(
     "final_requests_sent;error_requests:error_requests error_request_count failed_requests "
     "failed_request_count errored_requests errored_request_count error_count num_errors;"
     "total_requests:total_request_count total_requests;"
-    "total_output_tokens:total_output_tokens total_usage_completion_tokens total_completion_tokens"
+    "total_output_tokens:total_output_tokens total_completion_tokens"
 )
 _LOGICAL_GROUPS = {k: canon for canon, ks in _GROUPS.items() for k in ks}
 _CANON_OUT = "_canonical_output_tokens"
@@ -131,10 +131,14 @@ _PER_REQ_TOK = toks(
     "usage_completion_tokens completion_tokens generated_tokens generation_tokens"
 )
 _PER_REQ_SUM = tuple(f"{k}_sum" for k in _PER_REQ_TOK)
-_TOK_SET = frozenset((*_GROUPS["total_output_tokens"], *_PER_REQ_TOK))
+_TOK_SET = frozenset(
+    (*_GROUPS["total_output_tokens"], "total_usage_completion_tokens", *_PER_REQ_TOK)
+)
 _REQ_GRPS = toks("completed_requests sent_requests total_requests error_requests")
 _REQ_SET = frozenset(("request_count", *(k for g in _REQ_GRPS for k in _GROUPS[g])))
-_ADDITIVE = _REQ_SET | frozenset((*_GROUPS["total_output_tokens"], *_PER_REQ_SUM, _CANON_OUT))
+_ADDITIVE = _REQ_SET | frozenset(
+    (*_GROUPS["total_output_tokens"], "total_usage_completion_tokens", *_PER_REQ_SUM, _CANON_OUT)
+)
 _FLAT_SET = (
     _REQ_SET | _TOK_SET | frozenset((*_GROUPS["output_tok_s"], "effective_decode_throughput"))
 )
@@ -349,13 +353,19 @@ def _normalize_layer(
                 tok_sum = vals[key]
         if tok_sum is not None:
             vals[f"{key}_sum"] = tok_sum
-            if is_record:
-                vals[_CANON_OUT] = tok_sum
-        elif is_record and low in _GROUPS["total_output_tokens"] and key in vals:
-            vals[_CANON_OUT] = vals[key]
         if vals:
             leaves.append((vals, {key: u_str} if u_str else {}))
-    return _merge_layers(*leaves) if leaves else ({}, {})
+    merged_v, merged_u = _merge_layers(*leaves) if leaves else ({}, {})
+    if is_record and merged_v:
+        rec_tok = _first_val(
+            merged_v,
+            *(f"{k}_sum" for k in _PER_REQ_TOK),
+            *_GROUPS["total_output_tokens"],
+            "total_usage_completion_tokens",
+        )
+        if rec_tok is not None:
+            merged_v[_CANON_OUT] = rec_tok
+    return merged_v, merged_u
 
 
 def _normalize_records(
@@ -886,7 +896,9 @@ def parse_aiperf_export(
     # Stage 2.3: Strict output throughput, client bottleneck check & submission validity.
     tot_tps = _first_val(canon, "output_tok_s", "effective_decode_throughput")
     if tot_tps is None:
-        out_t = _first_val(canon, _CANON_OUT, "total_output_tokens", *_PER_REQ_SUM)
+        out_t = _first_val(
+            canon, _CANON_OUT, "total_output_tokens", "total_usage_completion_tokens", *_PER_REQ_SUM
+        )
         if out_t is None and not records:
             out_t = _first_val(canon, *_PER_REQ_TOK)
         tot_tps = out_t / duration_s if out_t is not None and out_t >= 0 and duration_s > 0 else 0.0
