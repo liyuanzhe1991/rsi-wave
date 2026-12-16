@@ -8,8 +8,10 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import tempfile
 import time
+import urllib.parse
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
@@ -340,7 +342,7 @@ def _coerce_session_result(
     if isinstance(raw, SessionResult):
         if raw.duration_s == 0.0 and elapsed_s > 0.0:
             raw.duration_s = elapsed_s
-        if not raw.session_id:
+        if not raw.session_id and default_session_id:
             raw.session_id = default_session_id
         return raw
 
@@ -405,6 +407,206 @@ def _resolve_agent_cli(cli: str | None = None) -> str:
     return raw
 
 
+def _resolve_tier_model(tier: str) -> str | None:
+    """Resolve tier model UID from RSI_MODEL_<TIER> or ~/.config/devin/agents/<tier>.md."""
+    tier_clean = tier.strip()
+    if not tier_clean or "/" in tier_clean or "\\" in tier_clean or ".." in tier_clean:
+        return None
+
+    env_val = (os.environ.get(f"RSI_MODEL_{tier_clean.upper()}") or "").strip()
+    if env_val:
+        return env_val
+
+    agent_cfg = Path.home() / ".config" / "devin" / "agents" / f"{tier_clean.lower()}.md"
+    if not agent_cfg.is_file():
+        return None
+    try:
+        text = agent_cfg.read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+    lines = text.lstrip("\ufeff").splitlines()
+    if not lines or lines[0].strip() != "---":
+        return None
+    for line in lines[1:]:
+        stripped = line.strip()
+        if stripped in ("---", "..."):
+            break
+        match = re.match(r"^\s*model\s*:\s*(.*)$", line)
+        if not match:
+            continue
+        raw_val = match.group(1).strip()
+        if not raw_val:
+            return None
+        if len(raw_val) >= 2 and raw_val[0] == raw_val[-1] and raw_val[0] in ("'", '"'):
+            val = raw_val[1:-1].strip()
+        else:
+            val = re.split(r"\s+#", raw_val, maxsplit=1)[0].strip()
+        if val and val.lower() not in ("null", "~"):
+            return val
+        return None
+    return None
+
+
+def _devin_sessions_db_path() -> Path:
+    return Path.home() / ".local" / "share" / "devin" / "cli" / "sessions.db"
+
+
+def _normalize_epoch_seconds(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    num = float(value)
+    if num > 1e12:
+        return num / 1000.0
+    return num
+
+
+def _snapshot_devin_session_ids(db_path: Path, working_dir: Path) -> tuple[bool, set[str]]:
+    """Record existing host session IDs for `working_dir` prior to subprocess start."""
+    if not db_path.is_file():
+        return False, set()
+    uri = f"file:{urllib.parse.quote(str(db_path))}?mode=ro"
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=1.0)
+        rows = conn.execute(
+            "SELECT id FROM sessions WHERE working_directory = ?",
+            (str(working_dir),),
+        ).fetchall()
+        return True, {str(row[0]).strip() for row in rows if row and row[0]}
+    except (sqlite3.Error, OSError):
+        return False, set()
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+
+def _find_new_devin_session_id_in_db(
+    db_path: Path,
+    working_dir: Path,
+    pre_sids: set[str],
+    *,
+    started_wall_s: float,
+    had_pre_snapshot: bool,
+) -> str | None:
+    """Query Devin's SQLite sessions.db for the newest session ID not in `pre_sids`."""
+    if not db_path.is_file():
+        return None
+    uri = f"file:{urllib.parse.quote(str(db_path))}?mode=ro"
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=1.0)
+        rows = conn.execute(
+            "SELECT id, created_at, last_activity_at FROM sessions "
+            "WHERE working_directory = ? "
+            "ORDER BY created_at DESC, last_activity_at DESC LIMIT 5",
+            (str(working_dir),),
+        ).fetchall()
+    except (sqlite3.Error, OSError):
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    for row in rows:
+        if not row or not row[0]:
+            continue
+        sid = str(row[0]).strip()
+        if not sid or sid in pre_sids:
+            continue
+        if not had_pre_snapshot:
+            ts = _normalize_epoch_seconds(row[1]) or _normalize_epoch_seconds(row[2])
+            if ts is not None and ts >= 1_000_000_000.0 and ts < started_wall_s - 5.0:
+                continue
+        return sid
+    return None
+
+
+async def _query_new_session_id_from_cli(
+    resolved_cli: str,
+    working_dir: Path,
+    pre_sids: set[str],
+    *,
+    started_wall_s: float,
+    env: dict[str, str],
+    timeout_s: float = 3.0,
+) -> str | None:
+    """Fallback: run `[resolved_cli, 'list', '--format', 'json']` to find a new session ID."""
+    proc: asyncio.subprocess.Process | None = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            resolved_cli,
+            "list",
+            "--format",
+            "json",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=str(working_dir),
+            env=env,
+        )
+        stdout_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
+    except TimeoutError:
+        if proc is not None:
+            try:
+                proc.kill()
+                await proc.communicate()
+            except (OSError, ProcessLookupError):
+                pass
+        return None
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+    if proc.returncode != 0:
+        return None
+    raw_text = stdout_bytes.decode("utf-8", errors="replace").strip()
+    if not raw_text:
+        return None
+    try:
+        payload = json.loads(raw_text)
+    except json.JSONDecodeError:
+        return None
+
+    items: Any
+    if isinstance(payload, list):
+        items = payload
+    elif isinstance(payload, dict) and isinstance(payload.get("sessions"), list):
+        items = payload["sessions"]
+    else:
+        return None
+
+    target_cwd = str(working_dir)
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        raw_id = item.get("id") or item.get("session_id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            continue
+        sid = raw_id.strip()
+        if sid in pre_sids:
+            continue
+        raw_wd = item.get("working_directory")
+        if isinstance(raw_wd, str) and raw_wd.strip():
+            try:
+                norm_wd = str(Path(raw_wd).expanduser().resolve())
+            except OSError:
+                norm_wd = raw_wd.strip()
+            if norm_wd != target_cwd and raw_wd.strip() != target_cwd:
+                continue
+        ts = _normalize_epoch_seconds(item.get("created_at")) or _normalize_epoch_seconds(
+            item.get("last_activity_at")
+        )
+        if ts is not None and ts >= 1_000_000_000.0 and ts < started_wall_s - 5.0:
+            continue
+        return sid
+    return None
+
+
 def _outputs_exist_on_disk(
     output_paths: Sequence[str],
     case_dir: Path,
@@ -432,12 +634,14 @@ def _outputs_exist_on_disk(
 async def _default_devin_backend(request: dict[str, Any]) -> SessionResult:
     """Production backend invoking the `devin` CLI subprocess."""
     resolved_cli = _resolve_agent_cli()
-    resume_id: str | None = request.get("resume_id")
+    raw_resume = request.get("resume_id")
+    resume_id: str | None = (
+        raw_resume.strip() if isinstance(raw_resume, str) and raw_resume.strip() else None
+    )
     followup_prompt: str | None = request.get("followup_prompt")
     envelope_path = Path(request["envelope_path"])
     tier = str(request["tier"])
     role = str(request["role"])
-    task_id = str(request["task_id"])
     case_dir = Path(request["case_dir"]).expanduser().resolve()
     repo_root = _infer_repo_root(case_dir, request.get("repo_root"))
     output_paths: Sequence[str] = request.get("output_paths") or ()
@@ -452,16 +656,19 @@ async def _default_devin_backend(request: dict[str, Any]) -> SessionResult:
     # Wire PreToolUse guard directly into the managed subagent working directory.
     hooks_guard.install_pretooluse_hook_config(exec_cwd, repo_root)
 
-    argv: list[str] = [resolved_cli]
+    perm_mode = os.environ.get("RSI_PERMISSION_MODE", "autonomous").strip() or "autonomous"
+    argv: list[str] = [resolved_cli, "--permission-mode", perm_mode]
     if resume_id:
         argv.extend(["-r", resume_id])
     else:
-        argv.extend(["--profile", tier])
+        model_uid = _resolve_tier_model(tier)
+        if model_uid:
+            argv.extend(["--model", model_uid])
 
     if followup_prompt:
-        argv.extend(["--prompt", followup_prompt])
+        argv.extend(["-p", followup_prompt])
     else:
-        argv.extend(["--prompt-file", str(envelope_path)])
+        argv.extend(["--prompt-file", str(envelope_path), "-p"])
 
     proc_env = os.environ.copy()
     proc_env.update(request["env"])
@@ -475,8 +682,10 @@ async def _default_devin_backend(request: dict[str, Any]) -> SessionResult:
     if py_entries:
         proc_env["PYTHONPATH"] = os.pathsep.join(py_entries)
 
+    sessions_db_path = _devin_sessions_db_path()
+    db_readable_before, pre_sids = _snapshot_devin_session_ids(sessions_db_path, exec_cwd)
+    started_wall_s = time.time()
     started = time.monotonic()
-    fallback_sid = resume_id or f"{role}-{task_id}-{uuid.uuid4().hex[:8]}"
     try:
         proc = await asyncio.create_subprocess_exec(
             *argv,
@@ -488,7 +697,7 @@ async def _default_devin_backend(request: dict[str, Any]) -> SessionResult:
         stdout_bytes, stderr_bytes = await proc.communicate()
     except FileNotFoundError as exc:
         return SessionResult(
-            session_id=fallback_sid,
+            session_id=resume_id or "",
             status="FAILED",
             exit_code=127,
             tool_calls_count=0,
@@ -498,7 +707,7 @@ async def _default_devin_backend(request: dict[str, Any]) -> SessionResult:
         )
     except (OSError, ValueError, RuntimeError) as exc:
         return SessionResult(
-            session_id=fallback_sid,
+            session_id=resume_id or "",
             status="FAILED",
             exit_code=1,
             tool_calls_count=0,
@@ -523,7 +732,32 @@ async def _default_devin_backend(request: dict[str, Any]) -> SessionResult:
             except json.JSONDecodeError:
                 continue
 
-    session_id = str(parsed.get("session_id") or fallback_sid)
+    raw_stdout_sid = parsed.get("session_id")
+    session_id = (
+        raw_stdout_sid.strip() if isinstance(raw_stdout_sid, str) and raw_stdout_sid.strip() else ""
+    )
+    if not session_id:
+        db_sid = _find_new_devin_session_id_in_db(
+            sessions_db_path,
+            exec_cwd,
+            pre_sids,
+            started_wall_s=started_wall_s,
+            had_pre_snapshot=db_readable_before,
+        )
+        if db_sid:
+            session_id = db_sid
+    if not session_id and not resume_id:
+        cli_sid = await _query_new_session_id_from_cli(
+            resolved_cli,
+            exec_cwd,
+            pre_sids,
+            started_wall_s=started_wall_s,
+            env=proc_env,
+        )
+        if cli_sid:
+            session_id = cli_sid
+    if not session_id and resume_id:
+        session_id = resume_id
     disk_ready = _outputs_exist_on_disk(
         output_paths,
         case_dir,
@@ -572,9 +806,14 @@ async def handle_empty_tool_exit(
     runner = backend_runner or session_ctx.get("backend_runner") or _default_devin_backend
     done_check = is_done_fn or session_ctx.get("is_done_fn")
 
+    default_initial_sid = (
+        str(session_ctx.get("session_id") or "")
+        if runner is _default_devin_backend
+        else str(session_ctx.get("session_id") or f"sess-{uuid.uuid4().hex[:8]}")
+    )
     initial = _coerce_session_result(
         response,
-        default_session_id=str(session_ctx.get("session_id") or f"sess-{uuid.uuid4().hex[:8]}"),
+        default_session_id=default_initial_sid,
         elapsed_s=0.0,
     )
     current_sid = initial.session_id
@@ -601,7 +840,7 @@ async def handle_empty_tool_exit(
             "task_id": session_ctx.get("task_id", ""),
             "envelope_path": session_ctx.get("envelope_path"),
             "prompt_text": followup_prompt,
-            "resume_id": current_sid,
+            "resume_id": current_sid or None,
             "env": dict(session_ctx.get("env") or {}),
             "output_paths": list(output_paths),
             "followup_prompt": followup_prompt,
@@ -733,7 +972,11 @@ async def invoke_agent(
     )
 
     runner = backend_runner or _default_devin_backend
-    default_sid = effective_resume_id or f"{role}-{task_id}-{uuid.uuid4().hex[:8]}"
+    default_sid = (
+        (effective_resume_id or "")
+        if runner is _default_devin_backend
+        else (effective_resume_id or f"{role}-{task_id}-{uuid.uuid4().hex[:8]}")
+    )
     request: dict[str, Any] = {
         "case_id": case_id,
         "case_dir": resolved_case_dir,

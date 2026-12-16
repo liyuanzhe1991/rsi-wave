@@ -7,7 +7,7 @@ import json
 import math
 import re
 import zlib
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -771,27 +771,71 @@ def _extract_subset_metadata(
     return expected_ids, gold_labels, long_ctx_ids, long_threshold
 
 
+_FINAL_ANSWER_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bfinal\s+answer(?:\*+)?\s*[:：]\s*(.+)", re.IGNORECASE),
+    re.compile(r"\banswer(?:\*+)?\s*[:：]\s*(.+)", re.IGNORECASE),
+    re.compile(r"最终答案(?:\*+)?\s*[:：]\s*(.+)", re.IGNORECASE),
+    re.compile(r"答案(?:\*+)?\s*[:：]\s*(.+)", re.IGNORECASE),
+    re.compile(r"\bthe\s+answer\s+is\b(?:[ \t]*[:：]\s*|[ \t]+)(.+)", re.IGNORECASE),
+    re.compile(r"\\boxed\{([^{}]+)\}", re.IGNORECASE),
+)
+
+
 def _normalize_answer(val: Any) -> str:
-    return re.sub(r"\s+", " ", str(val).strip()).lower()
+    return re.sub(r"\s+", " ", str(val).strip()).rstrip(".").strip().lower()
+
+
+def _strip_answer_fragment(raw: str) -> str:
+    text = raw.strip()
+    while True:
+        updated = text.strip(" \t\r\n*\"'`“”‘’").rstrip(".").strip()
+        if updated == text:
+            break
+        text = updated
+    return _normalize_answer(text)
+
+
+def _extract_final_answer_from_response(response_text: str) -> str:
+    cleaned = re.sub(r"<think>.*?</think>", "\n", response_text, flags=re.IGNORECASE | re.DOTALL)
+    cleaned = re.sub(r"<think>.*$", "", cleaned, flags=re.IGNORECASE | re.DOTALL)
+
+    last_span: tuple[int, int] | None = None
+    last_raw: str | None = None
+    for pat in _FINAL_ANSWER_PATTERNS:
+        for match in pat.finditer(cleaned):
+            span = (match.start(), match.end())
+            if last_span is None or span > last_span:
+                last_span = span
+                last_raw = match.group(1)
+
+    if last_raw is not None:
+        return _strip_answer_fragment(last_raw)
+
+    non_empty_lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
+    if not non_empty_lines:
+        return ""
+    return _normalize_answer(non_empty_lines[-1])
 
 
 def _evaluate_gold_correct(record: dict[str, Any], gold_answer: Any) -> bool:
     if gold_answer is None:
         return False
     g_norm = _normalize_answer(gold_answer)
+    if not g_norm:
+        return False
     for pred_key in ("predicted_answer", "answer", "prediction"):
         if pred_key in record and record[pred_key] is not None:
-            return _normalize_answer(record[pred_key]) == g_norm
+            pred_str = str(record[pred_key]).strip()
+            if pred_str:
+                return _normalize_answer(pred_str) == g_norm
     resp = record.get("response_text")
     if isinstance(resp, str):
-        r_norm = _normalize_answer(resp)
-        if r_norm == g_norm:
-            return True
-        if g_norm:
-            left_b = r"(?<!\w)" if g_norm[0].isalnum() else ""
-            right_b = r"(?!\w)" if g_norm[-1].isalnum() else ""
-            return re.search(f"{left_b}{re.escape(g_norm)}{right_b}", r_norm) is not None
+        extracted = _extract_final_answer_from_response(resp)
+        return bool(extracted) and extracted == g_norm
     return False
+
+
+evaluate_gold_correct = _evaluate_gold_correct
 
 
 def _resolve_record_correct(
@@ -1158,6 +1202,10 @@ def verify_paired_accuracy(
     )
 
 
+def check_pre_score_cache_zero(receipt: dict[str, Any] | None) -> list[str]:
+    return _check_pre_score_cache_zero(receipt)
+
+
 def _check_pre_score_cache_zero(receipt: dict[str, Any] | None) -> list[str]:
     violations: list[str] = []
     if not isinstance(receipt, dict) or not receipt:
@@ -1169,29 +1217,60 @@ def _check_pre_score_cache_zero(receipt: dict[str, Any] | None) -> list[str]:
         violations.append("pre_score_cache_zero.zero_verified is False")
     if receipt.get("all_instances_idle") is False:
         violations.append("pre_score_cache_zero.all_instances_idle is False")
+    if receipt.get("cache_metric_observed") is False:
+        violations.append("pre_score_cache_zero.cache_metric_observed is False")
 
-    for residual_key in (
-        "pre_score_max_cached_tokens",
-        "cached_tokens",
-        "residual_cached_tokens",
-        "residual_entries",
-    ):
+    top_zero_observed = False
+    for primary_key in ("pre_score_max_cached_tokens", "cached_tokens"):
+        if primary_key not in receipt:
+            continue
+        val = receipt.get(primary_key)
+        if not _is_number(val):
+            violations.append(
+                f"pre_score_cache_zero.{primary_key} must be a numeric observation (got {val!r})"
+            )
+        elif float(val) != 0.0:
+            violations.append(f"pre_score_cache_zero.{primary_key} is non-zero ({val})")
+        else:
+            top_zero_observed = True
+
+    if not top_zero_observed:
+        violations.append(
+            "pre_score_cache_zero missing explicit numeric zero observation for "
+            "pre_score_max_cached_tokens or cached_tokens"
+        )
+
+    for residual_key in ("residual_cached_tokens", "residual_entries"):
         val = receipt.get(residual_key)
-        if _is_number(val) and float(val) > 0.0:
+        if _is_number(val) and float(val) != 0.0:
             violations.append(f"pre_score_cache_zero.{residual_key} is non-zero ({val})")
 
     instances = receipt.get("instances")
     if isinstance(instances, list):
         for idx, inst in enumerate(instances):
             if not isinstance(inst, dict):
+                violations.append(f"pre_score_cache_zero instance[{idx}] is not a JSON object")
                 continue
             url = inst.get("url", f"instance[{idx}]")
             if inst.get("ok") is False:
                 violations.append(f"pre_score_cache_zero instance {url} ok=False")
             if inst.get("is_idle") is False:
                 violations.append(f"pre_score_cache_zero instance {url} is_idle=False")
+            if inst.get("cache_metric_observed") is False:
+                violations.append(
+                    f"pre_score_cache_zero instance {url} cache_metric_observed=False"
+                )
+            inst_cached = inst.get("cached_tokens")
+            if not _is_number(inst_cached):
+                violations.append(
+                    f"pre_score_cache_zero instance {url} missing numeric cached_tokens "
+                    f"observation (got {inst_cached!r})"
+                )
+            elif float(inst_cached) != 0.0:
+                violations.append(
+                    f"pre_score_cache_zero instance {url} cached_tokens={inst_cached} != 0"
+                )
             for k in (
-                "cached_tokens",
                 "cached_tokens_sum",
                 "cached_tokens_max_series",
                 "num_running_reqs",
@@ -1951,6 +2030,272 @@ def _collect_s3_activation_proofs(
     return proofs
 
 
+_EXCLUDED_TASK_STATUSES: frozenset[str] = frozenset(
+    {"SHELVED", "DROPPED", "REJECTED", "FAILED", "TIMED_OUT"}
+)
+_APPROVED_TASK_STATUSES: frozenset[str] = frozenset(
+    {"APPROVED_FOR_S3", "APPROVED", "PASSED", "PASS"}
+)
+_ABBA_NON_METRIC_KEYS: frozenset[str] = frozenset(
+    {
+        "concurrency",
+        "selected_concurrency",
+        "recommended_concurrency",
+        "measured_concurrency",
+        "observed_concurrency",
+        "baseline_optimal_concurrency",
+        "baseline_compared_concurrency",
+        "candidate_concurrency",
+        "sizing_error_pct",
+        "gain_pct",
+        "relative_gain_pct",
+        "sigma",
+        "accuracy_score",
+        "round",
+        "attempt",
+    }
+)
+
+
+def _collect_excluded_task_ids(
+    wave_manifest: Mapping[str, Any],
+    shelved_doc: Mapping[str, Any] | None = None,
+    round_id: int | None = None,
+) -> set[str]:
+    excluded: set[str] = set()
+    if not isinstance(wave_manifest, Mapping):
+        return excluded
+
+    eff_round: int | None = round_id
+    if eff_round is None:
+        raw_r = wave_manifest.get("round")
+        if isinstance(raw_r, int) and not isinstance(raw_r, bool):
+            eff_round = raw_r
+
+    for drop_src in (
+        wave_manifest,
+        wave_manifest.get("review"),
+        wave_manifest.get("architect_review"),
+    ):
+        if not isinstance(drop_src, Mapping):
+            continue
+        for dk in ("drop_and_shelve_task_ids", "dropped_branches", "shelved_task_ids"):
+            d_list = drop_src.get(dk)
+            if not isinstance(d_list, list):
+                continue
+            for item in d_list:
+                if isinstance(item, str) and item.strip():
+                    excluded.add(item.strip())
+                elif isinstance(item, Mapping):
+                    tid = str(item.get("task_id") or item.get("branch_id") or "").strip()
+                    if tid:
+                        excluded.add(tid)
+
+    raw_tasks = wave_manifest.get("tasks")
+    if isinstance(raw_tasks, list):
+        for t in raw_tasks:
+            if not isinstance(t, Mapping):
+                continue
+            tid = str(t.get("task_id") or "").strip()
+            status = str(t.get("status") or "").strip().upper()
+            if tid and status in _EXCLUDED_TASK_STATUSES:
+                excluded.add(tid)
+
+    if isinstance(shelved_doc, Mapping):
+        shelved_list = shelved_doc.get("hypotheses")
+        if isinstance(shelved_list, list):
+            for hyp in shelved_list:
+                if isinstance(hyp, str) and hyp.strip():
+                    excluded.add(hyp.strip())
+                    continue
+                if not isinstance(hyp, Mapping):
+                    continue
+                hyp_round = hyp.get("round")
+                if eff_round is not None and hyp_round is not None:
+                    try:
+                        if int(hyp_round) != eff_round:
+                            continue
+                    except (TypeError, ValueError):
+                        pass
+                tid = str(hyp.get("task_id") or "").strip()
+                if tid:
+                    excluded.add(tid)
+
+    return excluded
+
+
+def resolve_approved_task_ids(
+    wave_manifest: Mapping[str, Any],
+    shelved_doc: Mapping[str, Any] | None = None,
+    verified_succeeded_ids: Iterable[str] | None = None,
+    round_id: int | None = None,
+) -> list[str]:
+    """Single-source resolver for architect-approved task_ids eligible for S3 integration.
+
+    Strictly requires explicit architect approval: tasks in `PENDING`/unset status or an
+    explicit empty `approved_task_ids: []` are never approved.
+    """
+    if not isinstance(wave_manifest, Mapping):
+        return []
+
+    excluded_ids = _collect_excluded_task_ids(wave_manifest, shelved_doc, round_id=round_id)
+
+    raw_explicit = wave_manifest.get("approved_task_ids")
+    if "approved_task_ids" in wave_manifest and isinstance(raw_explicit, list):
+        candidates = [
+            str(x).strip()
+            for x in raw_explicit
+            if x is not None and not isinstance(x, bool) and str(x).strip()
+        ]
+    else:
+        candidates = []
+        raw_tasks = wave_manifest.get("tasks")
+        if isinstance(raw_tasks, list):
+            for t in raw_tasks:
+                if not isinstance(t, Mapping):
+                    continue
+                tid = str(t.get("task_id") or "").strip()
+                status = str(t.get("status") or "").strip().upper()
+                if tid and status in _APPROVED_TASK_STATUSES:
+                    candidates.append(tid)
+
+    succeeded_set: set[str] | None = None
+    if verified_succeeded_ids is not None:
+        succeeded_set = {
+            str(x).strip()
+            for x in verified_succeeded_ids
+            if x is not None and not isinstance(x, bool) and str(x).strip()
+        }
+
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for tid in candidates:
+        if tid in seen or tid in excluded_ids:
+            continue
+        if succeeded_set is not None and tid not in succeeded_set:
+            continue
+        seen.add(tid)
+        resolved.append(tid)
+    return resolved
+
+
+def _has_active_sla_rules(spec: Mapping[str, Any]) -> bool:
+    bench = spec.get("benchmark") if isinstance(spec.get("benchmark"), Mapping) else {}
+    sla_tiers = bench.get("sla_tiers") if "sla_tiers" in bench else spec.get("sla_tiers")
+    if sla_tiers is None:
+        return False
+    if not isinstance(sla_tiers, (list, Mapping)):
+        return True
+    return len(_iter_sla_rules(sla_tiers)) > 0
+
+
+def _non_empty_mapping(val: Any) -> dict[str, Any] | None:
+    if isinstance(val, Mapping) and len(val) > 0:
+        return dict(val)
+    return None
+
+
+def _extract_grid_concurrencies(raw_grid: Any) -> set[int]:
+    allowed: set[int] = set()
+    if not isinstance(raw_grid, list):
+        return allowed
+    for item in raw_grid:
+        c = _extract_positive_int(item)
+        if c is not None:
+            allowed.add(c)
+        elif isinstance(item, Mapping):
+            for ck in ("concurrency", "candidate_concurrency", "concurrency_c_star", "c"):
+                c = _extract_positive_int(item.get(ck))
+                if c is not None:
+                    allowed.add(c)
+                    break
+    return allowed
+
+
+def _find_matching_probed_point(
+    abba_data: Mapping[str, Any],
+    target_c: int | None,
+    *,
+    prefer_role: str | None = None,
+    include_sweep: bool = False,
+) -> dict[str, Any] | None:
+    sources: list[Any] = []
+    if include_sweep:
+        sources.append(abba_data.get("narrow_sweep_results"))
+    sources.append(abba_data.get("probed_points"))
+
+    fallback_match: dict[str, Any] | None = None
+    for src in sources:
+        if not isinstance(src, list):
+            continue
+        dict_points = [p for p in src if isinstance(p, Mapping)]
+        if target_c is not None:
+            for pt in dict_points:
+                pt_c = _extract_positive_int(pt.get("concurrency"))
+                if pt_c != target_c:
+                    continue
+                role = str(pt.get("point_role") or "").strip().lower()
+                if prefer_role is None or role == prefer_role:
+                    return dict(pt)
+                if fallback_match is None:
+                    fallback_match = dict(pt)
+        elif len(dict_points) == 1 and fallback_match is None:
+            fallback_match = dict(dict_points[0])
+    return fallback_match
+
+
+def _extract_abba_measured_metrics(
+    abba_data: Mapping[str, Any],
+    matched_point: Mapping[str, Any] | None = None,
+) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for k, v in abba_data.items():
+        if k not in _ABBA_NON_METRIC_KEYS and _is_number(v):
+            out[str(k)] = float(v)
+    if isinstance(matched_point, Mapping):
+        for k, v in matched_point.items():
+            if k not in _ABBA_NON_METRIC_KEYS and _is_number(v):
+                out[str(k)] = float(v)
+        for mkey in ("metrics", "measured_metrics"):
+            m_dict = matched_point.get(mkey)
+            if isinstance(m_dict, Mapping):
+                for k, v in m_dict.items():
+                    if _is_number(v):
+                        out[str(k)] = float(v)
+    for mkey in ("metrics", "measured_metrics"):
+        m_dict = abba_data.get(mkey)
+        if isinstance(m_dict, Mapping):
+            for k, v in m_dict.items():
+                if _is_number(v):
+                    out[str(k)] = float(v)
+    return out
+
+
+def _extract_selected_abba_pool_config(
+    abba_data: Mapping[str, Any],
+    matched_point: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    for candidate in (
+        abba_data.get("selected_pool_config"),
+        matched_point.get("pool_config") if isinstance(matched_point, Mapping) else None,
+        abba_data.get("pool_config"),
+        (
+            abba_data.get("locked_operating_point", {}).get("pool_config")
+            if isinstance(abba_data.get("locked_operating_point"), Mapping)
+            else None
+        ),
+        (
+            abba_data.get("operating_point", {}).get("pool_config")
+            if isinstance(abba_data.get("operating_point"), Mapping)
+            else None
+        ),
+    ):
+        cfg = _non_empty_mapping(candidate)
+        if cfg is not None:
+            return cfg
+    return None
+
+
 def _verify_s3_gate(
     run_path: Path,
     spec: dict[str, Any],
@@ -2014,6 +2359,13 @@ def _verify_s3_gate(
                 "handoff_manifest.locked_operating_point missing positive candidate_concurrency"
             )
 
+    locked_op: dict[str, Any] = (
+        hm_data.get("locked_operating_point")
+        if isinstance(hm_data.get("locked_operating_point"), dict)
+        else {}
+    )
+    locked_c = _extract_positive_int(locked_op.get("candidate_concurrency"))
+
     # Cross-check merged_task_ids against sibling wave_manifest.json and module_runs/<tid>.
     wm_data: dict[str, Any] | None = None
     wm_path = run_path.parent / "wave_manifest.json"
@@ -2051,50 +2403,33 @@ def _verify_s3_gate(
                         if tid_str:
                             wm_tasks_by_id[tid_str] = t
 
-            dropped_set: set[str] = set()
-            for drop_src in (
-                wm_data,
-                wm_data.get("review"),
-                wm_data.get("architect_review"),
-            ):
-                if isinstance(drop_src, dict):
-                    for dk in ("drop_and_shelve_task_ids", "shelved_task_ids"):
-                        d_list = drop_src.get(dk)
-                        if isinstance(d_list, list):
-                            dropped_set.update(
-                                x.strip() for x in d_list if isinstance(x, str) and x.strip()
-                            )
-            for tid_str, t_obj in wm_tasks_by_id.items():
-                if str(t_obj.get("status") or "").strip().upper() == "SHELVED":
-                    dropped_set.add(tid_str)
+            shelved_doc: dict[str, Any] | None = None
+            shelved_path = case_path / "shelved_hypotheses.json"
+            if shelved_path.is_file():
+                loaded_shelved, _ = _load_json_safe(shelved_path)
+                if isinstance(loaded_shelved, dict):
+                    shelved_doc = loaded_shelved
 
-            explicit_approved = {
-                tid_str
-                for tid_str, t_obj in wm_tasks_by_id.items()
-                if str(t_obj.get("status") or "").strip().upper() == "APPROVED_FOR_S3"
-                and tid_str not in dropped_set
-            }
-            top_approved_raw = wm_data.get("approved_task_ids")
-            top_approved = (
-                {x.strip() for x in top_approved_raw if isinstance(x, str) and x.strip()}
-                - dropped_set
-                if isinstance(top_approved_raw, list)
-                else set()
+            wm_round_id: int | None = None
+            raw_wm_round = wm_data.get("round")
+            if isinstance(raw_wm_round, int) and not isinstance(raw_wm_round, bool):
+                wm_round_id = raw_wm_round
+            elif isinstance(loop_state.get("current_round"), int) and not isinstance(
+                loop_state.get("current_round"), bool
+            ):
+                wm_round_id = loop_state["current_round"]
+
+            dropped_set = _collect_excluded_task_ids(wm_data, shelved_doc, round_id=wm_round_id)
+            expected_approved = resolve_approved_task_ids(
+                wm_data, shelved_doc, round_id=wm_round_id
             )
-            explicit_passed = {
-                tid_str
-                for tid_str, t_obj in wm_tasks_by_id.items()
-                if str(t_obj.get("status") or "").strip().upper() == "PASSED"
-                and tid_str not in dropped_set
-            }
-            if explicit_approved:
-                expected_approved = explicit_approved
-            elif top_approved:
-                expected_approved = top_approved
-            elif explicit_passed:
-                expected_approved = explicit_passed
-            else:
-                expected_approved = set()
+            expected_approved_set = set(expected_approved)
+
+            if not expected_approved:
+                violations.append(
+                    "wave_manifest.json has no architect-approved task_ids eligible for S3 "
+                    "integration (PENDING tasks or empty approved_task_ids are blocked)"
+                )
 
             round_intent = (
                 str(wm_data.get("round_intent") or loop_state.get("round_intent") or "")
@@ -2110,9 +2445,9 @@ def _verify_s3_gate(
                     "handoff_manifest.merged_task_ids must be non-empty for S3 integration"
                 )
 
-            if expected_approved and set(merged_ids) != expected_approved:
-                missing_app = sorted(expected_approved - set(merged_ids))
-                unexp_app = sorted(set(merged_ids) - expected_approved)
+            if expected_approved and set(merged_ids) != expected_approved_set:
+                missing_app = sorted(expected_approved_set - set(merged_ids))
+                unexp_app = sorted(set(merged_ids) - expected_approved_set)
                 violations.append(
                     f"handoff_manifest.merged_task_ids mismatch vs wave_manifest approved set: "
                     f"missing={missing_app}, unexpected={unexp_app}"
@@ -2129,7 +2464,7 @@ def _verify_s3_gate(
                     continue
                 if tid in wm_tasks_by_id:
                     t_status = str(wm_tasks_by_id[tid].get("status") or "").strip().upper()
-                    if t_status in {"SHELVED", "FAILED", "REJECTED", "DROPPED", "TIMED_OUT"}:
+                    if t_status in _EXCLUDED_TASK_STATUSES:
                         violations.append(
                             f"merged task {tid!r} has non-approvable status {t_status!r} "
                             "in wave_manifest.json"
@@ -2152,18 +2487,260 @@ def _verify_s3_gate(
                             accuracy_ok = False
                             primary_gate = primary_gate or G14_ACCURACY_OR_TAU_FAILED
 
+    # Load sibling sizing_recommendation.json if present for S3 operating-point consistency checks.
+    sizing_rec: dict[str, Any] = {}
+    sizing_rec_path = run_path.parent / "sizing_recommendation.json"
+    if sizing_rec_path.is_file():
+        loaded_sr, sr_err = _load_json_safe(sizing_rec_path)
+        if sr_err is not None or not isinstance(loaded_sr, dict):
+            violations.append(f"invalid sizing_recommendation.json: {sr_err}")
+        else:
+            sizing_rec = loaded_sr
+
+    rec_op = (
+        sizing_rec.get("recommended_operating_point")
+        if isinstance(sizing_rec.get("recommended_operating_point"), dict)
+        else {}
+    )
+    rec_c_star = _extract_positive_int(
+        rec_op.get("concurrency_c_star")
+        if "concurrency_c_star" in rec_op
+        else rec_op.get("concurrency", sizing_rec.get("concurrency_c_star"))
+    )
+    raw_grid = sizing_rec.get("narrow_sweep_grid")
+    has_nonempty_grid = isinstance(raw_grid, list) and len(raw_grid) > 0
+    allowed_grid = _extract_grid_concurrencies(raw_grid) if has_nonempty_grid else set()
+    rec_pool_config = _non_empty_mapping(rec_op.get("pool_config")) or _non_empty_mapping(
+        sizing_rec.get("pool_config")
+    )
+
     abba_data, abba_err = _load_json_safe(run_path / "abba_verdict.json")
     if abba_err is not None or not isinstance(abba_data, dict):
         violations.append(f"invalid abba_verdict.json: {abba_err}")
         abba_data = {}
     else:
         verdict_str = str(abba_data.get("verdict") or "").strip().upper()
-        if abba_data.get("passed") is False or verdict_str in {"FAIL", "REJECT"}:
-            violations.append(f"abba_verdict rejected: verdict={verdict_str or 'FAIL'}")
+        if abba_data.get("passed") is not True or verdict_str in {"FAIL", "REJECT"}:
+            violations.append(
+                f"abba_verdict rejected: passed={abba_data.get('passed')!r}, "
+                f"verdict={verdict_str or 'FAIL'}"
+            )
         mismatch_v = _check_mismatched_concurrency(abba_data)
         if mismatch_v:
             violations.extend(mismatch_v)
             primary_gate = primary_gate or G15_FORMAL_CONTRACT_VIOLATION
+
+        abba_sel_method = str(abba_data.get("selection_method") or "").strip().lower()
+        hm_sel_method = str(locked_op.get("selection_method") or "").strip().lower()
+        if abba_sel_method and hm_sel_method and abba_sel_method != hm_sel_method:
+            violations.append(
+                f"selection_method mismatch between abba_verdict ({abba_sel_method!r}) and "
+                f"handoff_manifest.locked_operating_point ({hm_sel_method!r})"
+            )
+        eff_sel_method = abba_sel_method or hm_sel_method
+
+        explicit_measured_c: int | None = None
+        for ck in ("measured_concurrency", "observed_concurrency", "concurrency"):
+            c_val = _extract_positive_int(abba_data.get(ck))
+            if c_val is not None:
+                explicit_measured_c = c_val
+                break
+        selected_c = _extract_positive_int(abba_data.get("selected_concurrency"))
+
+        if eff_sel_method == "narrow_sweep":
+            matched_point = _find_matching_probed_point(
+                abba_data,
+                selected_c if selected_c is not None else locked_c,
+                prefer_role="narrow_sweep",
+                include_sweep=True,
+            )
+        else:
+            matched_point = _find_matching_probed_point(
+                abba_data,
+                explicit_measured_c
+                if explicit_measured_c is not None
+                else (selected_c if selected_c is not None else locked_c),
+                prefer_role="abba",
+                include_sweep=False,
+            )
+
+        # Require positive measured throughput in abba_verdict.
+        tps_keys = (
+            "selected_tok_s_per_unit",
+            "measured_tok_s_per_unit",
+            "candidate_tok_s_per_unit",
+            "tok_s_per_unit",
+        )
+        measured_tps: float | None = None
+        if eff_sel_method == "narrow_sweep":
+            sel_tps = abba_data.get("selected_tok_s_per_unit")
+            if _is_number(sel_tps) and float(sel_tps) > 0.0:
+                measured_tps = float(sel_tps)
+            if measured_tps is None and isinstance(matched_point, Mapping):
+                for pk in (
+                    "tok_s_per_unit",
+                    "measured_tok_s_per_unit",
+                    "candidate_tok_s_per_unit",
+                ):
+                    pv = matched_point.get(pk)
+                    if _is_number(pv) and float(pv) > 0.0:
+                        measured_tps = float(pv)
+                        break
+            if measured_tps is None:
+                for tk in tps_keys:
+                    tv = abba_data.get(tk)
+                    if _is_number(tv) and float(tv) > 0.0:
+                        measured_tps = float(tv)
+                        break
+        else:
+            top_tps_present = any(tk in abba_data for tk in tps_keys)
+            for tk in tps_keys:
+                tv = abba_data.get(tk)
+                if _is_number(tv) and float(tv) > 0.0:
+                    measured_tps = float(tv)
+                    break
+            if measured_tps is None and not top_tps_present and isinstance(matched_point, Mapping):
+                for pk in (
+                    "tok_s_per_unit",
+                    "measured_tok_s_per_unit",
+                    "candidate_tok_s_per_unit",
+                ):
+                    pv = matched_point.get(pk)
+                    if _is_number(pv) and float(pv) > 0.0:
+                        measured_tps = float(pv)
+                        break
+
+        if measured_tps is None or measured_tps <= 0.0:
+            violations.append("abba_verdict missing positive measured throughput")
+
+        if eff_sel_method == "abba_direct":
+            measured_c = explicit_measured_c
+            if measured_c is None and isinstance(matched_point, Mapping):
+                measured_c = _extract_positive_int(matched_point.get("concurrency"))
+            if measured_c is None:
+                measured_c = selected_c
+
+            if measured_c is None:
+                violations.append("abba_direct verdict missing measured concurrency")
+            if (
+                explicit_measured_c is not None
+                and selected_c is not None
+                and explicit_measured_c != selected_c
+            ):
+                violations.append(
+                    f"abba_direct measured concurrency ({explicit_measured_c}) != "
+                    f"selected_concurrency ({selected_c})"
+                )
+
+            abba_rec_c = _extract_positive_int(abba_data.get("recommended_concurrency"))
+            eff_rec_c = rec_c_star if rec_c_star is not None else abba_rec_c
+            if rec_c_star is not None and abba_rec_c is not None and abba_rec_c != rec_c_star:
+                violations.append(
+                    f"abba_direct recommended_concurrency ({abba_rec_c}) != "
+                    f"sizing_recommendation.concurrency_c_star ({rec_c_star})"
+                )
+            if eff_rec_c is not None:
+                if measured_c is not None and measured_c != eff_rec_c:
+                    violations.append(
+                        f"abba_direct measured concurrency ({measured_c}) != "
+                        f"recommended concurrency_c_star ({eff_rec_c})"
+                    )
+                if locked_c is not None and locked_c != eff_rec_c:
+                    violations.append(
+                        f"abba_direct locked_operating_point.candidate_concurrency ({locked_c}) != "
+                        f"recommended concurrency_c_star ({eff_rec_c})"
+                    )
+            if locked_c is not None and measured_c is not None and measured_c != locked_c:
+                violations.append(
+                    f"abba_direct measured concurrency ({measured_c}) != "
+                    f"locked_operating_point.candidate_concurrency ({locked_c})"
+                )
+            if selected_c is not None and locked_c is not None and selected_c != locked_c:
+                violations.append(
+                    f"abba_direct selected_concurrency ({selected_c}) != "
+                    f"locked_operating_point.candidate_concurrency ({locked_c})"
+                )
+
+            if _has_active_sla_rules(spec):
+                abba_metrics = _extract_abba_measured_metrics(abba_data, matched_point)
+                if abba_data.get("sla_met") is False or abba_data.get("sla_satisfied") is False:
+                    violations.append("abba_direct verdict indicates SLA was not met")
+                elif not abba_metrics or not evaluate_sla_tiers(abba_metrics, spec):
+                    violations.append(
+                        "abba_direct missing required measured SLA metrics or violated "
+                        "contract sla_tiers"
+                    )
+        elif eff_sel_method == "narrow_sweep":
+            if selected_c is not None and locked_c is not None and selected_c != locked_c:
+                violations.append(
+                    f"narrow_sweep selected_concurrency ({selected_c}) != "
+                    f"locked_operating_point.candidate_concurrency ({locked_c})"
+                )
+            eff_selected_c = selected_c if selected_c is not None else locked_c
+            if has_nonempty_grid:
+                if eff_selected_c is None:
+                    violations.append(
+                        "narrow_sweep missing selected_concurrency against sizing narrow_sweep_grid"
+                    )
+                elif eff_selected_c not in allowed_grid:
+                    violations.append(
+                        f"narrow_sweep selected_concurrency ({eff_selected_c}) is outside "
+                        f"sizing_recommendation.narrow_sweep_grid ({sorted(allowed_grid)})"
+                    )
+                if (
+                    locked_c is not None
+                    and locked_c != eff_selected_c
+                    and locked_c not in allowed_grid
+                ):
+                    violations.append(
+                        f"narrow_sweep locked_operating_point.candidate_concurrency ({locked_c}) "
+                        f"is outside sizing_recommendation.narrow_sweep_grid ({sorted(allowed_grid)})"
+                    )
+            if isinstance(matched_point, Mapping):
+                if (
+                    matched_point.get("sla_met") is False
+                    or matched_point.get("sla_satisfied") is False
+                ):
+                    violations.append("narrow_sweep selected point indicates SLA was not met")
+                elif _has_active_sla_rules(spec):
+                    pt_metrics = matched_point.get("measured_metrics") or matched_point.get(
+                        "metrics"
+                    )
+                    if (
+                        isinstance(pt_metrics, Mapping)
+                        and pt_metrics
+                        and not evaluate_sla_tiers(pt_metrics, spec)
+                    ):
+                        violations.append("narrow_sweep selected point violated contract sla_tiers")
+        else:
+            if selected_c is not None and locked_c is not None and selected_c != locked_c:
+                violations.append(
+                    f"abba_verdict selected_concurrency ({selected_c}) != "
+                    f"locked_operating_point.candidate_concurrency ({locked_c})"
+                )
+
+        # Verify pool_config consistency between selected/measured config and handoff_manifest.
+        abba_pool_config = _extract_selected_abba_pool_config(abba_data, matched_point)
+        if (
+            eff_sel_method == "abba_direct"
+            and abba_pool_config is not None
+            and rec_pool_config is not None
+            and abba_pool_config != rec_pool_config
+        ):
+            violations.append(
+                f"abba_direct measured pool_config ({abba_pool_config!r}) != "
+                f"sizing_recommendation.recommended_operating_point.pool_config ({rec_pool_config!r})"
+            )
+        expected_pool_config = abba_pool_config if abba_pool_config is not None else rec_pool_config
+        if expected_pool_config is not None:
+            hm_pool_config = _non_empty_mapping(locked_op.get("pool_config"))
+            if hm_pool_config != expected_pool_config:
+                violations.append(
+                    f"handoff_manifest.locked_operating_point.pool_config mismatch vs "
+                    f"selected operating point: manifest={hm_pool_config!r} != "
+                    f"expected={expected_pool_config!r}"
+                )
+
         for k in (
             "candidate_tok_s_per_unit",
             "baseline_tok_s_per_unit",

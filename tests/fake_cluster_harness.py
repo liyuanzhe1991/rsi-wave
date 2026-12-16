@@ -2773,6 +2773,11 @@ class FakeClusterHarness:
             err_pct = (
                 round(abs(observed_tps - pred_tps) / pred_tps * 100.0, 4) if pred_tps > 0 else 0.0
             )
+            point_metrics = (
+                {"ttft_ms": 320.0, "itl_ms": 12.0, "tpot_ms": 12.0, "error_rate": 0.0}
+                if sla_met
+                else {"ttft_ms": 3500.0, "itl_ms": 80.0, "tpot_ms": 80.0, "error_rate": 0.0}
+            )
             verdict_doc: dict[str, Any] = {
                 "schema_version": "rsi.abba_verdict.v1",
                 "recommended_concurrency": c_star,
@@ -2786,12 +2791,14 @@ class FakeClusterHarness:
                 "sla_satisfied": sla_met,
                 "measured_tok_s_per_unit": observed_tps,
                 "candidate_tok_s_per_unit": observed_tps,
+                "metrics": point_metrics,
                 "sizing_error_pct": err_pct,
                 "probed_points": [
                     {
                         "concurrency": c_star,
                         "tok_s_per_unit": observed_tps,
                         "sla_met": sla_met,
+                        "metrics": point_metrics,
                         "point_role": "abba",
                     }
                 ],
@@ -2825,8 +2832,19 @@ class FakeClusterHarness:
                     ],
                 )
             )
+            normalized_sweep_pts: list[dict[str, Any]] = []
             for pt in sweep_points:
-                self.s3_probed_concurrencies.append(int(pt["concurrency"]))
+                pt_copy = dict(pt)
+                if "metrics" not in pt_copy:
+                    pt_sla = bool(pt_copy.get("sla_met", True))
+                    pt_copy["metrics"] = (
+                        {"ttft_ms": 320.0, "itl_ms": 12.0, "tpot_ms": 12.0, "error_rate": 0.0}
+                        if pt_sla
+                        else {"ttft_ms": 3500.0, "itl_ms": 80.0, "tpot_ms": 80.0, "error_rate": 0.0}
+                    )
+                normalized_sweep_pts.append(pt_copy)
+                self.s3_probed_concurrencies.append(int(pt_copy["concurrency"]))
+            sweep_points = normalized_sweep_pts
 
             abba["narrow_sweep_results"] = sweep_points
             abba["probed_points"] = [

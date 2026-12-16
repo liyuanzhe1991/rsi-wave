@@ -27,9 +27,21 @@
 
 ## 3. 核心操作步骤
 
-### 3.1 `S3_INTEGRATE` 标准五步作业流
+### 3.1 `S1_PREPARE` 原装基线打包与脚本契约
+1. **探活与原装基线脚本编写（`y0_bundle/`）**：
+   - 基于 `case_spec.json` 与 `cluster_model_recon.json` 验证原装引擎是否可启动（若不可启动则实施最小语义等价 `boot_fix` 并完整登记，或确证 `NOT_RUNNABLE` 报告 `Y0=0`）。
+   - 编写幂等读取 10 个规范 `RSI_*` 环境变量的 `y0_bundle/engine_launch.sh` 与 `y0_bundle/client_bench.sh`：
+     - **`RSI_HEALTH_ENDPOINTS_FILE` 强制交付契约**：`engine_launch.sh` 拉起全部服务端实例并轮询健康就绪后，必须将所有实例的基础 HTTP URL 列表以 JSON 数组格式（例如 `["http://127.0.0.1:30000", ...]`）写入环境变量 `"$RSI_HEALTH_ENDPOINTS_FILE"` 指向的文件路径，且各实例需暴露缓存清零接口（`/reset_cache` 或 `/flush_cache`）与指标接口（`/metrics`，返回包含 `cached_tokens` 等缓存计数指标），供 `daemon` 在启动 `client_bench.sh` 之前执行实测清零与零缓存核验（严禁提前伪造 `pre_score_cache_zero.json`）。
+     - **`RSI_DISABLE_CLIENT_WARMUP` 响应契约**：`client_bench.sh` 必须严格响应 `RSI_DISABLE_CLIENT_WARMUP=1` 关闭客户端内置预热，并将完整原始导出写入 `RSI_CLIENT_RAW_DIR`。
+2. **题库锁定、清单封装与设备归零**：
+   - 锁定 `cases/<case_id>/accuracy_subset_lock.json` 与（可运行时）`cases/<case_id>/accuracy/frozen_base.jsonl`；
+   - 写入 `y0_bundle/handoff_manifest.json`（含脚本 SHA-256、基线 `commit_sha` 与锁定运行点），通过 `tools/managed_cluster_exec.py` 回收全部日志并校验设备归零（无 `G12`）。
+
+### 3.2 `S3_INTEGRATE` 标准五步作业流
 1. **合流与标准化脚本组装**：
-   在独立合流工作树中按 `wave_manifest.json` 合并全部核准补丁与互斥 `launch_delta.json`，生成完整 40 位 `commit_c`，并编写幂等读取 10 个规范 `RSI_*` 环境变量的 `engine_launch.sh` 与 `client_bench.sh`（后者必须严格响应 `RSI_DISABLE_CLIENT_WARMUP=1` 关闭客户端内置预热，如显式传递关闭预热参数）。
+   在独立合流工作树中按 `wave_manifest.json` 合并全部核准补丁与互斥 `launch_delta.json`，生成完整 40 位 `commit_c`，并编写幂等读取 10 个规范 `RSI_*` 环境变量的 `s3_bundle/engine_launch.sh` 与 `s3_bundle/client_bench.sh`：
+   - **`RSI_HEALTH_ENDPOINTS_FILE` 强制交付契约**：`engine_launch.sh` 拉起全部服务端实例并轮询健康就绪后，必须将所有实例的基础 HTTP URL 列表以 JSON 数组格式（例如 `["http://127.0.0.1:30000", ...]`）写入环境变量 `"$RSI_HEALTH_ENDPOINTS_FILE"` 指向的文件路径，且各实例需暴露缓存清零接口（`/reset_cache` 或 `/flush_cache`）与指标接口（`/metrics`，返回包含 `cached_tokens` 等缓存计数指标），供 `daemon` 在启动 `client_bench.sh` 之前执行实测清零与零缓存核验；
+   - **`client_bench.sh` 契约**：必须严格响应 `RSI_DISABLE_CLIENT_WARMUP=1` 关闭客户端内置预热（如显式传递关闭预热参数），仅执行唯一锁定运行点并将原始导出落盘至 `RSI_CLIENT_RAW_DIR`。
 2. **`activation_proof` 集成复核**：
    拉起合流服务，逐一核验全部合流任务的 `activation_proof` 在集成态同时命中且 `forbidden_fallbacks` 零触发（任一项未命中立即触发 `G13_ACTIVATION_PROOF_UNMET` 并转入失败收口）。
 3. **完整题库精度校验**：

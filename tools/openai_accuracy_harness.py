@@ -40,7 +40,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import signal
 import sys
 import time
@@ -136,10 +135,6 @@ def _load_dataset(dataset_path: Path | None, subset_lock: Path | None) -> list[d
     raise ValueError("Either --subset-lock or --dataset must be provided.")
 
 
-def _normalize_answer(text: str) -> str:
-    return " ".join(text.strip().split()).lower()
-
-
 def _extract_gold_answer(q: dict[str, Any]) -> Any:
     for key in ("gold_answer", "expected_answer", "gold_label", "answer"):
         if key in q and q[key] is not None:
@@ -148,22 +143,12 @@ def _extract_gold_answer(q: dict[str, Any]) -> Any:
 
 
 def _compute_gold_correct(record: dict[str, Any], gold_answer: Any) -> bool:
-    if gold_answer is None:
-        return False
-    g_norm = _normalize_answer(str(gold_answer))
-    for pred_key in ("predicted_answer", "answer", "prediction"):
-        if pred_key in record and record[pred_key] is not None:
-            return _normalize_answer(str(record[pred_key])) == g_norm
-    resp = record.get("response_text")
-    if isinstance(resp, str):
-        r_norm = _normalize_answer(resp)
-        if r_norm == g_norm:
-            return True
-        if g_norm:
-            left_b = r"(?<!\w)" if g_norm[0].isalnum() else ""
-            right_b = r"(?!\w)" if g_norm[-1].isalnum() else ""
-            return re.search(f"{left_b}{re.escape(g_norm)}{right_b}", r_norm) is not None
-    return False
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from rsi.verifier import evaluate_gold_correct
+
+    return evaluate_gold_correct(record, gold_answer)
 
 
 def _query_openai_http(

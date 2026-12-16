@@ -419,25 +419,27 @@ def test_rev03_default_executor_live_cache_zero_and_no_fabricated_clean(tmp_path
     }
     state_store.atomic_write_json(bundle_a / "handoff_manifest.json", hm_a)
 
+    from rsi.contracts import GateError
+
     ls_a = json.loads((case_dir / "loop_state.json").read_text("utf-8"))
-    _, _, v_res_a = asyncio.run(
-        daemon._execute_six_step_formal_run(
-            case_dir,
-            spec_no_probe,
-            ls_a,
-            bundle_dir=bundle_a,
-            run_dir=case_dir / "y0_run",
-            run_id="rev03_run_a",
-            run_tag="rev03_run_a",
-            round_id=0,
-            attempt_id=1,
-            seal_root=seal_root,
-            repo_root=repo_root,
-            hooks=None,
+    with pytest.raises(GateError) as exc_info:
+        asyncio.run(
+            daemon._execute_six_step_formal_run(
+                case_dir,
+                spec_no_probe,
+                ls_a,
+                bundle_dir=bundle_a,
+                run_dir=case_dir / "y0_run",
+                run_id="rev03_run_a",
+                run_tag="rev03_run_a",
+                round_id=0,
+                attempt_id=1,
+                seal_root=seal_root,
+                repo_root=repo_root,
+                hooks=None,
+            )
         )
-    )
-    assert v_res_a.passed is False, "Without real cache-zero observation, formal run must NOT pass!"
-    assert v_res_a.gate_code == G15_FORMAL_CONTRACT_VIOLATION
+    assert exc_info.value.gate_code == G15_FORMAL_CONTRACT_VIOLATION
     assert set(ls_a.get("quarantined_nodes") or []) == {"n0", "n1", "n2", "n3"}, (
         "Nodes without idle probe configuration must NOT be fabricated as clean!"
     )
@@ -1311,3 +1313,445 @@ def test_rev08_full_s0_to_s4_e2e_with_all_default_executors(tmp_path: Path) -> N
         state_store.verify_hmac_seal(case_dir, seal_root, ls_final["case_instance_id"])
     finally:
         srv.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# Round-2 Review Regressions (Items 1..6 from #issuecomment-7761016457)
+# ---------------------------------------------------------------------------
+
+
+def test_r2_01_real_devin_cli_flag_parser_accepts_initial_and_resume_argv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2-1: Default backend argv must use real `devin` CLI flags (`--model`/`--prompt-file`/`-p`/`-r`),
+    never unsupported `--profile` or `--prompt`, and never fabricate resumable session IDs."""
+    import sys
+
+    from rsi import agent_runner
+
+    argv_log = tmp_path / "argv_log.jsonl"
+    proxy = tmp_path / "devin_proxy.py"
+    proxy.write_text(
+        f"#!{sys.executable}\n"
+        "import argparse, json, sys\n"
+        "from pathlib import Path\n"
+        f"Path({str(argv_log)!r}).open('a', encoding='utf-8').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "# Exact parser replicating Devin 3000.17.16 flags (rejects --profile and --prompt with code 2!)\n"
+        "p = argparse.ArgumentParser(allow_abbrev=False)\n"
+        "p.add_argument('--prompt-file')\n"
+        "p.add_argument('--config')\n"
+        "p.add_argument('--permission-mode')\n"
+        "p.add_argument('--model')\n"
+        "p.add_argument('-p', '--print', nargs='?', const='')\n"
+        "p.add_argument('-r', '--resume', nargs='?', const='')\n"
+        "p.add_argument('--export', nargs='?', const='')\n"
+        "args = p.parse_args(sys.argv[1:])\n"
+        "out = Path(args.prompt_file).parent.parent / 'out_marker.json' if args.prompt_file else None\n"
+        "if out:\n"
+        "    out.write_text('{}', encoding='utf-8')\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    proxy.chmod(0o755)
+    monkeypatch.setenv("RSI_AGENT_CLI", str(proxy))
+
+    case_dir = tmp_path / "cases" / "r2_01"
+    out_marker = case_dir / "out_marker.json"
+    env_p = agent_runner.build_dispatch_envelope(
+        case_dir,
+        task_id="s1_profiler",
+        role="profiler",
+        tier="medium",
+        stage="S1_PREPARE",
+        s2_mode=None,
+        round_intent=None,
+        input_paths=[],
+        kb_nav={},
+        tool_docs=[],
+        output_paths=[str(out_marker)],
+        verify_cmd=None,
+    )
+    res = asyncio.run(
+        agent_runner.invoke_agent(
+            case_dir=case_dir,
+            role="profiler",
+            tier="medium",
+            task_id="s1_profiler",
+            envelope_path=env_p,
+            output_paths=[str(out_marker)],
+        )
+    )
+    assert res.exit_code == 0, f"CLI rejected flags: {res.error}"
+    assert res.status == "COMPLETED"
+    logged = json.loads(argv_log.read_text("utf-8").splitlines()[0])
+    assert "--profile" not in logged
+    assert "--prompt" not in logged
+    assert "--prompt-file" in logged and "-p" in logged
+    assert res.session_id == "", (
+        "Unverified wrapper without host session ID must return empty session_id!"
+    )
+
+
+def test_r2_02_zero_cache_missing_metric_rejected_and_aborts_before_client_bench(
+    tmp_path: Path,
+) -> None:
+    """R2-2: `/metrics` returning `{}` or missing `cached_tokens` must NOT verify zero-cache,
+    and failed zero-cache must abort BEFORE running `client_bench.sh`."""
+    repo_root = Path(__file__).resolve().parent.parent
+    seal_root = tmp_path / "seals"
+    eng_repo = tmp_path / "eng"
+    base_sha = _init_git_engine_repo(eng_repo)
+
+    metrics_payload: dict[str, Any] = {}
+
+    class _MetricsSrv(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(metrics_payload).encode())
+
+    from rsi.contracts import GateError
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _MetricsSrv)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        for idx, payload in enumerate(
+            [{}, {"running_requests": 0}, {"cached_tokens": 21, "running_requests": 0}]
+        ):
+            metrics_payload.clear()
+            metrics_payload.update(payload)
+            cid = f"r2_02_{idx}"
+            cdir = tmp_path / "cases" / cid
+            spec = _make_prod_spec(
+                cid,
+                eng_repo,
+                base_sha,
+                idle_probe_cmd="true",
+                cleanup_cmd_template="true",
+                duration_or_request_count=10,
+            )
+            sp = tmp_path / f"seed_{idx}.json"
+            sp.write_text(json.dumps(spec), encoding="utf-8")
+            daemon.run_s0_freeze(cdir, sp, seal_root)
+
+            bdir = cdir / "y0_bundle"
+            lsh = bdir / "engine_launch.sh"
+            bsh = bdir / "client_bench.sh"
+            client_marker = tmp_path / f"client_ran_{idx}"
+            lsh.write_text(
+                f'#!/usr/bin/env bash\necho \'["http://127.0.0.1:{port}"]\' > "$RSI_HEALTH_ENDPOINTS_FILE"\n',
+                encoding="utf-8",
+            )
+            bsh.write_text(
+                f'#!/usr/bin/env bash\ntouch "{client_marker}"\n',
+                encoding="utf-8",
+            )
+            lsh.chmod(0o755)
+            bsh.chmod(0o755)
+            state_store.atomic_write_json(
+                bdir / "handoff_manifest.json",
+                {
+                    "commit_sha": base_sha,
+                    "locked_operating_point": {"candidate_concurrency": 8},
+                    "sha256_checksums": {
+                        "engine_launch.sh": daemon._sha256_file(lsh),
+                        "client_bench.sh": daemon._sha256_file(bsh),
+                    },
+                },
+            )
+            ls = json.loads((cdir / "loop_state.json").read_text("utf-8"))
+            with pytest.raises(GateError):
+                asyncio.run(
+                    daemon._execute_six_step_formal_run(
+                        cdir,
+                        spec,
+                        ls,
+                        bundle_dir=bdir,
+                        run_dir=cdir / "y0_run",
+                        run_id=f"run_{idx}",
+                        run_tag=f"run_{idx}",
+                        round_id=0,
+                        attempt_id=1,
+                        seal_root=seal_root,
+                        repo_root=repo_root,
+                        hooks=None,
+                    )
+                )
+            assert not client_marker.exists(), (
+                f"client_bench.sh MUST NOT run when cache-zero failed ({payload})!"
+            )
+    finally:
+        srv.shutdown()
+
+
+def test_r2_03_y0_round0_recovery_never_routes_to_s4(tmp_path: Path) -> None:
+    """R2-3: Interrupted Y0 (`round=0`) with completed raw export must recover as Y0_BASELINE,
+    never misrouted by `0 or 1` into S4_FORMAL, and default probe never raises TypeError."""
+    repo_root = Path(__file__).resolve().parent.parent
+    tmp_repo = tmp_path / "repo"
+    tmp_repo.mkdir(parents=True, exist_ok=True)
+    for sub in ("rsi", "docs", "kb", "tools"):
+        (tmp_repo / sub).symlink_to(repo_root / sub, target_is_directory=True)
+
+    seal_root = tmp_path / "seals"
+    eng_repo = tmp_path / "eng"
+    base_sha = _init_git_engine_repo(eng_repo)
+    case_dir = tmp_repo / "cases" / "r2_03"
+    spec = _make_prod_spec(
+        "r2_03",
+        eng_repo,
+        base_sha,
+        idle_probe_cmd="true",
+        cleanup_cmd_template="true",
+        duration_or_request_count=10,
+    )
+    sp = tmp_path / "seed.json"
+    sp.write_text(json.dumps(spec), encoding="utf-8")
+    daemon.run_s0_freeze(case_dir, sp, seal_root)
+
+    y0_run = case_dir / "y0_run"
+    (y0_run / "engine_logs").mkdir(parents=True, exist_ok=True)
+    write_aiperf_export(
+        y0_run / "client_raw",
+        tok_s_per_unit=95.0,
+        physical_device_count=16,
+        concurrency=8,
+        duration_s=12.0,
+    )
+    state_store.atomic_write_json(
+        y0_run / "meta_and_git.json",
+        {
+            "commit_c": base_sha,
+            "physical_device_count": 16,
+            "locked_operating_point": {"candidate_concurrency": 8},
+        },
+    )
+    state_store.atomic_write_json(
+        y0_run / "run_invocation.json",
+        {
+            "run_id": "r2_03_y0_formal",
+            "round": 0,
+            "attempt": 1,
+            "commit_c": base_sha,
+            "physical_device_count": 16,
+            "locked_operating_point": {"candidate_concurrency": 8},
+            "env": {"RSI_DISABLE_CLIENT_WARMUP": "1"},
+        },
+    )
+    state_store.atomic_write_json(
+        y0_run / "pre_score_cache_zero.json",
+        {"ok": True, "zero_verified": True, "pre_score_max_cached_tokens": 0},
+    )
+    state_store.atomic_write_json(case_dir / "sizing_model_state.json", {"ready": True})
+
+    ls = json.loads((case_dir / "loop_state.json").read_text("utf-8"))
+    ls["formal_run_in_flight"] = {
+        "kind": "y0",
+        "run_id": "r2_03_y0_formal",
+        "run_tag": "r2_03_y0_formal",
+        "round": 0,
+        "attempt": 1,
+        "run_dir": "y0_run",
+        "bundle_dir": "y0_bundle",
+        "commit_c": base_sha,
+        "nodes": ["node-0", "node-1"],
+    }
+    state_store.atomic_write_json(case_dir / "loop_state.json", ls)
+    state_store.seal_case(case_dir, seal_root, ls["case_instance_id"])
+
+    # Run default remote probe (hooks=None!) via max_steps=0: must NOT raise TypeError and must NOT go to S4!
+    st = asyncio.run(daemon.run_case_daemon(case_dir, tmp_repo, seal_root, hooks=None, max_steps=0))
+    assert st.final_stage != S4_FORMAL
+    ledger = _read_ledger(case_dir)
+    assert len(ledger) == 1 and ledger[0]["entry_type"] == "Y0_BASELINE"
+
+
+def test_r2_04_pending_not_approved_and_standalone_clone_commit_fetched_into_engine_repo(
+    tmp_path: Path,
+) -> None:
+    """R2-4: `PENDING` status or `approved_task_ids=[]` must NOT merge; standalone clone commit_c
+    must be fetched back into `engine_repo` so R2 worktree creation succeeds."""
+    wm_pending = {
+        "tasks": [{"task_id": "t1", "status": "PENDING"}],
+    }
+    assert verifier.resolve_approved_task_ids(wm_pending, None, ["t1"]) == []
+
+    wm_empty_list = {
+        "approved_task_ids": [],
+        "tasks": [{"task_id": "t1", "status": "APPROVED_FOR_S3"}],
+    }
+    assert verifier.resolve_approved_task_ids(wm_empty_list, None, ["t1"]) == []
+
+    wm_partial = {
+        "tasks": [
+            {"task_id": "t01", "status": "PENDING"},
+            {"task_id": "t02", "status": "APPROVED_FOR_S3"},
+        ],
+    }
+    assert verifier.resolve_approved_task_ids(wm_partial, None, ["t01", "t02"]) == ["t02"]
+
+    # Standalone clone commit_c -> fetched into engine_repo -> R2 worktree checks out cleanly
+    from rsi import wave_scheduler
+
+    eng_repo = tmp_path / "engine_origin"
+    _init_git_engine_repo(eng_repo)
+    standalone_clone = tmp_path / "e2e_standalone_clone"
+    subprocess.run(
+        ["git", "clone", str(eng_repo), str(standalone_clone)],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(["git", "config", "user.name", "E2E"], cwd=standalone_clone, check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "e2e@example.com"], cwd=standalone_clone, check=True
+    )
+    (standalone_clone / "engine.py").write_text("MODE = 'merged_r1'\n", encoding="utf-8")
+    subprocess.run(["git", "add", "engine.py"], cwd=standalone_clone, check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "feat: merged r1"],
+        cwd=standalone_clone,
+        check=True,
+        capture_output=True,
+    )
+    commit_c = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=standalone_clone,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    assert daemon._ensure_commit_in_engine_repo(eng_repo, commit_c, search_roots=[tmp_path]) is True
+    r2_wt = wave_scheduler.prepare_task_worktree(
+        tmp_path / "case_r2", eng_repo, task_id="r2_t01", base_commit=commit_c
+    )
+    assert (r2_wt / "engine.py").read_text("utf-8") == "MODE = 'merged_r1'\n"
+
+
+def test_r2_05_s3_sizing_strict_point_and_pool_config_and_sweep_grid() -> None:
+    """R2-5: C* mismatch (C16 vs C24), missing pred_tps, bare sla_met=True without SLA metrics,
+    and out-of-grid narrow sweep C24 on [12,16] must ALL be rejected."""
+    sla = [{"metric": "ttft_p99", "op": "lte", "threshold": 500.0, "unit": "ms"}]
+    sizing_pred = {
+        "recommended_operating_point": {
+            "concurrency_c_star": 16,
+            "predicted_tok_s_per_unit": 150.0,
+            "pool_config": {"tp": 4, "dp": 8},
+        },
+        "narrow_sweep_grid": [12, 16],
+    }
+
+    # Recommend C16, ABBA measured C24 -> must NOT direct-adopt C16!
+    r_cmismatch = daemon.reconcile_sizing_in_s3(
+        sizing_pred,
+        {
+            "passed": True,
+            "abba_verified": True,
+            "concurrency": 24,
+            "measured_tok_s_per_unit": 150.0,
+            "metrics": {"ttft_p99_ms": 200.0},
+        },
+        sla_tiers=sla,
+    )
+    assert r_cmismatch["selection_method"] != "abba_direct"
+
+    # Missing predicted_tok_s_per_unit -> must NOT direct-adopt!
+    r_no_pred = daemon.reconcile_sizing_in_s3(
+        {"recommended_operating_point": {"concurrency_c_star": 16}, "narrow_sweep_grid": [12, 16]},
+        {
+            "passed": True,
+            "abba_verified": True,
+            "concurrency": 16,
+            "measured_tok_s_per_unit": 150.0,
+            "metrics": {"ttft_p99_ms": 200.0},
+        },
+        sla_tiers=sla,
+    )
+    assert r_no_pred["selection_method"] != "abba_direct"
+
+    # Bare sla_met=True without metrics when sla_tiers is non-empty -> must fail!
+    r_no_metrics = daemon.reconcile_sizing_in_s3(
+        sizing_pred,
+        {
+            "passed": True,
+            "abba_verified": True,
+            "concurrency": 16,
+            "measured_tok_s_per_unit": 150.0,
+            "sla_met": True,
+        },
+        sla_tiers=sla,
+    )
+    assert r_no_metrics["ok"] is False
+
+    # Narrow sweep grid [12, 16], only C24 provided -> must reject out-of-grid C24!
+    r_out_of_grid = daemon.reconcile_sizing_in_s3(
+        sizing_pred,
+        {
+            "passed": False,
+            "concurrency": 16,
+            "measured_tok_s_per_unit": 90.0,
+            "metrics": {"ttft_p99_ms": 600.0},
+            "narrow_sweep_results": [
+                {"concurrency": 24, "tok_s_per_unit": 160.0, "metrics": {"ttft_p99_ms": 200.0}}
+            ],
+        },
+        sla_tiers=sla,
+    )
+    assert r_out_of_grid["ok"] is False
+
+
+def test_r2_06_cot_mention_of_gold_with_wrong_final_answer_scores_zero(tmp_path: Path) -> None:
+    """R2-6: Mentioning gold answer in CoT before `Final answer: WRONG.` must score 0/20, not 20/20."""
+    lock = build_subset_lock(full_count=20, min_count=8, long_ctx_count=4)
+    base_p = tmp_path / "base.jsonl"
+    cot_wrong_p = tmp_path / "cot_wrong.jsonl"
+    cot_right_p = tmp_path / "cot_right.jsonl"
+
+    base_rows = []
+    wrong_rows = []
+    right_rows = []
+    for q in lock["questions"]:
+        gold = q["expected_answer"]
+        base_rows.append(
+            {
+                "question_id": q["question_id"],
+                "response_text": f"Final answer: {gold}",
+                "decode_tokens": 16,
+            }
+        )
+        wrong_rows.append(
+            {
+                "question_id": q["question_id"],
+                "response_text": f"I first considered {gold}, but that is incorrect. Final answer: WRONG.",
+                "decode_tokens": 16,
+            }
+        )
+        right_rows.append(
+            {
+                "question_id": q["question_id"],
+                "response_text": f"Step 1: analyze.\nFinal answer: {gold}.",
+                "decode_tokens": 16,
+            }
+        )
+
+    base_p.write_text("\n".join(json.dumps(r) for r in base_rows) + "\n", encoding="utf-8")
+    cot_wrong_p.write_text("\n".join(json.dumps(r) for r in wrong_rows) + "\n", encoding="utf-8")
+    cot_right_p.write_text("\n".join(json.dumps(r) for r in right_rows) + "\n", encoding="utf-8")
+
+    res_wrong = verifier.verify_paired_accuracy(cot_wrong_p, base_p, lock, {}, is_full=True)
+    assert res_wrong.cand_acc == pytest.approx(0.0)
+    assert res_wrong.passed is False
+    assert res_wrong.gate_code == G14_ACCURACY_OR_TAU_FAILED
+
+    res_right = verifier.verify_paired_accuracy(cot_right_p, base_p, lock, {}, is_full=True)
+    assert res_right.cand_acc == pytest.approx(1.0)
+    assert res_right.passed is True

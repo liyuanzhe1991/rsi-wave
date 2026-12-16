@@ -388,7 +388,7 @@ def _load_json_dict(path: Path) -> dict[str, Any] | None:
 def _find_case_spec(
     spec: dict[str, Any] | None,
     case_dir: Path | None,
-    engine_log_dir: Path,
+    engine_log_dir: Path | None,
 ) -> tuple[dict[str, Any] | None, Path | None]:
     if isinstance(spec, dict):
         return spec, case_dir
@@ -396,7 +396,9 @@ def _find_case_spec(
         loaded = _load_json_dict(Path(case_dir) / "case_spec.json")
         if loaded is not None:
             return loaded, Path(case_dir)
-    cur = engine_log_dir
+    if engine_log_dir is None:
+        return None, case_dir
+    cur = Path(engine_log_dir)
     for _ in range(7):
         loaded = _load_json_dict(cur / "case_spec.json")
         if loaded is not None:
@@ -409,13 +411,13 @@ def _find_case_spec(
 
 def _resolve_cluster_exec_options(
     *,
-    spec: dict[str, Any] | None,
-    case_dir: Path | None,
-    engine_log_dir: Path,
-    exec_config_path: Path | None,
-    jump_cmd_template: str | None,
-    idle_probe_cmd: str | None,
-    cleanup_cmd_template: str | None,
+    spec: dict[str, Any] | None = None,
+    case_dir: Path | None = None,
+    engine_log_dir: Path | None = None,
+    exec_config_path: Path | None = None,
+    jump_cmd_template: str | None = None,
+    idle_probe_cmd: str | None = None,
+    cleanup_cmd_template: str | None = None,
 ) -> tuple[Path | None, str | None, str | None, str | None, bool]:
     resolved_spec, resolved_case = _find_case_spec(spec, case_dir, engine_log_dir)
     cluster_cfg = (
