@@ -20812,9 +20812,7 @@
   "ref_id": "ref_inferencex_golden_al_readme",
   "anchor": "Fairness Guidelines & SPEED-Bench Acceptance Calibration",
   "summary": "合成/随机提示词流压测（如 AIPerf 合成场景）会扭曲草稿自然接受率，标准测法在 SPEED-Bench 上（ignore_eos=false、关闭模拟）实测自然接受长度 τ_speedbench，并将其直接作为该标定配置下合成压测的固定目标值（同一标定配置的对照与候选共用该实测值；改动影响自然接受长度时按同条件重新实测，精度评测关闭模拟）。",
-  "quotes": [
-   "SPEED-Bench empirical acceptance length calibration for synthetic token load generation"
-  ],
+  "quotes": [],
   "numbers": [
    "tau_sim == tau_speedbench_measured (re-measured under identical SPEED-Bench conditions when draft/quant/sampling changes; simulation OFF during accuracy evaluation)"
   ],

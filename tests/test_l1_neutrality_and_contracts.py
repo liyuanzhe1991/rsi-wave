@@ -640,14 +640,22 @@ def test_all_roles_kb_and_path_mounting_and_shelved_decoupling(tmp_path: Path) -
         "allowed_nodes": "gpu1",
     }
     assert hooks_guard.check_pre_tool_use(ev_local_host).allowed is True
-    ev_ssh_server = dict(ev_local_host)
-    ev_ssh_server["tool_args"] = {
-        "command": "ssh gpu1 python3 -m sglang.launch_server --host 0.0.0.0 --port 30000"
-    }
-    assert hooks_guard.check_pre_tool_use(ev_ssh_server).allowed is True
-    ev_ssh_hop_bad = dict(ev_local_host)
-    ev_ssh_hop_bad["tool_args"] = {"command": "ssh gpu1 ssh gpu99 hostname"}
-    assert hooks_guard.check_pre_tool_use(ev_ssh_hop_bad).allowed is False
+    for ssh_good in (
+        "ssh gpu1 python3 -m sglang.launch_server --host 0.0.0.0 --port 30000",
+        "ssh gpu1 'python3 -m sglang.launch_server --host 0.0.0.0 --port 30000'",
+        "ssh gpu1 'ssh gpu2 hostname'",
+    ):
+        ev_g = dict(ev_local_host, allowed_nodes="gpu1,gpu2", tool_args={"command": ssh_good})
+        assert hooks_guard.check_pre_tool_use(ev_g).allowed is True, ssh_good
+    for ssh_bad in (
+        "ssh gpu1 ssh gpu99 hostname",
+        "ssh gpu1 'ssh gpu99 hostname'",
+        {"argv": ["ssh", "gpu1", "ssh gpu99 hostname"]},
+        "python3 tools/managed_cluster_exec.py --nodes gpu1 --cmd 'ssh gpu99 hostname'",
+    ):
+        ta = ssh_bad if isinstance(ssh_bad, dict) else {"command": ssh_bad}
+        ev_b = dict(ev_local_host, allowed_nodes="gpu1,gpu2", tool_args=ta)
+        assert hooks_guard.check_pre_tool_use(ev_b).allowed is False, ssh_bad
     ev_bad_remote = dict(ev_local_host)
     ev_bad_remote["tool_args"] = {
         "command": "python3 tools/managed_cluster_exec.py --nodes gpu99 --cmd true"
