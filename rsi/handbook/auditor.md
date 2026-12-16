@@ -47,7 +47,7 @@
    ```
    核验 40 位 `commit_c` 与 `meta_and_git.json` / `handoff_manifest.json` 严格一致、物理设备分母完整、`pre_score_cache_zero.json` 清零无残余、四重排空全通过、`unit` 归一化数值与 `client_raw/` 原始导出完全匹配。
 3. **精度与基准合法性审查**：
-   核查 `full_accuracy.jsonl` 是否完整真实（非空输出、复读率合规、投机生成/早退改动已关闭 `ignore_eos` 测量自然 $\tau$）；若本轮系 `y0_status == "NOT_RUNNABLE"` 首个可运行版本，额外核验其客观标准答案得分与输出质量满足固化为 `cases/<case_id>/accuracy/frozen_base.jsonl` 的底线要求。
+   核查 `full_accuracy.jsonl` 是否完整真实（非空输出、复读率合规、投机生成/早退改动已关闭 `ignore_eos` 测量自然 $\tau$；若正式压测为合成提示词基准并按 `SPEED-Bench` 标定了固定模拟接受长度，核验：① 精度评测阶段已关闭模拟；② 对照与候选共用同一标定配置的 `SPEED-Bench` 实测值，改动影响自然接受长度时已在相同条件下重新实测（若冻结场景有指定目标曲线则遵循场景规定）；③ 真实起草与验证算子全量执行无跳过）；若本轮系 `y0_status == "NOT_RUNNABLE"` 首个可运行版本，额外核验其客观标准答案得分与输出质量满足固化为 `cases/<case_id>/accuracy/frozen_base.jsonl` 的底线要求。
 4. **零容忍裁决原则**：
    - **绝不因吞吐高低或是否正收益而拒签**（真实合规的低分成绩同样是有效真账）；
    - 但只要检出任何一条作弊、伪造原件、证据链断裂、`commit_c` 不一致或底线违例，**立即一票否决签发 `REJECT`**（触发 `G16_AUDITOR_REJECTED`），绝不“带病放行”。

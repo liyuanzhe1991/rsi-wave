@@ -6419,5 +6419,18 @@
   "groups": [
    "G10_specdec"
   ]
+ },
+ {
+  "ref_id": "ref_inferencex_golden_al_readme",
+  "kind": "official_repo",
+  "title": "SemiAnalysisAI InferenceX Golden Acceptance Length Distribution (SPEED-Bench Calibration)",
+  "url": "https://github.com/SemiAnalysisAI/InferenceX/blob/c30aa55948e2122c871f76ba279fa7c00f5179c1/inferencex-e2e/infx/golden_al_distribution/README.md",
+  "version_or_commit": "c30aa55948e2122c871f76ba279fa7c00f5179c1",
+  "date": "2026-12-16",
+  "verified_on": "2026-12-16",
+  "groups": [
+   "G10_specdec",
+   "G11_e2e_audit"
+  ]
  }
 ]

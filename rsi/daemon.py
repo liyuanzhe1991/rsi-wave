@@ -117,9 +117,6 @@ class _Ctx:
     elog: Path | None = None
     raw: Path | None = None
 
-    def docs(self, names: Sequence[str]) -> list[str]:
-        return [str(self.rroot / "docs/tools" / n) for n in names]
-
     async def run(self, role: str, tid: str, inp=(), out=(), *, sess=None, **kw) -> C.SessionResult:
         check_stop_state(self.cdir)
         dkw = {_SKW.get(k, k): v for k, v in kw.items()}
@@ -140,10 +137,16 @@ class _Ctx:
         ins, outs = [str(p) for p in inp], [str(p) for p in out]
         ekw = {k: dkw[k] for k in _ENV_KS if k in dkw} | {"repo_root": self.rroot}
         bdkw = {k: dkw[k] for k in _DISP_KS if k in dkw}
-        bdkw |= {
-            "kb_nav": dict(bdkw.get("kb_nav") or {}),
-            "tool_docs": list(bdkw.get("tool_docs") or ()),
-        }
+        def_kb, def_docs = _default_role_kb_and_docs(self.rroot, role, self.stage)
+        cur_kb = dict(bdkw.get("kb_nav") or {})
+        if not cur_kb.get("topic_files") and def_kb.get("topic_files"):
+            cur_kb["topic_files"] = list(def_kb["topic_files"])
+        if not cur_kb.get("entry_ids") and def_kb.get("entry_ids"):
+            cur_kb["entry_ids"] = list(def_kb["entry_ids"])
+        if not cur_kb.get("queries") and def_kb.get("queries"):
+            cur_kb["queries"] = list(def_kb["queries"])
+        cur_docs = list(bdkw.get("tool_docs") or ()) or def_docs
+        bdkw |= {"kb_nav": cur_kb, "tool_docs": cur_docs}
         bkw = {"task_id": tid, "role": role, "tier": tier, "stage": self.stage}
         ep = AR.build_dispatch_envelope(
             self.cdir, **bkw, input_paths=ins, output_paths=outs, **bdkw, **ekw
@@ -449,6 +452,55 @@ def _sizing_kb_nav(rroot: Path, phase: Literal["s1", "s2", "s3"]) -> dict[str, A
         "entry_ids": [*topics, *methods],
         "queries": [f"python3 -m rsi kb show {m}" for m in (*topics, *methods)],
     }
+
+
+_ROLE_DEFAULT_DOMAINS: dict[str, tuple[str, ...]] = {
+    C.ROLE_AUDITOR: ("audit",),
+    C.ROLE_PROFILER: ("tools", "e2e.profiling_and_anatomy", "comm.interconnect_runtime"),
+    C.ROLE_E2E: (
+        "e2e",
+        "kvcache.reuse_and_events",
+        "serving.architecture",
+        "serving.routing",
+        "tools.health_and_comm_probes",
+    ),
+}
+
+_ROLE_DEFAULT_DOCS: dict[str, tuple[str, ...]] = {
+    C.ROLE_AUDITOR: ("aiperf.md", "accuracy_harness.md"),
+    C.ROLE_PROFILER: ("cluster_exec.md", "trace_replay.md"),
+    C.ROLE_E2E: _E2E_DOCS,
+    C.ROLE_WORKER: _E2E_DOCS,
+}
+
+
+def _default_role_kb_and_docs(
+    rroot: Path, role: str, stage: str
+) -> tuple[dict[str, Any], list[str]]:
+    docs = [
+        str(p)
+        for n in _ROLE_DEFAULT_DOCS.get(role, ())
+        if (p := rroot / "docs" / "tools" / n).is_file()
+    ]
+    if role == C.ROLE_IO_SCRIBE:
+        return {}, []
+    if role == C.ROLE_SIZING:
+        ph: Literal["s1", "s2", "s3"] = (
+            "s1" if stage == C.S1_PREPARE else ("s3" if stage == C.S3_INTEGRATE else "s2")
+        )
+        return _sizing_kb_nav(rroot, ph), docs
+    if role in (C.ROLE_ARCHITECT, C.ROLE_WORKER):
+        base_f = [
+            str(p)
+            for rel in ("kb/data/principles.json", "kb/data/index.json")
+            if (p := rroot / rel).is_file()
+        ]
+        q = ["python3 -m rsi kb find <keyword>"] if base_f else []
+        return ({"topic_files": base_f, "queries": q} if base_f else {}), docs
+    doms = _ROLE_DEFAULT_DOMAINS.get(role, ())
+    tfiles = _resolve_kb_domain_files(rroot, doms) if doms else []
+    q = [f"python3 -m rsi kb find --domain {doms[0].split('.', 1)[0]}"] if tfiles and doms else []
+    return ({"topic_files": tfiles, "queries": q} if tfiles else {}), docs
 
 
 def _dedup_paths(items: Sequence[Path]) -> list[Path]:
@@ -2012,9 +2064,7 @@ async def run_s1_prepare(
                 loop_state["active_agent_sessions"]["sizing_session_id"] = prev_sz_sid
             return
         sz_in = _dedup_paths([sp, *[p for p in (recon_p, replay_p) if p.exists()]])
-        sres = await ctx.run(
-            C.ROLE_SIZING, "s1_sizing", sz_in, [sz_p], sess="sizing", kb=_sizing_kb_nav(rroot, "s1")
-        )
+        sres = await ctx.run(C.ROLE_SIZING, "s1_sizing", sz_in, [sz_p], sess="sizing")
         _ok(sres, sz_p, jdict=True, label="S1 sizing")
 
     # Idempotently reuse an already-completed Y0 baseline (e.g. recovered after crash) and skip straight to s1_sizing.
@@ -2036,10 +2086,7 @@ async def run_s1_prepare(
             _s1_profiler_missing(recon_p, replay_p)
             or not _last_task_session_ok(cdir, "s1_profiler")[0]
         ):
-            pdocs = ctx.docs(("cluster_exec.md", "trace_replay.md"))
-            pres = await ctx.run(
-                C.ROLE_PROFILER, "s1_profiler", [sp], [recon_p, replay_p], docs=pdocs
-            )
+            pres = await ctx.run(C.ROLE_PROFILER, "s1_profiler", [sp], [recon_p, replay_p])
             if (
                 pres.status == "COMPLETED"
                 and pres.exit_code == 0
@@ -2057,7 +2104,6 @@ async def run_s1_prepare(
                     "s1_profiler",
                     p_in,
                     [recon_p, replay_p],
-                    docs=pdocs,
                     ic=p_ic,
                     res=pres.session_id or None,
                     allow_same_task_followup=True,
@@ -2067,8 +2113,7 @@ async def run_s1_prepare(
                 raise RuntimeError(f"S1 profiler missing required core keys: {'; '.join(pmiss)}")
         ctx.nodes = _nodes(spec, _rjson(recon_p))
 
-        y0_outs = [y0_b / n for n in _S3_OUTS[:3]] + [lock_p, fb_p]
-        e_in, edocs = [sp, recon_p], ctx.docs(_E2E_DOCS)
+        y0_outs, e_in = [y0_b / n for n in _S3_OUTS[:3]] + [lock_p, fb_p], [sp, recon_p]
 
         def _s1_e2e_done() -> bool:
             l_ok = lock_p.is_file() and lock_p.stat().st_size > 0
@@ -2096,10 +2141,8 @@ async def run_s1_prepare(
                 ):
                     loop_state["active_agent_sessions"]["architect_session_id"] = prev_arch_sid
                 return
-            kb_s1 = {"principles_path": str(rroot / "kb/data/principles.json")}
-            kb_s1["queries"] = ["python3 -m rsi kb find"]
             ain, aout = [sp, recon_p, replay_p], [arch_md, cdir / "shelved_hypotheses.json"]
-            ares = await ctx.run(C.ROLE_ARCHITECT, "s1_architect", ain, aout, sess="arch", kb=kb_s1)
+            ares = await ctx.run(C.ROLE_ARCHITECT, "s1_architect", ain, aout, sess="arch")
             _ok(ares, arch_md, label="S1 architect")
 
         async def _run_s1_e2e() -> C.SessionResult:
@@ -2111,7 +2154,6 @@ async def run_s1_prepare(
                 "s1_e2e_y0",
                 e_in,
                 y0_outs,
-                docs=edocs,
                 ic=_P_S1,
                 raw=y0_r / "client_raw",
                 is_done_fn=_s1_e2e_done,
@@ -2344,7 +2386,6 @@ async def run_s1_prepare(
                     "s1_e2e_y0_fix",
                     fix_in,
                     y0_outs,
-                    docs=edocs,
                     res=e2e_sid or None,
                     rid=f"{cdir.name}_s1_e2e_y0_fix",
                     ic=fix_ic,
@@ -2656,9 +2697,6 @@ async def run_s2_wave(
                 all_ce.append({"task_id": tid, "role": role, "result_path": str(wp), **ce})
         all_ok.append(tid)
 
-    edocs = ctx.docs(_E2E_DOCS)
-    pdocs = ctx.docs(("cluster_exec.md", "trace_replay.md"))
-
     async def _inv(**kw: Any) -> C.SessionResult:
         t, hb, cd = kw["task"], kw["heartbeat_fn"], kw["case_dir"]
         tid, doms = str(t["task_id"]), list(t.get("kb_domains") or [])
@@ -2670,18 +2708,17 @@ async def run_s2_wave(
             for opt in (cd / "cluster_model_recon.json", cd / "workload_replay.json"):
                 if opt.exists():
                     tin.append(opt)
-            vcmd, tdocs = None, pdocs
+            vcmd = None
         else:
             outs = [tdir / "worker_result.json", tdir / "launch_delta.json"]
             if t.get("pixelwise_exact") is False:
                 outs.append(tdir / "accuracy_min.jsonl")
             tin = [cd / "case_spec.json", wm_p, cd / "accuracy_subset_lock.json"]
             vcmd = f"python3 -m rsi verify-bundle --case {cd.name} --mode module_bench --dir {tdir}"
-            tdocs = edocs
         kb = {"topic_files": _resolve_kb_domain_files(rroot, doms)}
         kb["entry_ids"] = list(t.get("kb_ids") or [])
         kb["queries"] = [f"python3 -m rsi kb show {d}" for d in doms]
-        rkw = {"kb": kb, "docs": tdocs, "rsm": False, "vcmd": vcmd, "wt": kw["worktree"]}
+        rkw = {"kb": kb, "rsm": False, "vcmd": vcmd, "wt": kw["worktree"]}
         rkw |= {"ic": json.dumps(t, ensure_ascii=False, indent=2), "nodes": kw["pool"].nodes}
         rkw |= {"rid": kw["run_tag"], "elog": kw["engine_log_dir"], "raw": kw["client_raw_dir"]}
         hb()
@@ -2734,14 +2771,7 @@ async def run_s2_wave(
         if p.exists()
     ]
     sz_in = _dedup_paths([cdir / "case_spec.json", sz_p, *sz_extra, *sz_mres])
-    sres = await ctx.run(
-        C.ROLE_SIZING,
-        f"{pfx}_sizing_online",
-        sz_in,
-        [sz_p],
-        sess="sizing",
-        kb=_sizing_kb_nav(rroot, "s2"),
-    )
+    sres = await ctx.run(C.ROLE_SIZING, f"{pfx}_sizing_online", sz_in, [sz_p], sess="sizing")
     _ok(sres, sz_p, jdict=True, label="S2 sizing_online")
 
     summary = {"succeeded": all_ok, "failed": all_fail, "timed_out": all_to}
@@ -2939,8 +2969,7 @@ async def run_s3_integrate_and_select(
             mctx["merge_worktree"] = str(s3_wt)
         m_in = [sp, s2_outcome.wave_manifest_path, cdir / "accuracy_subset_lock.json"]
         m_out = [s3_b / n for n in _S3_OUTS]
-        mkw = {"sess": "e2e", "res": None, "docs": ctx.docs(_E2E_DOCS), "rsm": False}
-        mkw["ic"] = json.dumps(mctx, ensure_ascii=False)
+        mkw = {"sess": "e2e", "res": None, "rsm": False, "ic": json.dumps(mctx, ensure_ascii=False)}
         mres = await ctx.run(C.ROLE_E2E, f"{pfx}_s3_merge", m_in, m_out, **mkw)
         e2e_sid = mres.session_id
         if mres.status != "COMPLETED" or mres.exit_code != 0:
@@ -2981,8 +3010,7 @@ async def run_s3_integrate_and_select(
     sz_in = _dedup_paths(
         [sp, cdir / "sizing_model_state.json", cdir / "e2e_ledger.jsonl", man_p, *sz_prev]
     )
-    skw, sz_t = {"sess": "sizing", "kb": _sizing_kb_nav(rroot, "s3")}, f"{pfx}_sizing_s3"
-    sres = await ctx.run(C.ROLE_SIZING, sz_t, sz_in, [sz_rec_p], **skw)
+    sres = await ctx.run(C.ROLE_SIZING, f"{pfx}_sizing_s3", sz_in, [sz_rec_p], sess="sizing")
     sz_rec = _rjson(sz_rec_p)
     sz_rop = sz_rec.get("recommended_operating_point") if isinstance(sz_rec, dict) else None
     sz_c = (

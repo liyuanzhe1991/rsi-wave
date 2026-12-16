@@ -693,7 +693,8 @@
      "请求率 > 100 QPS 时改用多进程 AIPerf（保持单核 CPU < 70%）；闭环仅传 --concurrency，开环仅传 --request-rate，避免混传改变限流模式。",
      "锁定首个非空内容块计 TTFT，显式传 include_usage 取服务端真实词数算 TPOT；开启投机或合批单块返多词时严格按均摊 TPOT 对账。",
      "采用真实词元与图像分布及 >= 600–900 秒有效窗口；单压解码核验饱和率 >= 0.95，预填开启与线上一致的多级缓存。",
-     "限时工具强制核验 end_in_flight == 0 且 cancelled == 0；改精度或草稿头后关闭 ignore_eos 复测自然接受率，跨方案仅在实测 1000/TPOT 前沿内插。"
+     "限时工具强制核验 end_in_flight == 0 且 cancelled == 0；改精度或草稿头后关闭 ignore_eos 复测自然接受率，跨方案仅在实测 1000/TPOT 前沿内插。",
+     "合成词元场景（如 AIPerf 合成提示词流）评测投机解码时，直接采用 SPEED-Bench（ignore_eos=false、关闭模拟）实测的自然接受长度作为固定目标值（同一标定配置的对照与候选共用该 SPEED-Bench 实测值，改动影响接受长度时按同条件重新实测；全量执行真实起草与验证核，精度评测关闭模拟；对标特定冻结规则场景时遵循其指定目标）。"
     ],
     "when_to_think": "客户端单核 CPU 近 100%、更换压测脚本后延迟偏移、开启投机解码后 ITL 比 TPOT 高一倍以上，及单压标定与正式跑分前。"
    },
@@ -858,7 +859,8 @@
     "rn2_ea_bench_vllm_vs_sglang_incomp",
     "rn2_ea_bench_client_gil_7x",
     "rn2_ea_vllm_itl_vs_tpot_specdec",
-    "rn2_ea_bench_sglang_oai_usage_trap"
+    "rn2_ea_bench_sglang_oai_usage_trap",
+    "rn_sd_synthetic_bench_calibrated_acc_len"
    ],
    "requires_traits": [
     "arch:sm90",

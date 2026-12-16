@@ -1631,9 +1631,9 @@ stateDiagram-v2
 5. **`is_complete / was_cancelled / cancelled_request_count / PhaseRunner in_flight` 四重完赛排空核对**
    - 明确“进程退出码为 0”不等于“压测完整无截断”。
    - 所有正式成绩入账前必须同时满足四重核对：`is_complete == true`、`was_cancelled == false`、`cancelled_request_count == 0`、`PhaseRunner.in_flight == 0`。任一条件不满足，均视为截断或未排空残包，禁止参与吞吐/延迟对比。
-6. **正式零缓存起跑时配合 `RSI_DISABLE_CLIENT_WARMUP=1` 传 `--warmup-request-count 0` 防污染清零证据**
+6. **正式零缓存起跑时配合 `RSI_DISABLE_CLIENT_WARMUP=1` 关闭客户端内置预热防污染清零证据**
    - 若服务端已在正式计分前完成前缀缓存/KV 缓存清零并生成 `pre_score_cache_zero.json`，客户端若保留默认的内置 warmup 请求，会在计时窗开启前再次写入缓存，直接污染零缓存起跑基线并使清零证据失效。
-   - 强制规定：凡合同声明“零缓存起跑”的正式压测，控制面必须注入环境变量 `RSI_DISABLE_CLIENT_WARMUP=1`，且 `client_bench.sh` 必须显式附加 `--warmup-request-count 0`；`verifier` 核对导出配置与 `pre_score_cache_zero.json` 的一致性，违者触发 `G15_FORMAL_CONTRACT_VIOLATION`。
+   - 强制规定：凡合同声明“零缓存起跑”的正式压测，控制面必须注入环境变量 `RSI_DISABLE_CLIENT_WARMUP=1`，且 `client_bench.sh` 必须严格关闭客户端预热（具体参数写法见 `docs/tools/aiperf.md` 第 6 节）；`verifier` 核对导出配置与 `pre_score_cache_zero.json` 的一致性，违者触发 `G15_FORMAL_CONTRACT_VIOLATION`。
 7. **流式服务端分词（`--streaming --use-server-token-count`）与发压端自身 CPU 瓶颈自检**
    - 流式场景必须启用 `--streaming --use-server-token-count`，以服务端返回的精确 usage token 数为准，避免客户端本地 tokenizer 偏差或 SSE 分片延迟估算失真。
    - 规定发压端自检指标：采集发压宿主机 CPU 利用率、事件循环延迟与客户端发送队列积压；当发压端 CPU 饱和或发送间隔抖动超阈值时，标注 `CLIENT_BOTTLENECK_SUSPECTED`，禁止将发压端瓶颈误判为服务端吞吐上限。
@@ -1719,7 +1719,7 @@ stateDiagram-v2
 | 12 | `G12_POSTRUN_DEVICE_NOT_IDLE` | `wave_scheduler.verify_node_clean_or_quarantine()` | 运行结束 `finally` 清理后，节点加速设备仍存在 `mem_used_mib > 0`、残留进程或硬件异常告警。 | 立即将异常节点标为 `QUARANTINED` 隔离，禁止后续任务调度至该节点，健康节点继续。 |
 | 13 | `G13_ACTIVATION_PROOF_UNMET` | `verifier.verify_activation_proof()` | 优化改动声明启用新路径，但实测探针计数为 `0` 或检测到静默回退（fallback）至旧实现路径（即使吞吐/精度全绿）。 | 硬拦截准入，由 `io_scribe + e2e` 生成 `failure_receipt.json` 回退 `S2_OPTIMIZE (DEBUG_FIX)`。 |
 | 14 | `G14_ACCURACY_OR_TAU_FAILED` | `verifier.verify_accuracy_gates()` | 非 `pixelwise_exact` 改动缺失 `accuracy_min.jsonl`；当 `frozen_base.jsonl` 已存在时做配对精度校验（主集 `< base * 0.98`、长文净少对 `> max(2, 3%)`、新增 `zlib` 复读 `> max(3, 0.3%)`、总占比 `>= 1%`、或关闭 `ignore_eos` 自然 $\tau$ 缺失/退化）；当 `y0_status == "NOT_RUNNABLE"` 尚无 `frozen_base.jsonl` 时，首个可运行版本直接对照 `accuracy_subset_lock.json` 客观标准答案（Gold Labels）、最小解码长度与 `zlib` 复读率上限校验（消除循环依赖）。 | 硬拦截合流或入账，生成 `failure_receipt.json` 回退 `S2_OPTIMIZE (DEBUG_FIX)`；若为 `NOT_RUNNABLE` 首轮且通过，在 `S4_FORMAL` 经 `auditor` 验真后固化为 `frozen_base.jsonl`。 |
-| 15 | `G15_FORMAL_CONTRACT_VIOLATION` | `verifier.verify_formal_contract()` | 仅拦截正式压测契约真实性违规：缺失 `unit` 元数据；未满足四重排空（`is_complete`/`was_cancelled`/`cancelled_request_count`/`in_flight`）；正式窗口 `submission_valid=false`（且非用户确认短窗）；零缓存起跑未传 `--warmup-request-count 0` 或 `pre_score_cache_zero.json` 非零；物理设备分母缩减；或错位并发强行比对。**不设“保守增益不足 0.5% 或无正收益拦截入账”的限制——凡合规完赛的真实测量结果不论吞吐高低 100% 如实写入 `e2e_ledger.jsonl`。** | 拒绝入账；若为正式阶段则生成 `failure_receipt.json` 回退 `S2_OPTIMIZE (DEBUG_FIX)`。 |
+| 15 | `G15_FORMAL_CONTRACT_VIOLATION` | `verifier.verify_formal_contract()` | 仅拦截正式压测契约真实性违规：缺失 `unit` 元数据；未满足四重排空（`is_complete`/`was_cancelled`/`cancelled_request_count`/`in_flight`）；正式窗口 `submission_valid=false`（且非用户确认短窗）；零缓存起跑未关闭客户端预热（见 `docs/tools/aiperf.md` 第 6 节）或 `pre_score_cache_zero.json` 非零；物理设备分母缩减；或错位并发强行比对。**不设“保守增益不足 0.5% 或无正收益拦截入账”的限制——凡合规完赛的真实测量结果不论吞吐高低 100% 如实写入 `e2e_ledger.jsonl`。** | 拒绝入账；若为正式阶段则生成 `failure_receipt.json` 回退 `S2_OPTIMIZE (DEBUG_FIX)`。 |
 | 16 | `G16_AUDITOR_REJECTED` | `verifier.verify_audit_and_commit_binding()` | 发生在 `S4_FORMAL` 正式压测完赛后（无 `permit` 令牌概念）：一次性 `.audit_tokens.json` 口令缺失/重放、`s4_run/meta_and_git.json` 与 `s4_run/audit_receipt.json` 绑定的 40 位 `commit_c` 不一致，或零记忆 `auditor` 通过 `python3 -m rsi audit-sign --verdict REJECT` 拒签（如检出代码跳过层、截断作弊或伪造原件）。 | 拒绝将该版本采信为有效 `working_trunk` / `best_champion`，生成 `failure_receipt.json` 回退 `S2_OPTIMIZE (DEBUG_FIX)`。 |
 
 ---

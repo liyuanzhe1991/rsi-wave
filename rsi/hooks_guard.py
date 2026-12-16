@@ -286,30 +286,57 @@ def _ssh_host_cmd(args: list[str]) -> tuple[str | None, list[str]]:
     return None, []
 
 
+def _nested_payload_segs(cmd: str, args: list[str]) -> list[list[str]]:
+    payloads: list[str | list[str]] = []
+    if cmd in {"sh", "bash", "zsh"}:
+        payloads.extend(a for i, a in enumerate(args[1:]) if _SHELL_C_RE.match(args[i]))
+    elif cmd == "ssh" and (rtoks := _ssh_host_cmd(args)[1]):
+        payloads.append(rtoks[0] if len(rtoks) == 1 else rtoks)
+    for i, t in enumerate(args):
+        if t == "--cmd" and i + 1 < len(args):
+            payloads.append(args[i + 1])
+        elif t.startswith("--cmd="):
+            payloads.append(t[6:])
+    return [seg for item in payloads for seg in _split_segments(item) if seg]
+
+
 def _extract_nodes(argv: list[str]) -> tuple[bool, list[str]]:
     cmd, args = _unwrap_head(argv)
     if not cmd:
         return False, []
+    if cmd == "ssh":
+        host = _ssh_host_cmd(args)[0]
+        sub_ns = [n for seg in _nested_payload_segs(cmd, args) for n in _extract_nodes(seg)[1]]
+        return True, ([host, *sub_ns] if host else sub_ns)
+    if cmd == "scp":
+        ns = [
+            t.split(":", 1)[0].rsplit("@", 1)[-1].strip()
+            for t in args
+            if not t.startswith("-") and ":" in t and "/" not in t.split(":", 1)[0]
+        ]
+        return True, [x for x in ns if x]
     scripts = {"managed_cluster_exec.py", "engine_launch.sh", "client_bench.sh"}
-    nfl = {"--nodes", "--node", "--hosts", "--host", "--nodelist"}
+    nfl_cluster = {"--nodes", "--node", "--hosts", "--nodelist"}
     remote = cmd in _REM_BINS or any(Path(t).name.casefold() in scripts for t in argv)
     nodes, i, n, w_ok = [], 0, len(args), cmd in {"srun", "sbatch", "pdsh", "clush"}
     while i < n:
         t = args[i]
-        if (t in nfl or (w_ok and t == "-w")) and i + 1 < n:
+        is_nf = t in nfl_cluster or (remote and t == "--host") or (w_ok and t == "-w")
+        if is_nf and i + 1 < n:
             nodes.extend(p.strip() for p in args[i + 1].split(",") if p.strip())
             remote, i = True, i + 2
-        elif "=" in t and t.split("=", 1)[0] in nfl:
+        elif "=" in t and (
+            t.split("=", 1)[0] in nfl_cluster or (remote and t.split("=", 1)[0] == "--host")
+        ):
             nodes.extend(p.strip() for p in t.split("=", 1)[1].split(",") if p.strip())
             remote, i = True, i + 1
         else:
             i += 1
-    if cmd == "ssh" and (host := _ssh_host_cmd(args)[0]):
-        nodes.append(host)
-    elif cmd == "scp":
-        for t in args:
-            if not t.startswith("-") and ":" in t and "/" not in t.split(":", 1)[0]:
-                nodes.append(t.split(":", 1)[0].rsplit("@", 1)[-1].strip())
+    for seg in _nested_payload_segs(cmd, args):
+        sr, sns = _extract_nodes(seg)
+        if sr:
+            remote = True
+            nodes.extend(sns)
     return remote, nodes
 
 
@@ -405,17 +432,11 @@ def check_destructive_command(
     cmd, args = _unwrap_head(clean)
     if not cmd:
         return _ALLOW
-    nested: list[str | list[str]] = []
-    if cmd in {"sh", "bash", "zsh"}:
-        nested = [a for i, a in enumerate(args[1:]) if _SHELL_C_RE.match(args[i])]
-    elif cmd == "ssh" and (rtoks := _ssh_host_cmd(args)[1]):
-        nested = [rtoks[0] if len(rtoks) == 1 else rtoks]
-    for item in nested:
-        for seg in _split_segments(item):
-            if not (
-                d := check_destructive_command(seg, allow_new_frozen_base=allow_new_frozen_base)
-            ).allowed:
-                return d
+    for seg in _nested_payload_segs(cmd, args):
+        if not (
+            d := check_destructive_command(seg, allow_new_frozen_base=allow_new_frozen_base)
+        ).allowed:
+            return d
     if cmd in {"docker", "podman"}:
         subs = [a.lower() for a in args if not a.startswith("-")]
         s2 = len(subs) >= 2 and subs[0] not in {"run", "exec"} and subs[1] == "prune"

@@ -78,7 +78,7 @@
 
 ---
 
-## 6. 正式零缓存起跑时配合 `RSI_DISABLE_CLIENT_WARMUP=1` 显式传 `--warmup-request-count 0` 防污染清零证据
+## 6. 正式零缓存起跑时配合 `RSI_DISABLE_CLIENT_WARMUP=1` 关闭客户端内置预热防污染清零证据
 
 在合同要求“零缓存起跑”的正式压测（如 `Y0` 与 `S4_FORMAL`）中，服务端清零与客户端零预热必须严格协同：
 
@@ -87,7 +87,7 @@
    - 若客户端仍保留默认的内置 warmup 请求，客户端会在正式计时窗开启前抢先向服务端发送预热请求，瞬间重新填充前缀缓存或预热计算图，直接污染零缓存基线并使 `pre_score_cache_zero.json` 的物理语义失效。
 2. **强制协同规范**：
    - 控制面微内核注入环境变量 **`RSI_DISABLE_CLIENT_WARMUP=1`**。
-   - `client_bench.sh` 必须检测并严格遵守 `RSI_DISABLE_CLIENT_WARMUP`：当其值为 `1` 时，**硬禁止**任何形式的前置试跑、探活发压或缓存填充，并在调用 `aiperf` 时显式传入 **`--warmup-request-count 0`**。
+   - `client_bench.sh` 必须检测并严格遵守 `RSI_DISABLE_CLIENT_WARMUP`：当其值为 `1` 时，**硬禁止**任何形式的前置试跑、探活发压或缓存填充，关闭客户端预热（若所用 `aiperf` 版本的 `--warmup-request-count` 校验要求正整数且缺省即为零预热，则不传该参数使预热数保持 `0`；若支持 `0` 则显式传 `--warmup-request-count 0`）。容器化运行 `aiperf` 时注意部分官方镜像默认使用非 `root` UID，挂载宿主机 `--artifact-dir` 时需传入 `--user "$(id -u):$(id -g)"` 或赋予写权限以避免导出落盘失败。
    - `rsi/verifier.py` 会交叉核对 `pre_score_cache_zero.json` 与 `aiperf` 导出配置中的 `warmup_request_count`：若 `RSI_DISABLE_CLIENT_WARMUP=1` 时发现 `warmup_request_count != 0`，立即触发 **`G15_FORMAL_CONTRACT_VIOLATION`**。
 
 ---
