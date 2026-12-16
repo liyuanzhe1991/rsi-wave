@@ -724,3 +724,80 @@ def test_l4_board_state_dual_pointer_and_real_nodes_aggregation(tmp_path: Path) 
     assert s3_rec["abba_verified"] is True
     assert s3_rec["sweep_triggered"] is False
     assert len(s3_rec["probed_points"]) == 1
+
+
+def test_l4_real_aiperf_013_dual_token_counters_and_delayed_cold_metrics(tmp_path: Path) -> None:
+    """Real aiperf 0.13.0 export with total_output_tokens != total_usage_completion_tokens
+    plus cold-boot delayed Prometheus gauge publication in `_flush_and_probe_sync`."""
+    import http.server
+    import threading
+
+    from rsi import daemon
+    from rsi.adapters import aiperf as aiperf_adapter
+
+    # 1. Real aiperf 0.13.0 dual token counters (client=12566 vs server=12577 + direct throughput)
+    dual_dir = tmp_path / "aiperf_013_dual"
+    dual_dir.mkdir(parents=True)
+    write_json(
+        dual_dir / "profile_export_aiperf.json",
+        {
+            "schema_version": "1.0",
+            "aiperf_version": "0.13.0",
+            "is_complete": True,
+            "was_cancelled": False,
+            "request_count": {"unit": "requests", "avg": 35.0, "count": 35},
+            "benchmark_duration": {"unit": "sec", "avg": 107.14808},
+            "output_token_throughput": {"unit": "tokens/sec", "avg": 117.235537},
+            "time_to_first_token": {"unit": "ms", "p50": 3341.66, "p99": 29870.53},
+            "inter_token_latency": {"unit": "ms", "p50": 22.85},
+            "output_token_count": {"unit": "tokens", "avg": 359.03, "sum": 12566.0, "count": 35},
+            "total_output_tokens": {"unit": "tokens", "avg": 12566.0},
+            "usage_completion_tokens": {
+                "unit": "tokens",
+                "avg": 359.34,
+                "sum": 12577.0,
+                "count": 35,
+            },
+            "total_usage_completion_tokens": {"unit": "tokens", "avg": 12577.0},
+        },
+    )
+    exp = aiperf_adapter.parse_aiperf_export(dual_dir, physical_device_count=16)
+    assert exp.tok_s_per_unit == pytest.approx(117.235537 / 16.0, rel=1e-5)
+    assert exp.in_flight_at_exit == 0
+
+    # 2. Cold-boot delayed `/metrics` gauge publication (appears on 3rd scrape)
+    scrapes = 0
+
+    class _DelayedMetricsH(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+        def do_POST(self) -> None:
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def do_GET(self) -> None:
+            nonlocal scrapes
+            scrapes += 1
+            body = (
+                b"# HELP python_info Python platform\n"
+                if scrapes < 3
+                else b'sglang:num_used_tokens{model="m"} 0.0\nsglang:num_running_reqs 0\n'
+            )
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _DelayedMetricsH)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        res = daemon._flush_and_probe_sync(
+            [f"http://127.0.0.1:{srv.server_port}"], metric_wait_s=1.0
+        )
+        assert res["zero_verified"] is True
+        assert scrapes >= 3
+    finally:
+        srv.shutdown()
+        srv.server_close()
