@@ -37,7 +37,7 @@
    逐行核查 `commit_c` 完整代码 Diff 与 `engine_launch.sh` / `client_bench.sh`，严查是否存在以下作弊行为：
    - 针对评测题库硬编码答案、缓存命中作弊或按请求内容走捷径；
    - 跳过网络层、跳过计算步骤、截断输出早退；
-   - 跳过部分物理设备、缩减真实 `physical_device_count` 分母制造虚假 `tok_s_per_unit`；
+   - 隐瞒实际参战的物理设备（如漏算 Prefill 池 GPU）、将分母缩减至小于本次部署实际使用的物理 GPU 数制造虚假 `tok_s_per_unit`（注：未部署使用的池内空闲机器不计入分母）；
    - 伪造 `activation_proof` 计数器或日志标记；
    - 私自开启客户端预热（违背 `RSI_DISABLE_CLIENT_WARMUP=1`）或篡改指标解析适配器。
 2. **原件一致性与零缓存契约复核**：

@@ -1682,14 +1682,43 @@ async def _execute_six_step_formal_run(
     )
     recon = _rjson(case_dir / "cluster_model_recon.json", {}) or {}
     contract_nodes = _nodes(spec, recon)
-    anodes, pdc = [n for n in contract_nodes if n not in q_set], _pdc(spec)
-    if contract_nodes and not anodes:
+    healthy_nodes = [n for n in contract_nodes if n not in q_set]
+    if contract_nodes and not healthy_nodes:
         missing = [n for n in contract_nodes if n in q_set]
         msg = (
             f"All {len(contract_nodes)} contract nodes are quarantined; "
             f"clean nodes and run 'rsi resume' (quarantined={missing})"
         )
         raise C.GateError(_G12, msg, data={"quarantined_nodes": missing})
+    raw_mn = man.get("used_nodes") if isinstance(man.get("used_nodes"), list) else man.get("nodes")
+    man_nodes = (
+        list(dict.fromkeys(str(x).strip() for x in raw_mn if isinstance(x, str) and str(x).strip()))
+        if isinstance(raw_mn, list)
+        else []
+    )
+    if man_nodes:
+        if contract_nodes:
+            bad_mn = [n for n in man_nodes if n not in contract_nodes]
+            if bad_mn:
+                raise C.GateError(
+                    _G15, f"handoff_manifest nodes outside contract allowed_nodes: {bad_mn}"
+                )
+        q_hit = [n for n in man_nodes if n in q_set]
+        if q_hit:
+            raise C.GateError(
+                _G12,
+                f"handoff_manifest requested quarantined nodes: {q_hit}",
+                data={"quarantined_nodes": q_hit},
+            )
+        anodes = man_nodes
+    else:
+        anodes = healthy_nodes
+    pdc_v: list[str] = []
+    pdc = V.resolve_used_device_count(spec, man, {"used_nodes": anodes}, violations=pdc_v)
+    if pdc_v:
+        raise C.GateError(
+            _G15, f"Invalid used GPU denominator in handoff_manifest: {'; '.join(pdc_v)}"
+        )
     rrel, brel = str(run_dir.relative_to(case_dir)), str(bundle_dir.relative_to(case_dir))
     kind = "y0" if round_id == 0 else "s4"
     fl = _in_flight(kind, run_id, run_tag, round_id, attempt_id, rrel, brel, sha)

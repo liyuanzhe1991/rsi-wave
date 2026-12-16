@@ -1275,3 +1275,92 @@ def test_l2_verifier_unit_normalization_dynamic_vs_missing(
         ),
         G15_FORMAL_CONTRACT_VIOLATION,
     )
+
+
+def test_unified_used_gpu_denominator_across_all_stages(tmp_path: Path) -> None:
+    """All stages (S1 Y0, S2 module_bench, S3 s3_gate, S4 formal_e2e) divide strictly by
+    actually used GPUs (not idle pool machines), while blocking under-reporting of active P/D GPUs."""
+    from rsi import verifier
+
+    pool_nodes = [f"gpu{i}" for i in range(1, 13)]  # 12-node / 96-GPU pool
+    spec_96 = build_case_spec(
+        case_id="pool96",
+        node_count=12,
+        devices_per_node=8,
+        physical_device_count=96,
+    )
+    spec_96["target"]["allowed_nodes"] = pool_nodes
+    ls = build_loop_state(case_id="pool96", stage=S4_FORMAL)
+
+    # 1. S1 Y0 / S4 using 1 node (8 GPUs) on 96-GPU pool -> divides by 8 (NOT 96)!
+    r_1n = write_formal_run_bundle(
+        tmp_path / "y0_1node",
+        case_id="pool96",
+        reported_device_count=8,
+        total_tok_s=800.0,
+    )
+    for fn in ("meta_and_git.json", "run_invocation.json"):
+        doc = json.loads((r_1n / fn).read_text("utf-8"))
+        doc["nodes"] = ["gpu1"]
+        if "env" in doc:
+            doc["env"]["RSI_ALLOWED_NODES"] = "gpu1"
+        (r_1n / fn).write_text(json.dumps(doc), "utf-8")
+    res_1n = verifier.verify_bundle(r_1n, spec_96, ls, mode="formal_e2e", case_dir=tmp_path)
+    assert res_1n.passed is True, res_1n.violations
+    assert res_1n.physical_device_count == 8
+    assert res_1n.metrics["tok_s_per_unit"] == pytest.approx(100.0)
+
+    # 2. S4 1P(8 GPUs) + 2D(16 GPUs) = 24 GPUs across 3 nodes on 96-GPU pool -> divides by 24!
+    r_3n = write_formal_run_bundle(
+        tmp_path / "s4_1p2d",
+        case_id="pool96",
+        reported_device_count=24,
+        total_tok_s=2400.0,
+    )
+    for fn in ("meta_and_git.json", "run_invocation.json"):
+        doc = json.loads((r_3n / fn).read_text("utf-8"))
+        doc["nodes"] = ["gpu1", "gpu2", "gpu3"]
+        doc["locked_operating_point"] = {
+            "candidate_concurrency": 16,
+            "pool_config": {"p_gpus": 8, "d_gpus": 16},
+        }
+        (r_3n / fn).write_text(json.dumps(doc), "utf-8")
+    res_3n = verifier.verify_bundle(r_3n, spec_96, ls, mode="formal_e2e", case_dir=tmp_path)
+    assert res_3n.passed is True, res_3n.violations
+    assert res_3n.physical_device_count == 24
+    assert res_3n.metrics["tok_s_per_unit"] == pytest.approx(100.0)
+
+    # 3. Anti-cheat: hiding the 8 Prefill GPUs (claiming used_gpus=16 on 1P8+2D16=24) -> G15!
+    v_cheat: list[str] = []
+    verifier.resolve_used_device_count(
+        spec_96,
+        {
+            "nodes": ["gpu1", "gpu2", "gpu3"],
+            "used_gpus": 16,
+            "pool_config": {"p_gpus": 8, "d_gpus": 16},
+        },
+        violations=v_cheat,
+    )
+    assert v_cheat and "declared used_gpus=16 < deployed P+D GPUs (24)" in v_cheat[0]
+
+    # 4. Sub-node 4-GPU TP4 run on 1 8-GPU node (explicit used_gpus=4) -> divides by 4!
+    v_sub: list[str] = []
+    eff_4 = verifier.resolve_used_device_count(
+        spec_96,
+        {
+            "nodes": ["gpu1"],
+            "used_gpus": 4,
+            "pool_config": {"tp": 4, "dp": 1, "replica_count": 1},
+        },
+        violations=v_sub,
+    )
+    assert not v_sub and eff_4 == 4
+
+    # 5. Multi-node 2 replicas without explicit replica_count still uses full 2*8=16 GPUs of used_nodes!
+    v_rep: list[str] = []
+    eff_16 = verifier.resolve_used_device_count(
+        spec_96,
+        {"nodes": ["gpu1", "gpu2"], "pool_config": {"tp": 8, "dp": 1}},
+        violations=v_rep,
+    )
+    assert not v_rep and eff_16 == 16
