@@ -1341,7 +1341,7 @@ def test_unified_used_gpu_denominator_across_all_stages(tmp_path: Path) -> None:
         },
         violations=v_cheat,
     )
-    assert v_cheat and "declared used_gpus=16 < deployed P+D GPUs (24)" in v_cheat[0]
+    assert v_cheat and "declared used_gpus=16 < deployed topology GPUs (24)" in v_cheat[0]
 
     # 4. Sub-node 4-GPU TP4 run on 1 8-GPU node (explicit used_gpus=4) -> divides by 4!
     v_sub: list[str] = []
@@ -1364,3 +1364,44 @@ def test_unified_used_gpu_denominator_across_all_stages(tmp_path: Path) -> None:
         violations=v_rep,
     )
     assert not v_rep and eff_16 == 16
+
+    # 6. P4+D4 across 2 nodes resolves to 8 GPUs (NOT 16), and P8+D16 without top-level nodes resolves to 24 (NOT 96)!
+    v_pd8: list[str] = []
+    assert (
+        verifier.resolve_used_device_count(
+            spec_96,
+            {"nodes": ["gpu1", "gpu2"], "pool_config": {"p_gpus": 4, "d_gpus": 4}},
+            violations=v_pd8,
+        )
+        == 8
+    ) and not v_pd8
+    v_pd24: list[str] = []
+    assert (
+        verifier.resolve_used_device_count(
+            spec_96,
+            {"pool_config": {"p_gpus": 8, "d_gpus": 16}},
+            violations=v_pd24,
+        )
+        == 24
+    ) and not v_pd24
+
+    # 7. Lying used_gpus=4 when runtime effective_config deployed TP8 (8 GPUs) -> rejected!
+    v_lie_tp8: list[str] = []
+    verifier.resolve_used_device_count(
+        spec_96,
+        {"nodes": ["gpu1"], "used_gpus": 4},
+        runtime_sources=({"pool_config": {"tp": 8}},),
+        violations=v_lie_tp8,
+    )
+    assert v_lie_tp8
+
+    # 8. S2 ticket leased only ["gpu1"] (8 GPUs): claiming nodes=["gpu1", "gpu2"] or mismatched summary rejected!
+    v_s2_escape: list[str] = []
+    verifier.resolve_used_device_count(
+        spec_96,
+        {"nodes": ["gpu1", "gpu2"]},
+        allowed_nodes=["gpu1"],
+        max_gpus=8,
+        violations=v_s2_escape,
+    )
+    assert v_s2_escape
