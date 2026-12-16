@@ -1363,7 +1363,6 @@ def _flush_and_probe_sync(
     cache_flush_paths: Sequence[str] = _DEFAULT_CACHE_FLUSH_PATHS,
     metrics_path: str = _DEFAULT_METRICS_PATH,
     cache_metric_keys: Sequence[str] = (),
-    metric_wait_s: float = 0.2,
 ) -> dict[str, Any]:
     insts, obs, hdr = [], [], {"Content-Type": "application/json"}
     af = ai = ao = aok = True
@@ -1386,10 +1385,7 @@ def _flush_and_probe_sync(
                 ferr = str(exc)
                 break
         pok, cv, rv, qv, perr = False, None, None, None, None
-        deadline_m = time.monotonic() + max(0.0, float(metric_wait_s))
-        att = 0
-        while True:
-            att += 1
+        for att in range(3):
             try:
                 with urllib.request.urlopen(f"{base}{mpath}", timeout=timeout_s) as r:
                     if 200 <= r.status < 300:
@@ -1398,15 +1394,10 @@ def _flush_and_probe_sync(
                         pok, perr = True, None
                         if cv == 0.0 and not rv and not qv:
                             break
-                        if cv is not None and att >= 3:
-                            break
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 perr = str(exc)
-            rem_m = deadline_m - time.monotonic()
-            if rem_m <= 0 and att >= 3:
-                break
-            step_s = 1.0 if (pok and cv is None and metric_wait_s >= 2.0) else 0.1
-            time.sleep(min(step_s, max(0.05, rem_m)) if rem_m > 0 else 0.05)
+            if att < 2:
+                time.sleep(0.1)
         cobs, idle = pok and cv is not None, pok and not rv and not qv
         iok = fok and cobs and cv == 0.0 and idle
         af, ai, ao, aok = af and fok, ai and idle, ao and cobs, aok and iok
@@ -1589,14 +1580,6 @@ async def _default_formal_script_runner(
         raise C.GateError(_G15, msg, data={"violations": pcv})
     if not cz.exists() and (eps := _load_endpoints(ep_f, manifest, spec)):
         fpaths, mpath, mkeys = _cache_probe_config(spec)
-        cl_c = spec.get("cluster") if isinstance(spec.get("cluster"), dict) else {}
-        bm_c = spec.get("benchmark") if isinstance(spec.get("benchmark"), dict) else {}
-        raw_mw = bm_c.get("cache_probe_wait_s", cl_c.get("cache_probe_wait_s"))
-        mw_s = (
-            float(raw_mw)
-            if isinstance(raw_mw, (int, float)) and not isinstance(raw_mw, bool) and raw_mw >= 0
-            else (35.0 if cl_c.get("jump_cmd_template") else 0.2)
-        )
         _wjson(
             cz,
             await asyncio.to_thread(
@@ -1605,7 +1588,6 @@ async def _default_formal_script_runner(
                 cache_flush_paths=fpaths,
                 metrics_path=mpath,
                 cache_metric_keys=mkeys,
-                metric_wait_s=mw_s,
             ),
         )
     if _spec_requires_zero_cache(spec) and (

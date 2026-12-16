@@ -489,15 +489,7 @@ async def _default_devin_backend(request: dict[str, Any]) -> C.SessionResult:
     cwd = Path(rwt).expanduser().resolve() if (rwt and role != C.ROLE_IO_SCRIBE) else cdir
     cwd.mkdir(parents=True, exist_ok=True)
     cfg = _write_hook_cfg(cdir, tid, rroot)
-    cl_spec: dict[str, Any] = {}
-    spec_p = cdir / "case_spec.json"
-    if spec_p.is_file():
-        with contextlib.suppress(OSError, json.JSONDecodeError):
-            raw_sp = json.loads(spec_p.read_text("utf-8"))
-            if isinstance(raw_sp, dict) and isinstance(raw_sp.get("cluster"), dict):
-                cl_spec = raw_sp["cluster"]
-    spec_pm = str(cl_spec.get("agent_permission_mode") or "").strip()
-    permission_mode = os.environ.get("RSI_PERMISSION_MODE", "").strip() or spec_pm or "autonomous"
+    permission_mode = os.environ.get("RSI_PERMISSION_MODE", "autonomous").strip() or "autonomous"
     trace_path = cdir / "dispatches" / f"{tid}_trace.json"
     trace_path.unlink(missing_ok=True)
     argv = [
@@ -509,18 +501,7 @@ async def _default_devin_backend(request: dict[str, Any]) -> C.SessionResult:
         "--export",
         str(trace_path),
     ]
-    if (
-        os.environ.get("RSI_SANDBOX", "").strip().lower() in {"1", "true"}
-        or cl_spec.get("agent_sandbox") is True
-    ):
-        argv.append("--sandbox")
-    is_internal_wt = bool(
-        rwt and cwd != cdir and cwd.is_relative_to(cdir) and cwd.name.startswith("wt_")
-    )
-    trust_mode = os.environ.get("RSI_RESPECT_WORKSPACE_TRUST", "").strip() or (
-        "false" if (cl_spec.get("respect_workspace_trust") is False or is_internal_wt) else ""
-    )
-    if trust_mode:
+    if trust_mode := os.environ.get("RSI_RESPECT_WORKSPACE_TRUST", "").strip():
         argv.extend(["--respect-workspace-trust", trust_mode])
     if res_id:
         argv.extend(["-r", res_id])
