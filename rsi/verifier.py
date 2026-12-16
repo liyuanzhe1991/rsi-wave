@@ -2511,8 +2511,9 @@ def verify_formal_measurement_only(
     exp_dev = resolve_used_device_count(
         spec, meta, run_inv, runtime_sources=rt_srcs, violations=pre_v
     )
+    v.extend(pre_v)
     if exp_dev <= 0:
-        return _bres(v + pre_v + ["physical_device_count must be > 0"], _G15, commit_c)
+        return _bres(v + ["physical_device_count must be > 0"], _G15, commit_c)
     craw = rp / "client_raw" if (rp / "client_raw").is_dir() else rp
     allowed_rel_files = _audited_client_raw_files(rp)
     try:

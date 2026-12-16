@@ -2001,3 +2001,356 @@ def test_r3_04_cluster_exec_256kb_no_pipe_deadlock_and_concurrent_barrier(tmp_pa
         check=False,
     )
     assert res_b.returncode == 0, f"Multi-node barrier deadlocked: {res_b.stdout} {res_b.stderr}"
+
+
+def test_pr3_e2e_default_launcher_to_audit_champion_and_s2_sizing(tmp_path: Path) -> None:
+    """End-to-end verification of PR #3 (#7777372612):
+    1. 4x8=32 pool, baseline=100, candidate P8+D16=24 (2880 tok/s = 120/GPU) WITHOUT top-level
+       `nodes` in handoff_manifest: default launcher -> verify_bundle -> audit-sign -> champion=120.
+    2. Pre-bench rejection when claiming used_gpus=4 while effective_config deploys TP8 (client never runs).
+    3. S2 ticket leased ['node-0'] (8 GPUs, raw=800 -> 100/GPU): lying nodes=['node-0','node-1'] or
+       summary=50 is rejected so Sizing only receives verified 100/GPU."""
+    import os
+    import re
+    import sys
+
+    from rsi import contracts as C
+
+    repo_root = Path(__file__).resolve().parent.parent
+    tmp_repo = tmp_path / "repo"
+    tmp_repo.mkdir()
+    for sub in ("rsi", "docs", "kb", "tools"):
+        (tmp_repo / sub).symlink_to(repo_root / sub, target_is_directory=True)
+    eng_repo = tmp_path / "eng_repo"
+    base_sha = _init_git_engine_repo(eng_repo)
+    seal_root = tmp_path / "seals"
+    cache_state = {"tokens": 128}
+
+    class _MockEng(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            cache_state["tokens"] = 0
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(
+                json.dumps({"cached_tokens": cache_state["tokens"], "running_requests": 0}).encode()
+            )
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockEng)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        probe_ok = (
+            f"{sys.executable} -c 'import json; print(json.dumps("
+            '[{"device_index":i,"mem_used_mib":0,"active_pids":[],"health_ok":True} for i in range(8)]))\''
+        )
+        cid = "pr3_e2e"
+        case_dir = tmp_repo / "cases" / cid
+        spec = _make_prod_spec(
+            cid,
+            eng_repo,
+            base_sha,
+            nodes=["node-0", "node-1", "node-2", "node-3"],
+            devices_per_node=8,
+            idle_probe_cmd=probe_ok,
+            cleanup_cmd_template="true",
+            duration_or_request_count=600,
+        )
+        sp = tmp_path / "seed.json"
+        sp.write_text(json.dumps(spec), "utf-8")
+        daemon.run_s0_freeze(case_dir, sp, seal_root)
+
+        lock = build_subset_lock(full_count=16, min_count=8, long_ctx_count=4)
+        state_store.atomic_write_json(case_dir / "accuracy_subset_lock.json", lock)
+        acc_rows = [
+            {
+                "question_id": q["question_id"],
+                "predicted_answer": q["expected_answer"],
+                "response_text": f"Answer: {q['expected_answer']}",
+                "correct": True,
+                "decode_tokens": 16,
+                "ignore_eos": False,
+            }
+            for q in lock["questions"]
+        ]
+        (case_dir / "accuracy").mkdir(exist_ok=True)
+        (case_dir / "accuracy" / "frozen_base.jsonl").write_text(
+            "\n".join(json.dumps(r) for r in acc_rows) + "\n", "utf-8"
+        )
+
+        # Seed baseline champion = 100.0 tok/s/GPU in loop_state
+        ls = json.loads((case_dir / "loop_state.json").read_text("utf-8"))
+        ls["stage"] = C.S4_FORMAL
+        ls["y0_status"] = C.Y0_READY
+        ls["current_round"], ls["current_attempt"] = 1, 1
+        ls["best_champion"] = {
+            "commit": base_sha,
+            "bundle_path": "y0_run",
+            "operating_point": {"candidate_concurrency": 16},
+            "tok_s_per_unit": 100.0,
+        }
+        ls["working_trunk"] = dict(ls["best_champion"])
+        daemon._save_seal(case_dir, ls, seal_root)
+
+        # 1. Candidate P8+D16 (24 GPUs, 2880 total tok/s -> 120.0/GPU), NO top-level `nodes` in manifest
+        s3_b = case_dir / "rounds" / "r1" / "attempt_1" / "s3_bundle"
+        s3_b.mkdir(parents=True)
+        (s3_b / "full_accuracy.jsonl").write_text(
+            "\n".join(json.dumps(r) for r in acc_rows) + "\n", "utf-8"
+        )
+        raw_24 = tmp_path / "raw_24"
+        write_aiperf_export(
+            raw_24,
+            tok_s_per_unit=120.0,
+            physical_device_count=24,
+            concurrency=16,
+            duration_s=610.0,
+        )
+        lsh, bsh = s3_b / "engine_launch.sh", s3_b / "client_bench.sh"
+        lsh.write_text(
+            "#!/usr/bin/env bash\nset -e\n"
+            f'echo \'["http://127.0.0.1:{port}"]\' > "$RSI_HEALTH_ENDPOINTS_FILE"\n'
+            'echo \'{"nodes":["node-0","node-1","node-2"],"used_gpus":24,"pool_config":{"p_gpus":8,"d_gpus":16},"concurrency":16}\' > "$RSI_EFFECTIVE_CONFIG_FILE"\n',
+            "utf-8",
+        )
+        bsh.write_text(
+            f'#!/usr/bin/env bash\nset -e\ncp -R "{raw_24}"/* "$RSI_CLIENT_RAW_DIR/"\n', "utf-8"
+        )
+        lsh.chmod(0o755)
+        bsh.chmod(0o755)
+        state_store.atomic_write_json(
+            s3_b / "handoff_manifest.json",
+            {
+                "commit_sha": base_sha,
+                "locked_operating_point": {
+                    "candidate_concurrency": 16,
+                    "pool_config": {"p_gpus": 8, "d_gpus": 16},
+                },
+                "sha256_checksums": {
+                    "engine_launch.sh": daemon._sha256_file(lsh),
+                    "client_bench.sh": daemon._sha256_file(bsh),
+                },
+            },
+        )
+
+        def _auditor_backend(req: dict[str, Any]) -> SessionResult:
+            assert req["role"] == C.ROLE_AUDITOR
+            env_txt = Path(req["envelope_path"]).read_text("utf-8")
+            tok = re.search(r"--audit-token\s+([0-9a-zA-Z_-]+)", env_txt)
+            assert tok is not None
+            notes_p = (case_dir / "rounds" / "r1" / "attempt_1" / "audit_notes.md").resolve()
+            notes_p.write_text("Verified 24 GPUs (P8+D16) cleanly.\n", "utf-8")
+            rc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "rsi",
+                    "audit-sign",
+                    "--case",
+                    cid,
+                    "--run-dir",
+                    str((case_dir / "rounds" / "r1" / "attempt_1" / "s4_run").resolve()),
+                    "--verdict",
+                    "PASS",
+                    "--audit-token",
+                    tok.group(1),
+                    "--notes",
+                    str(notes_p),
+                ],
+                cwd=str(tmp_repo),
+                env={
+                    **os.environ,
+                    **req["env"],
+                    "RSI_SEAL_ROOT": str(seal_root),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert rc.returncode == 0, rc.stderr + rc.stdout
+            return SessionResult("aud-1", "COMPLETED", 0, 1, True)
+
+        fout = asyncio.run(
+            daemon.run_formal_bench(
+                case_dir,
+                1,
+                1,
+                s3_b,
+                repo_root=Path(__file__).resolve().parent.parent,
+                seal_root=seal_root,
+                hooks=daemon.DaemonHooks(backend_runner=_auditor_backend),
+            )
+        )
+        assert fout.audit_verdict == "PASS" and fout.best_champion_updated is True
+        ls_after = json.loads((case_dir / "loop_state.json").read_text("utf-8"))
+        assert ls_after["best_champion"]["tok_s_per_unit"] == pytest.approx(120.0)
+
+        # 2. Claiming used_gpus=4 while effective_config deploys TP8 (8 GPUs) aborts BEFORE client_bench!
+        bad_b = case_dir / "y0_bundle"
+        bad_b.mkdir(exist_ok=True)
+        (case_dir / "y0_run" / "engine_logs").mkdir(parents=True, exist_ok=True)
+        bad_marker = tmp_path / "client_should_not_run"
+        bl, bb = bad_b / "engine_launch.sh", bad_b / "client_bench.sh"
+        bl.write_text(
+            "#!/usr/bin/env bash\nset -e\n"
+            f'echo \'["http://127.0.0.1:{port}"]\' > "$RSI_HEALTH_ENDPOINTS_FILE"\n'
+            'echo \'{"pool_config":{"tp":8},"concurrency":16}\' > "$RSI_EFFECTIVE_CONFIG_FILE"\n',
+            "utf-8",
+        )
+        bb.write_text(f'#!/usr/bin/env bash\ntouch "{bad_marker}"\n', "utf-8")
+        bl.chmod(0o755)
+        bb.chmod(0o755)
+        bad_man = {
+            "commit_sha": base_sha,
+            "nodes": ["node-0"],
+            "used_gpus": 4,
+            "locked_operating_point": {"candidate_concurrency": 16, "pool_config": {"tp": 8}},
+            "sha256_checksums": {
+                "engine_launch.sh": daemon._sha256_file(bl),
+                "client_bench.sh": daemon._sha256_file(bb),
+            },
+        }
+        state_store.atomic_write_json(bad_b / "handoff_manifest.json", bad_man)
+        with pytest.raises(C.GateError):
+            asyncio.run(
+                daemon._default_formal_script_runner(
+                    case_dir=case_dir,
+                    bundle_dir=bad_b,
+                    run_dir=case_dir / "y0_run",
+                    launch_script=bl,
+                    bench_script=bb,
+                    manifest=bad_man,
+                    spec=spec,
+                    commit_c=base_sha,
+                    run_id="bad_lie",
+                    nodes=["node-0"],
+                    physical_device_count=4,
+                    fenv={},
+                )
+            )
+        assert not bad_marker.exists()
+
+        # 3. S2 ticket leased ['node-0'] (8 GPUs, raw=800 -> 100/GPU): dishonest w_lie (50) blocked from Sizing!
+        sizing_seen_prompts: list[str] = []
+
+        def _s2_backend(req: dict[str, Any]) -> SessionResult:
+            tid, role = req["task_id"], req["role"]
+            p_txt = Path(req["envelope_path"]).read_text("utf-8")
+            if role == C.ROLE_ARCHITECT and "plan" in tid:
+                state_store.atomic_write_json(
+                    case_dir / "rounds" / "r2" / "attempt_1" / "wave_manifest.json",
+                    {
+                        "case_id": cid,
+                        "round": 2,
+                        "attempt": 1,
+                        "s2_mode": "DEV_OPT",
+                        "round_intent": "perf_optimization",
+                        "base_trunk": {"commit": base_sha},
+                        "tasks": [
+                            {
+                                "task_id": "w_good",
+                                "role": "worker",
+                                "node_count_requested": 1,
+                                "pixelwise_exact": True,
+                                "activation_proof": {
+                                    "proof_type": "log_marker",
+                                    "locator": "HIT_OK",
+                                    "expected_predicate": "count > 0",
+                                    "forbidden_fallbacks": [],
+                                },
+                            },
+                            {
+                                "task_id": "w_lie",
+                                "role": "worker",
+                                "node_count_requested": 1,
+                                "pixelwise_exact": True,
+                                "activation_proof": {
+                                    "proof_type": "log_marker",
+                                    "locator": "HIT_OK",
+                                    "expected_predicate": "count > 0",
+                                    "forbidden_fallbacks": [],
+                                },
+                            },
+                        ],
+                    },
+                )
+                return SessionResult("a2", "COMPLETED", 0, 1, True)
+            if role == C.ROLE_WORKER:
+                mr = case_dir / "rounds" / "r2" / "attempt_1" / "module_runs" / tid
+                (mr / "engine_logs").mkdir(parents=True, exist_ok=True)
+                (mr / "engine_logs" / "s.log").write_text("HIT_OK\n", "utf-8")
+                write_aiperf_export(
+                    mr / "client_raw",
+                    tok_s_per_unit=100.0,
+                    physical_device_count=8,
+                    concurrency=16,
+                    duration_s=610.0,
+                )
+                state_store.atomic_write_json(
+                    mr / "launch_delta.json",
+                    {"task_id": tid, "env_add_or_override": {}, "cli_args_add": []},
+                )
+                cand_v = 100.0 if tid == "w_good" else 50.0
+                extra_n = ["node-0"] if tid == "w_good" else ["node-0", "node-1"]
+                state_store.atomic_write_json(
+                    mr / "worker_result.json",
+                    {
+                        "task_id": tid,
+                        "status": "PASS",
+                        "result_commit_sha": base_sha,
+                        "pixelwise_exact": True,
+                        "nodes": extra_n,
+                        "performance_summary": {"candidate_tok_s_per_unit": cand_v},
+                    },
+                )
+                return SessionResult(f"w-{tid}", "COMPLETED", 0, 1, True)
+            if role == C.ROLE_SIZING:
+                sizing_seen_prompts.append(p_txt)
+                state_store.atomic_write_json(
+                    case_dir / "sizing_model_state.json", {"updated": True}
+                )
+                return SessionResult("sz-2", "COMPLETED", 0, 1, True)
+            if role == C.ROLE_ARCHITECT and "review" in tid:
+                wm_p = case_dir / "rounds" / "r2" / "attempt_1" / "wave_manifest.json"
+                wm = json.loads(wm_p.read_text("utf-8"))
+                wm["approved_task_ids"] = ["w_good"]
+                wm["tasks"][0]["status"] = "APPROVED_FOR_S3"
+                wm["tasks"][1]["status"] = "SHELVED"
+                state_store.atomic_write_json(wm_p, wm)
+                state_store.atomic_write_json(
+                    case_dir / "shelved_hypotheses.json", {"hypotheses": []}
+                )
+                return SessionResult("ar-2", "COMPLETED", 0, 1, True)
+            raise AssertionError(f"unexpected {tid}")
+
+        state_store.atomic_write_json(
+            case_dir / "cluster_model_recon.json",
+            {"devices_per_node": 8, "nodes": [{"node_id": f"node-{i}"} for i in range(4)]},
+        )
+        asyncio.run(
+            daemon.run_s2_wave(
+                case_dir,
+                2,
+                1,
+                s2_mode=C.S2_MODE_DEV_OPT,
+                repo_root=Path(__file__).resolve().parent.parent,
+                seal_root=seal_root,
+                hooks=daemon.DaemonHooks(
+                    backend_runner=_s2_backend,
+                    cluster_exec_fn=lambda **_k: {"ok": True, "all_devices_clean": True},
+                ),
+            )
+        )
+        assert sizing_seen_prompts
+        assert "w_good/worker_result.json" in sizing_seen_prompts[0]
+        assert "w_lie/worker_result.json" not in sizing_seen_prompts[0]
+    finally:
+        srv.shutdown()
+        srv.server_close()
