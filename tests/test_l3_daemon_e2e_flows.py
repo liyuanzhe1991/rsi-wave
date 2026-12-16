@@ -718,29 +718,8 @@ def test_l3_counter_evidence_and_brief_routing(tmp_path: Path) -> None:
     assert "kv_cache_fits_single_pool" in arch_r2.prompt_text
     assert "SIZING_MUST_BE_IGNORED" not in arch_r2.prompt_text
 
-    # Complete Round 2 S3/S4, then plant a >32KB raw trace log (tens of thousands of lines)
-    s3_r2 = asyncio.run(
-        daemon.run_s3_integrate_and_select(
-            harness.case_dir,
-            2,
-            1,
-            s2_r2,
-            repo_root=harness.repo_root,
-            seal_root=harness.seal_root,
-            hooks=hooks,
-        )
-    )
-    asyncio.run(
-        daemon.run_formal_bench(
-            harness.case_dir,
-            2,
-            1,
-            s3_r2.s3_bundle_dir,
-            repo_root=harness.repo_root,
-            seal_root=harness.seal_root,
-            hooks=hooks,
-        )
-    )
+    # Pure profiler wave produces zero code commits, so S2 stays in S2_OPTIMIZE (attempt 2).
+    assert s2_r2.approved_task_ids == []
     huge_log = (
         harness.case_dir
         / "rounds"
@@ -755,31 +734,36 @@ def test_l3_counter_evidence_and_brief_routing(tmp_path: Path) -> None:
     huge_log.write_text("TRACE line stall_us=420 rank=0\n" * 1500, encoding="utf-8")
     assert huge_log.stat().st_size > 16384
 
-    # Round 3 S2 (Scenario B: >16KB -> triggers zero-memory io_scribe -> round_context_brief.md)
+    # Round 2 Attempt 2 S2 (Scenario B: >16KB -> triggers zero-memory io_scribe -> round_context_brief.md)
+    harness.worker_task_role = ROLE_WORKER
     asyncio.run(
         daemon.run_s2_wave(
             harness.case_dir,
-            3,
-            1,
+            2,
+            2,
             s2_mode=S2_MODE_DEV_OPT,
             repo_root=harness.repo_root,
             seal_root=harness.seal_root,
             hooks=hooks,
         )
     )
-    scribe_r3 = next((r for r in harness.invocations if r.task_id == "r3_a1_io_scribe"), None)
-    assert scribe_r3 is not None
-    assert scribe_r3.role == ROLE_IO_SCRIBE
-    assert scribe_r3.resume_id is None  # Permanent zero memory
+    scribe_r2 = next((r for r in harness.invocations if r.task_id == "r2_a2_io_scribe"), None)
+    assert scribe_r2 is not None
+    assert scribe_r2.role == ROLE_IO_SCRIBE
+    assert scribe_r2.resume_id is None  # Permanent zero memory
+    # Verify io_scribe envelope ITSELF received the counter_evidence & worker_result.json path (#7763549380)!
+    assert scribe_r2.prompt_text is not None
+    assert "allreduce_overlaps_gemm" in scribe_r2.prompt_text
+    assert "r2_a1_t01/worker_result.json" in scribe_r2.prompt_text
 
-    brief_path = harness.case_dir / "rounds" / "r3" / "attempt_1" / "round_context_brief.md"
+    brief_path = harness.case_dir / "rounds" / "r2" / "attempt_2" / "round_context_brief.md"
     assert brief_path.is_file()
     brief_text = brief_path.read_text(encoding="utf-8")
     assert "allreduce_overlaps_gemm" in brief_text
     assert "worker_result.json" in brief_text
 
-    arch_r3 = next(r for r in harness.invocations if r.task_id == "r3_a1_architect_plan")
-    assert arch_r3.prompt_text is not None and "round_context_brief.md" in arch_r3.prompt_text
+    arch_r2_a2 = next(r for r in harness.invocations if r.task_id == "r2_a2_architect_plan")
+    assert arch_r2_a2.prompt_text is not None and "round_context_brief.md" in arch_r2_a2.prompt_text
 
 
 # ---------------------------------------------------------------------------

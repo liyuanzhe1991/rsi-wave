@@ -1,8 +1,4 @@
-"""PreToolUse structured security guard enforcing gates G04..G11.
-
-Zero fragile natural-language shell regexes: all checks operate on structured
-tool arguments, canonicalized paths, and lexical argv tokens.
-"""
+"""PreToolUse structured security guard enforcing gates G04..G11."""
 
 from __future__ import annotations
 
@@ -10,376 +6,311 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import shlex
 import sys
 import tempfile
 from collections.abc import Sequence
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
-from rsi.contracts import (
-    ENV_ALLOWED_NODES,
-    ENV_CASE_ID,
-    ENV_ROLE,
-    ENV_TASK_ID,
-    ENV_TIER,
-    ENV_WORKTREE,
-    G04_PATH_BOUNDS_OR_SYMLINK,
-    G05_PROTECTED_FILE_WRITE,
-    G06_KERNEL_SOURCE_READ_BLOCKED,
-    G07_ARCH_NOTE_ISOLATION,
-    G08_NODE_LEASE_VIOLATION,
-    G09_WORKTREE_CROSS_WRITE,
-    G10_SUBAGENT_NESTING_BLOCKED,
-    G11_DESTRUCTIVE_CMD_FORBIDDEN,
-    NO_CLUSTER_ROLES,
-    ROLE_ARCHITECT,
-    ROLE_IO_SCRIBE,
-    ROLE_TIERS,
-    ROLE_WORKER,
-    ROLES,
-    S0_CONTRACT,
-    TIER_LIGHT,
-    ZERO_MEMORY_ROLES,
-    GateError,
-    GuardDecision,
-)
-from rsi.paths import DEFAULT_SEAL_ROOT, is_readonly_overflow_path, resolve_case_path
+from rsi import contracts as C
+from rsi.paths import DEFAULT_SEAL_ROOT, _res, is_readonly_overflow_path, resolve_case_path
+from rsi.state_store import atomic_write_json
 
-_SUBAGENT_TOOLS = frozenset(
-    {"run_subagent", "task", "dispatch_agent", "spawn_subagent", "agent", "subagent"}
-)
-_READ_TOOLS = frozenset(
-    {
-        "read",
-        "read_file",
-        "view",
-        "grep",
-        "search",
-        "find_file_by_name",
-        "glob",
-        "ls",
-        "list_dir",
-        "notebook_read",
-        "code_search",
-    }
-)
-_WRITE_TOOLS = frozenset(
-    {
-        "write",
-        "write_file",
-        "edit",
-        "edit_file",
-        "multi_edit",
-        "patch",
-        "apply_patch",
-        "create_file",
-        "delete",
-        "delete_file",
-        "remove",
-        "notebook_edit",
-    }
-)
-_EXEC_TOOLS = frozenset(
-    {"exec", "bash", "shell", "run_command", "terminal", "ssh", "remote_exec", "cluster_exec"}
-)
-_REMOTE_TOOL_NAMES = frozenset({"ssh", "remote_exec", "cluster_exec"})
+_G04, _G05 = C.G04_PATH_BOUNDS_OR_SYMLINK, C.G05_PROTECTED_FILE_WRITE
+_G06, _G07 = C.G06_KERNEL_SOURCE_READ_BLOCKED, C.G07_ARCH_NOTE_ISOLATION
+_G08, _G09 = C.G08_NODE_LEASE_VIOLATION, C.G09_WORKTREE_CROSS_WRITE
+_G10, _G11 = C.G10_SUBAGENT_NESTING_BLOCKED, C.G11_DESTRUCTIVE_CMD_FORBIDDEN
+_ALLOW = C.GuardDecision(allowed=True, gate_code=None, message="")
 
-_PROTECTED_WRITE_FILENAMES = frozenset(
-    {
-        "case_spec.json",
-        "loop_state.json",
-        "e2e_ledger.jsonl",
-        "audit_receipt.json",
-        "frozen_base.jsonl",
-        "stop_state.json",
-        ".seal.json",
-        ".audit_tokens.json",
-        ".hmac.key",
-    }
+_SUB_TOOLS = {"run_subagent", "task", "dispatch_agent", "spawn_subagent", "agent", "subagent"}
+_READ_TOOLS = {
+    "read",
+    "read_file",
+    "view",
+    "grep",
+    "search",
+    "find_file_by_name",
+    "glob",
+    "ls",
+    "list_dir",
+    "notebook_read",
+    "code_search",
+}
+_WRITE_TOOLS = {
+    "write",
+    "write_file",
+    "edit",
+    "edit_file",
+    "multi_edit",
+    "patch",
+    "apply_patch",
+    "create_file",
+    "delete",
+    "delete_file",
+    "remove",
+    "notebook_edit",
+}
+_EXEC = {"exec", "bash", "shell", "run_command", "terminal", "ssh", "remote_exec", "cluster_exec"}
+_PROT = {
+    "case_spec.json",
+    "loop_state.json",
+    "e2e_ledger.jsonl",
+    "audit_receipt.json",
+    ".hmac.key",
+    "frozen_base.jsonl",
+    "stop_state.json",
+    ".seal.json",
+    ".audit_tokens.json",
+}
+_DESTR = _PROT - {"stop_state.json", ".hmac.key"}
+_CODE_EXTS = {
+    ".py",
+    ".pyi",
+    ".c",
+    ".cc",
+    ".cpp",
+    ".cxx",
+    ".cu",
+    ".cuh",
+    ".h",
+    ".hh",
+    ".hpp",
+    ".rs",
+    ".go",
+    ".sh",
+    ".bash",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".jsx",
+    ".cmake",
+    ".ptx",
+}
+_W_REDIRS = {">", ">>", ">|", "1>", "1>>", "2>", "2>>", "&>", "&>>"}
+_ATT_W_RE = re.compile(r"^[0-9]?(?:&>>|&>|>>|>\||>)(.+)$")
+_ATT_FD_RE = re.compile(r"^[0-9]?(?:>&|<&).+$")
+_ATT_R_RE = re.compile(r"^[0-9]?<(.+)$")
+_WRAPPERS = {"sudo", "env", "nohup", "nice", "time", "stdbuf", "xargs"}
+_SSH_FL = {
+    "-b",
+    "-c",
+    "-D",
+    "-E",
+    "-e",
+    "-F",
+    "-I",
+    "-i",
+    "-J",
+    "-L",
+    "-l",
+    "-m",
+    "-O",
+    "-o",
+    "-p",
+    "-Q",
+    "-R",
+    "-S",
+    "-W",
+    "-w",
+}
+_REM_BINS = {"ssh", "scp", "srun", "sbatch", "pdsh", "clush", "kubectl", "docker", "podman"}
+_KILL_SIG_RE = re.compile(r"^-(?:\d+|(?:SIG)?[A-Z][A-Z0-9]*)$")
+_SHELL_C_RE = re.compile(r"^-[a-zA-Z]*c$")
+_TAG_RE = re.compile(
+    r"(?:rsi_[A-Za-z0-9][A-Za-z0-9._-]*|(?:--run-tag|run_tag)[=:\s]+[A-Za-z0-9][A-Za-z0-9._-]+)"
 )
-_DESTRUCTIVE_PROTECTED_NAMES = frozenset(
-    {
-        "frozen_base.jsonl",
-        "e2e_ledger.jsonl",
-        "case_spec.json",
-        "loop_state.json",
-        "audit_receipt.json",
-        ".seal.json",
-        ".audit_tokens.json",
-    }
-)
-_CODE_EXTENSIONS = frozenset(
-    {
-        ".py",
-        ".pyi",
-        ".c",
-        ".cc",
-        ".cpp",
-        ".cxx",
-        ".cu",
-        ".cuh",
-        ".h",
-        ".hh",
-        ".hpp",
-        ".rs",
-        ".go",
-        ".sh",
-        ".bash",
-        ".ts",
-        ".tsx",
-        ".js",
-        ".jsx",
-        ".cmake",
-        ".ptx",
-    }
-)
-_CODE_BASENAMES = frozenset({"makefile", "cmakelists.txt", "dockerfile"})
-_SHELL_SEPARATORS = frozenset({"&&", "||", ";", "|", "&"})
-_REDIRECT_OPS = frozenset({">", ">>", ">|", "1>", "1>>", "&>"})
-_WRAPPER_COMMANDS = frozenset({"sudo", "env", "nohup", "nice", "time", "stdbuf", "xargs"})
-_SSH_FLAGS_WITH_ARG = frozenset(
-    {
-        "-b",
-        "-c",
-        "-D",
-        "-E",
-        "-e",
-        "-F",
-        "-I",
-        "-i",
-        "-J",
-        "-L",
-        "-l",
-        "-m",
-        "-O",
-        "-o",
-        "-p",
-        "-Q",
-        "-R",
-        "-S",
-        "-W",
-        "-w",
-    }
-)
-_REMOTE_EXEC_BINS = frozenset(
-    {"ssh", "scp", "srun", "sbatch", "pdsh", "clush", "kubectl", "docker", "podman"}
-)
+_PK_FL = {
+    "-u",
+    "-U",
+    "-G",
+    "-g",
+    "-s",
+    "-t",
+    "-P",
+    "-F",
+    "--signal",
+    "--uid",
+    "--euid",
+    "--gid",
+    "--parent",
+    "--pidfile",
+    "--pgroup",
+    "--session",
+    "--terminal",
+    "--ns",
+    "--nslist",
+}
+_KA_FL = {"-s", "-u", "-o", "-y", "-Z", "--signal", "--user", "--older-than", "--younger-than"}
 
 
-def _allow() -> GuardDecision:
-    return GuardDecision(allowed=True, gate_code=None, message="")
+def _deny(gate: str, msg: str) -> C.GuardDecision:
+    return C.GuardDecision(allowed=False, gate_code=gate, message=msg)
 
 
-def _deny(gate_code: str, message: str) -> GuardDecision:
-    return GuardDecision(allowed=False, gate_code=gate_code, message=message)
+def _temp_roots() -> tuple[Path, ...]:
+    cands = (Path(tempfile.gettempdir()), Path("/tmp"), Path("/var/tmp"))
+    return tuple(dict.fromkeys(v for c in cands for v in (c, c.resolve(strict=False))))
 
 
-def _split_command_segments(command: str | list[str]) -> list[list[str]]:
-    """Lexically split a shell command string or argv into individual command segments."""
-    if isinstance(command, (list, tuple)):
-        tokens = [str(t) for t in command if str(t)]
+def _is_external_temp(tr: Path, case_dir: Path | None, repo_root: Path | None) -> bool:
+    """Return True if resolved path is under a system temp root outside case_dir/repo_root."""
+    if is_readonly_overflow_path(tr):
+        return False
+    if case_dir and tr.is_relative_to(_res(case_dir)):
+        return False
+    if repo_root and tr.is_relative_to(_res(repo_root)):
+        return False
+    return any(tr.is_relative_to(root) for root in _temp_roots())
+
+
+def _is_s1_e2e_new_frozen_base(path: Path, *, role: str, stage: str) -> bool:
+    """Allow S1_PREPARE e2e role to create frozen_base.jsonl only when it does not exist yet."""
+    return (
+        path.name.casefold() == "frozen_base.jsonl"
+        and role == C.ROLE_E2E
+        and stage == C.S1_PREPARE
+        and not path.exists()
+        and not path.is_symlink()
+    )
+
+
+def _seal_deny(raw: str | Path, role: str, seal_root: Path) -> C.GuardDecision | None:
+    s = os.fspath(raw)
+    exp, scf = Path(os.path.expanduser(s)), str(_res(seal_root)).casefold()
+    ccf = str(exp.resolve(strict=False)).casefold() if exp.is_absolute() else ""
+    ncf = s.replace("\\", "/").casefold()
+    in_abs = bool(ccf) and (ccf == scf or ccf.startswith(scf + os.sep))
+    if not (in_abs or "/.config/devin/rsi_seals" in ncf or ncf.endswith("rsi_seals")):
+        return None
+    if "architect_notes.md" in s.casefold() and role != C.ROLE_ARCHITECT:
+        return _deny(_G07, f"Role {role!r} cannot access architect_notes.md")
+    return _deny(_G06, f"Direct access to external seal_root is forbidden: {s}")
+
+
+def _split_segments(cmd: str | Sequence[str]) -> list[list[str]]:
+    if isinstance(cmd, (list, tuple)):
+        toks = [str(t) for t in cmd if str(t)]
     else:
-        raw = str(command).strip()
+        raw = str(cmd).strip()
         if not raw:
             return []
         try:
-            lexer = shlex.shlex(raw, posix=True, punctuation_chars=";&|>")
-            lexer.whitespace_split = True
-            tokens = list(lexer)
+            lex = shlex.shlex(raw, posix=True, punctuation_chars=";&|><()")
+            lex.whitespace_split = True
+            toks = list(lex)
         except ValueError:
-            tokens = raw.split()
-
-    segments: list[list[str]] = []
-    current: list[str] = []
-    for tok in tokens:
-        if tok in _SHELL_SEPARATORS:
-            if current:
-                segments.append(current)
-                current = []
+            toks = raw.split()
+    segs, cur = [], []
+    for t in toks:
+        if t in {"&&", "||", ";", "|", "&", "(", ")"}:
+            if cur:
+                segs.append(cur)
+                cur = []
         else:
-            current.append(tok)
-    if current:
-        segments.append(current)
-    return segments
+            cur.append(t)
+    return [*segs, cur] if cur else segs
 
 
-def _unwrap_command_head(tokens: list[str]) -> tuple[str, list[str]]:
-    """Skip leading KEY=VAL env assignments and benign command wrappers."""
-    idx = 0
-    n = len(tokens)
-    while idx < n:
-        tok = tokens[idx]
-        if "=" in tok and not tok.startswith("-") and tok.split("=", 1)[0].isidentifier():
-            idx += 1
+def _strip_redirs(toks: list[str]) -> tuple[list[str], list[str], list[str]]:
+    clean, reads, writes, i, n = [], [], [], 0, len(toks)
+    while i < n:
+        t = toks[i]
+        if (t in _W_REDIRS or t in {"<", ">&", "<&"}) and i + 1 < n:
+            if clean and clean[-1] in {"0", "1", "2"} and t in {">", ">>", ">|", "<", ">&", "<&"}:
+                clean.pop()
+            if t in _W_REDIRS:
+                writes.append(toks[i + 1])
+            elif t == "<":
+                reads.append(toks[i + 1])
+            i += 2
+        elif _ATT_FD_RE.match(t):
+            i += 1
+        elif m := _ATT_W_RE.match(t):
+            writes.append(m.group(1))
+            i += 1
+        elif m := _ATT_R_RE.match(t):
+            reads.append(m.group(1))
+            i += 1
+        else:
+            clean.append(t)
+            i += 1
+    return clean, reads, writes
+
+
+def _unwrap_head(toks: list[str]) -> tuple[str, list[str]]:
+    wfl, i, n = {"-n", "-u", "-C", "-g", "-i", "-o", "-e", "-P", "-L"}, 0, len(toks)
+    while i < n:
+        t = toks[i]
+        if "=" in t and not t.startswith("-") and t.split("=", 1)[0].isidentifier():
+            i += 1
             continue
-        base = Path(tok).name.lower()
-        if base in _WRAPPER_COMMANDS:
-            idx += 1
-            # Skip wrapper flags (e.g. env -u VAR, nice -n 10, sudo -E).
-            while idx < n and tokens[idx].startswith("-"):
-                flag = tokens[idx]
-                idx += 1
-                if flag in {"-n", "-u", "-C", "-g", "-i", "-o", "-e", "-P", "-L"} and idx < n:
-                    idx += 1
-            continue
-        if base == "timeout":
-            idx += 1
-            while idx < n and tokens[idx].startswith("-"):
-                idx += 1
-            if idx < n:
-                idx += 1  # duration argument
+        base = Path(t).name.lower()
+        if base in _WRAPPERS or base == "timeout":
+            i += 1
+            while i < n and toks[i].startswith("-"):
+                i += 2 if (base != "timeout" and toks[i] in wfl and i + 1 < n) else 1
+            if base == "timeout" and i < n:
+                i += 1
             continue
         break
-    if idx >= n:
-        return "", []
-    return Path(tokens[idx]).name.lower(), tokens[idx + 1 :]
+    return (Path(toks[i]).name.lower(), toks[i + 1 :]) if i < n else ("", [])
 
 
-def _is_inside_seal_root(raw_path: str | Path, seal_root: Path) -> bool:
-    raw_str = os.fspath(raw_path)
-    expanded = Path(os.path.expanduser(raw_str))
-    seal_real = seal_root.expanduser().resolve(strict=False)
-    seal_cf = str(seal_real).casefold()
-    if expanded.is_absolute():
-        cand_cf = str(expanded.resolve(strict=False)).casefold()
-        if cand_cf == seal_cf or cand_cf.startswith(seal_cf + os.sep):
-            return True
-    norm_cf = raw_str.replace("\\", "/").casefold()
-    return "/.config/devin/rsi_seals" in norm_cf or norm_cf.endswith("rsi_seals")
-
-
-def _is_protected_kernel_source(resolved: Path, repo_root: Path | None) -> bool:
-    if repo_root is None:
-        return False
-    repo_real = repo_root.expanduser().resolve(strict=False)
-    rsi_dir = repo_real / "rsi"
-    if not resolved.is_relative_to(rsi_dir):
-        return False
-    # Allow reading role handbooks under rsi/handbook/*.md.
-    handbook_dir = rsi_dir / "handbook"
-    if resolved.is_relative_to(handbook_dir) and resolved.suffix.casefold() == ".md":
-        return False
-    if resolved == rsi_dir:
-        return True
-    return resolved.suffix.casefold() == ".py" or resolved.is_dir()
-
-
-def _is_code_path(resolved: Path, case_dir: Path | None, repo_root: Path | None) -> bool:
-    name_cf = resolved.name.casefold()
-    if name_cf in _CODE_BASENAMES or resolved.suffix.casefold() in _CODE_EXTENSIONS:
-        return True
-    if case_dir is not None:
-        case_real = case_dir.expanduser().resolve(strict=False)
-        if resolved.is_relative_to(case_real):
-            rel = resolved.relative_to(case_real).parts
-            if rel and rel[0].casefold().startswith("wt_"):
-                return True
-    if repo_root is not None:
-        repo_real = repo_root.expanduser().resolve(strict=False)
-        for code_dir in ("rsi", "tools", "engine_src"):
-            if resolved.is_relative_to(repo_real / code_dir):
-                return True
-    return False
-
-
-def _extract_paths_from_tool_args(tool_args: dict[str, Any]) -> list[str]:
-    found: list[str] = []
-    for key in ("file_path", "path", "target_path", "target", "directory"):
-        val = tool_args.get(key)
-        if isinstance(val, (str, Path)) and str(val).strip():
-            found.append(os.fspath(val))
-    raw_list = tool_args.get("paths")
-    if isinstance(raw_list, (list, tuple)):
-        for item in raw_list:
-            if isinstance(item, (str, Path)) and str(item).strip():
-                found.append(os.fspath(item))
-    return found
-
-
-def _extract_nodes_from_argv(argv: list[str]) -> tuple[bool, list[str]]:
-    """Detect whether *argv* invokes remote cluster execution and extract target nodes."""
-    cmd, args = _unwrap_command_head(argv)
-    if not cmd:
-        return False, []
-
-    nodes: list[str] = []
-    is_remote = cmd in _REMOTE_EXEC_BINS
-
-    # Check scripts like managed_cluster_exec.py, engine_launch.sh, client_bench.sh.
-    for tok in argv:
-        base = Path(tok).name.casefold()
-        if base in {"managed_cluster_exec.py", "engine_launch.sh", "client_bench.sh"}:
-            is_remote = True
-
-    # Parse --nodes / --node / --hosts / --host / --nodelist / -w flags.
-    i = 0
-    while i < len(args):
-        tok = args[i]
-        matched_flag = False
-        for flag in ("--nodes", "--node", "--hosts", "--host", "--nodelist"):
-            if tok == flag and i + 1 < len(args):
-                nodes.extend(p.strip() for p in args[i + 1].split(",") if p.strip())
-                is_remote = True
-                i += 2
-                matched_flag = True
-                break
-            if tok.startswith(flag + "="):
-                val = tok.split("=", 1)[1]
-                nodes.extend(p.strip() for p in val.split(",") if p.strip())
-                is_remote = True
-                i += 1
-                matched_flag = True
-                break
-        if matched_flag:
-            continue
-        if cmd in {"srun", "sbatch", "pdsh", "clush"} and tok == "-w" and i + 1 < len(args):
-            nodes.extend(p.strip() for p in args[i + 1].split(",") if p.strip())
-            is_remote = True
+def _parse_pos(args: list[str], arg_flags: set[str] | frozenset[str] = frozenset()) -> list[str]:
+    pos, i, n = [], 0, len(args)
+    while i < n:
+        if (a := args[i]) == "--":
+            return [*pos, *args[i + 1 :]]
+        if a in arg_flags and i + 1 < n:
             i += 2
-            continue
-        i += 1
-
-    # Parse ssh target host positional argument.
-    if cmd == "ssh":
-        j = 0
-        while j < len(args):
-            tok = args[j]
-            if tok == "--":
-                j += 1
-                break
-            if tok.startswith("-"):
-                j += 2 if tok in _SSH_FLAGS_WITH_ARG else 1
-                continue
-            host = tok.rsplit("@", 1)[-1].strip()
-            if host:
-                nodes.append(host)
-            break
-    elif cmd == "scp":
-        for tok in args:
-            if not tok.startswith("-") and ":" in tok:
-                host_part = tok.split(":", 1)[0]
-                if host_part and "/" not in host_part:
-                    nodes.append(host_part.rsplit("@", 1)[-1].strip())
-
-    return is_remote, nodes
+        elif a.startswith("-"):
+            i += 1
+        else:
+            pos.append(a)
+            i += 1
+    return pos
 
 
-def _extract_ssh_remote_cmd(args: list[str]) -> list[str]:
-    """Extract the remote command tokens following the target host in an ``ssh`` argv."""
+def _ssh_host_cmd(args: list[str]) -> tuple[str | None, list[str]]:
     j = 0
-    while j < len(args):
-        tok = args[j]
-        if tok == "--":
+    while j < len(args) and (args[j].startswith("-") or args[j] == "--"):
+        if args[j] == "--":
             j += 1
             break
-        if tok.startswith("-"):
-            j += 2 if tok in _SSH_FLAGS_WITH_ARG else 1
-            continue
-        return args[j + 1 :]
+        j += 2 if args[j] in _SSH_FL else 1
     if j < len(args):
-        return args[j + 1 :]
-    return []
+        return args[j].rsplit("@", 1)[-1].strip() or None, args[j + 1 :]
+    return None, []
+
+
+def _extract_nodes(argv: list[str]) -> tuple[bool, list[str]]:
+    cmd, args = _unwrap_head(argv)
+    if not cmd:
+        return False, []
+    scripts = {"managed_cluster_exec.py", "engine_launch.sh", "client_bench.sh"}
+    nfl = {"--nodes", "--node", "--hosts", "--host", "--nodelist"}
+    remote = cmd in _REM_BINS or any(Path(t).name.casefold() in scripts for t in argv)
+    nodes, i, n, w_ok = [], 0, len(args), cmd in {"srun", "sbatch", "pdsh", "clush"}
+    while i < n:
+        t = args[i]
+        if (t in nfl or (w_ok and t == "-w")) and i + 1 < n:
+            nodes.extend(p.strip() for p in args[i + 1].split(",") if p.strip())
+            remote, i = True, i + 2
+        elif "=" in t and t.split("=", 1)[0] in nfl:
+            nodes.extend(p.strip() for p in t.split("=", 1)[1].split(",") if p.strip())
+            remote, i = True, i + 1
+        else:
+            i += 1
+    if cmd == "ssh" and (host := _ssh_host_cmd(args)[0]):
+        nodes.append(host)
+    elif cmd == "scp":
+        for t in args:
+            if not t.startswith("-") and ":" in t and "/" not in t.split(":", 1)[0]:
+                nodes.append(t.split(":", 1)[0].rsplit("@", 1)[-1].strip())
+    return remote, nodes
 
 
 def check_worktree_boundary(
@@ -390,200 +321,130 @@ def check_worktree_boundary(
     case_dir: Path,
     repo_root: Path,
     task_id: str | None = None,
-) -> GuardDecision:
+) -> C.GuardDecision:
     """Enforce worktree isolation (G09) for concurrent worker writes."""
-    target_real = Path(target_path).expanduser().resolve(strict=False)
-    case_real = Path(case_dir).expanduser().resolve(strict=False)
-    wt_real = Path(worktree).expanduser().resolve(strict=False) if worktree else None
-
-    if role != ROLE_WORKER:
-        # Even for non-worker roles bound to a specific worktree, block writing another wt_*.
-        if wt_real is not None and target_real.is_relative_to(case_real):
-            rel = target_real.relative_to(case_real).parts
-            if (
-                rel
-                and rel[0].casefold().startswith("wt_")
-                and not target_real.is_relative_to(wt_real)
-            ):
-                return _deny(
-                    G09_WORKTREE_CROSS_WRITE,
-                    f"Write to foreign worktree {rel[0]} is forbidden (bound to {wt_real.name})",
-                )
-        return _allow()
-
-    effective_task_id = task_id
-    if not effective_task_id and wt_real is not None and wt_real.name.startswith("wt_"):
-        effective_task_id = wt_real.name[3:]
-
-    # Zone A: worker's own isolated worktree.
-    if wt_real is not None and target_real.is_relative_to(wt_real):
-        return _allow()
-
-    # Zone B: worker's own module_runs/<task_id>/ output directory.
-    if target_real.is_relative_to(case_real):
-        rel_parts = target_real.relative_to(case_real).parts
-        if rel_parts and rel_parts[0].casefold().startswith("wt_"):
-            return _deny(
-                G09_WORKTREE_CROSS_WRITE,
-                f"Worker cross-worktree write blocked: {target_real} (allowed worktree: {wt_real})",
-            )
-        folded_parts = [p.casefold() for p in rel_parts]
-        if "module_runs" in folded_parts and effective_task_id:
-            idx = folded_parts.index("module_runs")
-            if idx + 1 < len(rel_parts):
-                if rel_parts[idx + 1].casefold() == effective_task_id.casefold():
-                    return _allow()
-                return _deny(
-                    G09_WORKTREE_CROSS_WRITE,
-                    f"Worker write into foreign task dir module_runs/{rel_parts[idx + 1]} blocked",
-                )
-
-    return _deny(
-        G09_WORKTREE_CROSS_WRITE,
-        f"Worker write target {target_real} is outside RSI_WORKTREE ({wt_real}) "
-        f"and own module_runs/{effective_task_id or '<task_id>'}",
-    )
+    tr, cr, wr = _res(target_path), _res(case_dir), _res(worktree) if worktree else None
+    if role != C.ROLE_WORKER:
+        if wr and tr.is_relative_to(cr):
+            rel = tr.relative_to(cr).parts
+            if rel and rel[0].casefold().startswith("wt_") and not tr.is_relative_to(wr):
+                return _deny(_G09, f"Foreign worktree write blocked: {rel[0]}")
+        return _ALLOW
+    if _is_external_temp(tr, case_dir, repo_root):
+        return _ALLOW
+    tid = task_id or (wr.name[3:] if wr and wr.name.startswith("wt_") else None)
+    if wr and tr.is_relative_to(wr):
+        return _ALLOW
+    if tr.is_relative_to(cr):
+        rel = tr.relative_to(cr).parts
+        if rel and rel[0].casefold().startswith("wt_"):
+            return _deny(_G09, f"Worker cross-worktree write blocked: {tr}")
+        folded = [p.casefold() for p in rel]
+        if "module_runs" in folded and tid and (idx := folded.index("module_runs")) + 1 < len(rel):
+            if rel[idx + 1].casefold() == tid.casefold():
+                return _ALLOW
+            return _deny(_G09, f"Foreign task dir blocked: module_runs/{rel[idx + 1]}")
+    return _deny(_G09, f"Worker write {tr} outside {wr} and module_runs/{tid or '<task_id>'}")
 
 
 def check_remote_exec_scope(
-    target_nodes: list[str],
-    *,
-    stage: str,
-    role: str,
-    allowed_nodes: list[str],
-) -> GuardDecision:
+    target_nodes: list[str], *, stage: str, role: str, allowed_nodes: list[str]
+) -> C.GuardDecision:
     """Enforce cluster node lease and stage scope (G08)."""
-    if stage == S0_CONTRACT:
-        return _deny(
-            G08_NODE_LEASE_VIOLATION,
-            "Cluster execution is strictly forbidden during S0_CONTRACT",
-        )
-    if role in NO_CLUSTER_ROLES:
-        return _deny(
-            G08_NODE_LEASE_VIOLATION,
-            f"Role {role!r} is forbidden from executing remote cluster commands",
-        )
-
-    requested = [str(n).strip() for n in target_nodes if str(n).strip()]
+    if stage == C.S0_CONTRACT:
+        return _deny(_G08, "Cluster execution is forbidden during S0_CONTRACT")
+    if role in C.NO_CLUSTER_ROLES:
+        return _deny(_G08, f"Role {role!r} is forbidden from cluster execution")
+    req = [str(n).strip() for n in target_nodes if str(n).strip()]
+    if not req:
+        return _ALLOW
     leased = {str(n).strip() for n in allowed_nodes if str(n).strip()}
-    if not requested:
-        return _allow()
-
-    unauthorized = sorted(set(requested) - leased)
-    if unauthorized:
-        return _deny(
-            G08_NODE_LEASE_VIOLATION,
-            f"Target nodes {unauthorized} are outside leased RSI_ALLOWED_NODES {sorted(leased)}",
-        )
-    return _allow()
+    bad = sorted(set(req) - leased)
+    return _deny(_G08, f"Nodes {bad} outside leased {sorted(leased)}") if bad else _ALLOW
 
 
-def check_destructive_command(argv: list[str]) -> GuardDecision:
-    """Block global container prune, unscoped process kills, and protected artifact deletion."""
-    tokens = [str(t) for t in argv if str(t)]
-    if not tokens:
-        return _allow()
+def _check_kill_args(cmd: str, args: list[str]) -> C.GuardDecision:
+    if cmd == "kill":
+        i, n = 0, len(args)
+        if i < n and args[i] in {"-s", "--signal"} and i + 1 < n:
+            i += 2
+        elif i < n and (args[i].startswith("--signal=") or _KILL_SIG_RE.match(args[i])):
+            i += 1
+        i += 1 if (i < n and args[i] == "--") else 0
+        pids = args[i:]
+        if pids and all(p.isdigit() and int(p) > 0 for p in pids):
+            return _ALLOW
+        return _deny(_G11, f"POSIX kill requires positive numeric PID(s): kill {' '.join(args)}")
+    for t in args:
+        if t == "--":
+            break
+        if t == "--run-tag" or t.startswith("--run-tag="):
+            return _deny(_G11, f"Fake --run-tag flag on {cmd} is forbidden")
+    pats = _parse_pos(args, _PK_FL if cmd == "pkill" else _KA_FL)
+    if not pats:
+        return _deny(_G11, f"Unscoped {cmd} without target pattern")
+    for pat in pats:
+        branches = [b.strip() for b in pat.split("|")]
+        if not branches or any(not _TAG_RE.search(b) for b in branches):
+            return _deny(_G11, f"Unscoped {cmd} pattern {pat!r} lacks rsi_/run_tag scope")
+    return _ALLOW
 
-    # Handle redirection tokens embedded directly in argv.
-    for idx, tok in enumerate(tokens):
-        if tok in _REDIRECT_OPS and idx + 1 < len(tokens):
-            redir_name = Path(tokens[idx + 1]).name.casefold()
-            if redir_name in _DESTRUCTIVE_PROTECTED_NAMES:
-                return _deny(
-                    G11_DESTRUCTIVE_CMD_FORBIDDEN,
-                    f"Redirection truncating protected artifact {redir_name!r} is forbidden",
-                )
 
-    cmd, args = _unwrap_command_head(tokens)
+def check_destructive_command(
+    argv: list[str], *, allow_new_frozen_base: bool = False
+) -> C.GuardDecision:
+    """Block container prune, unscoped process kills, and protected artifact deletion (G11)."""
+    toks = [str(t) for t in argv if str(t)]
+    if not toks:
+        return _ALLOW
+    clean, _, w_redirs = _strip_redirs(toks)
+    for t in w_redirs:
+        name_cf = Path(t).name.casefold()
+        if name_cf in _DESTR and not (allow_new_frozen_base and name_cf == "frozen_base.jsonl"):
+            return _deny(_G11, f"Redirection truncating protected artifact {t!r} is forbidden")
+    cmd, args = _unwrap_head(clean)
     if not cmd:
-        return _allow()
-
-    # Recursively inspect shell -c and ssh remote subcommands.
+        return _ALLOW
+    nested: list[str | list[str]] = []
     if cmd in {"sh", "bash", "zsh"}:
-        for idx, tok in enumerate(args):
-            if tok in {"-c", "-lc"} and idx + 1 < len(args):
-                for sub_seg in _split_command_segments(args[idx + 1]):
-                    sub_dec = check_destructive_command(sub_seg)
-                    if not sub_dec.allowed:
-                        return sub_dec
-    if cmd == "ssh":
-        remote_tokens = _extract_ssh_remote_cmd(args)
-        if remote_tokens:
-            remote_raw = " ".join(remote_tokens) if len(remote_tokens) == 1 else remote_tokens
-            for sub_seg in _split_command_segments(remote_raw):
-                sub_dec = check_destructive_command(sub_seg)
-                if not sub_dec.allowed:
-                    return sub_dec
-
-    # 1. docker / podman * prune (subcommand position 0 or 1, avoiding false positives on run/exec)
+        nested = [a for i, a in enumerate(args[1:]) if _SHELL_C_RE.match(args[i])]
+    elif cmd == "ssh" and (rtoks := _ssh_host_cmd(args)[1]):
+        nested = [rtoks[0] if len(rtoks) == 1 else rtoks]
+    for item in nested:
+        for seg in _split_segments(item):
+            if not (
+                d := check_destructive_command(seg, allow_new_frozen_base=allow_new_frozen_base)
+            ).allowed:
+                return d
     if cmd in {"docker", "podman"}:
-        subcommands = [a.lower() for a in args if not a.startswith("-")]
-        if subcommands and (
-            subcommands[0] == "prune"
-            or (
-                len(subcommands) >= 2
-                and subcommands[0] not in {"run", "exec"}
-                and subcommands[1] == "prune"
-            )
-        ):
-            return _deny(
-                G11_DESTRUCTIVE_CMD_FORBIDDEN,
-                f"Global container prune is forbidden: {' '.join(tokens)}",
-            )
-
-    # 2. Unscoped global kill / pkill / killall / fuser -k / cleanup-only without --run-tag
-    has_run_tag = any(
-        a == "--run-tag" or a.startswith("--run-tag=") or "--run-tag" in a for a in args
-    )
-    if cmd in {"pkill", "killall", "kill"} and not has_run_tag:
-        return _deny(
-            G11_DESTRUCTIVE_CMD_FORBIDDEN,
-            f"Unscoped process termination ({cmd}) without --run-tag is forbidden",
-        )
-    has_fuser_kill = any(
-        a in {"-k", "--kill"} or (a.startswith("-") and not a.startswith("--") and "k" in a[1:])
-        for a in args
-    )
-    if cmd == "fuser" and has_fuser_kill and not has_run_tag:
-        return _deny(
-            G11_DESTRUCTIVE_CMD_FORBIDDEN,
-            "Unscoped fuser -k without --run-tag is forbidden",
-        )
-    if "--cleanup-only" in args and not has_run_tag:
-        return _deny(
-            G11_DESTRUCTIVE_CMD_FORBIDDEN,
-            "Cleanup command requires explicit --run-tag scoping",
-        )
-
-    # 3. Deletion or truncation of protected read-only baseline / ledger / sealed files
+        subs = [a.lower() for a in args if not a.startswith("-")]
+        s2 = len(subs) >= 2 and subs[0] not in {"run", "exec"} and subs[1] == "prune"
+        if subs and (subs[0] == "prune" or s2):
+            return _deny(_G11, f"Global container prune is forbidden: {' '.join(toks)}")
+    if cmd in {"kill", "pkill", "killall"}:
+        return _check_kill_args(cmd, args)
+    if cmd == "fuser":
+        for a in args:
+            if a in {"-k", "--kill"} or (a.startswith("-") and not a.startswith("--") and "k" in a):
+                return _deny(_G11, "Unscoped fuser -k is forbidden")
+    if "--cleanup-only" in args:
+        eq = any(a.startswith("--run-tag=") and a[10:].strip() for a in args)
+        sp = any(a == "--run-tag" and b.strip() and b[:1] != "-" for a, b in pairwise(args))
+        if not (eq or sp):
+            return _deny(_G11, "Cleanup command requires explicit --run-tag value")
     if cmd in {"rm", "unlink", "rmdir", "shred", "truncate"}:
-        for arg in args:
-            if arg.startswith("-"):
-                continue
-            cleaned = arg.rstrip("/")
-            if cleaned in {"", "/", "~"}:
-                return _deny(
-                    G11_DESTRUCTIVE_CMD_FORBIDDEN,
-                    f"Destructive root deletion is forbidden: {' '.join(tokens)}",
-                )
-            base_cf = Path(cleaned).name.casefold()
-            norm_cf = cleaned.replace("\\", "/").casefold()
-            if (
-                base_cf in _DESTRUCTIVE_PROTECTED_NAMES
-                or base_cf == "rsi_seals"
-                or "/rsi_seals/" in norm_cf
-                or norm_cf.endswith("/accuracy")
-                or base_cf == "accuracy"
-            ):
-                return _deny(
-                    G11_DESTRUCTIVE_CMD_FORBIDDEN,
-                    f"Deletion or truncation of protected artifact {arg!r} is forbidden",
-                )
-
-    return _allow()
+        for a in (x for x in args if not x.startswith("-")):
+            cl = a.rstrip("/")
+            if cl in {"", "/", "~"}:
+                return _deny(_G11, f"Destructive root deletion is forbidden: {' '.join(toks)}")
+            bcf, ncf = Path(cl).name.casefold(), cl.replace("\\", "/").casefold()
+            bad_p = bcf in (_DESTR | {"rsi_seals", "accuracy"}) or "/rsi_seals/" in ncf
+            if bad_p or ncf.endswith("/accuracy"):
+                return _deny(_G11, f"Deletion/truncation of protected artifact {a!r} is forbidden")
+    return _ALLOW
 
 
-def _parse_allowed_nodes(raw: Any) -> list[str]:
+def _parse_nodes(raw: Any) -> list[str]:
     if isinstance(raw, str):
         return [n.strip() for n in raw.split(",") if n.strip()]
     if isinstance(raw, (list, tuple, set)):
@@ -591,578 +452,301 @@ def _parse_allowed_nodes(raw: Any) -> list[str]:
     return []
 
 
-def _check_rsi_cli_segment(seg: list[str], *, role: str) -> GuardDecision | None:
-    """Inspect ``python -m rsi <subcmd>`` invocations for role isolation."""
-    lowered = [t.lower() for t in seg]
-    for idx in range(len(lowered) - 2):
-        if lowered[idx] == "-m" and lowered[idx + 1] == "rsi":
-            subcmd = lowered[idx + 2]
-            if subcmd == "arch-note" and role in ROLES and role != ROLE_ARCHITECT:
-                return _deny(
-                    G07_ARCH_NOTE_ISOLATION,
-                    f"Role {role!r} is forbidden from invoking 'rsi arch-note'",
-                )
-            if subcmd == "stop" and role in ROLES:
-                return _deny(
-                    G05_PROTECTED_FILE_WRITE,
-                    f"Subagent role {role!r} is forbidden from invoking 'rsi stop'",
-                )
-    return None
+def _check_path(raw: str, *, is_write: bool, ctx: dict[str, Any]) -> C.GuardDecision:
+    if "\x00" in raw:
+        return _deny(_G04, "NUL byte in path is forbidden")
+    role, tier, stage, tid = ctx["role"], ctx["tier"], ctx["stage"], ctx["task_id"]
+    cd, rr, seal, wt = ctx["case_dir"], ctx["repo_root"], ctx["seal_root"], ctx["worktree"]
+    is_sub = role in C.ROLES
 
-
-def _check_path_access(
-    raw_path: str,
-    *,
-    is_write: bool,
-    role: str,
-    tier: str,
-    task_id: str | None,
-    case_dir: Path | None,
-    repo_root: Path | None,
-    seal_root: Path,
-    worktree: Path | None,
-) -> GuardDecision:
-    is_subagent = role in ROLES
-
-    # 1. External seal_root protection (G07 for architect_notes.md by non-architect, else G06).
-    if is_subagent and _is_inside_seal_root(raw_path, seal_root):
-        if Path(raw_path).name.casefold() == "architect_notes.md" and role != ROLE_ARCHITECT:
-            return _deny(
-                G07_ARCH_NOTE_ISOLATION,
-                f"Role {role!r} is forbidden from accessing architect_notes.md",
-            )
-        return _deny(
-            G06_KERNEL_SOURCE_READ_BLOCKED,
-            f"Direct access to external seal directory is forbidden: {raw_path}",
-        )
-
-    # 2. Temporary read-only devin-overflows-* whitelist.
-    if is_readonly_overflow_path(raw_path):
-        if is_write:
-            return _deny(
-                G04_PATH_BOUNDS_OR_SYMLINK,
-                f"devin-overflows-* directory is read-only: {raw_path}",
-            )
-        if case_dir is not None and repo_root is not None:
-            try:
-                resolve_case_path(
-                    case_dir,
-                    repo_root,
-                    raw_path,
-                    must_exist=False,
-                    allow_readonly_overflow=True,
-                )
-            except GateError as exc:
-                return _deny(exc.gate_code, exc.detail)
-        return _allow()
-
-    # 3. Canonical path resolution & sandbox bounds (G04).
-    if case_dir is not None and repo_root is not None:
-        try:
-            resolved = resolve_case_path(
-                case_dir,
-                repo_root,
-                raw_path,
-                must_exist=False,
-                allow_readonly_overflow=not is_write,
-            )
-        except GateError as exc:
-            return _deny(exc.gate_code, exc.detail)
-    else:
-        resolved = Path(os.path.expanduser(raw_path)).resolve(strict=False)
-
-    # 4. Protected microkernel source rsi/*.py (G06).
-    if is_subagent and _is_protected_kernel_source(resolved, repo_root):
-        return _deny(
-            G06_KERNEL_SOURCE_READ_BLOCKED,
-            f"Direct access to protected microkernel source is forbidden: {resolved}",
-        )
+    if is_sub and (sd := _seal_deny(raw, role, seal)):
+        return sd
 
     if not is_write:
-        return _allow()
-
-    # 5. Protected state files & light/io_scribe write restrictions (G05).
-    if is_subagent:
-        if resolved.name.casefold() in _PROTECTED_WRITE_FILENAMES:
-            return _deny(
-                G05_PROTECTED_FILE_WRITE,
-                f"Non-kernel direct write to protected file {resolved.name!r} is forbidden",
+        if is_sub:
+            raw_exp = Path(os.path.expanduser(raw))
+            cands = (
+                (_res(raw),)
+                if raw_exp.is_absolute()
+                else tuple(_res(_res(b) / raw_exp) for b in (Path.cwd(), cd, rr) if b is not None)
             )
-        if repo_root is not None:
-            repo_real = repo_root.expanduser().resolve(strict=False)
-            if resolved.is_relative_to(repo_real / "rsi"):
-                return _deny(
-                    G05_PROTECTED_FILE_WRITE,
-                    f"Direct write under rsi/ is forbidden: {resolved}",
-                )
-        for root_base in (case_dir, repo_root):
-            if root_base is not None:
-                base_real = root_base.expanduser().resolve(strict=False)
-                if resolved.is_relative_to(base_real) and any(
-                    part.casefold() == ".devin" for part in resolved.relative_to(base_real).parts
-                ):
-                    return _deny(
-                        G05_PROTECTED_FILE_WRITE,
-                        f"Direct write under .devin/ hook config is forbidden: {resolved}",
-                    )
-        if (role == ROLE_IO_SCRIBE or tier == TIER_LIGHT) and _is_code_path(
-            resolved, case_dir, repo_root
+            for cand in cands:
+                if sd := _seal_deny(cand, role, seal):
+                    return sd
+        return _ALLOW
+
+    if is_readonly_overflow_path(raw):
+        return _deny(_G04, f"devin-overflows-* is read-only: {raw}")
+
+    raw_exp = Path(os.path.expanduser(raw))
+    raw_res = _res(raw)
+    if raw_exp.is_absolute() and _is_external_temp(raw_res, cd, rr):
+        res = raw_res
+    elif cd and rr:
+        try:
+            res = resolve_case_path(cd, rr, raw, must_exist=False, allow_readonly_overflow=False)
+        except C.GateError as exc:
+            return _deny(exc.gate_code, exc.detail)
+    else:
+        res = raw_res
+
+    if is_sub:
+        if sd := _seal_deny(res, role, seal):
+            return sd
+        if res.name.casefold() in _PROT and not _is_s1_e2e_new_frozen_base(
+            res, role=role, stage=stage
         ):
-            return _deny(
-                G05_PROTECTED_FILE_WRITE,
-                f"Light/io_scribe role is forbidden from modifying code: {resolved}",
-            )
+            return _deny(_G05, f"Direct write to protected file {res.name!r} is forbidden")
+        if rr and (res.is_relative_to(_res(rr) / "rsi") or res.is_relative_to(_res(rr) / "tools")):
+            return _deny(_G05, f"Direct write under rsi/ or tools/ is forbidden: {res}")
+        for b in (cd, rr):
+            if (
+                b
+                and res.is_relative_to(br := _res(b))
+                and any(p.casefold() == ".devin" for p in res.relative_to(br).parts)
+            ):
+                return _deny(_G05, f"Direct write under .devin/ is forbidden: {res}")
+        if role == C.ROLE_IO_SCRIBE or tier == C.TIER_LIGHT:
+            rel_c = res.relative_to(_res(cd)).parts if (cd and res.is_relative_to(_res(cd))) else ()
+            in_wt = bool(rel_c) and rel_c[0].casefold().startswith("wt_")
+            in_src = bool(rr) and res.is_relative_to(_res(rr) / "engine_src")
+            code_b = {"makefile", "cmakelists.txt", "dockerfile"}
+            is_c = res.suffix.casefold() in _CODE_EXTS or res.name.casefold() in code_b
+            if is_c or in_wt or in_src:
+                return _deny(_G05, f"Light/io_scribe role cannot modify code: {res}")
 
-    # 6. Worktree boundary check (G09).
-    if case_dir is not None and repo_root is not None:
-        wt_dec = check_worktree_boundary(
-            resolved,
-            role=role,
-            worktree=worktree,
-            case_dir=case_dir,
-            repo_root=repo_root,
-            task_id=task_id,
+    if cd and rr:
+        return check_worktree_boundary(
+            res, role=role, worktree=wt, case_dir=cd, repo_root=rr, task_id=tid
         )
-        if not wt_dec.allowed:
-            return wt_dec
-
-    return _allow()
+    return _ALLOW
 
 
-def check_pre_tool_use(event: dict[str, Any]) -> GuardDecision:
-    """Unified PreToolUse guard checking G04..G11 in deterministic order."""
-    role = str(event.get("role") or "").strip()
-    tier = str(event.get("tier") or ROLE_TIERS.get(role, "")).strip()
-    stage = str(event.get("stage") or "").strip()
-    task_id = str(event["task_id"]).strip() if event.get("task_id") else None
-    tool_name = str(event.get("tool_name") or "").strip()
-    tool_lower = tool_name.lower()
-    tool_args = event.get("tool_args") if isinstance(event.get("tool_args"), dict) else {}
+def _resolve_redir_target(raw: str, *, cwd: Path | None, ctx: dict[str, Any]) -> str:
+    p = Path(os.path.expanduser(raw))
+    if p.is_absolute():
+        return str(p)
+    base = cwd or ctx["worktree"] or ctx["case_dir"]
+    if base and not (p.parts and p.parts[0].casefold() == "cases"):
+        return str((_res(base) / p).resolve(strict=False))
+    return raw
 
-    case_dir = Path(event["case_dir"]) if event.get("case_dir") else None
-    repo_root = Path(event["repo_root"]) if event.get("repo_root") else None
-    seal_root = (
-        Path(event["seal_root"]).expanduser() if event.get("seal_root") else DEFAULT_SEAL_ROOT
-    )
-    worktree = Path(event["worktree"]) if event.get("worktree") else None
-    allowed_nodes = _parse_allowed_nodes(event.get("allowed_nodes"))
-    is_subagent = role in ROLES
 
-    # 1. Nested subagent invocation blocked (G10).
-    if is_subagent and tool_lower in _SUBAGENT_TOOLS:
-        return _deny(
-            G10_SUBAGENT_NESTING_BLOCKED,
-            f"Subagent role {role!r} cannot invoke nested dispatch tool {tool_name!r}",
-        )
-
-    # 2. Zero-memory role resume guard (G07).
-    if role in ZERO_MEMORY_ROLES and (tool_args.get("resume_id") or tool_args.get("resume")):
-        return _deny(
-            G07_ARCH_NOTE_ISOLATION,
-            f"Zero-memory role {role!r} cannot carry resume history",
-        )
-
-    # 3. Direct arch-note tool call check (G07).
-    if tool_lower in {"arch_note", "arch-note"} and is_subagent and role != ROLE_ARCHITECT:
-        return _deny(
-            G07_ARCH_NOTE_ISOLATION,
-            f"Role {role!r} is forbidden from invoking {tool_name!r}",
-        )
-
-    # 4. File read / write tools.
-    if tool_lower in _READ_TOOLS or tool_lower in _WRITE_TOOLS:
-        is_write = tool_lower in _WRITE_TOOLS
-        for raw_p in _extract_paths_from_tool_args(tool_args):
-            dec = _check_path_access(
-                raw_p,
-                is_write=is_write,
-                role=role,
-                tier=tier,
-                task_id=task_id,
-                case_dir=case_dir,
-                repo_root=repo_root,
-                seal_root=seal_root,
-                worktree=worktree,
-            )
-            if not dec.allowed:
-                return dec
-        return _allow()
-
-    # 5. Shell / remote execution tools.
-    is_exec = tool_lower in _EXEC_TOOLS
-    explicit_nodes: list[str] = []
-    for nkey in ("target_nodes", "nodes", "hosts"):
-        if tool_args.get(nkey):
-            explicit_nodes.extend(_parse_allowed_nodes(tool_args[nkey]))
-    for nkey in ("node", "host"):
-        val = tool_args.get(nkey)
-        if isinstance(val, str) and val.strip():
-            explicit_nodes.append(val.strip())
-
-    raw_cmd = tool_args.get("argv") or tool_args.get("command") or tool_args.get("cmd")
-    segments = _split_command_segments(raw_cmd) if raw_cmd else []
-
-    if is_exec or segments or explicit_nodes:
-        any_remote = tool_lower in _REMOTE_TOOL_NAMES or bool(explicit_nodes)
-        collected_nodes = list(explicit_nodes)
-
-        for seg in segments:
-            # Check `python -m rsi arch-note` / `stop`
-            cli_dec = _check_rsi_cli_segment(seg, role=role)
-            if cli_dec is not None:
-                return cli_dec
-
-            # Check destructive command (G11) first on delete/prune/kill.
-            destr_dec = check_destructive_command(seg)
-            if not destr_dec.allowed:
-                return destr_dec
-
-            # Check tokens referencing seal_root or rsi/*.py or protected write targets.
-            if is_subagent:
-                for idx, tok in enumerate(seg):
-                    path_candidates = [tok]
-                    if "=" in tok and tok.startswith("-"):
-                        path_candidates.append(tok.split("=", 1)[1])
-                    for cand_tok in path_candidates:
-                        if _is_inside_seal_root(cand_tok, seal_root):
-                            if (
-                                Path(cand_tok).name.casefold() == "architect_notes.md"
-                                and role != ROLE_ARCHITECT
-                            ):
-                                return _deny(
-                                    G07_ARCH_NOTE_ISOLATION,
-                                    f"Role {role!r} cannot access architect_notes.md",
-                                )
-                            return _deny(
-                                G06_KERNEL_SOURCE_READ_BLOCKED,
-                                f"Command references external seal_root: {cand_tok}",
-                            )
-                        if repo_root is not None and not cand_tok.startswith("-"):
-                            norm_tok = cand_tok.replace("\\", "/")
-                            if norm_tok.endswith(".py") and (
-                                norm_tok.startswith("rsi/") or "/rsi/" in norm_tok
-                            ):
-                                cand_dec = _check_path_access(
-                                    cand_tok,
-                                    is_write=False,
-                                    role=role,
-                                    tier=tier,
-                                    task_id=task_id,
-                                    case_dir=case_dir,
-                                    repo_root=repo_root,
-                                    seal_root=seal_root,
-                                    worktree=worktree,
-                                )
-                                if not cand_dec.allowed:
-                                    return cand_dec
-                    if tok in _REDIRECT_OPS and idx + 1 < len(seg):
-                        redir_target = seg[idx + 1]
-                        redir_dec = _check_path_access(
-                            redir_target,
-                            is_write=True,
-                            role=role,
-                            tier=tier,
-                            task_id=task_id,
-                            case_dir=case_dir,
-                            repo_root=repo_root,
-                            seal_root=seal_root,
-                            worktree=worktree,
-                        )
-                        if not redir_dec.allowed:
-                            return redir_dec
-
-            seg_remote, seg_nodes = _extract_nodes_from_argv(seg)
-            if seg_remote:
-                any_remote = True
-                collected_nodes.extend(seg_nodes)
-
-        if any_remote:
-            if is_subagent and (role == ROLE_IO_SCRIBE or tier == TIER_LIGHT):
-                return _deny(
-                    G05_PROTECTED_FILE_WRITE,
-                    "Light/io_scribe role is forbidden from connecting to cluster nodes",
+def _inspect_segments(
+    segs: list[list[str]], *, cwd: Path | None, ctx: dict[str, Any]
+) -> C.GuardDecision:
+    role, stage = ctx["role"], ctx["stage"]
+    is_sub = role in C.ROLES
+    allow_new_fb = role == C.ROLE_E2E and stage == C.S1_PREPARE
+    devs = {"/dev/null", "/dev/stdout", "/dev/stderr", "-"}
+    for seg in segs:
+        if is_sub:
+            low = [t.lower() for t in seg]
+            for i in range(len(low) - 2):
+                if low[i] == "-m" and low[i + 1] == "rsi":
+                    sub, rest = low[i + 2], low[i + 3 :]
+                    if sub == "arch-note" and role != C.ROLE_ARCHITECT:
+                        return _deny(_G07, f"Role {role!r} cannot invoke 'rsi arch-note'")
+                    kb_w = (
+                        sub == "kb"
+                        and "index" in rest
+                        and "--write" in rest
+                        and role != C.ROLE_IO_SCRIBE
+                    )
+                    if sub in {"stop", "init"} or kb_w:
+                        return _deny(_G05, f"Subagent {role!r} cannot invoke 'rsi {sub}'")
+                    if sub in {"run-daemon", "resume"}:
+                        return _deny(_G10, f"Subagent {role!r} cannot invoke 'rsi {sub}'")
+        clean, r_redirs, w_redirs = _strip_redirs(seg)
+        if is_sub:
+            for tok in (*clean, *r_redirs):
+                cands = (
+                    (tok, tok.split("=", 1)[1]) if ("=" in tok and tok.startswith("-")) else (tok,)
                 )
-            scope_dec = check_remote_exec_scope(
-                collected_nodes,
-                stage=stage,
-                role=role,
-                allowed_nodes=allowed_nodes,
-            )
-            if not scope_dec.allowed:
-                return scope_dec
+                for cand in cands:
+                    if sd := _seal_deny(cand, role, ctx["seal_root"]):
+                        return sd
+            for target in w_redirs:
+                if not target or target in devs:
+                    continue
+                resolved = _resolve_redir_target(target, cwd=cwd, ctx=ctx)
+                if not (d := _check_path(resolved, is_write=True, ctx=ctx)).allowed:
+                    return d
+        if not (dd := check_destructive_command(seg, allow_new_frozen_base=allow_new_fb)).allowed:
+            return dd
+        cmd, args = _unwrap_head(clean)
+        if is_sub and cmd in {"rm", "unlink", "rmdir", "shred"}:
+            for a in _parse_pos(args):
+                resolved = _resolve_redir_target(a, cwd=cwd, ctx=ctx)
+                if not (d := _check_path(resolved, is_write=True, ctx=ctx)).allowed:
+                    return d
+    return _ALLOW
 
-    return _allow()
+
+def check_pre_tool_use(event: dict[str, Any]) -> C.GuardDecision:
+    """Unified PreToolUse guard checking G04..G11 in deterministic order."""
+    role, stage = str(event.get("role") or "").strip(), str(event.get("stage") or "").strip()
+    tier = str(event.get("tier") or C.ROLE_TIERS.get(role, "")).strip()
+    tid = str(event["task_id"]).strip() if event.get("task_id") else None
+    tool = str(event.get("tool_name") or "").strip()
+    tl = tool.lower()
+    raw_ta = event.get("tool_args")
+    targs = raw_ta if isinstance(raw_ta, dict) else {}
+    cd = Path(event["case_dir"]) if event.get("case_dir") else None
+    rr = Path(event["repo_root"]) if event.get("repo_root") else None
+    sr = Path(event["seal_root"]).expanduser() if event.get("seal_root") else DEFAULT_SEAL_ROOT
+    wt = Path(event["worktree"]) if event.get("worktree") else None
+    anodes, is_sub = _parse_nodes(event.get("allowed_nodes")), role in C.ROLES
+
+    if is_sub and tl in _SUB_TOOLS:
+        return _deny(_G10, f"Subagent {role!r} cannot invoke nested tool {tool!r}")
+    if role in C.ZERO_MEMORY_ROLES and (targs.get("resume_id") or targs.get("resume")):
+        return _deny(_G07, f"Zero-memory role {role!r} cannot carry resume history")
+    if tl in {"arch_note", "arch-note"} and is_sub and role != C.ROLE_ARCHITECT:
+        return _deny(_G07, f"Role {role!r} cannot invoke {tool!r}")
+
+    ctx = {
+        "role": role,
+        "tier": tier,
+        "stage": stage,
+        "task_id": tid,
+        "case_dir": cd,
+        "repo_root": rr,
+        "seal_root": sr,
+        "worktree": wt,
+    }
+    if tl in _READ_TOOLS or tl in _WRITE_TOOLS:
+        ps = [targs.get(k) for k in ("file_path", "path", "target_path", "target", "directory")]
+        ps.extend(targs["paths"] if isinstance(targs.get("paths"), (list, tuple)) else ())
+        for p in (os.fspath(x) for x in ps if isinstance(x, (str, Path)) and str(x).strip()):
+            if not (d := _check_path(p, is_write=tl in _WRITE_TOOLS, ctx=ctx)).allowed:
+                return d
+        return _ALLOW
+
+    nkeys = ("target_nodes", "nodes", "hosts", "node", "host")
+    exp_nodes = [n for k in nkeys for n in _parse_nodes(targs.get(k))]
+    raw_cmd = targs.get("argv") or targs.get("command") or targs.get("cmd")
+    segs = _split_segments(raw_cmd) if raw_cmd else []
+    if tl in _EXEC or segs or exp_nodes:
+        wd = targs.get("workdir") or targs.get("cwd")
+        cwd = _res(str(wd)) if isinstance(wd, (str, Path)) and str(wd).strip() else None
+        if not (sd := _inspect_segments(segs, cwd=cwd, ctx=ctx)).allowed:
+            return sd
+        ext = [_extract_nodes(seg) for seg in segs]
+        if tl in {"ssh", "remote_exec", "cluster_exec"} or exp_nodes or any(f for f, _ in ext):
+            nodes = [*exp_nodes, *(n for _, ns in ext for n in ns)]
+            if is_sub and (role == C.ROLE_IO_SCRIBE or tier == C.TIER_LIGHT):
+                return _deny(_G05, "Light/io_scribe role cannot connect to cluster nodes")
+            return check_remote_exec_scope(nodes, stage=stage, role=role, allowed_nodes=anodes)
+    return _ALLOW
 
 
 def install_pretooluse_hook_config(target_dir: Path, repo_root: Path) -> Path:
     """Install (idempotently) the RSI PreToolUse hook into ``<target_dir>/.devin/config.json``."""
-    target_real = Path(target_dir).expanduser().resolve(strict=False)
-    repo_real = Path(repo_root).expanduser().resolve(strict=False)
-    pkg_root = Path(__file__).resolve().parent.parent
-
-    config_dir = target_real / ".devin"
-    config_path = config_dir / "config.json"
-    if config_dir.is_symlink() or config_path.is_symlink():
-        raise GateError(
-            G04_PATH_BOUNDS_OR_SYMLINK,
-            f"Refusing to write PreToolUse hook config through symlink: {config_path}",
-        )
-    config_dir.mkdir(parents=True, exist_ok=True)
-
-    pythonpath_parts: list[str] = []
-    if (repo_real / "rsi").is_dir():
-        pythonpath_parts.append(str(repo_real))
-    if str(pkg_root) not in pythonpath_parts:
-        pythonpath_parts.append(str(pkg_root))
-    pythonpath_val = os.pathsep.join(pythonpath_parts)
-
-    hook_command = (
-        f"PYTHONPATH={shlex.quote(pythonpath_val)} "
-        f"{shlex.quote(sys.executable)} -m rsi.hooks_guard "
-        f"--repo-root {shlex.quote(str(repo_real))}"
-    )
-
-    existing: dict[str, Any] = {}
-    if config_path.exists() and config_path.is_file():
+    tr, rr = _res(target_dir), _res(repo_root)
+    cdir, cpath = tr / ".devin", tr / ".devin" / "config.json"
+    if cdir.is_symlink() or cpath.is_symlink():
+        raise C.GateError(_G04, f"Refusing hook config write through symlink: {cpath}")
+    cdir.mkdir(parents=True, exist_ok=True)
+    pkg = str(Path(__file__).resolve().parent.parent)
+    py_p = [str(rr), pkg] if (rr / "rsi").is_dir() and str(rr) != pkg else [pkg]
+    pp, py = shlex.quote(os.pathsep.join(py_p)), shlex.quote(sys.executable)
+    cmd = f"PYTHONPATH={pp} {py} -m rsi.hooks_guard --repo-root {shlex.quote(str(rr))}"
+    doc: dict[str, Any] = {}
+    if cpath.is_file():
         with contextlib.suppress(OSError, json.JSONDecodeError):
-            loaded = json.loads(config_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                existing = loaded
+            if isinstance(ld := json.loads(cpath.read_text("utf-8")), dict):
+                doc = ld
+    hooks = doc.get("hooks") if isinstance(doc.get("hooks"), dict) else {}
+    pre = hooks.get("PreToolUse") if isinstance(hooks.get("PreToolUse"), list) else []
 
-    hooks_section = existing.get("hooks")
-    if not isinstance(hooks_section, dict):
-        hooks_section = {}
-    pre_entries = hooks_section.get("PreToolUse")
-    if not isinstance(pre_entries, list):
-        pre_entries = []
-
-    rsi_entry: dict[str, Any] = {
-        "matcher": ".*",
-        "hooks": [
-            {
-                "type": "command",
-                "command": hook_command,
-            }
-        ],
-    }
-
-    filtered_entries: list[Any] = []
-    for item in pre_entries:
-        if (
-            isinstance(item, dict)
-            and isinstance(item.get("hooks"), list)
-            and any(
-                isinstance(h, dict) and "rsi.hooks_guard" in str(h.get("command", ""))
-                for h in item["hooks"]
-            )
-        ):
-            continue
-        filtered_entries.append(item)
-    filtered_entries.append(rsi_entry)
-
-    hooks_section["PreToolUse"] = filtered_entries
-    existing.setdefault("version", 1)
-    existing["hooks"] = hooks_section
-
-    rendered = json.dumps(existing, ensure_ascii=False, indent=2) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=".config.json.", suffix=".tmp", dir=config_dir)
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(rendered)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, config_path)
-    except Exception:
-        with contextlib.suppress(OSError):
-            tmp_path.unlink(missing_ok=True)
-        raise
-    return config_path
-
-
-def _parse_event_payload(raw_event_arg: str | None) -> tuple[dict[str, Any] | None, str | None]:
-    if raw_event_arg is not None:
-        raw_text = raw_event_arg.strip()
-        if not raw_text:
-            return None, "Empty --event-json payload"
-        try:
-            parsed = json.loads(raw_text)
-        except json.JSONDecodeError as exc:
-            cand_file = Path(raw_text).expanduser()
-            if cand_file.is_file():
-                try:
-                    parsed = json.loads(cand_file.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError) as file_exc:
-                    return None, f"Failed to parse event JSON file {cand_file}: {file_exc}"
-            else:
-                return None, f"Invalid --event-json payload: {exc}"
-    else:
-        raw_text = sys.stdin.read().strip()
-        if not raw_text:
-            return None, "Empty PreToolUse event JSON on stdin"
-        try:
-            parsed = json.loads(raw_text)
-        except json.JSONDecodeError as exc:
-            return None, f"Invalid PreToolUse event JSON on stdin: {exc}"
-
-    if not isinstance(parsed, dict):
-        return None, "PreToolUse event payload must be a JSON object"
-    return parsed, None
+    kept = []
+    for it in pre:
+        hs = it.get("hooks") if isinstance(it, dict) else None
+        cmds = [str(h.get("command", "")) for h in (hs or []) if isinstance(h, dict)]
+        if not (isinstance(hs, list) and any("rsi.hooks_guard" in c for c in cmds)):
+            kept.append(it)
+    hooks["PreToolUse"] = [*kept, {"matcher": ".*", "hooks": [{"type": "command", "command": cmd}]}]
+    doc.setdefault("version", 1)
+    doc["hooks"] = hooks
+    return atomic_write_json(cpath, doc, indent=2)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint for Devin/agent PreToolUse hooks (exit 0=allow, exit 2=block)."""
-    parser = argparse.ArgumentParser(
-        prog="python3 -m rsi.hooks_guard",
-        description="RSI v3 PreToolUse security guard CLI.",
-    )
-    parser.add_argument(
-        "--event-json",
-        default=None,
-        help="Inline PreToolUse event JSON string (or JSON file path); reads stdin when omitted.",
-    )
-    parser.add_argument(
-        "--repo-root",
-        default=None,
-        help="Optional explicit repository root path.",
-    )
-    parser.add_argument(
-        "--case-dir",
-        default=None,
-        help="Optional explicit case directory path.",
-    )
-    args = parser.parse_args(list(argv) if argv is not None else None)
+    """CLI entrypoint for agent PreToolUse hooks (exit 0=allow, exit 2=block)."""
+    p = argparse.ArgumentParser(prog="python3 -m rsi.hooks_guard")
+    for fl in ("--event-json", "--repo-root", "--case-dir"):
+        p.add_argument(fl, default=None)
+    args = p.parse_args(list(argv) if argv is not None else None)
 
-    payload, parse_err = _parse_event_payload(args.event_json)
-    if parse_err is not None or payload is None:
-        sys.stderr.write(f"[{G04_PATH_BOUNDS_OR_SYMLINK}] {parse_err}\n")
+    def _err(msg: str, gate: str = _G04) -> int:
+        sys.stderr.write(f"[{gate}] {msg}\n")
         sys.stderr.flush()
         return 2
 
-    tool_name = str(payload.get("tool_name") or payload.get("tool") or "").strip()
-    raw_tool_args = payload.get("tool_args")
-    if raw_tool_args is None:
-        raw_tool_args = payload.get("tool_input")
-    if isinstance(raw_tool_args, str):
+    raw = (args.event_json if args.event_json is not None else sys.stdin.read()).strip()
+    if not raw:
+        return _err("Empty PreToolUse event JSON")
+    try:
+        is_f = args.event_json is not None and not raw.startswith("{")
+        cf = Path(raw).expanduser() if is_f else None
+        payload = json.loads(cf.read_text("utf-8") if (cf and cf.is_file()) else raw)
+    except (OSError, json.JSONDecodeError) as exc:
+        return _err(f"Invalid PreToolUse event JSON: {exc}")
+    if not isinstance(payload, dict):
+        return _err("PreToolUse event payload must be a JSON object")
+
+    targs = payload.get("tool_input") if payload.get("tool_args") is None else payload["tool_args"]
+    if isinstance(targs, str):
         try:
-            raw_tool_args = json.loads(raw_tool_args)
+            targs = json.loads(targs)
         except json.JSONDecodeError as exc:
-            sys.stderr.write(
-                f"[{G04_PATH_BOUNDS_OR_SYMLINK}] Invalid tool_input/tool_args JSON: {exc}\n"
-            )
-            sys.stderr.flush()
-            return 2
-    if raw_tool_args is not None and not isinstance(raw_tool_args, dict):
-        sys.stderr.write(
-            f"[{G04_PATH_BOUNDS_OR_SYMLINK}] tool_input/tool_args must be a JSON object\n"
-        )
-        sys.stderr.flush()
-        return 2
-    tool_args: dict[str, Any] = raw_tool_args if isinstance(raw_tool_args, dict) else {}
+            return _err(f"Invalid tool_input/tool_args JSON: {exc}")
+    if targs is not None and not isinstance(targs, dict):
+        return _err("tool_input/tool_args must be a JSON object")
 
-    role = os.environ.get(ENV_ROLE, "").strip() or str(payload.get("role") or "").strip()
-    tier = (
-        os.environ.get(ENV_TIER, "").strip()
-        or str(payload.get("tier") or "").strip()
-        or ROLE_TIERS.get(role, "")
-    )
-    task_id = (
-        os.environ.get(ENV_TASK_ID, "").strip() or str(payload.get("task_id") or "").strip() or None
-    )
-    case_id = os.environ.get(ENV_CASE_ID, "").strip() or str(payload.get("case_id") or "").strip()
-    raw_worktree = (
-        os.environ.get(ENV_WORKTREE, "").strip() or str(payload.get("worktree") or "").strip()
-    )
-    worktree = Path(raw_worktree).expanduser() if raw_worktree else None
-
-    if ENV_ALLOWED_NODES in os.environ:
-        allowed_nodes = _parse_allowed_nodes(os.environ.get(ENV_ALLOWED_NODES, ""))
+    ev = lambda ek, pk: os.environ.get(ek, "").strip() or str(payload.get(pk) or "").strip()
+    role, cid = ev(C.ENV_ROLE, "role"), ev(C.ENV_CASE_ID, "case_id")
+    wt = Path(w).expanduser() if (w := ev(C.ENV_WORKTREE, "worktree")) else None
+    rc = (args.case_dir or "").strip() or ev("RSI_CASE_DIR", "case_dir")
+    rr_s = (args.repo_root or "").strip() or ev("RSI_REPO_ROOT", "repo_root")
+    rc_r, wt_r = (_res(rc) if rc else None), (_res(wt) if wt else None)
+    if rr_s:
+        rr = _res(rr_s)
+    elif rc_r and rc_r.parent.name == "cases":
+        rr = rc_r.parent.parent
     else:
-        allowed_nodes = _parse_allowed_nodes(payload.get("allowed_nodes"))
+        is_wt = wt_r and wt_r.parent.parent.name == "cases"
+        rr = wt_r.parent.parent.parent if is_wt else Path(__file__).resolve().parent.parent
 
-    raw_seal_root = (
-        os.environ.get("RSI_SEAL_ROOT", "").strip() or str(payload.get("seal_root") or "").strip()
-    )
-    seal_root = Path(raw_seal_root).expanduser() if raw_seal_root else DEFAULT_SEAL_ROOT
+    cd: Path | None = rc_r
+    if cd is None and wt_r and wt_r.name.startswith("wt_") and (not cid or wt_r.parent.name == cid):
+        cd = wt_r.parent
+    elif cd is None and cid:
+        cand, cwd_r = rr / "cases" / cid, Path.cwd().resolve(strict=False)
+        cd = cand if cand.is_dir() else (cwd_r if cwd_r.name == cid else cand)
 
-    raw_case_dir = (
-        (args.case_dir or "").strip()
-        or os.environ.get("RSI_CASE_DIR", "").strip()
-        or str(payload.get("case_dir") or "").strip()
-    )
-    raw_repo_root = (
-        (args.repo_root or "").strip()
-        or os.environ.get("RSI_REPO_ROOT", "").strip()
-        or str(payload.get("repo_root") or "").strip()
-    )
+    stage = ev("RSI_STAGE", "stage")
+    if not stage and cd and (lp := cd / "loop_state.json").is_file():
+        with contextlib.suppress(OSError, json.JSONDecodeError):
+            if isinstance(st := json.loads(lp.read_text("utf-8")).get("stage"), str):
+                stage = st.strip()
 
-    if raw_repo_root:
-        repo_root = Path(raw_repo_root).expanduser().resolve(strict=False)
-    elif (
-        raw_case_dir
-        and Path(raw_case_dir).expanduser().resolve(strict=False).parent.name == "cases"
-    ):
-        repo_root = Path(raw_case_dir).expanduser().resolve(strict=False).parent.parent
-    elif (
-        worktree is not None
-        and worktree.expanduser().resolve(strict=False).parent.parent.name == "cases"
-    ):
-        repo_root = worktree.expanduser().resolve(strict=False).parent.parent.parent
-    else:
-        repo_root = Path(__file__).resolve().parent.parent
-
-    if raw_case_dir:
-        case_dir: Path | None = Path(raw_case_dir).expanduser().resolve(strict=False)
-    elif (
-        worktree is not None
-        and worktree.name.startswith("wt_")
-        and (not case_id or worktree.expanduser().resolve(strict=False).parent.name == case_id)
-    ):
-        case_dir = worktree.expanduser().resolve(strict=False).parent
-    elif case_id:
-        cand = repo_root / "cases" / case_id
-        cwd_real = Path.cwd().resolve(strict=False)
-        if cand.is_dir():
-            case_dir = cand
-        elif cwd_real.name == case_id:
-            case_dir = cwd_real
-        else:
-            case_dir = cand
-    else:
-        case_dir = None
-
-    stage = os.environ.get("RSI_STAGE", "").strip() or str(payload.get("stage") or "").strip()
-    if not stage and case_dir is not None:
-        loop_state_path = case_dir / "loop_state.json"
-        if loop_state_path.is_file():
-            with contextlib.suppress(OSError, json.JSONDecodeError):
-                ls = json.loads(loop_state_path.read_text(encoding="utf-8"))
-                if isinstance(ls, dict) and isinstance(ls.get("stage"), str):
-                    stage = ls["stage"].strip()
-
-    event: dict[str, Any] = {
-        "role": role,
-        "tier": tier,
-        "stage": stage,
-        "task_id": task_id,
-        "tool_name": tool_name,
-        "tool_args": tool_args,
-        "case_dir": str(case_dir) if case_dir is not None else None,
-        "repo_root": str(repo_root) if repo_root is not None else None,
-        "seal_root": str(seal_root),
-        "worktree": str(worktree) if worktree is not None else None,
-        "allowed_nodes": allowed_nodes,
-    }
-    decision = check_pre_tool_use(event)
-    if decision.allowed:
-        sys.stdout.write(json.dumps(decision.to_dict(), ensure_ascii=False) + "\n")
+    raw_seal = ev("RSI_SEAL_ROOT", "seal_root")
+    an_s = os.environ.get(C.ENV_ALLOWED_NODES, payload.get("allowed_nodes"))
+    tname = str(payload.get("tool_name") or payload.get("tool") or "").strip()
+    seal_s = str(Path(raw_seal).expanduser() if raw_seal else DEFAULT_SEAL_ROOT)
+    ev_doc: dict[str, Any] = {"role": role, "stage": stage, "tool_name": tname, "seal_root": seal_s}
+    ev_doc |= {"repo_root": str(rr), "tier": ev(C.ENV_TIER, "tier") or C.ROLE_TIERS.get(role, "")}
+    ev_doc |= {"task_id": ev(C.ENV_TASK_ID, "task_id") or None, "case_dir": str(cd) if cd else None}
+    ev_doc |= {"worktree": str(wt) if wt else None, "allowed_nodes": _parse_nodes(an_s)}
+    ev_doc["tool_args"] = targs if isinstance(targs, dict) else {}
+    dec = check_pre_tool_use(ev_doc)
+    if dec.allowed:
+        sys.stdout.write(json.dumps(dec.to_dict(), ensure_ascii=False) + "\n")
         sys.stdout.flush()
         return 0
-
-    gate_code = decision.gate_code or G04_PATH_BOUNDS_OR_SYMLINK
-    sys.stderr.write(f"[{gate_code}] {decision.message}\n")
-    sys.stderr.flush()
-    return 2
+    return _err(dec.message, dec.gate_code or _G04)
 
 
 if __name__ == "__main__":

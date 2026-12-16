@@ -1,44 +1,24 @@
 #!/usr/bin/env python3
 """
 [Purpose & Supported Protocols]
-  Generic node-leased command executor, health prober, log collector, and
-  --run-tag scoped cleanup manager. Zero hardcoded hardware, vendor CLI,
-  model, engine, hostname, or case constants.
-
+  Generic node-leased concurrent executor, fail-closed JSON device prober, log
+  collector, and --run-tag scoped cleanup manager. Zero hardcoded constants.
 [CLI Flags, Config JSON & Units]
-  --config <path>               JSON config: jump_cmd_template, device_probe_cmd,
-                                cleanup_cmd_template, remote_log_glob, env.
-  --nodes <csv>                 Target nodes (fallback: RSI_ALLOWED_NODES).
-  --run-tag <tag>               Unique run tag (fallback: RSI_RUN_ID).
-  --cmd <str> | --script <path> Remote/local command or script to execute.
-  --jump-cmd-template <str>     Template with {node} and {cmd} placeholders.
-  --idle-probe-cmd <str>        Device idle/health probe command returning JSON.
-  --active-probe-cmd <str>      Optional --run-tag active process/container probe.
-  --cleanup-cmd-template <str>  Scoped cleanup template with {run_tag}/{node}.
-  --log-dir / --engine-log-dir  Local log pull directory (fallback: RSI_ENGINE_LOG_DIR).
-  --out-json <path>             Receipt JSON path (<log-dir>/exec_receipt.json).
-  --timeout-s <float>           Hard execution timeout in seconds (s).
-  --grace-s <float>             Signal drain grace window in seconds (s).
-  --probe-only | --cleanup-only Mutually exclusive probe or cleanup-only modes.
-
+  --config <json> / --nodes <csv> / --run-tag / --case-id / --cmd / --script
+  --jump-cmd-template / --idle-probe-cmd / --active-probe-cmd / --cleanup-cmd-template
+  --log-pull-cmd-template / --log-dir (--engine-log-dir) / --out-json / --timeout-s / --grace-s / --probe-only / --cleanup-only
 [Output Files & Exact Schema]
-  <out-json>: {schema_version, run_tag, nodes, started_at, finished_at,
-    exit_code, timed_out, interrupted, logs_pulled, engine_log_dir,
-    pulled_files, postrun_devices[{node_id, device_index, mem_used_mib,
-    active_pids, health_ok, clean_verified}], all_devices_clean,
-    probe_succeeded, run_active, healthy, gate_code}
-
+  <out-json>: {schema_version, run_tag, nodes, started_at, finished_at, exit_code, timed_out, interrupted,
+    logs_pulled, engine_log_dir, pulled_files, cleanup_succeeded, cleanup_error, postrun_devices[{node_id,
+    device_index, mem_used_mib, active_pids, health_ok, clean_verified}], all_devices_clean, probe_succeeded, run_active, healthy, gate_code}
 [Timeout/Signal Handling & --run-tag Scoped Cleanup]
-  On SIGTERM/SIGINT/timeout: sends SIGTERM then SIGKILL after grace_s to
-  the active child process group. In finally: (1) pulls logs matching
-  remote_log_glob to --log-dir, (2) runs --run-tag scoped cleanup (rejects
-  global kill/prune with G11_DESTRUCTIVE_CMD_FORBIDDEN), (3) probes devices and
-  exits 13 (G12_POSTRUN_DEVICE_NOT_IDLE) if any device is not idle/clean.
+  SIGTERM/SIGINT/timeout -> SIGTERM then SIGKILL after grace_s; finally pulls logs, runs scoped cleanup & fail-closed JSON probe.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import glob
 import json
 import os
@@ -48,840 +28,446 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
-EXIT_G01 = 10
-EXIT_G08 = 12
-EXIT_G11 = 12
-EXIT_G12 = 13
-
-DESTRUCTIVE_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bdocker\s+(?:container|system|image|volume)\s+prune\b", re.IGNORECASE),
-    re.compile(r"\bkill\s+-9\s+-1\b"),
-    re.compile(r"\bkillall\b", re.IGNORECASE),
-    re.compile(r"\bpkill\s+-9\s+(?:-f\s+)?\.\*", re.IGNORECASE),
+EXIT_G01, EXIT_G08, EXIT_G11, EXIT_G12 = 10, 12, 12, 13
+DEFAULT_AUX_TIMEOUT_S = 60.0
+T = TypeVar("T")
+DESTRUCTIVE_PATTERNS = tuple(
+    re.compile(p, re.IGNORECASE)
+    for p in (
+        r"\bdocker\s+(?:container|system|image|volume)\s+prune\b",
+        r"\bkill\s+-9\s+-1\b",
+        r"\bkillall\b",
+        r"\bpkill\s+-9\s+(?:-f\s+)?\.\*",
+    )
 )
 
 
-def _utc_now_iso() -> str:
-    return datetime.now(UTC).isoformat()
+_DEV_KEYS = (
+    "node_id",
+    "device_index",
+    "mem_used_mib",
+    "active_pids",
+    "health_ok",
+    "clean_verified",
+)
 
 
-def _parse_csv(raw: str | None) -> list[str]:
-    if not raw:
-        return []
-    return [item.strip() for item in raw.split(",") if item.strip()]
+def _dev(*vals: Any) -> dict[str, Any]:
+    return dict(zip(_DEV_KEYS, vals, strict=True))
 
 
-def _atomic_write_json(path: Path, payload: dict[str, Any], run_tag: str) -> None:
+def _write_json(path: Path, payload: dict[str, Any], run_tag: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f"{path.name}.{run_tag}.tmp")
-    tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=False) + "\n", encoding="utf-8")
-    os.replace(tmp_path, path)
+    tmp = path.with_name(f"{path.name}.{run_tag}.tmp")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
 
 
-def _emit_error(
-    gate_code: str, message: str, exit_code: int, out_json: Path | None, run_tag: str
-) -> int:
-    err_payload = {
-        "schema_version": "v3",
-        "ok": False,
-        "gate_code": gate_code,
-        "error": message,
-        "run_tag": run_tag,
-        "timestamp": _utc_now_iso(),
-    }
-    if out_json is not None:
+def _render(tpl: str, **kw: str) -> str:
+    for k, v in kw.items():
+        tpl = tpl.replace("{" + k + "}", shlex.quote(v))
+    return tpl
+
+
+def _map_nodes(items: list[Any], fn: Callable[[Any], T]) -> list[T]:
+    with ThreadPoolExecutor(max_workers=max(1, len(items))) as pool:
+        return list(pool.map(fn, items))
+
+
+@dataclass
+class _Ctx:
+    nodes: list[str]
+    jump: str | None
+    env: dict[str, str]
+    run_tag: str
+    case_id: str
+    aux_timeout_s: float = DEFAULT_AUX_TIMEOUT_S
+    log_dir: Path | None = None
+
+    @property
+    def cname(self) -> str:
+        return f"rsi_{self.case_id}_{self.run_tag}" if self.case_id else f"rsi_{self.run_tag}"
+
+    def _sh(self, node: str, cmd: str, jump: bool = True) -> list[str]:
+        return [
+            "bash",
+            "-c",
+            _render(self.jump, node=node, cmd=cmd) if (jump and self.jump) else cmd,
+        ]
+
+    def run(self, node: str, cmd: str, *, jump: bool = True, timeout: float | None = None):
+        eff_timeout = self.aux_timeout_s if timeout is None else timeout
+        argv = self._sh(node, cmd, jump)
+        proc: subprocess.Popen[str] | None = None
         try:
-            _atomic_write_json(out_json, err_payload, run_tag or "err")
-        except OSError:
-            pass
-    print(json.dumps(err_payload), file=sys.stderr)
-    return exit_code
-
-
-def _check_destructive_cmd(cmd: str) -> bool:
-    for pat in DESTRUCTIVE_PATTERNS:
-        if pat.search(cmd):
-            return True
-    return False
-
-
-def _format_jump_cmd(template: str | None, node: str, cmd: str) -> list[str]:
-    if not template:
-        return ["bash", "-c", cmd]
-    rendered = template.replace("{node}", shlex.quote(node)).replace("{cmd}", shlex.quote(cmd))
-    return ["bash", "-c", rendered]
-
-
-def _run_subprocess_with_guards(
-    argv: list[str],
-    *,
-    env: dict[str, str],
-    timeout_s: float | None,
-    grace_s: float,
-    interrupted_flag: list[bool],
-) -> tuple[int, str, str, bool]:
-    proc = subprocess.Popen(
-        argv,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    timed_out = False
-    deadline = (time.monotonic() + timeout_s) if timeout_s is not None and timeout_s > 0 else None
-    while True:
-        if interrupted_flag[0]:
-            break
-        ret = proc.poll()
-        if ret is not None:
-            out, err = proc.communicate()
-            return ret, out, err, False
-        if deadline is not None and time.monotonic() >= deadline:
-            timed_out = True
-            break
-        time.sleep(0.05)
-
-    try:
-        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-    except OSError:
-        pass
-    try:
-        out, err = proc.communicate(timeout=max(0.0, grace_s))
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except OSError:
-            pass
-        out, err = proc.communicate()
-    rc = proc.returncode if proc.returncode is not None else (124 if timed_out else 130)
-    return rc, out, err, timed_out
-
-
-def _pull_logs(
-    nodes: list[str],
-    *,
-    log_dir: Path,
-    remote_log_glob: str | None,
-    log_pull_cmd_template: str | None,
-    jump_cmd_template: str | None,
-    run_tag: str,
-    env: dict[str, str],
-) -> tuple[bool, list[str]]:
-    log_dir.mkdir(parents=True, exist_ok=True)
-    pulled: list[str] = []
-    if log_pull_cmd_template:
-        ok = True
-        for node in nodes:
-            cmd = (
-                log_pull_cmd_template.replace("{node}", shlex.quote(node))
-                .replace("{run_tag}", shlex.quote(run_tag))
-                .replace("{log_dir}", shlex.quote(str(log_dir)))
-            )
-            res = subprocess.run(
-                ["bash", "-c", cmd], env=env, capture_output=True, text=True, check=False
-            )
-            if res.returncode != 0:
-                ok = False
-        for p in sorted(log_dir.rglob("*")):
-            if p.is_file():
-                pulled.append(str(p))
-        return ok, pulled
-
-    if remote_log_glob and not jump_cmd_template:
-        for matched in sorted(glob.glob(remote_log_glob)):
-            src = Path(matched)
-            if src.is_file():
-                dst = log_dir / src.name
-                if src.resolve() != dst.resolve():
-                    shutil.copy2(src, dst)
-                pulled.append(str(dst))
-    for p in sorted(log_dir.rglob("*")):
-        if p.is_file() and str(p) not in pulled:
-            pulled.append(str(p))
-    return True, pulled
-
-
-def _run_scoped_cleanup(
-    nodes: list[str],
-    *,
-    cleanup_cmd_template: str | None,
-    jump_cmd_template: str | None,
-    run_tag: str,
-    case_id: str,
-    env: dict[str, str],
-) -> tuple[bool, str | None]:
-    if not cleanup_cmd_template:
-        return True, None
-    container_name = f"rsi_{case_id}_{run_tag}" if case_id else f"rsi_{run_tag}"
-    for node in nodes:
-        cmd = (
-            cleanup_cmd_template.replace("{run_tag}", shlex.quote(run_tag))
-            .replace("{container_name}", shlex.quote(container_name))
-            .replace("{node}", shlex.quote(node))
-        )
-        if _check_destructive_cmd(cmd):
-            return False, f"Destructive cleanup command blocked: {cmd}"
-        argv = _format_jump_cmd(jump_cmd_template, node, cmd)
-        subprocess.run(argv, env=env, capture_output=True, text=True, check=False)
-    return True, None
-
-
-def _probe_devices(
-    nodes: list[str],
-    *,
-    probe_cmd: str | None,
-    jump_cmd_template: str | None,
-    env: dict[str, str],
-) -> tuple[list[dict[str, Any]], bool, bool, bool]:
-    """Probe device status per node.
-
-    Returns (devices, all_clean, device_probe_succeeded, all_devices_healthy).
-    """
-    devices: list[dict[str, Any]] = []
-    if not nodes:
-        return devices, True, True, True
-
-    effective_probe = probe_cmd.strip() if isinstance(probe_cmd, str) else ""
-    if not effective_probe:
-        for node in nodes:
-            devices.append(
-                {
-                    "node_id": node,
-                    "device_index": 0,
-                    "mem_used_mib": -1,
-                    "active_pids": [],
-                    "health_ok": False,
-                    "clean_verified": False,
-                }
-            )
-        return devices, False, False, False
-
-    all_clean = True
-    device_probe_succeeded = True
-    all_devices_healthy = True
-    for node in nodes:
-        cmd = effective_probe.replace("{node}", shlex.quote(node))
-        argv = _format_jump_cmd(jump_cmd_template, node, cmd)
-        res = subprocess.run(argv, env=env, capture_output=True, text=True, check=False)
-        if res.returncode != 0:
-            all_clean = False
-            device_probe_succeeded = False
-            all_devices_healthy = False
-            devices.append(
-                {
-                    "node_id": node,
-                    "device_index": 0,
-                    "mem_used_mib": -1,
-                    "active_pids": [],
-                    "health_ok": False,
-                    "clean_verified": False,
-                }
-            )
-            continue
-
-        stdout_stripped = res.stdout.strip()
-        if not stdout_stripped:
-            # Explicit status-code probe succeeded with rc == 0 and empty stdout.
-            devices.append(
-                {
-                    "node_id": node,
-                    "device_index": 0,
-                    "mem_used_mib": 0,
-                    "active_pids": [],
-                    "health_ok": True,
-                    "clean_verified": True,
-                }
-            )
-            continue
-
-        try:
-            parsed = json.loads(stdout_stripped)
-        except json.JSONDecodeError:
-            all_clean = False
-            device_probe_succeeded = False
-            all_devices_healthy = False
-            devices.append(
-                {
-                    "node_id": node,
-                    "device_index": 0,
-                    "mem_used_mib": -1,
-                    "active_pids": [],
-                    "health_ok": False,
-                    "clean_verified": False,
-                }
-            )
-            continue
-
-        raw_list: Any
-        if isinstance(parsed, dict):
-            if "devices" in parsed:
-                raw_list = parsed.get("devices")
-            elif parsed:
-                raw_list = [parsed]
-            else:
-                raw_list = []
-        else:
-            raw_list = parsed
-
-        if not isinstance(raw_list, list) or not raw_list:
-            all_clean = False
-            device_probe_succeeded = False
-            all_devices_healthy = False
-            devices.append(
-                {
-                    "node_id": node,
-                    "device_index": 0,
-                    "mem_used_mib": -1,
-                    "active_pids": [],
-                    "health_ok": False,
-                    "clean_verified": False,
-                }
-            )
-            continue
-
-        valid_entries = 0
-        for idx, item in enumerate(raw_list):
-            if not isinstance(item, dict):
-                all_clean = False
-                device_probe_succeeded = False
-                all_devices_healthy = False
-                continue
-            valid_entries += 1
-            raw_mem = item.get("mem_used_mib")
-            if isinstance(raw_mem, (int, float)) and not isinstance(raw_mem, bool):
-                mem = float(raw_mem)
-                mem_ok = mem == 0.0
-            else:
-                mem = -1.0
-                mem_ok = False
-            raw_pids = item.get("active_pids")
-            if raw_pids is None:
-                pids: list[Any] = []
-                pids_ok = True
-            elif isinstance(raw_pids, list):
-                pids = list(raw_pids)
-                pids_ok = len(pids) == 0
-            else:
-                pids = [raw_pids]
-                pids_ok = False
-            health_ok = item.get("health_ok", True) is True
-            if not health_ok:
-                all_devices_healthy = False
-            clean_flag = (
-                mem_ok and pids_ok and health_ok and (item.get("clean_verified", True) is True)
-            )
-            if not clean_flag:
-                all_clean = False
-            devices.append(
-                {
-                    "node_id": str(item.get("node_id") or node),
-                    "device_index": int(item.get("device_index", idx)),
-                    "mem_used_mib": mem,
-                    "active_pids": pids,
-                    "health_ok": health_ok,
-                    "clean_verified": clean_flag,
-                }
-            )
-        if valid_entries == 0:
-            all_clean = False
-            device_probe_succeeded = False
-            all_devices_healthy = False
-            devices.append(
-                {
-                    "node_id": node,
-                    "device_index": 0,
-                    "mem_used_mib": -1,
-                    "active_pids": [],
-                    "health_ok": False,
-                    "clean_verified": False,
-                }
-            )
-    return devices, all_clean, device_probe_succeeded, all_devices_healthy
-
-
-def _probe_run_active(
-    nodes: list[str],
-    *,
-    run_tag: str,
-    case_id: str,
-    active_probe_cmd: str | None,
-    jump_cmd_template: str | None,
-    env: dict[str, str],
-) -> tuple[bool, bool]:
-    """Probe whether any target node has an active process/container matching --run-tag.
-
-    Returns (run_active, active_probe_succeeded).
-    """
-    if not nodes:
-        return False, True
-
-    container_name = f"rsi_{case_id}_{run_tag}" if case_id else f"rsi_{run_tag}"
-    effective_cmd = active_probe_cmd.strip() if isinstance(active_probe_cmd, str) else ""
-
-    if effective_cmd:
-        any_active = False
-        all_ok = True
-        for node in nodes:
-            cmd = (
-                effective_cmd.replace("{node}", shlex.quote(node))
-                .replace("{run_tag}", shlex.quote(run_tag))
-                .replace("{container_name}", shlex.quote(container_name))
-            )
-            argv = _format_jump_cmd(jump_cmd_template, node, cmd)
-            try:
-                res = subprocess.run(
-                    argv, env=env, capture_output=True, text=True, check=False, timeout=15.0
-                )
-            except (OSError, subprocess.TimeoutExpired):
-                all_ok = False
-                continue
-
-            stdout_stripped = res.stdout.strip()
-            if stdout_stripped:
-                try:
-                    parsed = json.loads(stdout_stripped)
-                except json.JSONDecodeError:
-                    parsed = None
-                if isinstance(parsed, dict):
-                    if parsed.get("probe_succeeded") is False:
-                        all_ok = False
-                        continue
-                    has_active_key = any(k in parsed for k in ("run_active", "active", "alive"))
-                    if has_active_key:
-                        if bool(
-                            parsed.get(
-                                "run_active",
-                                parsed.get("active", parsed.get("alive", False)),
-                            )
-                        ):
-                            any_active = True
-                        continue
-                    if res.returncode != 0:
-                        all_ok = False
-                        continue
-                elif isinstance(parsed, bool):
-                    if res.returncode != 0:
-                        all_ok = False
-                    elif parsed:
-                        any_active = True
-                    continue
-                elif isinstance(parsed, int):
-                    if res.returncode != 0:
-                        all_ok = False
-                    elif parsed > 0:
-                        any_active = True
-                    continue
-                elif isinstance(parsed, list):
-                    if res.returncode != 0:
-                        all_ok = False
-                    elif len(parsed) > 0:
-                        any_active = True
-                    continue
-
-            if res.returncode == 0:
-                if stdout_stripped:
-                    if stdout_stripped.lower() not in ("false", "0", "no", "inactive", "none"):
-                        any_active = True
-                elif not re.search(r"\b(?:docker|podman|nerdctl|ctr)\b", cmd):
-                    any_active = True
-            elif res.returncode == 1:
-                continue
-            else:
-                all_ok = False
-        return any_active, all_ok
-
-    if not jump_cmd_template:
-        try:
-            ps_res = subprocess.run(
-                ["ps", "-eo", "pid=,ppid=,args="],
-                env=env,
-                capture_output=True,
+            proc = subprocess.Popen(
+                argv,
+                env=self.env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                check=False,
-                timeout=10.0,
+                start_new_session=True,
             )
+            out, err = proc.communicate(timeout=eff_timeout)
+            return subprocess.CompletedProcess(argv, proc.returncode, out, err)
         except (OSError, subprocess.TimeoutExpired):
-            return False, False
-        if ps_res.returncode != 0:
-            return False, False
+            if proc is not None and proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                try:
+                    proc.communicate(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    with contextlib.suppress(OSError):
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                        proc.communicate(timeout=2.0)
+            return None
 
-        entries: list[tuple[int, int, str]] = []
-        parent_map: dict[int, int] = {}
-        for line in ps_res.stdout.splitlines():
-            parts = line.strip().split(None, 2)
-            if len(parts) < 3:
-                continue
-            try:
-                pid = int(parts[0])
-                ppid = int(parts[1])
-            except ValueError:
-                continue
-            entries.append((pid, ppid, parts[2]))
-            parent_map[pid] = ppid
-
-        my_pid = os.getpid()
-        ancestors: set[int] = {my_pid}
-        cur = parent_map.get(my_pid)
-        while cur is not None and cur > 0 and cur not in ancestors:
-            ancestors.add(cur)
-            cur = parent_map.get(cur)
-
-        any_active = False
-        for pid, ppid, args_str in entries:
-            if pid in ancestors or ppid == my_pid:
-                continue
-            if "managed_cluster_exec.py" in args_str:
-                continue
-            if run_tag in args_str or (container_name and container_name in args_str):
-                any_active = True
-                break
-
-        if not any_active and shutil.which("docker"):
-            try:
-                d_res = subprocess.run(
-                    ["docker", "ps", "--format", "{{.Names}}"],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=5.0,
+    def run_guarded(
+        self,
+        node: str,
+        cmd: str,
+        timeout_s: float | None,
+        grace_s: float,
+        stop: Any,
+        *,
+        log_dir: Path | None = None,
+    ):
+        ldir = log_dir or self.log_dir
+        if ldir is None:
+            env_ld = self.env.get("RSI_ENGINE_LOG_DIR")
+            ldir = Path(env_ld) if env_ld else (Path(tempfile.gettempdir()) / "rsi_mce_logs")
+        ldir = Path(ldir)
+        ldir.mkdir(parents=True, exist_ok=True)
+        safe_node = re.sub(r"[/\\]", "_", str(node))
+        out_log = ldir / f"cmd_{safe_node}_{self.run_tag}.stdout.log"
+        err_log = ldir / f"cmd_{safe_node}_{self.run_tag}.stderr.log"
+        timed_out = False
+        deadline = (time.monotonic() + timeout_s) if timeout_s and timeout_s > 0 else None
+        with out_log.open("wb") as out_fh, err_log.open("wb") as err_fh:
+            proc = subprocess.Popen(
+                self._sh(node, cmd),
+                env=self.env,
+                stdout=out_fh,
+                stderr=err_fh,
+                start_new_session=True,
+            )
+            while not stop.is_set():
+                wait_s = (
+                    0.05 if deadline is None else min(0.05, max(0.0, deadline - time.monotonic()))
                 )
-                if d_res.returncode == 0:
-                    for name in d_res.stdout.splitlines():
-                        cname = name.strip()
-                        if cname and (cname == container_name or run_tag in cname):
-                            any_active = True
-                            break
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-        return any_active, True
+                try:
+                    proc.wait(timeout=wait_s)
+                    return proc.returncode, False
+                except subprocess.TimeoutExpired:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        timed_out = True
+                        break
+            for sig, wait in ((signal.SIGTERM, max(0.0, grace_s)), (signal.SIGKILL, None)):
+                with contextlib.suppress(OSError):
+                    os.killpg(os.getpgid(proc.pid), sig)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=wait)
+                    break
+            rc = proc.returncode if proc.returncode is not None else (124 if timed_out else 130)
+            return rc, timed_out
 
-    any_active = False
-    all_ok = True
-    q_tag = shlex.quote(run_tag)
-    q_cname = shlex.quote(container_name)
-    remote_cmd = (
-        "RSI_ACTIVE_PROBE_SELF=1; "
-        "ps_out=$(ps -eo pid=,ppid=,args=) || exit 1; "
-        f'printf "%s\\n" "$ps_out" | awk -v spid="$$" -v tag={q_tag} -v cname={q_cname} '
-        '\'$1 != spid && $2 != spid && index($0, "RSI_ACTIVE_" "PROBE_SELF") == 0 '
-        '&& index($0, "managed_cluster_exec.py") == 0 '
-        '&& (index($0, tag) > 0 || (cname != "" && index($0, cname) > 0)) '
-        '{ found=1 } END { if (found) print "ACTIVE" }\'; '
-        "if command -v docker >/dev/null 2>&1; then "
-        f"docker ps --format '{{{{.Names}}}}' 2>/dev/null | awk -v tag={q_tag} -v cname={q_cname} "
-        "'$0 == cname || index($0, tag) > 0 { found=1 } END { if (found) print \"ACTIVE\" }'; "
-        "fi"
-    )
-    for node in nodes:
-        argv = _format_jump_cmd(jump_cmd_template, node, remote_cmd)
-        try:
-            res = subprocess.run(
-                argv, env=env, capture_output=True, text=True, check=False, timeout=15.0
+    def pull_logs(self, log_dir: Path, rglob: str | None, pull_tpl: str | None):
+        log_dir.mkdir(parents=True, exist_ok=True)
+        if pull_tpl:
+            base = {
+                "run_tag": self.run_tag,
+                "log_dir": str(log_dir),
+                "remote_log_glob": rglob or "",
+            }
+
+            def _pull(n: str) -> bool:
+                res = self.run(n, _render(pull_tpl, node=n, **base), jump=False)
+                return res is not None and res.returncode == 0
+
+            ok = all(_map_nodes(self.nodes, _pull))
+        elif self.jump:
+            # Remote execution without an explicit log-pull command cannot fetch remote files.
+            ok = False
+        else:
+            ok = True
+            for matched in sorted(glob.glob(rglob)) if rglob else []:
+                src = Path(matched)
+                if src.is_file() and src.resolve() != (dst := log_dir / src.name).resolve():
+                    try:
+                        shutil.copy2(src, dst)
+                    except OSError:
+                        ok = False
+        return ok, [str(p) for p in sorted(log_dir.rglob("*")) if p.is_file()]
+
+    def cleanup(self, tpl: str | None) -> tuple[bool, str | None]:
+        if not tpl:
+            return True, None
+        kw = {"run_tag": self.run_tag, "container_name": self.cname}
+        rendered = [(n, _render(tpl, node=n, **kw)) for n in self.nodes]
+        for _, cmd in rendered:
+            if any(pat.search(cmd) for pat in DESTRUCTIVE_PATTERNS):
+                return False, f"Destructive cleanup command blocked: {cmd}"
+
+        def _one(item: tuple[str, str]) -> str | None:
+            node, cmd = item
+            res = self.run(node, cmd)
+            if res is None:
+                return f"{node}: execution failed"
+            if res.returncode != 0:
+                detail = (res.stderr or res.stdout or "").strip()[:200]
+                return f"{node}: rc={res.returncode}" + (f" ({detail})" if detail else "")
+            return None
+
+        errs = [e for e in _map_nodes(rendered, _one) if e]
+        return (False, f"Scoped cleanup failed: {'; '.join(errs)}") if errs else (True, None)
+
+    def probe_devices(self, probe_cmd: str | None):
+        """Concurrently probe devices per node; fail-closed on empty or non-JSON stdout."""
+        eff = probe_cmd.strip() if isinstance(probe_cmd, str) else ""
+        if not eff:
+            return [_dev(n, 0, -1, [], False, False) for n in self.nodes], False, False, False
+
+        def _one(node: str):
+            fail = ([_dev(node, 0, -1, [], False, False)], False, False, False)
+            res = self.run(node, _render(eff, node=node))
+            out = res.stdout.strip() if res is not None else ""
+            if res is None or res.returncode != 0 or not out:
+                return fail
+            try:
+                parsed = json.loads(out)
+            except json.JSONDecodeError:
+                return fail
+            raw = (
+                parsed.get("devices", [parsed] if parsed else [])
+                if isinstance(parsed, dict)
+                else parsed
             )
-        except (OSError, subprocess.TimeoutExpired):
-            all_ok = False
-            continue
-        if res.returncode != 0:
-            all_ok = False
-            continue
-        if "ACTIVE" in res.stdout.splitlines():
-            any_active = True
-    return any_active, all_ok
+            if not isinstance(raw, list) or not raw:
+                return fail
+            devs, clean, ok, healthy = [], True, True, True
+            for idx, item in enumerate(raw):
+                if not isinstance(item, dict):
+                    clean = ok = healthy = False
+                    continue
+                rm, rp = item.get("mem_used_mib"), item.get("active_pids")
+                is_num = isinstance(rm, (int, float)) and not isinstance(rm, bool)
+                mem, mem_ok = (float(rm), float(rm) == 0.0) if is_num else (-1.0, False)
+                pids = [] if rp is None else (list(rp) if isinstance(rp, list) else [rp])
+                pids_ok = rp is None or (isinstance(rp, list) and not rp)
+                h_ok = item.get("health_ok", True) is True
+                c_ok = mem_ok and pids_ok and h_ok and (item.get("clean_verified", True) is True)
+                healthy, clean = healthy and h_ok, clean and c_ok
+                nid, didx = str(item.get("node_id") or node), int(item.get("device_index", idx))
+                devs.append(_dev(nid, didx, mem, pids, h_ok, c_ok))
+            return (devs, clean, ok, healthy) if devs else fail
+
+        rows = _map_nodes(self.nodes, _one)
+        all_devs = [d for ds, _, _, _ in rows for d in ds]
+        return all_devs, all(r[1] for r in rows), all(r[2] for r in rows), all(r[3] for r in rows)
+
+    def probe_active(self, active_cmd: str | None) -> tuple[bool, bool]:
+        eff = active_cmd.strip() if isinstance(active_cmd, str) else ""
+        if eff:
+
+            def _custom(node: str) -> tuple[bool, bool]:
+                cmd = _render(eff, node=node, run_tag=self.run_tag, container_name=self.cname)
+                res = self.run(node, cmd, timeout=self.aux_timeout_s)
+                if res is None:
+                    return False, False
+                out = res.stdout.strip()
+                with contextlib.suppress(json.JSONDecodeError):
+                    parsed = json.loads(out) if out else None
+                    if isinstance(parsed, dict):
+                        if parsed.get("probe_succeeded") is False:
+                            return False, False
+                        for k in ("run_active", "active", "alive"):
+                            if k in parsed:
+                                return bool(parsed[k]), True
+                    elif isinstance(parsed, (bool, int, list)) and res.returncode == 0:
+                        return (parsed > 0 if type(parsed) is int else bool(parsed)), True
+                if res.returncode == 0:
+                    if out:
+                        return out.lower() not in {"false", "0", "no", "inactive", "none"}, True
+                    return not bool(re.search(r"\b(?:docker|podman|nerdctl|ctr)\b", cmd)), True
+                return (False, True) if res.returncode == 1 else (False, False)
+
+            rows = _map_nodes(self.nodes, _custom)
+            return any(a for a, _ in rows), all(ok for _, ok in rows)
+
+        awk_ps = (
+            "{ p[$1]=$2; a[$1]=$0 } END { c=spid; while (c && !(c in sk)) { sk[c]=1; c=p[c] } "
+            't=ENVIRON["RSI_TAG"]; cn=ENVIRON["RSI_CNAME"]; for (i in a) if (!(i in sk) && p[i]!=spid '
+            '&& !index(a[i],"RSI_ACTIVE_" "PROBE_SELF") && !index(a[i],"managed_cluster_exec.py") '
+            '&& (index(a[i],t) || (cn!="" && index(a[i],cn)))) { print "ACTIVE"; exit } }'
+        )
+        awk_dk = 'BEGIN{t=ENVIRON["RSI_TAG"];c=ENVIRON["RSI_CNAME"]}$0==c||index($0,t){print "ACTIVE";exit}'
+        sh = (
+            f"export RSI_ACTIVE_PROBE_SELF=1 RSI_TAG={shlex.quote(self.run_tag)} RSI_CNAME={shlex.quote(self.cname)}; "
+            f'ps_out=$(ps -eo pid=,ppid=,args=) || exit 1; printf "%s\\n" "$ps_out" | awk -v spid="$$" {shlex.quote(awk_ps)}; '
+            f'command -v docker >/dev/null 2>&1 && docker ps --format "{{{{.Names}}}}" 2>/dev/null | awk {shlex.quote(awk_dk)} || true'
+        )
+
+        def _def(n: str) -> tuple[bool, bool]:
+            r = self.run(n, sh, timeout=self.aux_timeout_s)
+            ok = r is not None and r.returncode == 0
+            return ("ACTIVE" in r.stdout.splitlines(), True) if ok else (False, False)
+
+        rows = _map_nodes(self.nodes if self.jump else [self.nodes[0]], _def)
+        return any(a for a, _ in rows), all(ok for _, ok in rows)
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Generic node-leased cluster exec & cleanup tool.")
-    parser.add_argument("--config", type=Path, default=None, help="Optional JSON config path.")
-    parser.add_argument("--nodes", type=str, default=None, help="Comma-separated target nodes.")
-    parser.add_argument(
-        "--run-tag", type=str, default=None, help="Unique run tag scoping processes/cleanup."
-    )
-    parser.add_argument(
-        "--jump-cmd-template", type=str, default=None, help="Template with {node} and {cmd}."
-    )
-    parser.add_argument("--cmd", type=str, default=None, help="Command string to execute.")
-    parser.add_argument("--script", type=Path, default=None, help="Script path to execute.")
-    parser.add_argument(
-        "--idle-probe-cmd", type=str, default=None, help="Command returning device JSON."
-    )
-    parser.add_argument(
-        "--active-probe-cmd",
-        type=str,
-        default=None,
-        help="Optional command checking whether --run-tag is active on target nodes.",
-    )
-    parser.add_argument(
-        "--cleanup-cmd-template", type=str, default=None, help="Scoped cleanup template."
-    )
-    parser.add_argument(
-        "--log-dir",
-        "--engine-log-dir",
-        dest="log_dir",
-        type=Path,
-        default=None,
-        help="Local log pull directory.",
-    )
-    parser.add_argument("--out-json", type=Path, default=None, help="Output receipt JSON path.")
-    parser.add_argument(
-        "--timeout-s", type=float, default=None, help="Hard execution timeout in seconds (s)."
-    )
-    parser.add_argument(
-        "--grace-s", type=float, default=0.0, help="Graceful drain window in seconds (s)."
-    )
-    parser.add_argument(
-        "--probe-only", action="store_true", help="Only probe device idle/health status."
-    )
-    parser.add_argument(
-        "--cleanup-only", action="store_true", help="Only pull logs, cleanup --run-tag, and probe."
-    )
-    return parser
+    p = argparse.ArgumentParser(description="Generic node-leased cluster exec & cleanup tool.")
+    f1 = ("--nodes", "--run-tag", "--case-id", "--jump-cmd-template", "--cmd", "--idle-probe-cmd")
+    f2 = ("--active-probe-cmd", "--cleanup-cmd-template", "--log-pull-cmd-template")
+    for f in (*f1, *f2):
+        p.add_argument(f)
+    for f in ("--config", "--script", "--out-json"):
+        p.add_argument(f, type=Path)
+    p.add_argument("--log-dir", "--engine-log-dir", dest="log_dir", type=Path)
+    p.add_argument("--timeout-s", type=float)
+    p.add_argument("--grace-s", type=float, default=0.0)
+    p.add_argument("--probe-only", action="store_true")
+    p.add_argument("--cleanup-only", action="store_true")
+    return p
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-
-    cfg: dict[str, Any] = {}
-    if args.config is not None:
-        if not args.config.is_file():
-            return _emit_error(
-                "G01_CASE_SPEC_INVALID",
-                f"Config file not found: {args.config}",
-                EXIT_G01,
-                args.out_json,
-                args.run_tag or "init",
-            )
-        cfg = json.loads(args.config.read_text(encoding="utf-8"))
-
     run_tag = args.run_tag or os.environ.get("RSI_RUN_ID") or ""
+
+    def _fail(code: str, msg: str, rc: int) -> int:
+        payload = {
+            "schema_version": "v3",
+            "ok": False,
+            "gate_code": code,
+            "error": msg,
+            "run_tag": run_tag or "err",
+            "timestamp": datetime.now(UTC).isoformat(),
+        }
+        if args.out_json is not None:
+            with contextlib.suppress(OSError):
+                _write_json(args.out_json, payload, run_tag or "err")
+        print(json.dumps(payload), file=sys.stderr)
+        return rc
+
+    if args.config and not args.config.is_file():
+        return _fail("G01_CASE_SPEC_INVALID", f"Config file not found: {args.config}", EXIT_G01)
+    cfg: dict[str, Any] = json.loads(args.config.read_text(encoding="utf-8")) if args.config else {}
+    allowed = [x.strip() for x in os.environ.get("RSI_ALLOWED_NODES", "").split(",") if x.strip()]
+    nodes = [x.strip() for x in args.nodes.split(",") if x.strip()] if args.nodes else list(allowed)
+    disallowed = [n for n in nodes if allowed and n not in set(allowed)]
+    modes = sum(map(bool, (args.probe_only, args.cleanup_only, args.cmd, args.script)))
     if not run_tag:
-        return _emit_error(
-            "G01_CASE_SPEC_INVALID",
-            "Missing required --run-tag or RSI_RUN_ID.",
-            EXIT_G01,
-            args.out_json,
-            "missing",
-        )
-
-    allowed_nodes = _parse_csv(os.environ.get("RSI_ALLOWED_NODES"))
-    target_nodes = _parse_csv(args.nodes) if args.nodes else list(allowed_nodes)
-    if not target_nodes:
-        return _emit_error(
-            "G08_NODE_LEASE_VIOLATION",
-            "No target nodes specified and RSI_ALLOWED_NODES is empty.",
-            EXIT_G08,
-            args.out_json,
-            run_tag,
-        )
-    if allowed_nodes:
-        disallowed = [n for n in target_nodes if n not in set(allowed_nodes)]
-        if disallowed:
-            return _emit_error(
-                "G08_NODE_LEASE_VIOLATION",
-                f"Target nodes {disallowed} outside RSI_ALLOWED_NODES={allowed_nodes}.",
-                EXIT_G08,
-                args.out_json,
-                run_tag,
-            )
-
-    if args.probe_only and args.cleanup_only:
-        return _emit_error(
-            "G01_CASE_SPEC_INVALID",
-            "--probe-only and --cleanup-only are mutually exclusive.",
-            EXIT_G01,
-            args.out_json,
-            run_tag,
-        )
-    if (args.probe_only or args.cleanup_only) and (args.cmd or args.script):
-        return _emit_error(
-            "G01_CASE_SPEC_INVALID",
-            "--cmd/--script cannot be combined with --probe-only or --cleanup-only.",
-            EXIT_G01,
-            args.out_json,
-            run_tag,
-        )
-    if not (args.probe_only or args.cleanup_only) and not (args.cmd or args.script):
-        return _emit_error(
-            "G01_CASE_SPEC_INVALID",
-            "Must provide --cmd, --script, --probe-only, or --cleanup-only.",
-            EXIT_G01,
-            args.out_json,
-            run_tag,
-        )
-    if args.cmd and args.script:
-        return _emit_error(
-            "G01_CASE_SPEC_INVALID",
-            "--cmd and --script are mutually exclusive.",
-            EXIT_G01,
-            args.out_json,
-            run_tag,
-        )
+        return _fail("G01_CASE_SPEC_INVALID", "Missing --run-tag or RSI_RUN_ID.", EXIT_G01)
+    if not nodes or disallowed:
+        err = "No target nodes." if not nodes else f"Nodes {disallowed} outside {allowed}."
+        return _fail("G08_NODE_LEASE_VIOLATION", err, EXIT_G08)
+    if modes != 1:
+        return _fail("G01_CASE_SPEC_INVALID", "Invalid mode/--cmd/--script combo.", EXIT_G01)
 
     log_dir_env = os.environ.get("RSI_ENGINE_LOG_DIR")
-    log_dir = (
-        args.log_dir or (Path(log_dir_env) if log_dir_env else Path.cwd() / "engine_logs")
-    ).resolve()
+    log_dir = Path(args.log_dir or log_dir_env or (Path.cwd() / "engine_logs")).resolve()
     out_json = (args.out_json or (log_dir / "exec_receipt.json")).resolve()
-
-    jump_template = args.jump_cmd_template or cfg.get("jump_cmd_template")
-    raw_probe_cmd = (
-        args.idle_probe_cmd
-        or cfg.get("device_probe_cmd")
-        or cfg.get("device_idle_probe_cmd")
-        or cfg.get("idle_probe_cmd")
+    case_id = str(args.case_id or os.environ.get("RSI_CASE_ID", "")).strip()
+    c_env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
+    env = {**os.environ, **{str(k): str(v) for k, v in c_env.items()}}
+    env.update({"RSI_RUN_ID": run_tag, "RSI_ENGINE_LOG_DIR": str(log_dir)})
+    if case_id:
+        env["RSI_CASE_ID"] = case_id
+    jump = args.jump_cmd_template or cfg.get("jump_cmd_template")
+    aux_timeout_s = (
+        float(args.timeout_s)
+        if (args.timeout_s is not None and args.timeout_s > 0)
+        else DEFAULT_AUX_TIMEOUT_S
     )
-    probe_cmd = (
-        raw_probe_cmd.strip() if isinstance(raw_probe_cmd, str) and raw_probe_cmd.strip() else None
-    )
-    raw_active_probe_cmd = (
-        args.active_probe_cmd or cfg.get("active_probe_cmd") or cfg.get("run_active_probe_cmd")
-    )
-    active_probe_cmd = (
-        raw_active_probe_cmd.strip()
-        if isinstance(raw_active_probe_cmd, str) and raw_active_probe_cmd.strip()
-        else None
-    )
-    cleanup_template = args.cleanup_cmd_template or cfg.get("cleanup_cmd_template")
-    remote_log_glob = cfg.get("remote_log_glob")
-    log_pull_template = cfg.get("log_pull_cmd_template")
+    ctx = _Ctx(nodes, jump, env, run_tag, case_id, aux_timeout_s=aux_timeout_s, log_dir=log_dir)
+    pkeys = ("device_probe_cmd", "device_idle_probe_cmd", "idle_probe_cmd")
+    probe_cmd = args.idle_probe_cmd or next((cfg[k] for k in pkeys if cfg.get(k)), None)
+    akeys = ("active_probe_cmd", "run_active_probe_cmd")
+    active_cmd = args.active_probe_cmd or next((cfg[k] for k in akeys if cfg.get(k)), None)
+    cleanup_tpl = args.cleanup_cmd_template or cfg.get("cleanup_cmd_template")
+    pull_tpl = args.log_pull_cmd_template or cfg.get("log_pull_cmd_template")
 
-    exec_env = os.environ.copy()
-    if isinstance(cfg.get("env"), dict):
-        for k, v in cfg["env"].items():
-            exec_env[str(k)] = str(v)
-    exec_env["RSI_RUN_ID"] = run_tag
-    exec_env["RSI_ENGINE_LOG_DIR"] = str(log_dir)
-
-    case_id = os.environ.get("RSI_CASE_ID", "")
-    interrupted_flag = [False]
-
-    def _on_signal(_signum: int, _frame: Any) -> None:
-        interrupted_flag[0] = True
-
-    prev_term = signal.signal(signal.SIGTERM, _on_signal)
-    prev_int = signal.signal(signal.SIGINT, _on_signal)
-
-    started_at = _utc_now_iso()
-    exit_code = 0
-    timed_out = False
-    logs_pulled = False
-    pulled_files: list[str] = []
-    postrun_devices: list[dict[str, Any]] = []
-    all_devices_clean = False
-    gate_code: str | None = None
+    stop = threading.Event()
+    prev_term = signal.signal(signal.SIGTERM, lambda _s, _f: stop.set())
+    prev_int = signal.signal(signal.SIGINT, lambda _s, _f: stop.set())
+    started_at = datetime.now(UTC).isoformat()
+    exit_code, timed_out, logs_pulled, pulled_files = 0, False, False, []
+    cleanup_ok, cleanup_err, gate_code = True, None, None
 
     try:
         if not args.probe_only and not args.cleanup_only:
-            cmd_str = args.cmd if args.cmd else f"bash {shlex.quote(str(args.script))}"
-            if _check_destructive_cmd(cmd_str):
-                gate_code = "G11_DESTRUCTIVE_CMD_FORBIDDEN"
-                exit_code = EXIT_G11
+            cmd_str = args.cmd or f"bash {shlex.quote(str(args.script))}"
+            if any(pat.search(cmd_str) for pat in DESTRUCTIVE_PATTERNS):
+                gate_code, exit_code = "G11_DESTRUCTIVE_CMD_FORBIDDEN", EXIT_G11
             else:
-                for node in target_nodes:
-                    argv_cmd = _format_jump_cmd(jump_template, node, cmd_str)
-                    rc, _out, _err, to_flag = _run_subprocess_with_guards(
-                        argv_cmd,
-                        env=exec_env,
-                        timeout_s=args.timeout_s,
-                        grace_s=args.grace_s,
-                        interrupted_flag=interrupted_flag,
-                    )
-                    if to_flag:
-                        timed_out = True
-                    if rc != 0 and exit_code == 0:
-                        exit_code = rc
-                    if interrupted_flag[0] or timed_out:
-                        break
+                outcomes = _map_nodes(
+                    nodes,
+                    lambda n: ctx.run_guarded(
+                        n, cmd_str, args.timeout_s, args.grace_s, stop, log_dir=log_dir
+                    ),
+                )
+                timed_out = any(to for _, to in outcomes)
+                exit_code = next((rc for rc, _ in outcomes if rc != 0), 0)
     finally:
         signal.signal(signal.SIGTERM, prev_term)
         signal.signal(signal.SIGINT, prev_int)
-
         if not args.probe_only:
-            logs_pulled, pulled_files = _pull_logs(
-                target_nodes,
-                log_dir=log_dir,
-                remote_log_glob=remote_log_glob,
-                log_pull_cmd_template=log_pull_template,
-                jump_cmd_template=jump_template,
-                run_tag=run_tag,
-                env=exec_env,
-            )
-            cleanup_ok, cleanup_err = _run_scoped_cleanup(
-                target_nodes,
-                cleanup_cmd_template=cleanup_template,
-                jump_cmd_template=jump_template,
-                run_tag=run_tag,
-                case_id=case_id,
-                env=exec_env,
-            )
+            logs_pulled, pulled_files = ctx.pull_logs(log_dir, cfg.get("remote_log_glob"), pull_tpl)
+            cleanup_ok, cleanup_err = ctx.cleanup(cleanup_tpl)
             if not cleanup_ok and gate_code is None:
-                gate_code = "G11_DESTRUCTIVE_CMD_FORBIDDEN"
-                exit_code = EXIT_G11
-                _ = cleanup_err
+                is_g11 = bool(cleanup_err and cleanup_err.startswith("Destructive cleanup"))
+                gate_code = (
+                    "G11_DESTRUCTIVE_CMD_FORBIDDEN" if is_g11 else "G12_POSTRUN_DEVICE_NOT_IDLE"
+                )
+                exit_code = EXIT_G11 if is_g11 else EXIT_G12
 
-        postrun_devices, all_devices_clean, device_probe_succeeded, all_devices_healthy = (
-            _probe_devices(
-                target_nodes,
-                probe_cmd=probe_cmd,
-                jump_cmd_template=jump_template,
-                env=exec_env,
-            )
-        )
+        devs, all_clean, dev_ok, all_healthy = ctx.probe_devices(probe_cmd)
+        run_active, act_ok = ctx.probe_active(active_cmd) if args.probe_only else (False, True)
+        probe_ok = bool(dev_ok and act_ok)
         if args.probe_only:
-            run_active, active_probe_succeeded = _probe_run_active(
-                target_nodes,
-                run_tag=run_tag,
-                case_id=case_id,
-                active_probe_cmd=active_probe_cmd,
-                jump_cmd_template=jump_template,
-                env=exec_env,
-            )
-            probe_succeeded = bool(device_probe_succeeded and active_probe_succeeded)
-        else:
-            run_active = False
-            probe_succeeded = bool(device_probe_succeeded)
-        healthy = bool(device_probe_succeeded and all_devices_healthy)
+            if not probe_ok and gate_code is None:
+                gate_code, exit_code = "G12_POSTRUN_DEVICE_NOT_IDLE", EXIT_G12
+        elif not all_clean and gate_code is None:
+            gate_code, exit_code = "G12_POSTRUN_DEVICE_NOT_IDLE", EXIT_G12
 
-        if not all_devices_clean and gate_code is None:
-            gate_code = "G12_POSTRUN_DEVICE_NOT_IDLE"
-            exit_code = EXIT_G12
-
-        finished_at = _utc_now_iso()
         receipt = {
             "schema_version": "v3",
             "run_tag": run_tag,
-            "nodes": target_nodes,
+            "nodes": nodes,
             "started_at": started_at,
-            "finished_at": finished_at,
+            "finished_at": datetime.now(UTC).isoformat(),
             "exit_code": exit_code,
             "timed_out": timed_out,
-            "interrupted": interrupted_flag[0],
+            "interrupted": stop.is_set(),
             "logs_pulled": logs_pulled,
             "engine_log_dir": str(log_dir),
             "pulled_files": pulled_files,
-            "postrun_devices": postrun_devices,
-            "all_devices_clean": all_devices_clean,
-            "probe_succeeded": probe_succeeded,
+            "cleanup_succeeded": cleanup_ok,
+            "cleanup_error": cleanup_err,
+            "postrun_devices": devs,
+            "all_devices_clean": all_clean,
+            "probe_succeeded": probe_ok,
             "run_active": run_active,
-            "healthy": healthy,
+            "healthy": bool(dev_ok and all_healthy),
             "gate_code": gate_code,
         }
-        if (
-            not args.probe_only
-            or args.out_json is not None
-            or args.log_dir is not None
-            or bool(log_dir_env)
-        ):
-            _atomic_write_json(out_json, receipt, run_tag)
+        if not args.probe_only or args.out_json or args.log_dir or log_dir_env:
+            _write_json(out_json, receipt, run_tag)
         if args.probe_only:
-            print(json.dumps(receipt, indent=2, sort_keys=False))
-
+            print(json.dumps(receipt, indent=2))
     return exit_code
 
 

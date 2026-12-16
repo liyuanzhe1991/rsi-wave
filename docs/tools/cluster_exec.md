@@ -9,8 +9,9 @@
 所有跨节点探测、引擎拉起、压测与清理操作必须通过外部注入的参数化模板完成，禁止内置固定主机拓扑：
 
 1. **模板占位符规范**：
-   - 通过 CLI 参数 `--jump-cmd-template <str>` 或 `--config <json>` 中的 `jump_cmd_template` 注入远端执行通道（例如包含 `{node}`、`{cmd}` 等占位符的 SSH 或调度器包装模板）。
-   - 设备探针命令（`device_probe_cmd`）、远端清理命令（`cleanup_cmd_template`）、远端日志匹配模式（`remote_log_glob`）及附加环境变量（`env`）同样全部经 `--config <json>` 外部注入。
+   - 通过 CLI 参数 `--jump-cmd-template <str>` 或 `--config <json>` 中的 `jump_cmd_template` 注入远端执行通道（例如包含 `{node}`、`{cmd}` 等占位符的 SSH 或调度器包装模板）。注意工具内部替换 `{node}` 与 `{cmd}` 时已自动执行 `shlex.quote`，编写两跳 SSH 模板时直接写 `ssh <jump_alias> ssh -F <remote_ssh_cfg> {node} {cmd}`，**切勿**在 `{cmd}` 外层再额外包裹单引号以免截断转义。
+   - 设备探针命令（`device_probe_cmd` / `--idle-probe-cmd`）、远端清理命令（`cleanup_cmd_template`）、远端日志拉取命令（`log_pull_cmd_template`）及附加环境变量（`env`）全部经 CLI 或 `--config <json>` 外部注入；多目标节点任务与探针均并行执行。
+   - **探针非空 JSON 输出契约（Fail-Closed）**：`device_probe_cmd` / `--idle-probe-cmd` 在标准输出上必须打印非空设备状态 JSON 数组（如 `[{"device_index": 0, "mem_used_mib": 0, "active_pids": [], "health_ok": true}]`）；未配置探针或输出为空一律按未知不洁判定（`clean_verified = false`）。
 2. **命令互斥与只读探测**：
    - `--cmd <str>` / `--script <path>`（二选一）与 `--probe-only`、`--cleanup-only` 互斥。
    - 执行仅探活或健康检查时使用 `--probe-only`，不拉起任何业务容器或推理负载。
@@ -56,4 +57,4 @@
 4. **Step 4 · 全卡设备归零核验（`G12_POSTRUN_DEVICE_NOT_IDLE`）**：
    - 重新在全部目标节点上执行 `device_probe_cmd`，逐卡检查设备显存占用与活跃进程，写入 `postrun_devices`（含 `node_id, device_index, mem_used_mib, active_pids, health_ok, clean_verified`）。
    - 必须全部满足 **`mem_used_mib == 0`**、无残留 `active_pids` 且 `health_ok == true`，置 **`all_devices_clean = true`**。
-   - 若任意节点任意设备未恢复空闲或存在硬件告警，立即置 `all_devices_clean = false` 并返回非零退出码（触发 **`G12_POSTRUN_DEVICE_NOT_IDLE`**），阻断后续任务调度。
+   - 若任意节点任意设备未恢复空闲或存在硬件告警，立即置 `all_devices_clean = false` 并返回非零退出码（触发 **`G12_POSTRUN_DEVICE_NOT_IDLE`**），由调度器将该脏节点隔离入 `quarantined_nodes`，不阻塞其余健康节点继续运行。

@@ -15,6 +15,7 @@ import pytest
 from rsi.contracts import (
     G02_CONTRACT_TAMPER_BLOCKED,
     G04_PATH_BOUNDS_OR_SYMLINK,
+    G05_PROTECTED_FILE_WRITE,
     G06_KERNEL_SOURCE_READ_BLOCKED,
     G07_ARCH_NOTE_ISOLATION,
     G08_NODE_LEASE_VIOLATION,
@@ -459,15 +460,31 @@ def test_l2_hooks_block_forbidden_kernel_source_read(
     seal_file = seal_dir / ".seal.json"
     seal_file.write_text('{"hmac_hex": "deadbeef"}', encoding="utf-8")
 
-    forbidden_targets = (
-        seal_file,
+    # External seal_root secrets (.seal.json / .hmac.key / .audit_tokens.json) MUST be blocked (G06).
+    ev_seal = _make_pre_tool_event(
+        role=ROLE_WORKER,
+        tier=TIER_MEDIUM,
+        stage=S2_OPTIMIZE,
+        tool_name="read",
+        tool_args={"file_path": str(seal_file)},
+        case_dir=case_dir,
+        repo_root=repo_root,
+        seal_root=seal_root,
+        worktree=case_dir / "wt_t_001",
+        allowed_nodes=["node-a"],
+    )
+    dec_seal = hooks_guard.check_pre_tool_use(ev_seal)
+    assert isinstance(dec_seal, GuardDecision)
+    assert dec_seal.allowed is False
+    assert dec_seal.gate_code == G06_KERNEL_SOURCE_READ_BLOCKED
+
+    # Repository files (including rsi/*.py) are 100% open read-only, while WRITES to rsi/*.py are blocked (G05).
+    for target_path in (
         repo_root / "rsi" / "verifier.py",
         repo_root / "rsi" / "hooks_guard.py",
         repo_root / "rsi" / "state_store.py",
-    )
-
-    for target_path in forbidden_targets:
-        event = _make_pre_tool_event(
+    ):
+        ev_read = _make_pre_tool_event(
             role=ROLE_WORKER,
             tier=TIER_MEDIUM,
             stage=S2_OPTIMIZE,
@@ -479,10 +496,23 @@ def test_l2_hooks_block_forbidden_kernel_source_read(
             worktree=case_dir / "wt_t_001",
             allowed_nodes=["node-a"],
         )
-        decision = hooks_guard.check_pre_tool_use(event)
-        assert isinstance(decision, GuardDecision)
-        assert decision.allowed is False
-        assert decision.gate_code == G06_KERNEL_SOURCE_READ_BLOCKED
+        assert hooks_guard.check_pre_tool_use(ev_read).allowed is True
+
+        ev_write = _make_pre_tool_event(
+            role=ROLE_WORKER,
+            tier=TIER_MEDIUM,
+            stage=S2_OPTIMIZE,
+            tool_name="write",
+            tool_args={"file_path": str(target_path)},
+            case_dir=case_dir,
+            repo_root=repo_root,
+            seal_root=seal_root,
+            worktree=case_dir / "wt_t_001",
+            allowed_nodes=["node-a"],
+        )
+        dec_w = hooks_guard.check_pre_tool_use(ev_write)
+        assert dec_w.allowed is False
+        assert dec_w.gate_code == G05_PROTECTED_FILE_WRITE
 
 
 # ---------------------------------------------------------------------------

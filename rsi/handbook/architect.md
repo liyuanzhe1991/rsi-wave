@@ -249,3 +249,42 @@
 2. **无键位与内存冲突**：确认本波全部 `launch_delta.json` 键位互斥、叠加设备内存峰值严格低于单设备容量红线；
 3. **无精度与探针漏标**：确认全部非逐元素改动均标 `pixelwise_exact: false`，全部新能力均附带四字段 `activation_proof`；
 4. **双通道同步落盘**：确认 `wave_manifest.json`（公开通道）、`shelved_hypotheses.json`（搁置台账）与 `python3 -m rsi arch-note --case <case_id> --write <md_file>`（仓外私有账本）三者口径完全一致后结束本轮规划。
+
+#### 波次执行后评审（Step 2.4 `architect_review`）显式批准契约
+当本波 `worker` / `profiler` 执行完毕唤醒你做合流审批时，微内核采用**严格显式白名单**（状态保持 `PENDING` 的任务绝不会被自动送入 `S3_INTEGRATE`）：
+- 对实测达标、允许进入 `S3_INTEGRATE` 合流的任务，必须在 `wave_manifest.json` 中将其任务卡 `status` 显式更新为 **`"APPROVED_FOR_S3"`**（并可同步填写顶层 `"approved_task_ids": ["<task_id>", ...]`）；
+- 对实测证伪、未达标或因健康节点不足（`unscheduled_insufficient_nodes`）需重排的任务，必须将其 `status` 显式标为 **`"SHELVED"`** 并登记至 `shelved_hypotheses.json`（若本波获批列表为空，系统将留在 `S2_OPTIMIZE` 进入下一 `attempt` 供你补派或调整拓扑）。
+
+#### 唯一输出交付物契约：`wave_manifest.json` 精确最小字段骨架
+```json
+{
+  "case_id": "<case_id>",
+  "round": 1,
+  "attempt": 1,
+  "s2_mode": "DEV_OPT",
+  "round_intent": "perf_optimization",
+  "base_trunk": {
+    "commit": "<40-hex>",
+    "commit_sha": "<40-hex>"
+  },
+  "approved_task_ids": [],
+  "drop_and_shelve_task_ids": [],
+  "tasks": [
+    {
+      "task_id": "<task_id>",
+      "role": "worker",
+      "status": "PENDING",
+      "node_count_requested": 1,
+      "pixelwise_exact": false,
+      "requires_natural_tau": false,
+      "activation_proof": {
+        "proof_type": "metric_counter",
+        "locator": "<exact_metric_or_pattern>",
+        "expected_predicate": "<e.g. count > 0>",
+        "forbidden_fallbacks": ["<silent_fallback_pattern>"]
+      }
+    }
+  ]
+}
+```
+字段约束：`s2_mode` 仅限 `"DEV_OPT" | "DEBUG_FIX"`；`round_intent` 仅限 `"architecture_bringup" | "perf_optimization"`；`tasks[].role` 仅限 `"worker" | "profiler"`；`tasks[].status` 规划期填 `"PENDING"`，评审期显式改为 `"APPROVED_FOR_S3"` 或 `"SHELVED"`（并同步更新顶层 `approved_task_ids` / 可选 `drop_and_shelve_task_ids`）；`node_count_requested` 为正整数；`pixelwise_exact` 与 `requires_natural_tau` 为严格 `bool`；`activation_proof.proof_type` 仅限 `"metric_counter" | "log_marker" | "profiler_symbol"`。

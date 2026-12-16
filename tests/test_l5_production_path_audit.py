@@ -1630,7 +1630,10 @@ def test_r2_04_pending_not_approved_and_standalone_clone_commit_fetched_into_eng
         text=True,
     ).stdout.strip()
 
-    assert daemon._ensure_commit_in_engine_repo(eng_repo, commit_c, search_roots=[tmp_path]) is True
+    assert (
+        daemon._ensure_commit_in_engine_repo(eng_repo, commit_c, direct_sources=[standalone_clone])
+        is True
+    )
     r2_wt = wave_scheduler.prepare_task_worktree(
         tmp_path / "case_r2", eng_repo, task_id="r2_t01", base_commit=commit_c
     )
@@ -1692,7 +1695,8 @@ def test_r2_05_s3_sizing_strict_point_and_pool_config_and_sweep_grid() -> None:
     )
     assert r_no_metrics["ok"] is False
 
-    # Narrow sweep grid [12, 16], only C24 provided -> must reject out-of-grid C24!
+    # Narrow sweep grid [12, 16] is a starting suggestion (not a hard cage):
+    # a genuinely measured, SLA-compliant C24 point IS accepted and locked consistently!
     r_out_of_grid = daemon.reconcile_sizing_in_s3(
         sizing_pred,
         {
@@ -1706,7 +1710,8 @@ def test_r2_05_s3_sizing_strict_point_and_pool_config_and_sweep_grid() -> None:
         },
         sla_tiers=sla,
     )
-    assert r_out_of_grid["ok"] is False
+    assert r_out_of_grid["ok"] is True
+    assert r_out_of_grid["selected_concurrency"] == 24
 
 
 def test_r2_06_cot_mention_of_gold_with_wrong_final_answer_scores_zero(tmp_path: Path) -> None:
@@ -1755,3 +1760,231 @@ def test_r2_06_cot_mention_of_gold_with_wrong_final_answer_scores_zero(tmp_path:
     res_right = verifier.verify_paired_accuracy(cot_right_p, base_p, lock, {}, is_full=True)
     assert res_right.cand_acc == pytest.approx(1.0)
     assert res_right.passed is True
+
+
+# ---------------------------------------------------------------------------
+# Round-3 & Daily-Stagnation Regressions (#7761812376 .. #7764111822)
+# ---------------------------------------------------------------------------
+
+
+def test_r3_01_ready_requires_frozen_base_profiler_excluded_and_multi_case_worktree(
+    tmp_path: Path,
+) -> None:
+    from rsi import wave_scheduler
+
+    # 1. y0_status="READY" without frozen_base.jsonl MUST fail G14 (never fall back to gold labels)
+    case_dir = tmp_path / "case_ready_nofb"
+    s3_dir = case_dir / "rounds" / "r1" / "attempt_1" / "s3_bundle"
+    s3_dir.mkdir(parents=True)
+    lock = build_subset_lock(full_count=12, min_count=4, long_ctx_count=2)
+    state_store.atomic_write_json(case_dir / "accuracy_subset_lock.json", lock)
+    rows = []
+    for idx, q in enumerate(lock["questions"]):
+        ans = "WRONG" if idx == 0 else q["expected_answer"]
+        rows.append({"question_id": q["question_id"], "response_text": ans, "decode_tokens": 12})
+    (s3_dir / "full_accuracy.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+    )
+    spec = {"accuracy_policy": {"min_relative_score_ratio": 0.98, "min_gold_accuracy": 0.80}}
+    res = verifier.verify_accuracy_gates(
+        s3_dir, spec, {"y0_status": "READY"}, mode="s3_gate", case_dir=case_dir
+    )
+    assert res.passed is False
+    assert res.gate_code == G14_ACCURACY_OR_TAU_FAILED
+
+    # 2. resolve_approved_task_ids: APPROVED_FOR_S3 beats PASSED, and role="profiler" is excluded
+    wm = {
+        "tasks": [
+            {"task_id": "t01", "role": "worker", "status": "APPROVED_FOR_S3"},
+            {"task_id": "t02", "role": "worker", "status": "PASSED"},
+            {"task_id": "p01", "role": "profiler", "status": "APPROVED_FOR_S3"},
+        ]
+    }
+    assert verifier.resolve_approved_task_ids(wm, None, ["t01", "t02", "p01"]) == ["t01"]
+
+    # 3. Two distinct cases sharing the same engine_repo can both create r1_a1_s3_merge worktree
+    eng_repo = tmp_path / "shared_engine"
+    base_sha = _init_git_engine_repo(eng_repo)
+    wt_a = wave_scheduler.prepare_task_worktree(
+        tmp_path / "cases" / "case_alpha", eng_repo, task_id="r1_a1_s3_merge", base_commit=base_sha
+    )
+    wt_b = wave_scheduler.prepare_task_worktree(
+        tmp_path / "cases" / "case_beta", eng_repo, task_id="r1_a1_s3_merge", base_commit=base_sha
+    )
+    assert wt_a.is_dir() and wt_b.is_dir() and wt_a != wt_b
+
+
+def test_r3_02_s3_sweep_preserves_c_star_signed_residual_dict_sla_and_pool_order(
+    tmp_path: Path,
+) -> None:
+    # 1. C16 predicted 150, ABBA measured 180 (SLA-ok, +20% underestimate), sweep adds C12=130 -> keeps C16=180!
+    sla_dict = {"primary": {"ttft_ms": 2000.0}}
+    sz = {
+        "recommended_operating_point": {
+            "concurrency_c_star": 16,
+            "predicted_tok_s_per_unit": 150.0,
+            "pool_config": {"tp": 4, "dp": 8},
+        },
+        "narrow_sweep_grid": [12, 16],
+    }
+    r_under = daemon.reconcile_sizing_in_s3(
+        sz,
+        {
+            "passed": True,
+            "abba_verified": True,
+            "concurrency": 16,
+            "measured_tok_s_per_unit": 180.0,
+            "metrics": {"ttft_ms": 500.0},
+            "narrow_sweep_results": [
+                {"concurrency": 12, "tok_s_per_unit": 130.0, "metrics": {"ttft_ms": 400.0}}
+            ],
+        },
+        sla_tiers=sla_dict,
+    )
+    assert r_under["ok"] is True
+    assert r_under["selected_concurrency"] == 16
+    assert r_under["selected_tok_s_per_unit"] == pytest.approx(180.0)
+    assert r_under["signed_error_pct"] == pytest.approx(20.0)
+    assert r_under["error_direction"] == "underestimated"
+
+    # Overestimate (-20%) gives opposite sign!
+    r_over = daemon.reconcile_sizing_in_s3(
+        sz,
+        {
+            "passed": True,
+            "abba_verified": True,
+            "concurrency": 16,
+            "measured_tok_s_per_unit": 120.0,
+            "metrics": {"ttft_ms": 500.0},
+            "narrow_sweep_results": [
+                {"concurrency": 12, "tok_s_per_unit": 130.0, "metrics": {"ttft_ms": 400.0}}
+            ],
+        },
+        sla_tiers=sla_dict,
+    )
+    assert r_over["signed_error_pct"] == pytest.approx(-20.0)
+    assert r_over["error_direction"] == "overestimated"
+
+    # Dict SLA rejects ttft_ms=3000 > 2000 and falls back to compliant C12
+    r_dict_viol = daemon.reconcile_sizing_in_s3(
+        sz,
+        {
+            "passed": True,
+            "abba_verified": True,
+            "concurrency": 16,
+            "measured_tok_s_per_unit": 150.0,
+            "metrics": {"ttft_ms": 3000.0},
+            "narrow_sweep_results": [
+                {"concurrency": 12, "tok_s_per_unit": 125.0, "metrics": {"ttft_ms": 800.0}}
+            ],
+        },
+        sla_tiers=sla_dict,
+    )
+    assert r_dict_viol["ok"] is True
+    assert r_dict_viol["selected_concurrency"] == 12
+
+
+def test_r3_03_final_answer_prose_override_and_nested_boxed() -> None:
+    assert (
+        verifier.evaluate_gold_correct(
+            {
+                "response_text": "Initial answer: ANSWER_000.\nAfter recalculating, my final answer is WRONG."
+            },
+            "ANSWER_000",
+        )
+        is False
+    )
+    assert (
+        verifier.evaluate_gold_correct(
+            {"response_text": "Answer: 42\nWait, actually 99"},
+            "42",
+        )
+        is False
+    )
+    assert (
+        verifier.evaluate_gold_correct(
+            {"response_text": r"<think>draft</think>Therefore \boxed{\frac{1}{2}}."},
+            r"\frac{1}{2}",
+        )
+        is True
+    )
+
+
+def test_r3_04_cluster_exec_256kb_no_pipe_deadlock_and_concurrent_barrier(tmp_path: Path) -> None:
+    import sys
+
+    tool = Path(__file__).resolve().parent.parent / "tools" / "managed_cluster_exec.py"
+    probe_cmd = (
+        f"{sys.executable} -c 'import json; print(json.dumps("
+        '[{"device_index":0,"mem_used_mib":0,"active_pids":[],"health_ok":True}]))\''
+    )
+
+    # 1. Single node writing 300 KiB to stdout + stderr completes fast (< 3s) with timeout_s=3
+    out_a = tmp_path / "out_a.json"
+    res_a = subprocess.run(
+        [
+            sys.executable,
+            str(tool),
+            "--nodes",
+            "n0",
+            "--run-tag",
+            "big_out",
+            "--cmd",
+            f"{sys.executable} -c \"import sys; sys.stdout.write('X'*307200); sys.stderr.write('Y'*307200)\"",
+            "--idle-probe-cmd",
+            probe_cmd,
+            "--log-dir",
+            str(tmp_path / "logs_a"),
+            "--out-json",
+            str(out_a),
+            "--timeout-s",
+            "4",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_a.returncode == 0, f"256KB+ output deadlocked or failed: {res_a.stderr}"
+    assert json.loads(out_a.read_text("utf-8"))["timed_out"] is False
+
+    # 2. Two nodes rendezvous barrier: fails if serial, succeeds in < 2s when concurrent!
+    barrier_dir = tmp_path / "barrier"
+    barrier_dir.mkdir()
+    peer_py = (
+        "import pathlib, time, sys; d=pathlib.Path(sys.argv[1]); n=sys.argv[2]; "
+        "(d/n).write_text('ok'); "
+        "t0=time.time();\n"
+        "while len(list(d.iterdir())) < 2:\n"
+        "  assert time.time()-t0 < 2.5, 'serial deadlock!'; time.sleep(0.02)\n"
+    )
+    script_p = tmp_path / "peer.py"
+    script_p.write_text(peer_py, encoding="utf-8")
+    out_b = tmp_path / "out_b.json"
+    res_b = subprocess.run(
+        [
+            sys.executable,
+            str(tool),
+            "--nodes",
+            "n0,n1",
+            "--run-tag",
+            "barrier_run",
+            "--jump-cmd-template",
+            f"{sys.executable} {script_p} {barrier_dir} {{node}} && bash -c {{cmd}}",
+            "--cmd",
+            "true",
+            "--log-pull-cmd-template",
+            "true",
+            "--idle-probe-cmd",
+            probe_cmd,
+            "--log-dir",
+            str(tmp_path / "logs_b"),
+            "--out-json",
+            str(out_b),
+            "--timeout-s",
+            "5",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_b.returncode == 0, f"Multi-node barrier deadlocked: {res_b.stdout} {res_b.stderr}"

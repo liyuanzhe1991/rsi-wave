@@ -72,3 +72,30 @@
   - `engine_logs/`（完整引擎运行日志）；
   - `accuracy_min.jsonl`（当 `pixelwise_exact: false` 时必填）。
 - **完成判据**：`python3 -m rsi verify-bundle --case <case_id> --mode module_bench --dir <task_run_dir>` 退出码为 `0`（`G13` 与 `G14` 均通过）且节点设备归零。
+
+#### `worker_result.json` 精确最小字段骨架
+```json
+{
+  "case_id": "<case_id>",
+  "task_id": "<task_id>",
+  "round": 1,
+  "attempt": 1,
+  "base_commit_sha": "<40-hex>",
+  "result_commit_sha": "<40-hex>",
+  "status": "PASS",
+  "pixelwise_exact": false,
+  "activation_verified": true,
+  "activation_proof": {
+    "proof_type": "metric_counter",
+    "locator": "<exact_metric_or_pattern>",
+    "expected_predicate": "<e.g. count > 0>",
+    "forbidden_fallbacks": ["<silent_fallback_pattern>"]
+  },
+  "performance_summary": {
+    "concurrency": 64,
+    "measured_tok_s_per_unit": 120.5
+  },
+  "counter_evidence": null
+}
+```
+字段约束：`base_commit_sha` 与 `result_commit_sha` 为 40 位 hex；`status` 仅限 `"PASS" | "FAIL"`；`pixelwise_exact` 为严格 `bool`，必须与 `wave_manifest.json` 任务卡声明一致，严禁篡改自证；`activation_verified` 为严格 `bool`；`activation_proof` 保持四字段结构，且真实证据必须落在 `engine_logs/` 或服务端导出中，微内核绝不采信 `worker_result.json` 自填计数器；无反证时 `counter_evidence` 置为 `null` 或省略，有反证时如实填报观测路径、源码行号与复现依据。

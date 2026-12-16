@@ -1,8 +1,4 @@
-"""Atomic state persistence, contract validation, external HMAC sealing, and token store.
-
-All secrets (``.hmac.key``, ``.seal.json``, ``architect_notes.md``, ``.audit_tokens.json``)
-live strictly outside the repository under ``<seal_root>/<case_instance_id>/``.
-"""
+"""Atomic state persistence, contract validation, external HMAC sealing, and token store."""
 
 from __future__ import annotations
 
@@ -17,298 +13,161 @@ import secrets
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NoReturn
 
-from rsi.contracts import (
-    G01_CASE_SPEC_INVALID,
-    G02_CONTRACT_TAMPER_BLOCKED,
-    G04_PATH_BOUNDS_OR_SYMLINK,
-    G07_ARCH_NOTE_ISOLATION,
-    G16_AUDITOR_REJECTED,
-    ROLE_ARCHITECT,
-    ROLES,
-    STAGES,
-    GateError,
-)
-from rsi.paths import get_seal_dir, resolve_case_path
+from rsi import contracts as C
+from rsi.paths import _res, get_seal_dir, resolve_case_path
 
-_CORE_SEALED_REL_PATHS: tuple[str, ...] = (
-    "case_spec.json",
-    "loop_state.json",
-    "e2e_ledger.jsonl",
-)
-_HMAC_KEY_FILENAME = ".hmac.key"
-_SEAL_FILENAME = ".seal.json"
-_ARCH_NOTE_FILENAME = "architect_notes.md"
-_AUDIT_TOKENS_FILENAME = ".audit_tokens.json"
-_AUDIT_TOKENS_LOCK = ".audit_tokens.lock"
+_G01, _G02 = C.G01_CASE_SPEC_INVALID, C.G02_CONTRACT_TAMPER_BLOCKED
+_G04, _G07, _G16 = C.G04_PATH_BOUNDS_OR_SYMLINK, C.G07_ARCH_NOTE_ISOLATION, C.G16_AUDITOR_REJECTED
+_CORE_SEALED = ("case_spec.json", "loop_state.json", "e2e_ledger.jsonl")
+_HMAC_KEY_FILE, _SEAL_FILE, _ARCH_NOTE_FILE = ".hmac.key", ".seal.json", "architect_notes.md"
+_TOKENS_FILE, _TOKENS_LOCK = ".audit_tokens.json", ".audit_tokens.lock"
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
-_VALID_SLA_OPS = frozenset({"lt", "lte", "gt", "gte", "<", "<=", ">", ">=", "eq", "=="})
-_PLACEHOLDER_STRINGS = frozenset({"<string>", "<uuid_string>", "TBD", "TODO", "CHANGEME"})
+_VALID_SLA_OPS = {"lt", "lte", "gt", "gte", "<", "<=", ">", ">=", "eq", "=="}
+_PLACEHOLDERS = {"<string>", "<uuid_string>", "TBD", "TODO", "CHANGEME"}
+
+
+def _fail(gate: str, msg: str, **data: Any) -> NoReturn:
+    raise C.GateError(gate, msg, data=data or None)
 
 
 def _utc_now_iso() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _sha256_file(path: Path) -> str:
+    with path.open("rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
+
+
+def _read_json(path: Path, gate: str, label: str) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise C.GateError(gate, f"Failed to parse {label}: {exc}") from exc
+
+
 def _atomic_write_bytes(target: Path, data: bytes, *, mode: int | None = None) -> Path:
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.is_symlink():
-        raise GateError(
-            G04_PATH_BOUNDS_OR_SYMLINK,
-            f"Refusing atomic write to symlink: {target}",
-        )
-    fd, tmp_name = tempfile.mkstemp(
-        dir=target.parent,
-        prefix=f".{target.name}.",
-        suffix=".tmp",
-    )
-    tmp_path = Path(tmp_name)
+        _fail(_G04, f"Refusing atomic write to symlink: {target}")
+    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    tp = Path(tmp)
     try:
         if mode is not None:
             os.fchmod(fd, mode)
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, target)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tp, target)
     except Exception:
         with contextlib.suppress(OSError):
-            tmp_path.unlink(missing_ok=True)
+            tp.unlink(missing_ok=True)
         raise
     return target
 
 
 def atomic_write_json(
-    target: Path,
-    payload: dict[str, Any] | list[Any],
-    *,
-    indent: int = 2,
-    mode: int | None = None,
+    target: Path, payload: dict[str, Any] | list[Any], *, indent: int = 2, mode: int | None = None
 ) -> Path:
     """Atomically write JSON via same-directory temp file + ``fsync`` + ``os.replace``."""
-    rendered = json.dumps(payload, ensure_ascii=False, indent=indent) + "\n"
-    return _atomic_write_bytes(target, rendered.encode("utf-8"), mode=mode)
+    raw = (json.dumps(payload, ensure_ascii=False, indent=indent) + "\n").encode("utf-8")
+    return _atomic_write_bytes(target, raw, mode=mode)
 
 
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while chunk := handle.read(65536):
-            digest.update(chunk)
-    return digest.hexdigest()
+def _is_str(v: Any) -> bool:
+    return isinstance(v, str) and bool(v.strip()) and v.strip() not in _PLACEHOLDERS
 
 
-def _is_nonempty_real_str(value: Any) -> bool:
-    if not isinstance(value, str):
-        return False
-    stripped = value.strip()
-    return bool(stripped) and stripped not in _PLACEHOLDER_STRINGS
-
-
-def _is_pos_int(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value > 0
-
-
-def _validate_nodes_list(raw_nodes: Any, field_name: str) -> list[str]:
-    if not isinstance(raw_nodes, list) or not raw_nodes:
-        raise GateError(
-            G01_CASE_SPEC_INVALID,
-            f"{field_name} must be a non-empty list of node identifiers",
-        )
-    cleaned: list[str] = []
-    for item in raw_nodes:
-        if not _is_nonempty_real_str(item):
-            raise GateError(
-                G01_CASE_SPEC_INVALID,
-                f"{field_name} contains invalid node identifier: {item!r}",
-            )
-        cleaned.append(item.strip())
-    return cleaned
+def _is_pos(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v > 0
 
 
 def load_case_spec(case_dir: Path) -> dict[str, Any]:
-    """Load and validate ``case_spec.json`` against RSI v3 contract invariants.
-
-    Accepts either a case directory containing ``case_spec.json`` or a direct
-    path to a ``.json`` spec file. Raises ``GateError(G01_CASE_SPEC_INVALID)``
-    on any missing required field, non-``"v3"`` framework version, legacy
-    stage/role enum, or invalid topology/SLA structure.
-    """
-    path = Path(case_dir)
-    spec_path = path if (path.is_file() or path.suffix == ".json") else (path / "case_spec.json")
-    if not spec_path.exists() or not spec_path.is_file():
-        raise GateError(
-            G01_CASE_SPEC_INVALID,
-            f"case_spec.json not found: {spec_path}",
-        )
-    try:
-        raw_text = spec_path.read_text(encoding="utf-8")
-        spec = json.loads(raw_text)
-    except (OSError, json.JSONDecodeError) as exc:
-        raise GateError(
-            G01_CASE_SPEC_INVALID,
-            f"Failed to parse case_spec.json: {exc}",
-        ) from exc
-
+    """Load and validate ``case_spec.json`` against RSI v3 contract invariants (raises G01)."""
+    p = Path(case_dir)
+    sp = p if (p.is_file() or p.suffix == ".json") else (p / "case_spec.json")
+    if not sp.is_file():
+        _fail(_G01, f"case_spec.json not found: {sp}")
+    spec = _read_json(sp, _G01, "case_spec.json")
     if not isinstance(spec, dict):
-        raise GateError(G01_CASE_SPEC_INVALID, "case_spec.json root must be a JSON object")
+        _fail(_G01, "case_spec.json root must be a JSON object")
+    if not _is_str(cid := spec.get("case_id")) or any(sep in cid for sep in ("/", "\\", "..")):
+        _fail(_G01, f"Invalid or missing case_id: {cid!r}")
+    if spec.get("framework_version") != "v3":
+        _fail(_G01, f"framework_version must be 'v3', got {spec.get('framework_version')!r}")
+    if spec.get("stage") is not None and spec["stage"] not in C.STAGES:
+        _fail(_G01, f"Unknown stage: {spec['stage']!r}")
+    for key, allowed in (("stages", C.STAGES), ("roles", C.ROLES)):
+        val = spec.get(key)
+        if val is not None and (not isinstance(val, list) or any(x not in allowed for x in val)):
+            _fail(_G01, f"Unknown {key}: {val!r}")
+    if not isinstance(bm := spec.get("benchmark"), dict) or not _is_str(bm.get("tool")):
+        _fail(_G01, "Missing or invalid 'benchmark.tool'")
+    if not (_is_str(bm.get("scenario")) or _is_str(bm.get("dataset") or bm.get("dataset_name"))):
+        _fail(_G01, "Missing required 'benchmark.scenario' or 'benchmark.dataset'")
+    sla = bm["sla_tiers"] if bm.get("sla_tiers") is not None else spec.get("sla_tiers")
+    if isinstance(sla, list) and sla:
+        for i, t in enumerate(sla):
+            if not isinstance(t, dict) or not t:
+                _fail(_G01, f"sla_tiers[{i}] must be non-empty object")
+            if "op" in t and t["op"] not in _VALID_SLA_OPS:
+                _fail(_G01, f"sla_tiers[{i}].op invalid: {t['op']!r}")
+            thr = t.get("threshold")
+            if "threshold" in t and (not isinstance(thr, (int, float)) or isinstance(thr, bool)):
+                _fail(_G01, f"sla_tiers[{i}].threshold must be numeric")
+    elif not (isinstance(sla, dict) and sla):
+        _fail(_G01, "Missing or invalid 'sla_tiers'")
 
-    case_id = spec.get("case_id")
-    if not _is_nonempty_real_str(case_id) or "/" in case_id or "\\" in case_id or ".." in case_id:
-        raise GateError(G01_CASE_SPEC_INVALID, f"Invalid or missing case_id: {case_id!r}")
-
-    fw_ver = spec.get("framework_version")
-    if fw_ver != "v3":
-        raise GateError(
-            G01_CASE_SPEC_INVALID,
-            f"framework_version must be 'v3', got {fw_ver!r}",
-        )
-
-    # Reject deprecated v2 stages or roles if declared in spec.
-    if spec.get("stage") is not None and spec["stage"] not in STAGES:
-        raise GateError(
-            G01_CASE_SPEC_INVALID,
-            f"Deprecated or unknown stage in case_spec.json: {spec['stage']!r}",
-        )
-    if spec.get("stages") is not None and (
-        not isinstance(spec["stages"], list) or any(s not in STAGES for s in spec["stages"])
-    ):
-        raise GateError(
-            G01_CASE_SPEC_INVALID,
-            f"Deprecated or unknown stages in case_spec.json: {spec['stages']!r}",
-        )
-    if spec.get("roles") is not None and (
-        not isinstance(spec["roles"], list) or any(r not in ROLES for r in spec["roles"])
-    ):
-        raise GateError(
-            G01_CASE_SPEC_INVALID,
-            f"Deprecated or unknown roles in case_spec.json: {spec['roles']!r}",
-        )
-
-    benchmark = spec.get("benchmark")
-    if not isinstance(benchmark, dict):
-        raise GateError(G01_CASE_SPEC_INVALID, "Missing or invalid 'benchmark' object")
-    if not _is_nonempty_real_str(benchmark.get("tool")):
-        raise GateError(G01_CASE_SPEC_INVALID, "Missing or invalid 'benchmark.tool'")
-    scenario = benchmark.get("scenario")
-    dataset = benchmark.get("dataset") or benchmark.get("dataset_name")
-    if not (_is_nonempty_real_str(scenario) or _is_nonempty_real_str(dataset)):
-        raise GateError(
-            G01_CASE_SPEC_INVALID,
-            "Missing required 'benchmark.scenario' or 'benchmark.dataset'",
-        )
-
-    # Support sla_tiers either under benchmark.sla_tiers or top-level sla_tiers.
-    sla_tiers = benchmark.get("sla_tiers")
-    if sla_tiers is None:
-        sla_tiers = spec.get("sla_tiers")
-    if isinstance(sla_tiers, list):
-        if not sla_tiers:
-            raise GateError(G01_CASE_SPEC_INVALID, "'sla_tiers' must be non-empty")
-        for idx, tier in enumerate(sla_tiers):
-            if not isinstance(tier, dict) or not tier:
-                raise GateError(
-                    G01_CASE_SPEC_INVALID,
-                    f"sla_tiers[{idx}] must be a non-empty object",
-                )
-            if "op" in tier and tier["op"] not in _VALID_SLA_OPS:
-                raise GateError(
-                    G01_CASE_SPEC_INVALID,
-                    f"sla_tiers[{idx}].op invalid: {tier['op']!r}",
-                )
-            if "threshold" in tier:
-                thr = tier["threshold"]
-                if not isinstance(thr, (int, float)) or isinstance(thr, bool):
-                    raise GateError(
-                        G01_CASE_SPEC_INVALID,
-                        f"sla_tiers[{idx}].threshold must be numeric",
-                    )
-    elif isinstance(sla_tiers, dict):
-        if not sla_tiers:
-            raise GateError(G01_CASE_SPEC_INVALID, "'sla_tiers' mapping must be non-empty")
-    else:
-        raise GateError(G01_CASE_SPEC_INVALID, "Missing or invalid 'sla_tiers'")
-
-    # Flexible heterogeneous hardware / node topology validation.
-    hw_sections: list[tuple[str, dict[str, Any]]] = []
-    for sec_name in ("target", "cluster", "hardware"):
-        sec_val = spec.get(sec_name)
-        if sec_val is not None:
-            if not isinstance(sec_val, dict):
-                raise GateError(G01_CASE_SPEC_INVALID, f"'{sec_name}' must be an object")
-            hw_sections.append((sec_name, sec_val))
-
-    has_valid_topology = False
-    for top_key in ("nodes", "allowed_nodes"):
-        if top_key in spec and spec[top_key] is not None:
-            _validate_nodes_list(spec[top_key], top_key)
-            has_valid_topology = True
-
-    for sec_name, sec in hw_sections:
-        for node_key in ("nodes", "allowed_nodes"):
-            if node_key in sec and sec[node_key] is not None:
-                _validate_nodes_list(sec[node_key], f"{sec_name}.{node_key}")
-                has_valid_topology = True
-        for int_key in ("node_count", "devices_per_node", "physical_device_count"):
-            if sec.get(int_key) is not None and not _is_pos_int(sec[int_key]):
-                raise GateError(
-                    G01_CASE_SPEC_INVALID,
-                    f"{sec_name}.{int_key} must be a positive integer",
-                )
-        if _is_pos_int(sec.get("physical_device_count")) or (
-            _is_pos_int(sec.get("node_count")) and _is_pos_int(sec.get("devices_per_node"))
-        ):
-            has_valid_topology = True
-
-    if not has_valid_topology:
-        raise GateError(
-            G01_CASE_SPEC_INVALID,
-            "Missing hardware nodes list or valid device topology (target/cluster/hardware)",
-        )
-
-    for opt_obj in ("accuracy_policy", "acceptance_policy"):
-        if opt_obj in spec and spec[opt_obj] is not None and not isinstance(spec[opt_obj], dict):
-            raise GateError(G01_CASE_SPEC_INVALID, f"'{opt_obj}' must be an object")
-
+    has_topo, secs = False, [("", spec)]
+    for nm in ("target", "cluster", "hardware", "accuracy_policy", "acceptance_policy"):
+        if (sv := spec.get(nm)) is not None:
+            if not isinstance(sv, dict):
+                _fail(_G01, f"'{nm}' must be an object")
+            if nm in ("target", "cluster", "hardware"):
+                secs.append((f"{nm}.", sv))
+    for pref, sec in secs:
+        for nk in ("nodes", "allowed_nodes"):
+            if (rn := sec.get(nk)) is not None:
+                if not isinstance(rn, list) or not rn or not all(_is_str(n) for n in rn):
+                    _fail(_G01, f"{pref}{nk} must be non-empty node identifiers")
+                has_topo = True
+        if pref:
+            for ik in ("node_count", "devices_per_node", "physical_device_count"):
+                if sec.get(ik) is not None and not _is_pos(sec[ik]):
+                    _fail(_G01, f"{pref}{ik} must be a positive integer")
+            cnt_ok = _is_pos(sec.get("node_count")) and _is_pos(sec.get("devices_per_node"))
+            has_topo = has_topo or _is_pos(sec.get("physical_device_count")) or cnt_ok
+    if not has_topo:
+        _fail(_G01, "Missing hardware nodes list or valid device topology")
     return spec
 
 
-def _load_or_create_hmac_key(seal_dir: Path, *, create: bool) -> bytes:
-    key_path = seal_dir / _HMAC_KEY_FILENAME
-    if key_path.is_symlink():
-        raise GateError(
-            G02_CONTRACT_TAMPER_BLOCKED,
-            f"HMAC key file must not be a symlink: {key_path}",
-        )
-    if key_path.exists():
-        raw = key_path.read_bytes().strip()
+def _hmac_key(seal_dir: Path, *, create: bool) -> bytes:
+    kp = seal_dir / _HMAC_KEY_FILE
+    if kp.is_symlink():
+        _fail(_G02, f"HMAC key must not be a symlink: {kp}")
+    if kp.exists():
         try:
-            key = bytes.fromhex(raw.decode("ascii"))
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise GateError(
-                G02_CONTRACT_TAMPER_BLOCKED,
-                f"Corrupted HMAC key file: {key_path}",
-            ) from exc
+            key = bytes.fromhex(kp.read_bytes().strip().decode("ascii"))
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            raise C.GateError(_G02, f"Corrupted HMAC key: {kp}") from exc
         if len(key) < 16:
-            raise GateError(G02_CONTRACT_TAMPER_BLOCKED, "HMAC key length insufficient")
+            _fail(_G02, "HMAC key length insufficient")
         return key
     if not create:
-        raise GateError(G02_CONTRACT_TAMPER_BLOCKED, f"Missing HMAC key file: {key_path}")
+        _fail(_G02, f"Missing HMAC key file: {kp}")
     key = secrets.token_bytes(32)
-    _atomic_write_bytes(key_path, (key.hex() + "\n").encode("ascii"), mode=0o600)
+    _atomic_write_bytes(kp, (key.hex() + "\n").encode("ascii"), mode=0o600)
     return key
 
 
-def _compute_manifest_hmac(key: bytes, manifest_body: dict[str, Any]) -> str:
-    canonical = json.dumps(
-        manifest_body,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-    ).encode("utf-8")
-    return hmac.new(key, canonical, hashlib.sha256).hexdigest()
+def _manifest_hmac(key: bytes, body: dict[str, Any]) -> str:
+    raw = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    return hmac.new(key, raw, hashlib.sha256).hexdigest()
 
 
 def seal_case(
@@ -318,222 +177,109 @@ def seal_case(
     extra_rel_paths: list[str] | None = None,
 ) -> dict[str, Any]:
     """Compute SHA-256 inventory & external HMAC-SHA256 seal in ``.seal.json``."""
-    case_real = Path(case_dir).expanduser().resolve(strict=False)
-    seal_dir = get_seal_dir(seal_root, case_instance_id, create=True)
-    key = _load_or_create_hmac_key(seal_dir, create=True)
-
-    rel_paths_to_seal: list[str] = []
-    seen: set[str] = set()
-
-    # Preserve previously sealed extra files so incremental re-seals keep them covered.
-    seal_path = seal_dir / _SEAL_FILENAME
-    if seal_path.exists() and not seal_path.is_symlink():
-        try:
-            prev_doc = json.loads(seal_path.read_text(encoding="utf-8"))
-            prev_files = prev_doc.get("files_sha256")
-            if isinstance(prev_files, dict):
-                for prev_rel in prev_files:
-                    if isinstance(prev_rel, str) and prev_rel not in seen:
-                        cand = case_real / prev_rel
-                        if cand.exists() and cand.is_file() and not cand.is_symlink():
-                            seen.add(prev_rel)
-                            rel_paths_to_seal.append(prev_rel)
-        except (OSError, json.JSONDecodeError):
-            pass
-
-    for core_rel in _CORE_SEALED_REL_PATHS:
-        if core_rel not in seen and (case_real / core_rel).exists():
-            seen.add(core_rel)
-            rel_paths_to_seal.append(core_rel)
-
-    for extra_rel in extra_rel_paths or []:
-        resolved_extra = resolve_case_path(
-            case_real,
-            case_real,
-            extra_rel,
-            must_exist=True,
-            expect_dir=False,
-        )
-        if not resolved_extra.is_file():
-            raise GateError(
-                G02_CONTRACT_TAMPER_BLOCKED,
-                f"Cannot seal non-file path: {extra_rel}",
-            )
-        norm_rel = resolved_extra.relative_to(case_real).as_posix()
-        if norm_rel not in seen:
-            seen.add(norm_rel)
-            rel_paths_to_seal.append(norm_rel)
-
-    if not rel_paths_to_seal:
-        raise GateError(
-            G02_CONTRACT_TAMPER_BLOCKED,
-            f"No sealable state files found under {case_real}",
-        )
-
-    files_sha256: dict[str, str] = {}
-    for rel in sorted(rel_paths_to_seal):
-        resolved_file = resolve_case_path(
-            case_real,
-            case_real,
-            rel,
-            must_exist=True,
-            expect_dir=False,
-        )
-        if not resolved_file.is_file():
-            raise GateError(
-                G02_CONTRACT_TAMPER_BLOCKED,
-                f"Sealed path is not a regular file: {rel}",
-            )
-        files_sha256[rel] = _sha256_file(resolved_file)
-
-    manifest_body: dict[str, Any] = {
-        "schema_version": "rsi.seal.v1",
-        "case_instance_id": case_instance_id,
-        "sealed_at": _utc_now_iso(),
-        "files_sha256": files_sha256,
-    }
-    hmac_hex = _compute_manifest_hmac(key, manifest_body)
-    seal_doc = {**manifest_body, "hmac_hex": hmac_hex}
-    atomic_write_json(seal_path, seal_doc, indent=2, mode=0o600)
-    return seal_doc
+    cr, sdir = _res(case_dir), get_seal_dir(seal_root, case_instance_id, create=True)
+    key, sp = _hmac_key(sdir, create=True), sdir / _SEAL_FILE
+    if sp.is_symlink():
+        _fail(_G02, f"Seal manifest is a symlink: {sp}")
+    rel_paths: set[str] = set()
+    if sp.exists():
+        prev_doc = _read_json(sp, _G02, f"seal manifest {sp}")
+        prev_files = prev_doc.get("files_sha256") if isinstance(prev_doc, dict) else None
+        for prev_rel in prev_files if isinstance(prev_files, dict) else ():
+            if not isinstance(prev_rel, str) or not prev_rel:
+                _fail(_G02, "Invalid entry in files_sha256")
+            try:
+                rp = resolve_case_path(cr, cr, prev_rel, must_exist=True, expect_dir=False)
+            except C.GateError as exc:
+                raise C.GateError(_G02, f"Previously sealed file missing: {prev_rel}") from exc
+            if (cr / prev_rel).is_symlink() or not rp.is_file():
+                _fail(_G02, f"Previously sealed file missing: {prev_rel}")
+            rel_paths.add(prev_rel)
+    rel_paths.update(c for c in _CORE_SEALED if (cr / c).exists())
+    for extra in extra_rel_paths or []:
+        ep = resolve_case_path(cr, cr, extra, must_exist=True, expect_dir=False)
+        if not ep.is_file():
+            _fail(_G02, f"Cannot seal non-file path: {extra}")
+        rel_paths.add(ep.relative_to(cr).as_posix())
+    if not rel_paths:
+        _fail(_G02, f"No sealable state files found under {cr}")
+    files_sha: dict[str, str] = {}
+    for rel in sorted(rel_paths):
+        rf = resolve_case_path(cr, cr, rel, must_exist=True, expect_dir=False)
+        if not rf.is_file():
+            _fail(_G02, f"Sealed path is not a regular file: {rel}")
+        files_sha[rel] = _sha256_file(rf)
+    body = {"schema_version": "rsi.seal.v1", "case_instance_id": case_instance_id}
+    body |= {"sealed_at": _utc_now_iso(), "files_sha256": files_sha}
+    doc = {**body, "hmac_hex": _manifest_hmac(key, body)}
+    atomic_write_json(sp, doc, indent=2, mode=0o600)
+    return doc
 
 
-def verify_hmac_seal(
-    case_dir: Path,
-    seal_root: Path,
-    case_instance_id: str,
-) -> dict[str, Any]:
+def verify_hmac_seal(case_dir: Path, seal_root: Path, case_instance_id: str) -> dict[str, Any]:
     """Verify ``.seal.json`` HMAC signature and every sealed file's SHA-256 digest."""
-    case_real = Path(case_dir).expanduser().resolve(strict=False)
-    seal_dir = get_seal_dir(seal_root, case_instance_id, create=False)
-    seal_path = seal_dir / _SEAL_FILENAME
-    if seal_path.is_symlink() or not seal_path.exists() or not seal_path.is_file():
-        raise GateError(
-            G02_CONTRACT_TAMPER_BLOCKED,
-            f"Missing or invalid seal manifest: {seal_path}",
-        )
-
-    key = _load_or_create_hmac_key(seal_dir, create=False)
-    try:
-        seal_doc = json.loads(seal_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise GateError(
-            G02_CONTRACT_TAMPER_BLOCKED,
-            f"Corrupted seal manifest {seal_path}: {exc}",
-        ) from exc
-
-    if not isinstance(seal_doc, dict):
-        raise GateError(G02_CONTRACT_TAMPER_BLOCKED, "Seal manifest root must be a JSON object")
-
-    stored_hmac = seal_doc.get("hmac_hex")
-    if not isinstance(stored_hmac, str) or len(stored_hmac) != 64:
-        raise GateError(G02_CONTRACT_TAMPER_BLOCKED, "Missing or malformed hmac_hex in seal")
-    if seal_doc.get("case_instance_id") != case_instance_id:
-        raise GateError(
-            G02_CONTRACT_TAMPER_BLOCKED,
-            "Seal case_instance_id mismatch",
-        )
-
-    manifest_body = {k: v for k, v in seal_doc.items() if k != "hmac_hex"}
-    expected_hmac = _compute_manifest_hmac(key, manifest_body)
-    if not hmac.compare_digest(expected_hmac, stored_hmac):
-        raise GateError(
-            G02_CONTRACT_TAMPER_BLOCKED,
-            "HMAC signature mismatch on .seal.json (tamper detected)",
-        )
-
-    files_sha256 = seal_doc.get("files_sha256")
-    if not isinstance(files_sha256, dict) or not files_sha256:
-        raise GateError(G02_CONTRACT_TAMPER_BLOCKED, "Seal manifest files_sha256 is empty")
-
-    for rel, expected_sha in files_sha256.items():
-        if not isinstance(rel, str) or not isinstance(expected_sha, str):
-            raise GateError(G02_CONTRACT_TAMPER_BLOCKED, "Invalid entry in files_sha256")
+    cr, sdir = _res(case_dir), get_seal_dir(seal_root, case_instance_id, create=False)
+    sp = sdir / _SEAL_FILE
+    if sp.is_symlink() or not sp.is_file():
+        _fail(_G02, f"Missing or invalid seal manifest: {sp}")
+    key, doc = _hmac_key(sdir, create=False), _read_json(sp, _G02, f"seal manifest {sp}")
+    if not isinstance(doc, dict) or doc.get("case_instance_id") != case_instance_id:
+        _fail(_G02, "Invalid seal manifest or case_instance_id mismatch")
+    if not isinstance(stored := doc.get("hmac_hex"), str) or len(stored) != 64:
+        _fail(_G02, "Missing or malformed hmac_hex in seal")
+    body = {k: v for k, v in doc.items() if k != "hmac_hex"}
+    if not hmac.compare_digest(_manifest_hmac(key, body), stored):
+        _fail(_G02, "HMAC signature mismatch on .seal.json (tamper detected)")
+    if not isinstance(files := doc.get("files_sha256"), dict) or not files:
+        _fail(_G02, "Seal manifest files_sha256 is empty")
+    for rel, exp in files.items():
+        if not isinstance(rel, str) or not isinstance(exp, str):
+            _fail(_G02, "Invalid entry in files_sha256")
         try:
-            file_path = resolve_case_path(
-                case_real,
-                case_real,
-                rel,
-                must_exist=True,
-                expect_dir=False,
-            )
-        except GateError as exc:
-            raise GateError(
-                G02_CONTRACT_TAMPER_BLOCKED,
-                f"Sealed file missing or invalid ({rel}): {exc.detail}",
-            ) from exc
-        if not file_path.is_file():
-            raise GateError(
-                G02_CONTRACT_TAMPER_BLOCKED,
-                f"Sealed target is not a file: {rel}",
-            )
-        actual_sha = _sha256_file(file_path)
-        if not hmac.compare_digest(actual_sha, expected_sha):
-            raise GateError(
-                G02_CONTRACT_TAMPER_BLOCKED,
-                f"SHA-256 mismatch for sealed file {rel} (tamper detected)",
-                data={"file": rel, "expected": expected_sha, "actual": actual_sha},
-            )
-
-    return seal_doc
+            fp = resolve_case_path(cr, cr, rel, must_exist=True, expect_dir=False)
+        except C.GateError as exc:
+            raise C.GateError(_G02, f"Sealed file missing ({rel}): {exc.detail}") from exc
+        if not fp.is_file():
+            _fail(_G02, f"Sealed target is not a file: {rel}")
+        if not hmac.compare_digest(act := _sha256_file(fp), exp):
+            _fail(_G02, f"SHA-256 mismatch for {rel}", file=rel, expected=exp, actual=act)
+    return doc
 
 
 def append_ledger_entry(
-    case_dir: Path,
-    seal_root: Path,
-    case_instance_id: str,
-    entry: dict[str, Any],
+    case_dir: Path, seal_root: Path, case_instance_id: str, entry: dict[str, Any]
 ) -> str:
     """Append a single canonical JSONL record to ``e2e_ledger.jsonl`` and re-seal."""
     if not isinstance(entry, dict):
         raise TypeError("Ledger entry must be a dict")
-    case_real = Path(case_dir).expanduser().resolve(strict=False)
-    case_real.mkdir(parents=True, exist_ok=True)
-    ledger_path = case_real / "e2e_ledger.jsonl"
-    if ledger_path.is_symlink():
-        raise GateError(
-            G04_PATH_BOUNDS_OR_SYMLINK,
-            f"Ledger file must not be a symlink: {ledger_path}",
-        )
-
-    line_str = json.dumps(entry, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-    line_bytes = line_str.encode("utf-8")
-    entry_sha256 = hashlib.sha256(line_bytes).hexdigest()
-
-    fd = os.open(ledger_path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o644)
+    cr = _res(case_dir)
+    cr.mkdir(parents=True, exist_ok=True)
+    lp = cr / "e2e_ledger.jsonl"
+    if lp.is_symlink():
+        _fail(_G04, f"Ledger file must not be a symlink: {lp}")
+    raw = json.dumps(entry, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode()
+    fd = os.open(lp, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o644)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         try:
-            size = os.fstat(fd).st_size
-            prefix = b""
-            if size > 0 and os.pread(fd, 1, size - 1) != b"\n":
-                prefix = b"\n"
-            os.write(fd, prefix + line_bytes + b"\n")
+            sz = os.fstat(fd).st_size
+            pref = b"\n" if (sz > 0 and os.pread(fd, 1, sz - 1) != b"\n") else b""
+            os.write(fd, pref + raw + b"\n")
             os.fsync(fd)
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
+    seal_case(cr, seal_root, case_instance_id)
+    return hashlib.sha256(raw).hexdigest()
 
-    seal_case(case_real, seal_root, case_instance_id)
-    return entry_sha256
 
-
-def check_arch_note_access(
-    actor_role: str,
-    target_path: Path | str | None = None,
-) -> None:
+def check_arch_note_access(actor_role: str, target_path: Path | str | None = None) -> None:
     """Enforce that only ``ROLE_ARCHITECT`` may read or write ``architect_notes.md``."""
-    if actor_role != ROLE_ARCHITECT:
-        raise GateError(
-            G07_ARCH_NOTE_ISOLATION,
-            f"Role {actor_role!r} is forbidden from accessing architect_notes.md "
-            f"(only {ROLE_ARCHITECT!r} is permitted)",
-            data={
-                "actor_role": actor_role,
-                "target_path": str(target_path) if target_path is not None else None,
-            },
-        )
+    if actor_role != C.ROLE_ARCHITECT:
+        tp = str(target_path) if target_path else None
+        msg = f"Role {actor_role!r} cannot access architect_notes.md"
+        _fail(_G07, msg, actor_role=actor_role, target_path=tp)
 
 
 def rw_arch_note(
@@ -548,35 +294,23 @@ def rw_arch_note(
     check_arch_note_access(actor_role)
     if mode not in ("read", "write"):
         raise ValueError(f"Unsupported mode: {mode!r}; expected 'read' or 'write'")
-
-    seal_dir = get_seal_dir(seal_root, case_instance_id, create=(mode == "write"))
-    note_path = seal_dir / _ARCH_NOTE_FILENAME
-    if note_path.is_symlink():
-        raise GateError(
-            G04_PATH_BOUNDS_OR_SYMLINK,
-            f"architect_notes.md must not be a symlink: {note_path}",
-        )
-
+    np = get_seal_dir(seal_root, case_instance_id, create=(mode == "write")) / _ARCH_NOTE_FILE
+    if np.is_symlink():
+        _fail(_G04, f"architect_notes.md must not be a symlink: {np}")
     if mode == "read":
-        if not note_path.exists():
-            return ""
-        return note_path.read_text(encoding="utf-8")
-
+        return np.read_text(encoding="utf-8") if np.exists() else ""
     if content is None:
         raise ValueError("content must be provided when mode='write'")
-    _atomic_write_bytes(note_path, content.encode("utf-8"), mode=0o600)
+    _atomic_write_bytes(np, content.encode("utf-8"), mode=0o600)
     return content
 
 
-def _normalize_run_dir(raw_run_dir: str) -> str:
-    """Canonicalize absolute run_dir paths (resolving OS symlinks like /var -> /private/var)."""
-    stripped = raw_run_dir.strip()
-    if not stripped:
+def _norm_rd(raw: str) -> str:
+    s = raw.strip()
+    if not s:
         return ""
-    candidate = Path(stripped).expanduser()
-    if candidate.is_absolute():
-        return str(candidate.resolve(strict=False))
-    return os.path.normpath(stripped)
+    c = Path(s).expanduser()
+    return str(c.resolve(strict=False)) if c.is_absolute() else os.path.normpath(s)
 
 
 def issue_or_consume_audit_token(
@@ -592,111 +326,56 @@ def issue_or_consume_audit_token(
     if action not in ("issue", "consume"):
         raise ValueError(f"Unsupported action: {action!r}; expected 'issue' or 'consume'")
     if not isinstance(commit_c, str) or not _COMMIT_SHA_RE.fullmatch(commit_c):
-        raise GateError(
-            G16_AUDITOR_REJECTED,
-            f"commit_c must be a 40-char hex SHA, got {commit_c!r}",
-        )
+        _fail(_G16, f"commit_c must be a 40-char hex SHA: {commit_c!r}")
     if not isinstance(run_dir, str) or not run_dir.strip():
-        raise GateError(G16_AUDITOR_REJECTED, "run_dir must be a non-empty string")
+        _fail(_G16, "run_dir must be a non-empty string")
+    cn, rdn = commit_c.lower(), _norm_rd(run_dir)
+    sdir = get_seal_dir(seal_root, case_instance_id, create=(action == "issue"))
+    if action == "consume" and not sdir.exists():
+        _fail(_G16, f"Seal directory missing: {sdir}")
+    tp, lp = sdir / _TOKENS_FILE, sdir / _TOKENS_LOCK
+    if tp.is_symlink() or lp.is_symlink():
+        _fail(_G04, "Audit token store/lock must not be a symlink")
 
-    commit_norm = commit_c.lower()
-    run_dir_norm = _normalize_run_dir(run_dir)
-
-    seal_dir = get_seal_dir(seal_root, case_instance_id, create=(action == "issue"))
-    if action == "consume" and not seal_dir.exists():
-        raise GateError(G16_AUDITOR_REJECTED, f"Seal directory missing: {seal_dir}")
-
-    tokens_path = seal_dir / _AUDIT_TOKENS_FILENAME
-    lock_path = seal_dir / _AUDIT_TOKENS_LOCK
-    if tokens_path.is_symlink() or lock_path.is_symlink():
-        raise GateError(
-            G04_PATH_BOUNDS_OR_SYMLINK,
-            "Audit token store or lock file must not be a symlink",
-        )
-
-    lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    lfd = os.open(lp, os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        fcntl.flock(lfd, fcntl.LOCK_EX)
         try:
+            doc: dict[str, Any] = {"schema_version": "rsi.audit_tokens.v1", "tokens": []}
+            if tp.exists():
+                ld = _read_json(tp, _G16, "audit token store")
+                if not isinstance(ld, dict) or not isinstance(ld.get("tokens"), list):
+                    _fail(_G16, "Malformed audit token store")
+                doc = ld
+            elif action == "consume":
+                _fail(_G16, "No audit tokens have been issued")
             if action == "issue":
-                doc: dict[str, Any] = {"schema_version": "rsi.audit_tokens.v1", "tokens": []}
-                if tokens_path.exists():
-                    try:
-                        loaded = json.loads(tokens_path.read_text(encoding="utf-8"))
-                        if isinstance(loaded, dict) and isinstance(loaded.get("tokens"), list):
-                            doc = loaded
-                    except (OSError, json.JSONDecodeError) as exc:
-                        raise GateError(
-                            G16_AUDITOR_REJECTED,
-                            f"Corrupted audit token store: {exc}",
-                        ) from exc
-
-                plaintext = secrets.token_hex(32)
-                token_sha256 = hashlib.sha256(plaintext.encode("utf-8")).hexdigest()
-                doc["tokens"].append(
-                    {
-                        "token_sha256": token_sha256,
-                        "run_dir": run_dir_norm,
-                        "commit_c": commit_norm,
-                        "issued_at": _utc_now_iso(),
-                        "used": False,
-                        "consumed_at": None,
-                    }
-                )
-                atomic_write_json(tokens_path, doc, indent=2, mode=0o600)
-                return plaintext
-
-            # action == "consume"
+                pt = secrets.token_hex(32)
+                th = hashlib.sha256(pt.encode()).hexdigest()
+                rec = {"token_sha256": th, "run_dir": rdn, "commit_c": cn}
+                rec |= {"issued_at": _utc_now_iso(), "used": False, "consumed_at": None}
+                doc["tokens"].append(rec)
+                atomic_write_json(tp, doc, indent=2, mode=0o600)
+                return pt
             if not isinstance(token, str) or not token.strip():
-                raise GateError(G16_AUDITOR_REJECTED, "Missing audit token")
-            if not tokens_path.exists():
-                raise GateError(G16_AUDITOR_REJECTED, "No audit tokens have been issued")
-
-            try:
-                doc = json.loads(tokens_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
-                raise GateError(
-                    G16_AUDITOR_REJECTED,
-                    f"Corrupted audit token store: {exc}",
-                ) from exc
-
-            records = doc.get("tokens") if isinstance(doc, dict) else None
-            if not isinstance(records, list):
-                raise GateError(G16_AUDITOR_REJECTED, "Malformed audit token store")
-
-            provided_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
-            matched_record: dict[str, Any] | None = None
-            for rec in records:
-                stored_hash = rec.get("token_sha256") if isinstance(rec, dict) else None
-                if isinstance(stored_hash, str) and hmac.compare_digest(stored_hash, provided_hash):
-                    matched_record = rec
-
-            if matched_record is None:
-                raise GateError(G16_AUDITOR_REJECTED, "Invalid audit token")
-            if matched_record.get("used") is True:
-                raise GateError(
-                    G16_AUDITOR_REJECTED,
-                    "Audit token has already been consumed (replay blocked)",
-                )
-            expected_commit = str(matched_record.get("commit_c") or "").lower()
-            if not hmac.compare_digest(expected_commit, commit_norm):
-                raise GateError(
-                    G16_AUDITOR_REJECTED,
-                    f"Audit token commit_c mismatch: expected {expected_commit}, got {commit_norm}",
-                )
-            expected_run_dir = _normalize_run_dir(str(matched_record.get("run_dir") or ""))
-            if expected_run_dir != run_dir_norm:
-                raise GateError(
-                    G16_AUDITOR_REJECTED,
-                    f"Audit token run_dir mismatch: expected {expected_run_dir}, "
-                    f"got {run_dir_norm}",
-                )
-
-            matched_record["used"] = True
-            matched_record["consumed_at"] = _utc_now_iso()
-            atomic_write_json(tokens_path, doc, indent=2, mode=0o600)
-            return provided_hash
+                _fail(_G16, "Missing audit token")
+            h, m = hashlib.sha256(token.encode()).hexdigest(), None
+            for r in doc["tokens"]:
+                ts = r.get("token_sha256") if isinstance(r, dict) else None
+                if isinstance(ts, str) and hmac.compare_digest(ts, h):
+                    m = r
+                    break
+            if m is None or m.get("used") is True:
+                _fail(_G16, "Invalid or already-consumed audit token")
+            exp_c = str(m.get("commit_c") or "").lower()
+            if not hmac.compare_digest(exp_c, cn):
+                _fail(_G16, f"Audit token commit_c mismatch: expected {exp_c}, got {cn}")
+            if (exp_rd := _norm_rd(str(m.get("run_dir") or ""))) != rdn:
+                _fail(_G16, f"Audit token run_dir mismatch: expected {exp_rd}, got {rdn}")
+            m["used"], m["consumed_at"] = True, _utc_now_iso()
+            atomic_write_json(tp, doc, indent=2, mode=0o600)
+            return h
         finally:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            fcntl.flock(lfd, fcntl.LOCK_UN)
     finally:
-        os.close(lock_fd)
+        os.close(lfd)

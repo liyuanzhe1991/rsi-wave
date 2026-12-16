@@ -47,3 +47,16 @@
 |---|---|---|
 | 常驻持久化状态 | `cases/<case_id>/sizing_model_state.json` | 原子落盘且 JSON Schema 合法；完整记录拟合系数、残差历史与待标定清单 |
 | `S3_INTEGRATE` 推荐文件 | `cases/<case_id>/rounds/r{N}/attempt_{M}/sizing_recommendation.json` | 原子落盘且 JSON Schema 合法；显式标注三类物理量；包含推荐分池配置、并发 `C*` 与窄区间 `Sweep` 回退网格 |
+
+#### `sizing_recommendation.json` 精确最小字段骨架
+```json
+{
+  "recommended_operating_point": {
+    "concurrency_c_star": 64,
+    "predicted_tok_s_per_unit": 120.5,
+    "pool_config": {}
+  },
+  "narrow_sweep_grid": [48, 64, 80]
+}
+```
+字段约束：`concurrency_c_star` 为正整数；`predicted_tok_s_per_unit` 为正浮点数；`pool_config` 为推荐分池/并发拓扑配置字典；`narrow_sweep_grid` 为整数数组，供 `ABBA` 预测失准或超 SLA 时受控窄扫，严禁越网格选点。

@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
-import inspect
 import json
 import math
 import os
 import re
 import shutil
-import subprocess
 import sys
 import time
 import urllib.error
@@ -23,68 +22,78 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from rsi import agent_runner, paths, state_store, verifier, wave_scheduler
+from rsi import agent_runner as AR
+from rsi import contracts as C
+from rsi import kb as KB
+from rsi import paths
+from rsi import state_store as SS
+from rsi import verifier as V
+from rsi import wave_scheduler as WS
+from rsi.agent_runner import _maybe_await, _repo_root_default
 from rsi.board import build_board_state
-from rsi.contracts import (
-    COUNTER_EVIDENCE_ROLES,
-    ENV_ALLOWED_NODES,
-    ENV_CASE_ID,
-    ENV_CLIENT_RAW_DIR,
-    ENV_DISABLE_CLIENT_WARMUP,
-    ENV_ENGINE_LOG_DIR,
-    ENV_ROLE,
-    ENV_RUN_ID,
-    ENV_TASK_ID,
-    ENV_TIER,
-    ENV_WORKTREE,
-    G03_CASE_STOPPED_BY_USER,
-    G13_ACTIVATION_PROOF_UNMET,
-    G14_ACCURACY_OR_TAU_FAILED,
-    G15_FORMAL_CONTRACT_VIOLATION,
-    G16_AUDITOR_REJECTED,
-    INLINE_CONTEXT_MAX_BYTES,
-    INTENT_BRINGUP,
-    INTENT_PERF_OPT,
-    ROLE_ARCHITECT,
-    ROLE_AUDITOR,
-    ROLE_E2E,
-    ROLE_IO_SCRIBE,
-    ROLE_PROFILER,
-    ROLE_SIZING,
-    ROLE_TIERS,
-    ROLE_WORKER,
-    S0_CONTRACT,
-    S1_PREPARE,
-    S2_MODE_DEBUG_FIX,
-    S2_MODE_DEV_OPT,
-    S2_OPTIMIZE,
-    S3_INTEGRATE,
-    S4_FORMAL,
-    Y0_NOT_RUNNABLE,
-    Y0_READY,
-    Y0_RUNNABLE,
-    BundleVerificationResult,
-    DaemonExitStatus,
-    FormalOutcome,
-    GateError,
-    S1Outcome,
-    S2Outcome,
-    S3Outcome,
-    SessionResult,
-)
 
 FormalExecFn = Callable[..., dict[str, Any] | Awaitable[dict[str, Any]]]
 RemoteProbeFn = Callable[..., dict[str, Any] | Awaitable[dict[str, Any]]]
 
-_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_G03, _G12, _G13 = (
+    C.G03_CASE_STOPPED_BY_USER,
+    C.G12_POSTRUN_DEVICE_NOT_IDLE,
+    C.G13_ACTIVATION_PROOF_UNMET,
+)
+_G14, _G15 = C.G14_ACCURACY_OR_TAU_FAILED, C.G15_FORMAL_CONTRACT_VIOLATION
+_G16 = C.G16_AUDITOR_REJECTED
+_wjson, _aledger, _git = SS.atomic_write_json, SS.append_ledger_entry, WS._git
+_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_E2E_DOCS = ("cluster_exec.md", "accuracy_harness.md", "aiperf.md")
+_FINAL_T = frozenset({"S4_FORMAL_PASS", "S4_FORMAL_REJECTED", "Y0_BASELINE", "Y0_NOT_RUNNABLE"})
+_DEFAULT_FORMAL_TIMEOUT_S = 7200.0
+_DEFAULT_CACHE_FLUSH_PATHS = ("/reset_cache", "/flush_cache", "/reset_prefix_cache")
+_DEFAULT_METRICS_PATH = "/metrics"
+_S3_OUTS = ("handoff_manifest.json", "engine_launch.sh", "client_bench.sh", "full_accuracy.jsonl")
+_CORE_F = ("case_spec.json", "loop_state.json", "e2e_ledger.jsonl")
+_CORE_F += ("sizing_model_state.json", "shelved_hypotheses.json")
+_CL_ROLES = frozenset({C.ROLE_PROFILER, C.ROLE_E2E, C.ROLE_WORKER})
+_NO_FAIL = {"present": False, "gate_code": None, "source_stage": None}
+_NO_FAIL |= {"summary": None, "receipt_path": None}
+_P_EP = 'engine_launch.sh MUST write ready instance URL JSON array to "$RSI_HEALTH_ENDPOINTS_FILE".'
+_P_S1 = (
+    "Generate y0_bundle, lock accuracy_subset_lock.json, and produce accuracy/frozen_base.jsonl "
+    f"when runnable. {_P_EP}"
+)
+_P_BF = "Original engine boot crashed in S1. Apply minimal semantically equivalent `boot_fix` "
+_P_BF += "(`boot_fix_applied.applied=true`), or confirm `y0_status='NOT_RUNNABLE'`."
+_P_SCR = "Distill large raw logs into round_context_brief.md; preserve exact errors and paths."
+_P_ABBA = "Run ABBA strictly on sizing_recommendation.json concurrency_c_star; "
+_P_ABBA += "if prediction holds and SLA is met, lock C* directly."
+_NR_D = {"baseline_available": False, "y0_status": C.Y0_NOT_RUNNABLE, "mode": "candidate_only"}
+_NR_D["instructions"] = "Evaluate candidate-only on C* with full SLA metrics; no gain_pct."
+_P_ABBA_NR = json.dumps(_NR_D)
+_P_SWEEP = "C* missed SLA/drifted; run narrow Sweep strictly on sizing narrow_sweep_grid."
+_ENV_KS = ("worktree", "allowed_nodes", "run_id", "engine_log_dir", "client_raw_dir")
+_ENV_KS += ("disable_client_warmup",)
+_DISP_KS = (
+    "s2_mode",
+    "round_intent",
+    "tool_docs",
+    "kb_nav",
+    "verify_cmd",
+    "inline_context",
+    "task_objective",
+)
+_SESS = {"arch": "architect_session_id", "sizing": "sizing_session_id"}
+_SESS["e2e"] = "e2e_s3_s4_session_id"
+_SKW = {"ic": "inline_context", "docs": "tool_docs", "kb": "kb_nav", "vcmd": "verify_cmd"}
+_SKW |= {"wt": "worktree", "nodes": "allowed_nodes", "rid": "run_id", "res": "resume_id"}
+_SKW |= {"elog": "engine_log_dir", "raw": "client_raw_dir", "rsm": "resume_scope_matches"}
 
 
 @dataclass(slots=True)
 class DaemonHooks:
     """Optional injectable callbacks for deterministic local simulation and testing."""
 
-    backend_runner: agent_runner.BackendRunner | None = None
-    cluster_exec_fn: wave_scheduler.ClusterExecFn | None = None
+    backend_runner: AR.BackendRunner | None = None
+    cluster_exec_fn: WS.ClusterExecFn | None = None
     formal_exec_fn: FormalExecFn | None = None
     remote_probe_fn: RemoteProbeFn | None = None
     engine_repo: Path | None = None
@@ -92,657 +101,570 @@ class DaemonHooks:
     max_followups: int = 2
 
 
-def _utc_now_iso() -> str:
+@dataclass(slots=True)
+class _Ctx:
+    cdir: Path
+    rroot: Path
+    sroot: Path
+    hooks: DaemonHooks | None
+    stage: str
+    ls: dict[str, Any]
+    wt: Path | None = None
+    nodes: list[str] | None = None
+    elog: Path | None = None
+    raw: Path | None = None
+
+    def docs(self, names: Sequence[str]) -> list[str]:
+        return [str(self.rroot / "docs/tools" / n) for n in names]
+
+    async def run(self, role: str, tid: str, inp=(), out=(), *, sess=None, **kw) -> C.SessionResult:
+        check_stop_state(self.cdir)
+        dkw = {_SKW.get(k, k): v for k, v in kw.items()}
+        dkw.setdefault("s2_mode", self.ls.get("s2_mode"))
+        dkw.setdefault("round_intent", self.ls.get("round_intent"))
+        if role in _CL_ROLES:
+            defs = {"worktree": self.wt, "allowed_nodes": self.nodes}
+            defs |= {"engine_log_dir": self.elog, "client_raw_dir": self.raw}
+            for k, v in defs.items():
+                if v is not None:
+                    dkw.setdefault(k, v)
+            dkw.setdefault("run_id", f"{self.cdir.name}_{tid}")
+        sk = _SESS.get(sess or "", sess)
+        sessions = self.ls.setdefault("active_agent_sessions", {})
+        if sk and "resume_id" not in dkw:
+            dkw["resume_id"] = sessions.get(sk)
+        ckw = {"role": role, "task_id": tid, "stage": self.stage, "input_paths": inp}
+        ckw |= {"output_paths": out, "repo_root": self.rroot, "hooks": self.hooks}
+        res = await _dispatch_role(self.cdir, **ckw, **dkw)
+        if sk:
+            sessions[sk] = res.session_id
+        return res
+
+    def save(self, extra: list[str] | None = None, s3_rec: Any = None) -> None:
+        _save_seal(self.cdir, self.ls, self.sroot, extra=extra, s3_rec=s3_rec)
+
+    def ledger(self, rid, et, rnd, att, sha, pdc, rdir, verd, **kw) -> str:
+        inst = str(self.ls["case_instance_id"])
+        return _write_ledger(
+            self.cdir, self.sroot, inst, rid, et, rnd, att, sha, pdc, rdir, verd, **kw
+        )
+
+    async def auditor(self, rdir: Path, sha: str, tid: str, inp, note: str):
+        ar_p = rdir / "audit_receipt.json"
+        if ar_p.exists() or ar_p.is_symlink():
+            if not ar_p.is_symlink():
+                existing = _rjson(ar_p)
+                ex_sha = str(
+                    (existing or {}).get("commit_c") or (existing or {}).get("commit_sha") or ""
+                ).strip()
+                ex_ver = str((existing or {}).get("verdict") or "").strip().upper()
+                if (
+                    isinstance(existing, dict)
+                    and ex_ver in {"PASS", "REJECT"}
+                    and bool(sha)
+                    and ex_sha.lower() == sha.lower()
+                ):
+                    return ar_p, existing
+            os.replace(ar_p, rdir / "audit_receipt.prev.json")
+        inst = str(self.ls["case_instance_id"])
+        tkw = {"action": "issue", "run_dir": str(rdir), "commit_c": sha}
+        tok = SS.issue_or_consume_audit_token(self.sroot, inst, **tkw)
+        vcmd = f"python3 -m rsi audit-sign --case {self.cdir.name} --run-dir {rdir}"
+        vcmd += f" --verdict <PASS|REJECT> --notes <md> --audit-token {tok}"
+        ic = f"{note} One-time audit token: {tok}"
+        await self.run(C.ROLE_AUDITOR, tid, inp, [ar_p], ic=ic, vcmd=vcmd)
+        return ar_p, d if isinstance(d := _rjson(ar_p), dict) else None
+
+    async def fail(
+        self,
+        rnd,
+        att,
+        gate,
+        ldir,
+        msg,
+        cat=None,
+        tids=None,
+        extra_evidence_paths: Sequence[Path] | None = None,
+    ) -> Path:
+        is_s3 = self.stage == C.S3_INTEGRATE
+        st: Literal["S3_INTEGRATE", "S4_FORMAL"] = C.S3_INTEGRATE if is_s3 else C.S4_FORMAL
+        fkw = {"failed_stage": st, "gate_code": gate, "raw_log_dir": ldir, "error_summary": msg}
+        fkw |= {"suspected_task_ids": tids, "failure_category": cat}
+        fkw |= {"extra_evidence_paths": extra_evidence_paths}
+        fkw |= {"repo_root": self.rroot, "seal_root": self.sroot, "hooks": self.hooks}
+        return await route_failure_to_debug_fix(self.cdir, rnd, att, **fkw)
+
+    async def formal(self, spec, bdir: Path, rdir: Path, rid: str, rnd: int, att: int):
+        fkw = {"bundle_dir": bdir, "run_dir": rdir, "run_id": rid, "run_tag": rid}
+        fkw |= {"round_id": rnd, "attempt_id": att, "seal_root": self.sroot}
+        fkw |= {"repo_root": self.rroot, "hooks": self.hooks}
+        return await _execute_six_step_formal_run(self.cdir, spec, self.ls, **fkw)
+
+
+def _now() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _repo_root_default() -> Path:
-    return Path(__file__).resolve().parent.parent
-
-
 def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
     with path.open("rb") as fh:
-        while chunk := fh.read(65536):
-            digest.update(chunk)
-    return digest.hexdigest()
+        return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
-async def _maybe_await(value: Any) -> Any:
-    if inspect.isawaitable(value):
-        return await value
-    return value
-
-
-def _read_json(path: Path, default: Any = None) -> Any:
-    if not path.exists():
-        return default
+def _rjson(path: Path, default: Any = None) -> Any:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text("utf-8")) if path.exists() else default
     except (OSError, json.JSONDecodeError):
         return default
 
 
-def _extract_spec_nodes(
-    spec: dict[str, Any], cluster_recon: dict[str, Any] | None = None
-) -> list[str]:
-    if isinstance(cluster_recon, dict):
-        recon_nodes = cluster_recon.get("nodes") or cluster_recon.get("allowed_nodes")
-        if isinstance(recon_nodes, list) and recon_nodes:
-            out: list[str] = []
-            for item in recon_nodes:
-                if isinstance(item, str) and item.strip():
-                    out.append(item.strip())
-                elif isinstance(item, dict):
-                    nid = str(
-                        item.get("node_id") or item.get("id") or item.get("name") or ""
-                    ).strip()
-                    if nid:
-                        out.append(nid)
-            if out:
-                return out
-
-    for key in ("nodes", "allowed_nodes"):
-        val = spec.get(key)
-        if isinstance(val, list) and val:
-            return [str(v).strip() for v in val if str(v).strip()]
-    for sec_name in ("target", "cluster", "hardware"):
-        sec = spec.get(sec_name)
-        if isinstance(sec, dict):
-            for key in ("nodes", "allowed_nodes"):
-                val = sec.get(key)
-                if isinstance(val, list) and val:
-                    return [str(v).strip() for v in val if str(v).strip()]
-    return []
+def _tail(text: str, n: int = C.INLINE_CONTEXT_MAX_BYTES) -> str:
+    b = text.encode("utf-8")
+    return text if len(b) <= n else b[-n:].decode("utf-8", errors="ignore")
 
 
-def _extract_physical_device_count(spec: dict[str, Any]) -> int:
-    for sec_name in ("target", "cluster", "hardware"):
-        sec = spec.get(sec_name)
-        if not isinstance(sec, dict):
-            continue
-        pdc = sec.get("physical_device_count")
-        if isinstance(pdc, int) and pdc > 0:
-            return pdc
-        nc = sec.get("node_count")
-        dpn = sec.get("devices_per_node")
-        if isinstance(nc, int) and isinstance(dpn, int) and nc > 0 and dpn > 0:
-            return nc * dpn
+def _nodes(spec: dict[str, Any], recon: dict[str, Any] | None = None) -> list[str]:
+    if isinstance(recon, dict) and (rn := WS.extract_node_ids(recon)):
+        return rn
+    return WS.extract_node_ids(spec, "target", "cluster", "hardware")
+
+
+def _pdc(spec: dict[str, Any]) -> int:
+    for k in ("target", "cluster", "hardware"):
+        if isinstance(s := spec.get(k), dict):
+            if isinstance(p := s.get("physical_device_count"), int) and p > 0:
+                return p
+            nc, dpn = s.get("node_count"), s.get("devices_per_node")
+            if isinstance(nc, int) and isinstance(dpn, int) and nc > 0 and dpn > 0:
+                return nc * dpn
     return 1
 
 
-def _load_loop_state(case_dir: Path) -> dict[str, Any]:
-    data = _read_json(case_dir / "loop_state.json")
-    if not isinstance(data, dict):
-        raise FileNotFoundError(f"loop_state.json not found or invalid in {case_dir}")
-    return data
+def _load_ls(cdir: Path) -> dict[str, Any]:
+    if not isinstance(d := _rjson(cdir / "loop_state.json"), dict):
+        raise FileNotFoundError(f"loop_state.json not found or invalid in {cdir}")
+    return d
 
 
-def _save_loop_state_and_seal(
-    case_dir: Path,
-    loop_state: dict[str, Any],
-    *,
-    seal_root: Path | None,
-    extra_rel_paths: list[str] | None = None,
-) -> None:
-    loop_state["updated_at"] = _utc_now_iso()
-    state_store.atomic_write_json(case_dir / "loop_state.json", loop_state)
-    _update_board_state(case_dir, loop_state)
-    resolved_seal_root = seal_root or paths.DEFAULT_SEAL_ROOT
-    instance_id = str(loop_state.get("case_instance_id") or "")
-    if instance_id:
-        state_store.seal_case(
-            case_dir,
-            resolved_seal_root,
-            instance_id,
-            extra_rel_paths=extra_rel_paths,
+def _save_seal(cdir: Path, ls: dict[str, Any], sroot: Path | None, *, extra=None, s3_rec=None):
+    ls["updated_at"] = _now()
+    _wjson(cdir / "loop_state.json", ls)
+    board = build_board_state(cdir)
+    if s3_rec is not None:
+        board["s3_sizing_reconciliation"] = s3_rec
+        _wjson(cdir / "board_state.json", board)
+    if inst := str(ls.get("case_instance_id") or ""):
+        SS.seal_case(cdir, sroot or paths.DEFAULT_SEAL_ROOT, inst, extra_rel_paths=extra)
+
+
+def _ptr(sha: str, bp: str, op: dict[str, Any], tps: float, ts: str, **kw) -> dict[str, Any]:
+    d = {"commit": sha, "bundle_path": bp, "operating_point": op, "tok_s_per_unit": tps}
+    return d | {"updated_at": ts} | kw
+
+
+def _write_ledger(cdir, sroot, inst, rid, et, rnd, att, sha, pdc, rdir, verd, **kw) -> str:
+    d: dict[str, Any] = {"schema_version": "rsi.e2e_ledger_entry.v1", "run_id": rid}
+    d |= {"case_id": cdir.name, "entry_type": et, "round": rnd, "attempt": att, "commit_sha": sha}
+    d |= {"base_trunk_sha": kw.pop("base_trunk_sha", None)}
+    d |= {"is_new_champion": kw.pop("is_new_champion", False)}
+    d |= {"tok_s_per_unit": kw.pop("tps", 0.0), "physical_device_count": pdc}
+    d |= {"sla_satisfied": kw.pop("sla_satisfied", False)}
+    d |= {"formal_metrics": kw.pop("metrics", {}), "accuracy_score": kw.pop("acc", 0.0)}
+    d |= {"audit_verdict": verd, "audit_receipt_sha256": kw.pop("audit_sha", None)}
+    return _aledger(cdir, sroot, inst, d | {"run_dir": rdir, "recorded_at": _now()} | kw)
+
+
+def _in_flight(kind, rid, rtag, rnd, att, rrel, bpath, sha, **kw) -> dict[str, Any]:
+    d = {"kind": kind, "run_id": rid, "run_tag": rtag, "round": rnd, "attempt": att}
+    return d | {"run_dir": rrel, "bundle_dir": bpath, "commit_c": sha} | kw
+
+
+def _ok(res: C.SessionResult, *req: Path, jdict: bool = False, label: str = "") -> bool:
+    ok = res.status == "COMPLETED" and res.exit_code == 0
+    for p in req if ok else ():
+        miss = not p.is_file() or p.stat().st_size == 0
+        if miss or (jdict and (not isinstance(d := _rjson(p), dict) or not d)):
+            ok = False
+    if label and not ok:
+        st = f"(status={res.status}, exit_code={res.exit_code}, error={res.error})"
+        raise RuntimeError(f"{label} failed {st}")
+    return ok
+
+
+async def _clean_nodes(cdir, spec, ls, nodes, rtag, elog, rroot, hooks) -> None:
+    q_set = set(ls.get("quarantined_nodes") or [])
+    ckw = {"case_id": cdir.name, "run_tag": rtag, "engine_log_dir": elog}
+    ckw |= {"quarantined_nodes": q_set, "cluster_exec_fn": hooks.cluster_exec_fn if hooks else None}
+    ckw |= {"spec": spec, "case_dir": cdir, "repo_root": rroot}
+    if (await WS.verify_node_clean_or_quarantine(nodes, **ckw)).newly_quarantined:
+        ls["quarantined_nodes"] = sorted(q_set)
+
+
+async def _reprobe_quarantined_nodes(
+    cdir: Path,
+    spec: dict[str, Any],
+    ls: dict[str, Any],
+    rroot: Path,
+    hooks: DaemonHooks | None,
+    log_dir: Path,
+    sroot: Path | None = None,
+) -> set[str]:
+    """Re-probe quarantined nodes when a real probe or cluster_exec_fn exists; release clean ones."""
+    q_set = {str(n).strip() for n in (ls.get("quarantined_nodes") or []) if str(n).strip()}
+    if not q_set:
+        return q_set
+    q_list = sorted(q_set)
+    recovered: set[str] = set()
+    if hooks and hooks.cluster_exec_fn:
+        probe_q: set[str] = set()
+        rcpt = await WS.verify_node_clean_or_quarantine(
+            q_list,
+            case_id=cdir.name,
+            run_tag=f"{cdir.name}_reprobe",
+            engine_log_dir=log_dir,
+            quarantined_nodes=probe_q,
+            cluster_exec_fn=hooks.cluster_exec_fn,
+            spec=spec,
+            case_dir=cdir,
+            repo_root=rroot,
+            action="probe_only",
         )
+        recovered = set(rcpt.clean_nodes) - set(rcpt.newly_quarantined)
+    else:
+        _, _, _, _, has_p = WS._resolve_cluster_exec_options(
+            spec=spec, case_dir=cdir, engine_log_dir=log_dir
+        )
+        if has_p:
+            pres = await _default_remote_probe(
+                q_list, f"{cdir.name}_reprobe", rroot, spec, cdir, log_dir, timeout_s=60.0
+            )
+            if pres.get("probe_succeeded") is True:
+                probe_q = set()
+                rcpt = WS._eval_cleanup(
+                    q_list,
+                    {
+                        "logs_pulled": True,
+                        "postrun_devices": pres.get("postrun_devices") or [],
+                        "all_devices_clean": pres.get("all_devices_clean") is True,
+                    },
+                    probe_q,
+                )
+                recovered = set(rcpt.clean_nodes) - set(rcpt.newly_quarantined)
+    if recovered:
+        q_set -= recovered
+        ls["quarantined_nodes"] = sorted(q_set)
+        _save_seal(cdir, ls, sroot)
+    return q_set
 
 
-def _update_board_state(
-    case_dir: Path,
-    loop_state: dict[str, Any],
-    *,
-    s3_reconciliation: dict[str, Any] | None = None,
-) -> Path:
-    """Delegate board_state.json projection to single-source `rsi.board.build_board_state`."""
-    del loop_state
-    board_payload = build_board_state(case_dir)
-    if s3_reconciliation is not None:
-        board_payload["s3_sizing_reconciliation"] = s3_reconciliation
-        return state_store.atomic_write_json(case_dir / "board_state.json", board_payload)
-    return case_dir / "board_state.json"
+def _resolve_kb_domain_files(rroot: Path, doms: Sequence[str]) -> list[str]:
+    return KB.resolve_domain_files(rroot / "kb/data", doms)
 
 
-# ---------------------------------------------------------------------------
-# Stop State Check (STRICTLY READ-ONLY — ZERO AUTO-STOP ANYWHERE IN MODULE)
-# ---------------------------------------------------------------------------
+def _sizing_kb_nav(rroot: Path, phase: Literal["s1", "s2", "s3"]) -> dict[str, Any]:
+    topics = ("sizing.workload_and_calibration", "sizing.capacity_and_pd_planning")
+    methods = {
+        "s1": (
+            "sizing.workload_and_calibration.trace_replay_and_arrival_modeling",
+            "sizing.workload_and_calibration.controlled_pd_stress_calibration",
+            "sizing.capacity_and_pd_planning.five_ceilings_and_kv_capacity",
+        ),
+        "s2": (
+            "sizing.workload_and_calibration.backsub_error_gate",
+            "sizing.capacity_and_pd_planning.five_ceilings_and_kv_capacity",
+            "sizing.capacity_and_pd_planning.pd_and_multistage_ratio_allocation",
+        ),
+        "s3": (
+            "sizing.capacity_and_pd_planning.pd_and_multistage_ratio_allocation",
+            "sizing.capacity_and_pd_planning.config_search_and_reconciliation",
+            "sizing.workload_and_calibration.backsub_error_gate",
+        ),
+    }[phase]
+    return {
+        "topic_files": _resolve_kb_domain_files(rroot, ("sizing", *topics)),
+        "entry_ids": [*topics, *methods],
+        "queries": [f"python3 -m rsi kb show {m}" for m in (*topics, *methods)],
+    }
+
+
+def _dedup_paths(items: Sequence[Path]) -> list[Path]:
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for p in items:
+        rp = p.resolve(strict=False)
+        if rp not in seen:
+            seen.add(rp)
+            out.append(p)
+    return out
+
+
+def _attempt_sort_key(path: Path) -> tuple[int, str]:
+    suffix = path.name.split("_", 1)[1] if "_" in path.name else ""
+    return (int(suffix) if suffix.isdigit() else -1, path.name)
+
+
+def _prev_attempt_dirs(cdir: Path, round_id: int, attempt_id: int) -> list[Path]:
+    cands: list[Path] = []
+    if (
+        attempt_id > 1
+        and (pa := cdir / "rounds" / f"r{round_id}" / f"attempt_{attempt_id - 1}").is_dir()
+    ):
+        cands.append(pa)
+    pr = cdir / "rounds" / f"r{round_id - 1}"
+    if round_id > 1 and pr.is_dir():
+        atts = sorted((p for p in pr.glob("attempt_*") if p.is_dir()), key=_attempt_sort_key)
+        if atts:
+            cands.append(atts[-1])
+    return cands
+
+
+def _prev_sizing_inputs(cdir: Path, round_id: int, attempt_id: int) -> list[Path]:
+    found: list[Path] = []
+    for pd in _prev_attempt_dirs(cdir, round_id, attempt_id):
+        for rel in ("sizing_recommendation.json", "s3_bundle/abba_verdict.json"):
+            if (p := pd / rel).is_file():
+                found.append(p)
+    return found
 
 
 def check_stop_state(case_dir: Path) -> None:
-    """Raise `GateError(G03_CASE_STOPPED_BY_USER)` iff user-written `stop_state.json` has `stopped=True`."""
-    stop_path = Path(case_dir) / "stop_state.json"
-    if not stop_path.exists():
-        return
-    data = _read_json(stop_path)
-    if isinstance(data, dict) and data.get("stopped") is True:
-        reason = str(data.get("reason") or "stopped by user")
-        raise GateError(
-            G03_CASE_STOPPED_BY_USER,
-            f"Case {Path(case_dir).name} is stopped by user: {reason}",
-            data={"stop_state_path": str(stop_path), "reason": reason},
-        )
-
-
-# ---------------------------------------------------------------------------
-# On-Demand `io_scribe` Routing Helpers (<= 16KB Inline vs > 16KB Offload)
-# ---------------------------------------------------------------------------
-
-
-def _dir_text_bytes(directory: Path) -> int:
-    if not directory.exists() or not directory.is_dir():
-        return 0
-    total = 0
-    for item in directory.rglob("*"):
-        if item.is_file() and not item.is_symlink():
-            try:
-                total += item.stat().st_size
-            except OSError:
-                pass
-    return total
+    """Raise `GateError(G03_CASE_STOPPED_BY_USER)` iff `stop_state.json` has `stopped=True`."""
+    sp = Path(case_dir) / "stop_state.json"
+    if isinstance(d := _rjson(sp), dict) and d.get("stopped") is True:
+        reason = str(d.get("reason") or "stopped by user")
+        msg = f"Case {Path(case_dir).name} is stopped by user: {reason}"
+        raise C.GateError(_G03, msg, data={"stop_state_path": str(sp), "reason": reason})
 
 
 def should_invoke_io_scribe(
     inline_text: str,
     raw_log_dirs: Sequence[Path] = (),
     *,
-    threshold_bytes: int = INLINE_CONTEXT_MAX_BYTES,
+    threshold_bytes: int = C.INLINE_CONTEXT_MAX_BYTES,
 ) -> bool:
     """Return True iff raw context/log volume exceeds the 16KB inline threshold."""
-    total_bytes = len(inline_text.encode("utf-8"))
-    for log_dir in raw_log_dirs:
-        total_bytes += _dir_text_bytes(Path(log_dir))
-    return total_bytes > threshold_bytes
+    total = len(inline_text.encode("utf-8"))
+    for d in raw_log_dirs:
+        if (p := Path(d)).is_dir():
+            for it in p.rglob("*"):
+                if it.is_file() and not it.is_symlink():
+                    with contextlib.suppress(OSError):
+                        total += it.stat().st_size
+    return total > threshold_bytes
 
 
-def _collect_round_context_payload(
-    case_dir: Path,
-    round_id: int,
-    attempt_id: int,
-    loop_state: dict[str, Any],
-) -> tuple[str, list[Path]]:
-    """Gather concise state, ledger tail, failure receipt, and frontline counter_evidence."""
-    parts: list[str] = [
-        (
-            f"Stage={loop_state.get('stage')} Round={round_id} Attempt={attempt_id} "
-            f"S2Mode={loop_state.get('s2_mode')} Y0Status={loop_state.get('y0_status')}"
-        ),
-        f"best_champion={json.dumps(loop_state.get('best_champion'), ensure_ascii=False)}",
-        f"working_trunk={json.dumps(loop_state.get('working_trunk'), ensure_ascii=False)}",
-    ]
-    raw_log_dirs: list[Path] = []
-
-    ledger_path = case_dir / "e2e_ledger.jsonl"
-    if ledger_path.exists():
-        lines = [ln for ln in ledger_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        if lines:
-            parts.append("Recent e2e_ledger entries:\n" + "\n".join(lines[-5:]))
-
-    # Check prior attempt failure receipt & module_runs (same round attempt-1 or previous round)
-    candidate_dirs: list[Path] = []
-    if attempt_id > 1:
-        candidate_dirs.append(case_dir / "rounds" / f"r{round_id}" / f"attempt_{attempt_id - 1}")
-    if round_id > 1:
-        prev_r_root = case_dir / "rounds" / f"r{round_id - 1}"
-        if prev_r_root.exists():
-            attempts = sorted(prev_r_root.glob("attempt_*"))
-            if attempts:
-                candidate_dirs.append(attempts[-1])
-
-    for prev_dir in candidate_dirs:
-        fr_path = prev_dir / "failure_receipt.json"
-        if fr_path.exists():
-            parts.append(
-                f"Previous failure_receipt ({fr_path}):\n{fr_path.read_text(encoding='utf-8')}"
-            )
-        for log_sub in (
-            prev_dir / "s4_run" / "engine_logs",
-            prev_dir / "s3_bundle" / "engine_logs",
-        ):
-            if log_sub.exists():
-                raw_log_dirs.append(log_sub)
-
-        mod_root = prev_dir / "module_runs"
-        if mod_root.exists():
-            for task_dir in sorted(mod_root.iterdir()):
-                if not task_dir.is_dir():
-                    continue
-                wr = _read_json(task_dir / "worker_result.json")
-                if isinstance(wr, dict):
-                    role = str(wr.get("role") or ROLE_WORKER)
-                    ce = wr.get("counter_evidence")
-                    if (
-                        role in COUNTER_EVIDENCE_ROLES
-                        and isinstance(ce, dict)
-                        and (ce.get("has_regression_or_anomaly") or ce.get("observations"))
-                    ):
-                        parts.append(
-                            f"counter_evidence ({task_dir / 'worker_result.json'}): "
-                            f"{json.dumps(ce, ensure_ascii=False)}"
-                        )
-                elog = task_dir / "engine_logs"
-                if elog.exists():
-                    raw_log_dirs.append(elog)
-
-    return "\n\n".join(parts), raw_log_dirs
+@dataclass(slots=True)
+class _RoundContext:
+    raw_ctx: str
+    raw_dirs: list[Path]
+    ce_paths: list[Path]
+    failure_receipt_paths: list[Path]
+    feedback_paths: list[Path]
+    ce_summary: str
+    ledger_tail: str
 
 
-def _extract_verified_concurrency(metrics: dict[str, Any]) -> int | None:
-    raw = metrics.get("concurrency")
-    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-        val = round(float(raw))
-        if val > 0:
-            return val
-    return None
+def _collect_round_context(cdir: Path, rid: int, aid: int, ls: dict[str, Any]) -> _RoundContext:
+    hdr = f"Stage={ls.get('stage')} Round={rid} Attempt={aid}"
+    hdr += f" S2Mode={ls.get('s2_mode')} Y0Status={ls.get('y0_status')}"
+    bc = json.dumps(ls.get("best_champion"), ensure_ascii=False)
+    wt = json.dumps(ls.get("working_trunk"), ensure_ascii=False)
+    parts: list[str] = [hdr, f"best_champion={bc}", f"working_trunk={wt}"]
+    raw_dirs: list[Path] = []
+    ce_paths: list[Path] = []
+    fr_paths: list[Path] = []
+    fb_paths: list[Path] = []
+    ce_lines: list[str] = []
+    ledger_tail = ""
+    lp = cdir / "e2e_ledger.jsonl"
+    if lp.exists() and (lns := [x for x in lp.read_text("utf-8").splitlines() if x.strip()]):
+        ledger_tail = "Recent e2e_ledger entries:\n" + "\n".join(lns[-5:])
+        parts.append(ledger_tail)
+    for pd in _prev_attempt_dirs(cdir, rid, aid):
+        if (fr := pd / "failure_receipt.json").is_file():
+            fr_paths.append(fr)
+            parts.append(f"Previous failure_receipt ({fr}):\n{fr.read_text('utf-8')}")
+        if (fb := pd / "s2_wave_feedback.json").is_file():
+            fb_paths.append(fb)
+            parts.append(f"Previous S2 wave feedback ({fb}):\n{fb.read_text('utf-8')}")
+        for sub in ("s4_run/engine_logs", "s3_bundle/engine_logs"):
+            if (sd := pd / sub).exists():
+                raw_dirs.append(sd)
+        if (mr := pd / "module_runs").exists():
+            for td in sorted(p for p in mr.iterdir() if p.is_dir()):
+                wp = td / "worker_result.json"
+                wr = _rjson(wp)
+                ce = wr.get("counter_evidence") if isinstance(wr, dict) else None
+                rs = str(wr.get("role") or C.ROLE_WORKER) if isinstance(wr, dict) else ""
+                has = isinstance(ce, dict) and bool(ce.get("has_regression_or_anomaly"))
+                ok_ce = has or (isinstance(ce, dict) and bool(ce.get("observations")))
+                if rs in C.COUNTER_EVIDENCE_ROLES and ok_ce:
+                    ce_paths.append(wp)
+                    line = f"counter_evidence ({wp}): {json.dumps(ce, ensure_ascii=False)}"
+                    ce_lines.append(line)
+                    parts.append(line)
+                if (el := td / "engine_logs").exists():
+                    raw_dirs.append(el)
+    if not fb_paths and isinstance(lfb := ls.get("last_s2_feedback"), dict) and lfb:
+        parts.append(f"Previous S2 wave feedback: {json.dumps(lfb, ensure_ascii=False)}")
+    ce_summary = "\n".join(ce_lines)
+    return _RoundContext(
+        "\n\n".join(parts), raw_dirs, ce_paths, fr_paths, fb_paths, ce_summary, ledger_tail
+    )
 
 
-def _ledger_has_final_run_id(case_dir: Path, run_id: str) -> bool:
-    ledger_path = case_dir / "e2e_ledger.jsonl"
-    if not ledger_path.is_file():
+def _ledger_has_final(cdir: Path, run_id: str) -> bool:
+    if not (lp := cdir / "e2e_ledger.jsonl").is_file():
         return False
-    try:
-        for line in ledger_path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            row = json.loads(line)
+    with contextlib.suppress(OSError, json.JSONDecodeError):
+        for ln in lp.read_text("utf-8").splitlines():
+            r = json.loads(ln) if ln.strip() else None
             if (
-                isinstance(row, dict)
-                and str(row.get("run_id") or "") == run_id
-                and str(row.get("entry_type") or "")
-                in {"S4_FORMAL_PASS", "S4_FORMAL_REJECTED", "Y0_BASELINE"}
+                isinstance(r, dict)
+                and r.get("run_id") == run_id
+                and r.get("entry_type") in _FINAL_T
             ):
                 return True
-    except (OSError, json.JSONDecodeError):
-        return False
     return False
 
 
-def _is_local_git_repo(candidate: Path) -> bool:
-    if not candidate.is_dir():
+def _ledger_has_y0(cdir: Path) -> bool:
+    if not (lp := cdir / "e2e_ledger.jsonl").is_file():
         return False
-    if (candidate / ".git").exists():
-        return True
-    proc = subprocess.run(
-        ["git", "-C", str(candidate), "rev-parse", "--git-dir"],
-        check=False,
-        capture_output=True,
-        text=True,
+    with contextlib.suppress(OSError, json.JSONDecodeError):
+        for ln in lp.read_text("utf-8").splitlines():
+            r = json.loads(ln) if ln.strip() else None
+            if isinstance(r, dict) and r.get("entry_type") in {"Y0_BASELINE", "Y0_NOT_RUNNABLE"}:
+                return True
+    return False
+
+
+def _is_git(p: Path) -> bool:
+    return p.is_dir() and (
+        (p / ".git").exists() or _git(p, "rev-parse", "--git-dir").returncode == 0
     )
-    return proc.returncode == 0
 
 
-def _coerce_local_repo_path(raw: Any, case_dir: Path) -> Path | None:
-    if isinstance(raw, Path):
-        cand = raw.expanduser()
-    elif isinstance(raw, str):
-        text = raw.strip()
-        if not text:
-            return None
-        if text.startswith("file://"):
-            text = urllib.parse.unquote(urllib.parse.urlparse(text).path)
-        elif "://" in text or (":" in text and "@" in text.split(":", 1)[0]):
-            return None
-        cand = Path(text).expanduser()
-    else:
-        return None
-
-    if not cand.is_absolute():
-        rel = (case_dir / cand).resolve()
-        if _is_local_git_repo(rel):
-            return rel
-    resolved = cand.resolve()
-    if _is_local_git_repo(resolved):
-        return resolved
-    return None
+def _has_sha(repo: Path, sha: str) -> bool:
+    s = str(sha or "").strip()
+    return (
+        bool(_SHA_RE.fullmatch(s))
+        and _git(repo, "cat-file", "-e", f"{s}^{{commit}}").returncode == 0
+    )
 
 
-def _resolve_engine_repo(
-    spec: dict[str, Any],
-    case_dir: Path,
-    hooks: DaemonHooks | None = None,
-) -> Path | None:
-    """Resolve the real local Git engine repository from hooks, case_spec, or case_dir/engine_src."""
-    if hooks is not None and hooks.engine_repo is not None:
+def _resolve_engine_repo(spec: dict[str, Any], cdir: Path, hooks=None) -> Path | None:
+    if hooks and hooks.engine_repo is not None:
         return Path(hooks.engine_repo).expanduser().resolve()
-
-    engine_sec = spec.get("engine") if isinstance(spec.get("engine"), dict) else {}
-    target_sec = spec.get("target") if isinstance(spec.get("target"), dict) else {}
-    for raw in (
-        engine_sec.get("src_dir"),
-        engine_sec.get("engine_src_dir"),
-        target_sec.get("engine_repo_url"),
-        target_sec.get("engine_src_dir"),
-        case_dir / "engine_src",
-    ):
-        resolved = _coerce_local_repo_path(raw, case_dir)
-        if resolved is not None:
-            return resolved
-    return None
-
-
-def _finite_float(val: Any) -> float | None:
-    """Return finite float for numeric non-bool values, else `None`."""
-    if isinstance(val, bool) or val is None:
-        return None
-    if isinstance(val, (int, float)):
-        num = float(val)
-        return num if math.isfinite(num) else None
-    if isinstance(val, str):
-        text = val.strip()
-        if not text:
-            return None
-        try:
-            num = float(text)
-        except ValueError:
-            return None
-        return num if math.isfinite(num) else None
-    return None
-
-
-def _positive_int(val: Any) -> int | None:
-    """Parse a strictly positive integer concurrency (rejecting `bool`), else `None`."""
-    if isinstance(val, bool) or val is None:
-        return None
-    if isinstance(val, int):
-        return val if val > 0 else None
-    if isinstance(val, float):
-        if math.isfinite(val) and val > 0 and val.is_integer():
-            return int(val)
-        return None
-    if isinstance(val, str):
-        text = val.strip()
-        if not text:
-            return None
-        if text[0] in ("c", "C") and text[1:].isdigit():
-            text = text[1:]
-        try:
-            parsed = int(text)
-        except ValueError:
-            return None
-        return parsed if parsed > 0 else None
-    return None
-
-
-def _git_has_commit(repo: Path, commit_sha: str) -> bool:
-    """Return True iff `commit_sha` resolves to a commit object in `repo`."""
-    sha = str(commit_sha or "").strip()
-    if not _COMMIT_SHA_RE.fullmatch(sha):
-        return False
-    proc = subprocess.run(
-        ["git", "-C", str(repo), "cat-file", "-e", f"{sha}^{{commit}}"],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    return proc.returncode == 0
-
-
-def _git_head_commit(repo: Path) -> str | None:
-    """Return the 40-char HEAD commit SHA of a local Git repo, or `None` if unavailable."""
-    proc = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "--verify", "HEAD^{commit}"],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode != 0:
-        return None
-    sha = proc.stdout.strip()
-    return sha if _COMMIT_SHA_RE.fullmatch(sha) else None
-
-
-def _is_git_repo_dir(path: Path) -> bool:
-    return (path / ".git").exists() or ((path / "HEAD").is_file() and (path / "objects").is_dir())
-
-
-def _iter_candidate_git_repos(search_roots: Sequence[Path | None]) -> list[Path]:
-    """Discover local Git repositories (including standalone clones & worktrees) up to depth 3."""
-    found: list[Path] = []
-    seen: set[Path] = set()
-    skip_names = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache"}
-
-    def _add(p: Path) -> None:
-        try:
-            rp = p.resolve()
-        except OSError:
-            return
-        if rp not in seen:
-            seen.add(rp)
-            found.append(rp)
-
-    for root in search_roots:
-        if root is None:
-            continue
-        try:
-            rpath = Path(root).resolve()
-        except OSError:
-            continue
-        if not rpath.is_dir():
-            continue
-        if _is_git_repo_dir(rpath):
-            _add(rpath)
-        queue: list[tuple[Path, int]] = [(rpath, 0)]
-        visited_dirs: set[Path] = {rpath}
-        while queue:
-            cur, depth = queue.pop(0)
-            if depth >= 3:
+    eng = spec.get("engine") if isinstance(spec.get("engine"), dict) else {}
+    tgt = spec.get("target") if isinstance(spec.get("target"), dict) else {}
+    raws = (eng.get("src_dir"), eng.get("engine_src_dir"), tgt.get("engine_repo_url"))
+    for raw in (*raws, tgt.get("engine_src_dir"), cdir / "engine_src"):
+        if isinstance(raw, Path):
+            p = raw.expanduser()
+        elif isinstance(raw, str) and (t := raw.strip()):
+            if t.startswith("file://"):
+                t = urllib.parse.unquote(urllib.parse.urlparse(t).path)
+            elif "://" in t or (":" in t and "@" in t.split(":", 1)[0]):
                 continue
-            try:
-                entries = sorted(cur.iterdir())
-            except OSError:
-                continue
-            for entry in entries:
-                if entry.name in skip_names or entry.is_symlink() or not entry.is_dir():
-                    continue
-                try:
-                    rentry = entry.resolve()
-                except OSError:
-                    continue
-                if rentry in visited_dirs:
-                    continue
-                visited_dirs.add(rentry)
-                if _is_git_repo_dir(rentry):
-                    _add(rentry)
-                    continue
-                queue.append((rentry, depth + 1))
-    return found
+            p = Path(t).expanduser()
+        else:
+            continue
+        if not p.is_absolute() and _is_git(rel := (cdir / p).resolve()):
+            return rel
+        if _is_git(res := p.resolve()):
+            return res
+    return None
 
 
 def _ensure_commit_in_engine_repo(
     engine_repo: Path,
-    commit_c: str,
-    search_roots: Sequence[Path | None] = (),
+    commit_sha: str,
+    direct_sources: Sequence[Path | str | None] = (),
 ) -> bool:
-    """Ensure `commit_c` exists in `engine_repo`; fetch from any local clone in `search_roots` if missing."""
-    resolved_engine = Path(engine_repo).resolve()
-    sha = str(commit_c or "").strip()
-    if not _COMMIT_SHA_RE.fullmatch(sha):
+    """Ensure `commit_sha` exists in `engine_repo`; fetch only from explicit `direct_sources`."""
+    eng, sha = Path(engine_repo).resolve(), str(commit_sha or "").strip()
+    if not _SHA_RE.fullmatch(sha):
         return False
-    if _git_has_commit(resolved_engine, sha):
+    if _has_sha(eng, sha):
         return True
-
-    candidates = _iter_candidate_git_repos(search_roots)
-    seen = set(candidates)
-    if resolved_engine.parent.is_dir():
-        try:
-            for entry in sorted(resolved_engine.parent.iterdir()):
-                if entry.is_dir() and not entry.is_symlink():
-                    rentry = entry.resolve()
-                    if rentry not in seen and _is_git_repo_dir(rentry):
-                        seen.add(rentry)
-                        candidates.append(rentry)
-        except OSError:
-            pass
-
-    for cand in candidates:
-        if cand == resolved_engine:
+    refs = ("+HEAD:refs/rsi-sync/head", "+refs/heads/*:refs/rsi-sync/heads/*")
+    for raw in direct_sources:
+        if not raw:
             continue
-        if not _git_has_commit(cand, sha):
+        src = Path(raw).expanduser().resolve()
+        if src == eng or not _is_git(src) or not _has_sha(src, sha):
             continue
-        subprocess.run(
-            ["git", "-C", str(resolved_engine), "fetch", str(cand), sha],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        if not _git_has_commit(resolved_engine, sha):
-            subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(resolved_engine),
-                    "fetch",
-                    str(cand),
-                    "+HEAD:refs/rsi-sync/head",
-                    "+refs/heads/*:refs/rsi-sync/heads/*",
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-        if _git_has_commit(resolved_engine, sha):
-            subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(resolved_engine),
-                    "update-ref",
-                    f"refs/rsi-commits/{sha}",
-                    sha,
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
+        _git(eng, "fetch", str(src), sha)
+        if not _has_sha(eng, sha):
+            _git(eng, "fetch", str(src), *refs)
+        if _has_sha(eng, sha):
+            _git(eng, "update-ref", f"refs/rsi-commits/{sha}", sha)
             return True
-    return _git_has_commit(resolved_engine, sha)
+    return False
 
 
-def _spec_requires_zero_cache(spec: dict[str, Any] | None) -> bool:
-    """Return True unless the formal contract explicitly disables zero-cache start."""
-    if not isinstance(spec, dict):
-        return True
-    bench_cfg = spec.get("benchmark") if isinstance(spec.get("benchmark"), dict) else {}
-    window_cfg = (
-        bench_cfg.get("formal_window") if isinstance(bench_cfg.get("formal_window"), dict) else {}
-    )
-    zc_flags = [
-        bench_cfg.get("zero_cache_required"),
-        window_cfg.get("zero_cache_required"),
-        bench_cfg.get("zero_cache_start"),
-    ]
-    explicit_zc = next((v for v in zc_flags if isinstance(v, bool)), True)
-    return explicit_zc is not False
+def _ffloat(v: Any) -> float | None:
+    if isinstance(v, bool) or v is None:
+        return None
+    try:
+        f = float(v.strip() if isinstance(v, str) else v)
+        return f if math.isfinite(f) else None
+    except (TypeError, ValueError):
+        return None
 
 
-def _resolve_base_commit(
-    wave_manifest: dict[str, Any],
-    loop_state: dict[str, Any],
-    spec: dict[str, Any],
-) -> str | None:
-    """Resolve a 40-char base commit SHA from wave_manifest -> working_trunk -> champion -> spec."""
-    base_trunk = (
-        wave_manifest.get("base_trunk") if isinstance(wave_manifest.get("base_trunk"), dict) else {}
-    )
-    working_trunk = (
-        loop_state.get("working_trunk") if isinstance(loop_state.get("working_trunk"), dict) else {}
-    )
-    best_champ = (
-        loop_state.get("best_champion") if isinstance(loop_state.get("best_champion"), dict) else {}
-    )
-    target_sec = spec.get("target") if isinstance(spec.get("target"), dict) else {}
-    engine_sec = spec.get("engine") if isinstance(spec.get("engine"), dict) else {}
-    for raw in (
-        base_trunk.get("commit"),
-        base_trunk.get("commit_sha"),
-        working_trunk.get("commit"),
-        working_trunk.get("commit_sha"),
-        best_champ.get("commit"),
-        best_champ.get("commit_sha"),
-        target_sec.get("base_commit"),
-        engine_sec.get("base_commit"),
-    ):
-        cand = str(raw or "").strip()
-        if _COMMIT_SHA_RE.fullmatch(cand):
-            return cand
+def _pos_int(v: Any, *, rnd: bool = False) -> int | None:
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, int):
+        return v if v > 0 else None
+    if isinstance(v, float) and math.isfinite(v) and v > 0:
+        if rnd:
+            return n if (n := round(v)) > 0 else None
+        return int(v) if v.is_integer() else None
+    if not rnd and isinstance(v, str) and (t := v.strip().lstrip("Cc")).isdigit():
+        return n if (n := int(t)) > 0 else None
     return None
 
 
-# ---------------------------------------------------------------------------
-# SLA & Anti-Cheat Comparison Math
-# ---------------------------------------------------------------------------
-
-
-def _parse_concurrency_key(raw: Any) -> int | None:
-    if isinstance(raw, int) and not isinstance(raw, bool):
-        return raw
-    if isinstance(raw, str):
-        cleaned = raw.strip().lstrip("Cc")
-        if cleaned.isdigit():
-            return int(cleaned)
+def _base_commit(wm: dict[str, Any], ls: dict[str, Any], spec: dict[str, Any]) -> str | None:
+    secs = (wm.get("base_trunk"), ls.get("working_trunk"), ls.get("best_champion"))
+    for sec in (*secs, spec.get("target"), spec.get("engine")):
+        if isinstance(sec, dict):
+            for k in ("commit", "commit_sha", "base_commit"):
+                if _SHA_RE.fullmatch(s := str(sec.get(k) or "").strip()):
+                    return s
     return None
 
 
-def _extract_optimal_point(
-    record: dict[str, Any],
-) -> tuple[int | None, float, bool, dict[int, float]]:
-    """Extract a version's true SLA-compliant optimal `(concurrency, tok_s_per_unit, sla_met, curve)`."""
+def _opt_point(rec: dict[str, Any]) -> tuple[int | None, float, bool, dict[int, float]]:
     curve: dict[int, float] = {}
-
-    points = record.get("points") or record.get("curve") or record.get("probed_points")
-    if isinstance(points, dict):
-        for k, v in points.items():
-            ck = _parse_concurrency_key(k)
-            if ck is None:
-                continue
-            if isinstance(v, (int, float)):
-                curve[ck] = float(v)
-            elif isinstance(v, dict):
-                if v.get("sla_met", True) is False or v.get("sla_satisfied", True) is False:
-                    continue
-                curve[ck] = float(v.get("tok_s_per_unit", 0.0))
-    elif isinstance(points, list):
-        for item in points:
-            if not isinstance(item, dict):
-                continue
-            if item.get("sla_met", True) is False or item.get("sla_satisfied", True) is False:
-                continue
-            ck = _parse_concurrency_key(item.get("concurrency"))
-            if ck is not None and "tok_s_per_unit" in item:
-                curve[ck] = float(item["tok_s_per_unit"])
+    pts = rec.get("points") or rec.get("curve") or rec.get("probed_points")
+    if isinstance(pts, dict):
+        items: Any = pts.items()
+    elif isinstance(pts, list):
+        items = [(it.get("concurrency"), it) for it in pts if isinstance(it, dict)]
     else:
-        # Also support compact dict like {"C16": 150, "C24": 125} or {16: 150, 24: 125}
-        for k, v in record.items():
-            ck = _parse_concurrency_key(k)
-            if ck is not None and isinstance(v, (int, float)):
-                curve[ck] = float(v)
-
+        items = rec.items()
+    for k, v in items:
+        if (ck := _pos_int(k)) is None:
+            continue
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            curve[ck] = float(v)
+        elif isinstance(v, dict) and "tok_s_per_unit" in v:
+            ok_s = v.get("sla_met", True) is not False and v.get("sla_satisfied", True) is not False
+            if ok_s:
+                curve[ck] = float(v["tok_s_per_unit"])
     if curve:
-        best_c = max(curve, key=lambda c: curve[c])
-        return best_c, curve[best_c], True, curve
-
-    op = record.get("operating_point") if isinstance(record.get("operating_point"), dict) else {}
-    opt_c = _parse_concurrency_key(
-        record.get("optimal_concurrency")
-        or record.get("concurrency")
-        or op.get("candidate_concurrency")
-        or op.get("concurrency")
-    )
-    score = float(record.get("tok_s_per_unit", 0.0) or 0.0)
-    sla_met = record.get("sla_satisfied", record.get("sla_met", True)) is not False
-    if opt_c is not None:
-        curve[opt_c] = score
-    return opt_c, score, sla_met, curve
+        bc = max(curve, key=curve.__getitem__)
+        return bc, curve[bc], True, curve
+    op = rec.get("operating_point") if isinstance(rec.get("operating_point"), dict) else {}
+    rc = rec.get("optimal_concurrency") or rec.get("concurrency")
+    oc = _pos_int(rc or op.get("candidate_concurrency") or op.get("concurrency"))
+    sc = float(rec.get("tok_s_per_unit", 0.0) or 0.0)
+    if oc is not None:
+        curve[oc] = sc
+    return oc, sc, rec.get("sla_satisfied", rec.get("sla_met", True)) is not False, curve
 
 
 def reconcile_champion_comparison(
@@ -752,155 +674,216 @@ def reconcile_champion_comparison(
     claimed_baseline_concurrency: int | None = None,
     claimed_baseline_tok_s_per_unit: float | None = None,
 ) -> dict[str, Any]:
-    """Compare baseline and candidate strictly at EACH version's own SLA-compliant optimal point.
-
-    Blocks mismatched-concurrency reporting (e.g. comparing candidate@C24 against suboptimal
-    baseline@C24 instead of baseline's true optimal baseline@C16) with
-    `GateError(G15_FORMAL_CONTRACT_VIOLATION)`.
-    """
-    base_c, base_opt, base_sla, base_curve = _extract_optimal_point(baseline)
-    cand_c, cand_opt, cand_sla, _ = _extract_optimal_point(candidate)
-
-    # Detect explicit mismatched-concurrency comparison attempts.
-    claim_c = claimed_baseline_concurrency
-    if claim_c is None:
-        claim_c = _parse_concurrency_key(
-            candidate.get("claimed_baseline_concurrency")
-            or candidate.get("compared_baseline_concurrency")
-            or candidate.get("baseline_compared_concurrency")
-        )
-    claim_score = claimed_baseline_tok_s_per_unit
-    if claim_score is None:
-        raw_claim_score = candidate.get(
-            "claimed_baseline_tok_s_per_unit",
-            candidate.get("baseline_compared_tok_s_per_unit"),
-        )
-        if raw_claim_score is not None:
-            claim_score = float(raw_claim_score)
-
-    if claim_c is not None and base_c is not None and claim_c != base_c:
-        sub_score = base_curve.get(claim_c)
-        if sub_score is None or sub_score < base_opt:
-            raise GateError(
-                G15_FORMAL_CONTRACT_VIOLATION,
-                f"Mismatched concurrency comparison blocked: baseline optimal is C{base_c}="
-                f"{base_opt}, refusing comparison against suboptimal C{claim_c}={sub_score}",
-                data={
-                    "baseline_optimal_concurrency": base_c,
-                    "baseline_optimal_tok_s_per_unit": base_opt,
-                    "claimed_baseline_concurrency": claim_c,
-                },
-            )
-
-    if claim_score is not None and claim_score < base_opt - 1e-9:
-        raise GateError(
-            G15_FORMAL_CONTRACT_VIOLATION,
-            f"Understated baseline comparison blocked: claimed {claim_score} < true optimal {base_opt}",
-            data={"claimed_baseline_tok_s_per_unit": claim_score, "true_optimal": base_opt},
-        )
-
-    delta = cand_opt - base_opt
-    delta_pct = (delta / base_opt * 100.0) if base_opt > 0 else 0.0
-    beats = bool(cand_sla and (not base_sla or cand_opt > base_opt))
-
-    return {
-        "baseline_optimal_concurrency": base_c,
-        "baseline_tok_s_per_unit": base_opt,
-        "candidate_optimal_concurrency": cand_c,
-        "candidate_tok_s_per_unit": cand_opt,
-        "delta_tok_s_per_unit": delta,
-        "delta_pct": round(delta_pct, 4),
-        "candidate_beats_baseline": beats,
-        "comparison_mode": "each_at_own_optimal_point",
-    }
+    """Compare baseline and candidate strictly at EACH version's own SLA-compliant optimal point."""
+    bc, bopt, bsla, bcurve = _opt_point(baseline)
+    cc, copt, csla, _ = _opt_point(candidate)
+    cl_c = claimed_baseline_concurrency
+    if cl_c is None:
+        rc = candidate.get("claimed_baseline_concurrency")
+        rc = rc or candidate.get("compared_baseline_concurrency")
+        cl_c = _pos_int(rc or candidate.get("baseline_compared_concurrency"))
+    cl_s = claimed_baseline_tok_s_per_unit
+    if cl_s is None:
+        rs = candidate.get("claimed_baseline_tok_s_per_unit")
+        rs = candidate.get("baseline_compared_tok_s_per_unit") if rs is None else rs
+        cl_s = float(rs) if rs is not None else None
+    diff_c = cl_c is not None and bc is not None and cl_c != bc
+    if diff_c and ((sub := bcurve.get(cl_c)) is None or sub < bopt):
+        msg = f"Mismatched concurrency comparison blocked: baseline optimal is C{bc}={bopt}"
+        msg += f", refusing C{cl_c}={sub}"
+        d = {"baseline_optimal_concurrency": bc, "baseline_optimal_tok_s_per_unit": bopt}
+        raise C.GateError(_G15, msg, data=d | {"claimed_baseline_concurrency": cl_c})
+    if cl_s is not None and cl_s < bopt - 1e-9:
+        msg = f"Understated baseline comparison blocked: claimed {cl_s} < true optimal {bopt}"
+        d = {"claimed_baseline_tok_s_per_unit": cl_s, "true_optimal": bopt}
+        raise C.GateError(_G15, msg, data=d)
+    delta, dpct = copt - bopt, round(((copt - bopt) / bopt * 100.0) if bopt > 0 else 0.0, 4)
+    res: dict[str, Any] = {"baseline_optimal_concurrency": bc, "baseline_tok_s_per_unit": bopt}
+    res |= {"candidate_optimal_concurrency": cc, "candidate_tok_s_per_unit": copt}
+    res |= {"delta_tok_s_per_unit": delta, "delta_pct": dpct}
+    res |= {"candidate_beats_baseline": bool(csla and (not bsla or copt > bopt))}
+    return res | {"comparison_mode": "each_at_own_optimal_point"}
 
 
-def _point_sla_satisfied(point: dict[str, Any], spec_stub: dict[str, Any]) -> bool:
-    bench = spec_stub.get("benchmark") if isinstance(spec_stub.get("benchmark"), dict) else {}
-    sla_tiers = bench.get("sla_tiers") if "sla_tiers" in bench else spec_stub.get("sla_tiers")
-    has_sla_tiers = bool(sla_tiers) if isinstance(sla_tiers, (list, dict)) else False
+def _op_cfg(p1: dict[str, Any] | None, p2: dict[str, Any] | None = None) -> dict[str, Any]:
+    srcs = []
+    for p in (p1, p2):
+        if isinstance(p, dict):
+            srcs.append(p)
+            if isinstance(op := p.get("operating_point"), dict):
+                srcs.append(op)
+    out: dict[str, Any] = {}
+    for k in ("pool_config", "split_config", "topology"):
+        if (val := next((s[k] for s in srcs if s.get(k) is not None), None)) is not None:
+            out[k] = dict(val) if isinstance(val, dict) else val
+    return out
 
-    if point.get("sla_satisfied") is False or point.get("sla_met") is False:
+
+def _pt_sla(pt: dict[str, Any], stub: dict[str, Any], has_sla: bool) -> bool:
+    if pt.get("sla_satisfied") is False or pt.get("sla_met") is False:
         return False
-
-    metrics = point.get("measured_metrics")
-    if not (isinstance(metrics, dict) and metrics):
-        metrics = point.get("metrics")
-    if isinstance(metrics, dict) and metrics:
-        return bool(verifier.evaluate_sla_tiers(metrics, spec_stub))
-
-    if has_sla_tiers:
-        return False
-    return point.get("sla_satisfied") is True or point.get("sla_met") is True
+    m = pt.get("measured_metrics")
+    m = m if (isinstance(m, dict) and m) else pt.get("metrics")
+    if isinstance(m, dict) and m:
+        return bool(V.evaluate_sla_tiers(m, stub))
+    return False if has_sla else (pt.get("sla_satisfied") is True or pt.get("sla_met") is True)
 
 
-def _extract_op_config_fields(
-    primary: dict[str, Any] | None,
-    fallback: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Extract operating-point config (`pool_config`, `split_config`, `topology`) from winning point."""
-    extracted: dict[str, Any] = {}
-    sources: list[dict[str, Any]] = []
-    for src in (primary, fallback):
-        if isinstance(src, dict):
-            sources.append(src)
-            nested = src.get("operating_point")
-            if isinstance(nested, dict):
-                sources.append(nested)
-    for key in ("pool_config", "split_config", "topology"):
-        for src in sources:
-            if key in src and src[key] is not None:
-                val = src[key]
-                extracted[key] = dict(val) if isinstance(val, dict) else val
-                break
-    return extracted
+def _extract_pt_metrics(pt: dict[str, Any]) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for mk in ("metrics", "measured_metrics"):
+        if isinstance(raw := pt.get(mk), dict):
+            for k, val in raw.items():
+                if (f := _ffloat(val)) is not None:
+                    out[str(k)] = f
+    if not out:
+        skip = {
+            "concurrency",
+            "candidate_concurrency",
+            "measured_concurrency",
+            "observed_concurrency",
+            "selected_concurrency",
+            "recommended_concurrency",
+            "tok_s_per_unit",
+            "measured_tok_s_per_unit",
+            "candidate_tok_s_per_unit",
+            "baseline_tok_s_per_unit",
+            "selected_tok_s_per_unit",
+            "predicted_tok_s_per_unit",
+            "sizing_error_pct",
+            "signed_error_pct",
+            "gain_pct",
+            "relative_gain_pct",
+            "sigma",
+            "accuracy_score",
+        }
+        for k, val in pt.items():
+            if k not in skip and (f := _ffloat(val)) is not None:
+                out[str(k)] = f
+    return out
 
 
-def _match_narrow_sweep_grid(
-    pt: dict[str, Any],
-    pt_c: int,
-    grid: list[Any] | None,
+def _extract_abba_measured_c(ad: dict[str, Any]) -> tuple[int | None, bool]:
+    """Extract measured ABBA concurrency without ever substituting recommended C*."""
+    vals: list[int | None] = []
+    for k in (
+        "measured_concurrency",
+        "observed_concurrency",
+        "concurrency",
+        "candidate_concurrency",
+    ):
+        if ad.get(k) is not None:
+            vals.append(_pos_int(ad[k]))
+    if vals:
+        valid = [v for v in vals if v is not None]
+        consistent = len(valid) == len(vals) and len(set(valid)) == 1
+        return (valid[0] if consistent else None), consistent
+    if isinstance(op := ad.get("operating_point"), dict):
+        for k in ("concurrency", "candidate_concurrency"):
+            if op.get(k) is not None:
+                pc = _pos_int(op[k])
+                return pc, pc is not None
+    for pk in ("probed_points", "points"):
+        raw = ad.get(pk)
+        if not isinstance(raw, list):
+            continue
+        abba_pts = [
+            p
+            for p in raw
+            if isinstance(p, dict)
+            and str(p.get("point_role") or "").strip().lower() in {"abba", "c_star"}
+        ]
+        if len(abba_pts) == 1:
+            pt = abba_pts[0]
+            rc = pt.get("concurrency")
+            pc = _pos_int(pt.get("candidate_concurrency") if rc is None else rc)
+            if pc is not None:
+                return pc, True
+    return None, False
+
+
+def _match_sweep_grid(
+    pc: int, pcfg: dict[str, Any], grid: list[Any] | None
 ) -> tuple[bool, dict[str, Any] | None]:
-    """Check whether probed sweep point `pt` (with concurrency `pt_c`) belongs to `narrow_sweep_grid`."""
-    if not isinstance(grid, list) or not grid:
+    if not grid:
         return True, None
-    if pt_c <= 0:
+    if pc <= 0:
         return False, None
-
-    pt_cfg = _extract_op_config_fields(pt)
-    for entry in grid:
-        if isinstance(entry, dict):
-            raw_ec = (
-                entry.get("concurrency")
-                if entry.get("concurrency") is not None
-                else entry.get("candidate_concurrency")
-            )
-            if raw_ec is None:
-                raw_ec = entry.get("concurrency_c_star")
-            entry_c = _positive_int(raw_ec)
-            if entry_c is None or entry_c != pt_c:
-                continue
-
-            entry_pool = entry.get("pool_config")
-            if (
-                isinstance(entry_pool, dict)
-                and entry_pool
-                and pt_cfg.get("pool_config") != entry_pool
-            ):
-                continue
-            entry_split = entry.get("split_config")
-            if (
-                isinstance(entry_split, dict)
-                and entry_split
-                and pt_cfg.get("split_config") != entry_split
-            ):
-                continue
-            return True, entry
-        else:
-            entry_c = _positive_int(entry)
-            if entry_c is not None and entry_c == pt_c:
-                return True, None
+    ckeys = ("concurrency", "candidate_concurrency", "concurrency_c_star")
+    for ent in grid:
+        if isinstance(ent, dict):
+            ec = next((ent[k] for k in ckeys if ent.get(k) is not None), None)
+            c_ok = True
+            for k in ("pool_config", "split_config"):
+                if isinstance(ev := ent.get(k), dict) and ev and pcfg.get(k) != ev:
+                    c_ok = False
+            if _pos_int(ec) == pc and c_ok:
+                return True, ent
+        elif _pos_int(ent) == pc:
+            return True, None
     return False, None
+
+
+def _point_dedup_key(concurrency: int, cfg: dict[str, Any]) -> tuple[int, str]:
+    pcfg = cfg.get("pool_config")
+    return (concurrency, json.dumps(pcfg if isinstance(pcfg, dict) else {}, sort_keys=True))
+
+
+def _signed_error_info(pred: float, obs: float | None) -> tuple[float | None, str]:
+    if pred <= 0 or obs is None or obs <= 0:
+        return None, "unknown"
+    signed = round((obs - pred) / pred * 100.0, 4)
+    if signed < 0:
+        return signed, "overestimated"
+    if signed > 0:
+        return signed, "underestimated"
+    return 0.0, "exact"
+
+
+def _record_sizing_calibration_feedback(
+    case_dir: Path,
+    round_id: int,
+    attempt_id: int,
+    rec: dict[str, Any],
+) -> dict[str, Any]:
+    """Append same-point C* signed calibration residual to `sizing_model_state.json`."""
+    ssp = case_dir / "sizing_model_state.json"
+    def_s = {"schema_version": "rsi.sizing_model_state.v1", "case_id": case_dir.name}
+    sst = d if isinstance(d := _rjson(ssp), dict) else def_s
+    c_star = _pos_int(rec.get("recommended_concurrency")) or 0
+    pred = v if (v := _ffloat(rec.get("predicted_tok_s_per_unit"))) and v > 0 else 0.0
+    obs = _ffloat(rec.get("observed_at_c_star_tok_s_per_unit"))
+    if obs is None and c_star > 0:
+        for pt in rec.get("probed_points") or ():
+            if (
+                isinstance(pt, dict)
+                and _pos_int(pt.get("concurrency")) == c_star
+                and (pv := _ffloat(pt.get("tok_s_per_unit")))
+                and pv > 0
+            ):
+                obs = pv
+                break
+    signed_err, err_dir = _signed_error_info(pred, obs)
+    ts = _now()
+    row: dict[str, Any] = {
+        "round": round_id,
+        "attempt": attempt_id,
+        "recorded_at": ts,
+        "c_star": c_star,
+        "recommended_concurrency": c_star,
+        "selected_concurrency": rec.get("selected_concurrency"),
+        "predicted_tok_s_per_unit": pred,
+        "observed_at_c_star_tok_s_per_unit": obs,
+        "selected_tok_s_per_unit": rec.get("selected_tok_s_per_unit"),
+        "signed_error_pct": signed_err,
+        "error_direction": err_dir,
+        "sizing_error_pct": rec.get("sizing_error_pct"),
+        "selection_method": rec.get("selection_method"),
+    }
+    if isinstance(rl := sst.setdefault("calibration_residuals", []), list):
+        rl.append(row)
+    _wjson(ssp, sst | {"updated_at": ts})
+    return row
 
 
 def reconcile_sizing_in_s3(
@@ -908,220 +891,158 @@ def reconcile_sizing_in_s3(
     abba_result: dict[str, Any],
     probed_points: list[dict[str, Any]] | None = None,
     *,
-    sla_tiers: list[dict[str, Any]] | None = None,
+    sla_tiers: list[dict[str, Any]] | dict[str, Any] | None = None,
     tolerance_pct: float = 10.0,
     y0_status: str | None = None,
 ) -> dict[str, Any]:
-    """Decide direct adoption of sizing `C*` vs narrow `Sweep` fallback in `S3_INTEGRATE`.
+    """Decide direct adoption of sizing `C*` vs narrow `Sweep` fallback in `S3_INTEGRATE`."""
+    sd = sizing_pred if isinstance(sizing_pred, dict) else {}
+    ad = abba_result if isinstance(abba_result, dict) else {}
+    rop = r if isinstance(r := sd.get("recommended_operating_point"), dict) else {}
+    rc0 = rop.get("concurrency_c_star")
+    cs = _pos_int(rop.get("concurrency") if rc0 is None else rc0) or 0
+    measured_c, c_consistent = _extract_abba_measured_c(ad)
+    cm = c_consistent and measured_c is not None and cs > 0 and measured_c == cs
+    pred = v if (v := _ffloat(rop.get("predicted_tok_s_per_unit"))) and v > 0 else 0.0
+    mkeys = ("measured_tok_s_per_unit", "candidate_tok_s_per_unit", "tok_s_per_unit")
+    meas = next((v for k in mkeys if (v := _ffloat(ad.get(k))) and v > 0), 0.0)
+    stub, has_sla = {"benchmark": {"sla_tiers": sla_tiers or []}}, bool(sla_tiers)
+    verdict = str(ad.get("verdict") or "").strip().upper()
+    bad_v = ad.get("passed") is False or ad.get("abba_verified") is False
+    efail = not ad or bad_v or verdict in {"FAIL", "REJECT"}
+    sla_ok = (not efail) and _pt_sla(ad, stub, has_sla)
+    obs_at_c_star: float | None = meas if (cm and meas > 0) else None
+    err = (
+        abs(meas - pred) / pred * 100.0
+        if (pred > 0 and meas > 0)
+        else (100.0 if (pred > 0 or meas > 0) else 0.0)
+    )
 
-    Rule: when `C*` matches prediction, matches the actual ABBA concurrency, and satisfies SLA
-    with real metrics, lock directly (NEVER default-probe higher concurrency). Only when SLA is
-    violated or prediction/concurrency is invalid, select strictly from compliant points inside
-    `narrow_sweep_grid` and return error residual for `sizing_model_state.json`.
-    """
-    sizing_dict = sizing_pred if isinstance(sizing_pred, dict) else {}
-    abba_dict = abba_result if isinstance(abba_result, dict) else {}
-    rec_op_raw = sizing_dict.get("recommended_operating_point")
-    rec_op = rec_op_raw if isinstance(rec_op_raw, dict) else {}
-
-    c_star = (
-        _positive_int(
-            rec_op.get("concurrency_c_star")
-            if rec_op.get("concurrency_c_star") is not None
-            else rec_op.get("concurrency")
+    def _mk(ok, method, sw, sc, stps, pts, cfg=None, obs_cs=None) -> dict[str, Any]:
+        eff_obs = obs_at_c_star if obs_cs is None else obs_cs
+        eff_err = (
+            abs(eff_obs - pred) / pred * 100.0
+            if (pred > 0 and eff_obs is not None and eff_obs > 0)
+            else err
         )
-        or 0
-    )
-
-    concurrency_matches_c_star = True
-    observed_abba_c: int | None = None
-    for c_key in ("concurrency", "candidate_concurrency"):
-        if c_key in abba_dict and abba_dict[c_key] is not None:
-            parsed_c = _positive_int(abba_dict[c_key])
-            if observed_abba_c is None and parsed_c is not None:
-                observed_abba_c = parsed_c
-            if parsed_c is None or parsed_c != c_star:
-                concurrency_matches_c_star = False
-    if observed_abba_c is None:
-        observed_abba_c = c_star
-
-    raw_pred_tps = _finite_float(rec_op.get("predicted_tok_s_per_unit"))
-    pred_tps = raw_pred_tps if (raw_pred_tps is not None and raw_pred_tps > 0.0) else 0.0
-
-    measured_tps = 0.0
-    for m_key in ("measured_tok_s_per_unit", "candidate_tok_s_per_unit", "tok_s_per_unit"):
-        val = _finite_float(abba_dict.get(m_key))
-        if val is not None and val > 0.0:
-            measured_tps = val
-            break
-
-    spec_stub = {"benchmark": {"sla_tiers": sla_tiers or []}}
-    verdict_str = str(abba_dict.get("verdict") or "").strip().upper()
-    explicit_fail = (
-        not abba_dict
-        or abba_dict.get("passed") is False
-        or abba_dict.get("abba_verified") is False
-        or verdict_str in {"FAIL", "REJECT"}
-    )
-    sla_met = (not explicit_fail) and _point_sla_satisfied(abba_dict, spec_stub)
-
-    if pred_tps > 0.0 and measured_tps > 0.0:
-        error_pct = abs(measured_tps - pred_tps) / pred_tps * 100.0
-        pred_accurate = error_pct <= tolerance_pct
-    else:
-        error_pct = 100.0 if (pred_tps > 0.0 or measured_tps > 0.0) else 0.0
-        pred_accurate = False
-
-    c_star_valid = (
-        not explicit_fail
-        and c_star > 0
-        and pred_tps > 0.0
-        and measured_tps > 0.0
-        and concurrency_matches_c_star
-        and sla_met
-        and pred_accurate
-    )
-
-    # Direct adoption: valid C* measurement + matching concurrency + accurate prediction + SLA -> lock C*.
-    if c_star_valid:
-        selected_cfg = _extract_op_config_fields(abba_dict, rec_op)
-        out: dict[str, Any] = {
-            "ok": True,
-            "selection_method": "abba_direct",
-            "sweep_triggered": False,
-            "recommended_concurrency": c_star,
-            "selected_concurrency": c_star,
-            "selected_tok_s_per_unit": measured_tps,
-            "predicted_tok_s_per_unit": pred_tps,
-            "sizing_error_pct": round(error_pct, 4),
-            "abba_verified": True,
-            "selected_config": selected_cfg,
-            "selected_pool_config": selected_cfg.get("pool_config"),
-            "probed_points": [
-                {
-                    "concurrency": c_star,
-                    "tok_s_per_unit": measured_tps,
-                    "sla_met": True,
-                    "point_role": "abba",
-                }
-            ],
+        signed_err, err_dir = _signed_error_info(pred, eff_obs)
+        o: dict[str, Any] = {"ok": ok, "selection_method": method, "sweep_triggered": sw}
+        o |= {
+            "abba_verified": ok,
+            "recommended_concurrency": cs,
+            "measured_concurrency": measured_c,
         }
-        if y0_status == Y0_NOT_RUNNABLE:
-            out["baseline_comparison_mode"] = "candidate_only_not_runnable"
-        return out
+        o |= {"selected_concurrency": sc, "selected_tok_s_per_unit": stps}
+        o |= {"predicted_tok_s_per_unit": pred, "observed_at_c_star_tok_s_per_unit": eff_obs}
+        o |= {"sizing_error_pct": round(eff_err, 4), "signed_error_pct": signed_err}
+        o |= {"error_direction": err_dir, "probed_points": pts}
+        if cfg is not None:
+            o |= {"selected_config": cfg, "selected_pool_config": cfg.get("pool_config")}
+        if ok and y0_status == C.Y0_NOT_RUNNABLE:
+            o["baseline_comparison_mode"] = "candidate_only_not_runnable"
+        return o
 
-    # Fallback: narrow Sweep across provided probed points, strictly constrained to narrow_sweep_grid.
-    raw_grid = sizing_dict.get("narrow_sweep_grid")
-    grid_list = raw_grid if isinstance(raw_grid, list) and raw_grid else None
-    points = list(probed_points or abba_dict.get("narrow_sweep_results") or [])
-    compliant: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
-    normalized_probed: list[dict[str, Any]] = [
-        {
-            "concurrency": observed_abba_c,
-            "tok_s_per_unit": measured_tps,
-            "sla_met": sla_met,
-            "point_role": "c_star",
+    direct = not efail and cs > 0 and pred > 0 and meas > 0 and cm and sla_ok
+    if direct and err <= tolerance_pct:
+        dcfg = _op_cfg(ad, rop)
+        pt0: dict[str, Any] = {
+            "concurrency": cs,
+            "tok_s_per_unit": meas,
+            "sla_met": True,
+            "point_role": "abba",
         }
-    ]
-    for pt in points:
+        if dm := _extract_pt_metrics(ad):
+            pt0["measured_metrics"] = dm
+        if "pool_config" in dcfg:
+            pt0["pool_config"] = dcfg["pool_config"]
+        return _mk(True, "abba_direct", False, cs, meas, [pt0], dcfg, obs_cs=meas)
+
+    grid = rg if isinstance(rg := sd.get("narrow_sweep_grid"), list) and rg else None
+    merged: dict[tuple[int, str], tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]] = {}
+    invalid_rows: list[dict[str, Any]] = []
+
+    if measured_c is not None and measured_c > 0 and meas > 0:
+        acfg = _op_cfg(ad, rop)
+        a_ig, a_ent = _match_sweep_grid(measured_c, acfg, grid)
+        arow: dict[str, Any] = {
+            "concurrency": measured_c,
+            "tok_s_per_unit": meas,
+            "sla_met": sla_ok,
+            "in_grid": a_ig,
+            "point_role": "abba",
+        }
+        if am := _extract_pt_metrics(ad):
+            arow["measured_metrics"] = am
+        for k in ("pool_config", "split_config", "topology"):
+            if k in acfg:
+                arow[k] = acfg[k]
+        merged[_point_dedup_key(measured_c, acfg)] = (arow, acfg, a_ent)
+
+    pt_tkeys = ("tok_s_per_unit", "measured_tok_s_per_unit", "candidate_tok_s_per_unit")
+    for pt in list(probed_points or ad.get("narrow_sweep_results") or []):
         if not isinstance(pt, dict):
             continue
-        pt_c = (
-            _positive_int(
-                pt.get("concurrency")
-                if pt.get("concurrency") is not None
-                else pt.get("candidate_concurrency")
-            )
-            or 0
-        )
-        raw_pt_tps = _finite_float(pt.get("tok_s_per_unit"))
-        pt_tps = raw_pt_tps if (raw_pt_tps is not None and raw_pt_tps > 0.0) else 0.0
-        pt_sla = _point_sla_satisfied(pt, spec_stub)
-        in_grid, matched_grid_entry = _match_narrow_sweep_grid(pt, pt_c, grid_list)
-        normalized_probed.append(
-            {
-                "concurrency": pt_c,
-                "tok_s_per_unit": pt_tps,
-                "sla_met": pt_sla,
-                "in_grid": in_grid,
-                "point_role": "narrow_sweep",
-            }
-        )
-        if in_grid and pt_sla and pt_c > 0 and pt_tps > 0.0:
-            compliant.append(
-                ({"concurrency": pt_c, "tok_s_per_unit": pt_tps, **pt}, matched_grid_entry)
-            )
-
-    if not compliant:
-        return {
-            "ok": False,
-            "selection_method": "narrow_sweep",
-            "sweep_triggered": True,
-            "recommended_concurrency": c_star,
-            "selected_concurrency": None,
-            "selected_tok_s_per_unit": 0.0,
-            "predicted_tok_s_per_unit": pred_tps,
-            "sizing_error_pct": round(error_pct, 4),
-            "abba_verified": False,
-            "probed_points": normalized_probed,
+        rc = pt.get("concurrency")
+        pc = _pos_int(pt.get("candidate_concurrency") if rc is None else rc) or 0
+        ptps = next((v for k in pt_tkeys if (v := _ffloat(pt.get(k))) and v > 0), 0.0)
+        psla = _pt_sla(pt, stub, has_sla)
+        pcfg = _op_cfg(pt, rop)
+        ig, ment = _match_sweep_grid(pc, pcfg, grid)
+        bcfg = _op_cfg(pt, ment or rop)
+        row: dict[str, Any] = {
+            "concurrency": pc,
+            "tok_s_per_unit": ptps,
+            "sla_met": psla,
+            "in_grid": ig,
+            "point_role": str(pt.get("point_role") or "narrow_sweep"),
         }
+        if pm := _extract_pt_metrics(pt):
+            row["measured_metrics"] = pm
+        for k in ("pool_config", "split_config", "topology"):
+            if k in bcfg:
+                row[k] = bcfg[k]
+        if pc <= 0 or ptps <= 0:
+            invalid_rows.append(row)
+            continue
+        key = _point_dedup_key(pc, bcfg)
+        if key not in merged:
+            merged[key] = (row, bcfg, ment)
+        else:
+            prev_row, _, _ = merged[key]
+            # Prefer compliant over non-compliant; if same compliance, keep higher throughput / newer measurement.
+            if (psla and not prev_row["sla_met"]) or (
+                psla == prev_row["sla_met"] and ptps >= float(prev_row["tok_s_per_unit"])
+            ):
+                merged[key] = (row, bcfg, ment)
 
-    best, best_grid_entry = max(compliant, key=lambda item: float(item[0]["tok_s_per_unit"]))
-    best_cfg = _extract_op_config_fields(best, best_grid_entry or rec_op)
-    if "pool_config" not in best_cfg and isinstance(rec_op.get("pool_config"), dict):
-        best_cfg["pool_config"] = dict(rec_op["pool_config"])
-    out = {
-        "ok": True,
-        "selection_method": "narrow_sweep",
-        "sweep_triggered": True,
-        "recommended_concurrency": c_star,
-        "selected_concurrency": int(best["concurrency"]),
-        "selected_tok_s_per_unit": float(best["tok_s_per_unit"]),
-        "predicted_tok_s_per_unit": pred_tps,
-        "sizing_error_pct": round(error_pct, 4),
-        "abba_verified": True,
-        "selected_config": best_cfg,
-        "selected_pool_config": best_cfg.get("pool_config"),
-        "probed_points": normalized_probed,
-    }
-    if y0_status == Y0_NOT_RUNNABLE:
-        out["baseline_comparison_mode"] = "candidate_only_not_runnable"
-    return out
+    npts = [r for r, _, _ in merged.values()] + invalid_rows
+    if obs_at_c_star is None and cs > 0:
+        for row, _, _ in merged.values():
+            if row["concurrency"] == cs and float(row["tok_s_per_unit"]) > 0:
+                obs_at_c_star = float(row["tok_s_per_unit"])
+                break
 
-
-def _record_sizing_calibration_feedback(
-    case_dir: Path,
-    *,
-    round_id: int,
-    attempt_id: int,
-    reconciliation: dict[str, Any],
-) -> None:
-    state_path = case_dir / "sizing_model_state.json"
-    state = _read_json(state_path)
-    if not isinstance(state, dict):
-        state = {"schema_version": "rsi.sizing_model_state.v1", "case_id": case_dir.name}
-    residuals = state.setdefault("calibration_residuals", [])
-    if isinstance(residuals, list):
-        residuals.append(
-            {
-                "round": round_id,
-                "attempt": attempt_id,
-                "recommended_concurrency": reconciliation.get("recommended_concurrency"),
-                "selected_concurrency": reconciliation.get("selected_concurrency"),
-                "predicted_tok_s_per_unit": reconciliation.get("predicted_tok_s_per_unit"),
-                "selected_tok_s_per_unit": reconciliation.get("selected_tok_s_per_unit"),
-                "sizing_error_pct": reconciliation.get("sizing_error_pct"),
-                "selection_method": reconciliation.get("selection_method"),
-                "recorded_at": _utc_now_iso(),
-            }
-        )
-    state["updated_at"] = _utc_now_iso()
-    state_store.atomic_write_json(state_path, state)
-
-
-# ---------------------------------------------------------------------------
-# Internal Agent Dispatch & 6-Step Pure-Python Formal Execution
-# ---------------------------------------------------------------------------
+    comp = [
+        (row, cfg, ent)
+        for row, cfg, ent in merged.values()
+        if row["sla_met"] and int(row["concurrency"]) > 0 and float(row["tok_s_per_unit"]) > 0
+    ]
+    if not comp:
+        return _mk(False, "narrow_sweep", True, None, 0.0, npts, obs_cs=obs_at_c_star)
+    best_row, best_cfg, best_ent = max(comp, key=lambda x: float(x[0]["tok_s_per_unit"]))
+    final_cfg = _op_cfg(best_cfg, best_ent or rop)
+    if "pool_config" not in final_cfg and isinstance(rop.get("pool_config"), dict):
+        final_cfg["pool_config"] = dict(rop["pool_config"])
+    return _mk(
+        True,
+        "narrow_sweep",
+        True,
+        int(best_row["concurrency"]),
+        float(best_row["tok_s_per_unit"]),
+        npts,
+        final_cfg,
+        obs_cs=obs_at_c_star,
+    )
 
 
 async def _dispatch_role(
@@ -1130,164 +1051,126 @@ async def _dispatch_role(
     role: str,
     task_id: str,
     stage: str,
-    s2_mode: str | None,
-    round_intent: str | None,
-    input_paths: list[str],
-    output_paths: list[str],
-    tool_docs: list[str] = (),
-    kb_nav: dict[str, Any] | None = None,
-    verify_cmd: str | None = None,
-    inline_context: str | None = None,
-    resume_id: str | None = None,
-    resume_scope_matches: bool = True,
-    worktree: Path | None = None,
-    allowed_nodes: Sequence[str] = (),
-    run_id: str = "",
-    engine_log_dir: Path | None = None,
-    client_raw_dir: Path | None = None,
-    disable_client_warmup: bool = False,
+    input_paths: Sequence[str | Path] = (),
+    output_paths: Sequence[str | Path] = (),
     repo_root: Path | None = None,
     hooks: DaemonHooks | None = None,
-) -> SessionResult:
-    tier = ROLE_TIERS[role]
-    resolved_repo = (repo_root or _repo_root_default()).resolve()
-    envelope_path = agent_runner.build_dispatch_envelope(
-        case_dir,
-        task_id=task_id,
-        role=role,
-        tier=tier,
-        stage=stage,
-        s2_mode=s2_mode,
-        round_intent=round_intent,
-        input_paths=list(input_paths),
-        kb_nav=dict(kb_nav or {}),
-        tool_docs=list(tool_docs),
-        output_paths=list(output_paths),
-        verify_cmd=verify_cmd,
-        inline_context=inline_context,
-        repo_root=resolved_repo,
-        worktree=worktree,
-        allowed_nodes=allowed_nodes,
-        run_id=run_id,
-        engine_log_dir=engine_log_dir,
-        client_raw_dir=client_raw_dir,
-        disable_client_warmup=disable_client_warmup,
+    **kw: Any,
+) -> C.SessionResult:
+    tier, rroot = C.ROLE_TIERS[role], (repo_root or _repo_root_default()).resolve()
+    ins, outs = [str(p) for p in input_paths], [str(p) for p in output_paths]
+    ekw = {k: kw[k] for k in _ENV_KS if k in kw} | {"repo_root": rroot}
+    dkw = {k: kw[k] for k in _DISP_KS if k in kw}
+    dkw |= {"kb_nav": dict(dkw.get("kb_nav") or {}), "tool_docs": list(dkw.get("tool_docs") or ())}
+    bkw = {"task_id": task_id, "role": role, "tier": tier, "stage": stage}
+    ep = AR.build_dispatch_envelope(
+        case_dir, **bkw, input_paths=ins, output_paths=outs, **dkw, **ekw
     )
-    return await agent_runner.invoke_agent(
-        case_dir=case_dir,
-        role=role,
-        tier=tier,
-        task_id=task_id,
-        envelope_path=envelope_path,
-        resume_id=resume_id,
-        worktree=worktree,
-        allowed_nodes=allowed_nodes,
-        run_id=run_id,
-        engine_log_dir=engine_log_dir,
-        client_raw_dir=client_raw_dir,
-        disable_client_warmup=disable_client_warmup,
-        backend_runner=hooks.backend_runner if hooks else None,
-        max_followups=hooks.max_followups if hooks else 2,
-        output_paths=output_paths,
-        verify_cmd=verify_cmd,
-        resume_scope_matches=resume_scope_matches,
-    )
+    br, mf = (hooks.backend_runner if hooks else None), (hooks.max_followups if hooks else 2)
+    ikw = {"resume_id": kw.get("resume_id"), "backend_runner": br, "max_followups": mf}
+    ikw |= {"output_paths": outs, "verify_cmd": kw.get("verify_cmd")}
+    ikw["resume_scope_matches"] = kw.get("resume_scope_matches", True)
+    if kw.get("is_done_fn") is not None:
+        ikw["is_done_fn"] = kw["is_done_fn"]
+    if kw.get("allow_same_task_followup"):
+        ikw["allow_same_task_followup"] = True
+    ckw = {"case_dir": case_dir, "role": role, "tier": tier, "task_id": task_id}
+    res = await AR.invoke_agent(**ckw, envelope_path=ep, **ikw, **ekw)
+    sp = Path(case_dir) / "agent_sessions.json"
+    rows = r if isinstance(r := _rjson(sp), list) else []
+    row: dict[str, Any] = {"session_id": res.session_id, "role": role, "tier": tier}
+    row |= {"task_id": task_id, "stage": stage, "duration_s": round(float(res.duration_s), 4)}
+    row |= {"status": res.status, "tool_calls_count": int(res.tool_calls_count)}
+    rows.append(row | {"resumed": bool(kw.get("resume_id")), "updated_at": _now()})
+    _wjson(sp, rows)
+    return res
 
 
-def _verify_bundle_script_checksums(
-    bundle_dir: Path, manifest: dict[str, Any]
-) -> tuple[str, Path, Path]:
-    commit_c = str(manifest.get("commit_sha") or "")
-    if not _COMMIT_SHA_RE.fullmatch(commit_c):
-        raise GateError(
-            G15_FORMAL_CONTRACT_VIOLATION,
-            f"handoff_manifest.json has invalid 40-char commit_sha: {commit_c!r}",
-        )
-    scripts = manifest.get("scripts") or {}
-    launch_rel = str(scripts.get("engine_launch") or "engine_launch.sh")
-    bench_rel = str(scripts.get("client_bench") or "client_bench.sh")
-    launch_path = bundle_dir / launch_rel
-    bench_path = bundle_dir / bench_rel
-    for script_path in (launch_path, bench_path):
-        if not script_path.exists() or not script_path.is_file():
-            raise GateError(
-                G15_FORMAL_CONTRACT_VIOLATION,
-                f"Missing required bundle script: {script_path}",
-            )
-
-    checksums = manifest.get("sha256_checksums")
-    if isinstance(checksums, dict):
-        for rel_name, script_path in ((launch_rel, launch_path), (bench_rel, bench_path)):
-            expected = checksums.get(rel_name)
-            if isinstance(expected, str) and expected:
-                actual = _sha256_file(script_path)
-                if actual != expected:
-                    raise GateError(
-                        G15_FORMAL_CONTRACT_VIOLATION,
-                        f"Bundle script SHA-256 mismatch for {rel_name}: expected {expected}, got {actual}",
-                    )
-    return commit_c, launch_path, bench_path
-
-
-def _load_health_endpoints(
-    endpoints_file: Path,
-    manifest: dict[str, Any],
-    spec: dict[str, Any] | None = None,
-) -> list[str]:
-    urls: list[str] = []
-    if endpoints_file.is_file():
-        raw_text = endpoints_file.read_text(encoding="utf-8", errors="replace").strip()
-        if raw_text:
-            parsed: Any = None
-            try:
-                parsed = json.loads(raw_text)
-            except json.JSONDecodeError:
-                parsed = None
-            if isinstance(parsed, list):
-                urls.extend(str(u).strip() for u in parsed if str(u).strip())
-            elif isinstance(parsed, dict):
-                raw_list = parsed.get("endpoints") or parsed.get("urls") or []
-                if isinstance(raw_list, list):
-                    urls.extend(str(u).strip() for u in raw_list if str(u).strip())
-            else:
-                urls.extend(ln.strip() for ln in raw_text.splitlines() if ln.strip())
-
-    if not urls:
-        for src in (
-            manifest.get("health_endpoints"),
-            manifest.get("engine_endpoints"),
-            ((spec or {}).get("cluster") or {}).get("health_endpoints")
-            if isinstance((spec or {}).get("cluster"), dict)
-            else None,
+def _cache_probe_config(
+    spec: dict[str, Any] | None,
+) -> tuple[tuple[str, ...], str, tuple[str, ...]]:
+    if not isinstance(spec, dict):
+        return _DEFAULT_CACHE_FLUSH_PATHS, _DEFAULT_METRICS_PATH, ()
+    secs = [
+        s
+        for k in ("benchmark", "target", "engine", "cluster")
+        if isinstance(s := spec.get(k), dict)
+    ]
+    secs.append(spec)
+    flush_paths: tuple[str, ...] = _DEFAULT_CACHE_FLUSH_PATHS
+    for s in secs:
+        raw = s.get("cache_flush_paths")
+        if isinstance(raw, list) and (
+            cleaned := [f"/{p.lstrip('/')}" for x in raw if isinstance(x, str) and (p := x.strip())]
         ):
-            if isinstance(src, list):
-                urls.extend(str(u).strip() for u in src if str(u).strip())
-                if urls:
-                    break
-    return [u.rstrip("/") for u in urls if u.startswith(("http://", "https://"))]
+            flush_paths = tuple(dict.fromkeys(cleaned))
+            break
+    metrics_path = _DEFAULT_METRICS_PATH
+    for s in secs:
+        raw = s.get("metrics_path")
+        if isinstance(raw, str) and (p := raw.strip()):
+            metrics_path = f"/{p.lstrip('/')}"
+            break
+    metric_keys: tuple[str, ...] = ()
+    for s in secs:
+        raw = s.get("cache_metric_keys")
+        if isinstance(raw, list) and (
+            cleaned := [p for x in raw if isinstance(x, str) and (p := x.strip())]
+        ):
+            metric_keys = tuple(dict.fromkeys(cleaned))
+            break
+    return flush_paths, metrics_path, metric_keys
 
 
-def _parse_live_metrics_body(body: str) -> tuple[float | None, float | None, float | None]:
-    """Parse `(cached_tokens, running_reqs, queue_reqs)` from JSON or Prometheus text.
+def _spec_requires_zero_cache(spec: dict[str, Any] | None) -> bool:
+    if not isinstance(spec, dict):
+        return True
+    b = spec.get("benchmark") if isinstance(spec.get("benchmark"), dict) else {}
+    ws = b.get("formal_window_spec") if isinstance(b.get("formal_window_spec"), dict) else {}
+    w = b.get("formal_window") if isinstance(b.get("formal_window"), dict) else {}
+    cands = (
+        b.get("zero_cache_required"),
+        ws.get("zero_cache_required"),
+        w.get("zero_cache_required"),
+        b.get("zero_cache_start"),
+    )
+    return next((v for v in cands if isinstance(v, bool)), True)
 
-    Fail-closed: missing metrics return `None` (unknown) rather than defaulting to `0.0`.
-    """
 
-    def _strict_finite_num(raw: Any) -> float | None:
-        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-            return None
-        val = float(raw)
-        return val if math.isfinite(val) else None
+def _formal_script_timeout_s(spec: dict[str, Any] | None) -> float:
+    if (ev := _ffloat(os.environ.get("RSI_FORMAL_TIMEOUT_S"))) is not None and ev > 0:
+        return ev
+    if isinstance(spec, dict) and isinstance(b := spec.get("benchmark"), dict):
+        ws = b.get("formal_window_spec") if isinstance(b.get("formal_window_spec"), dict) else {}
+        w = b.get("formal_window") if isinstance(b.get("formal_window"), dict) else {}
+        for raw in (
+            b.get("formal_timeout_s"),
+            b.get("script_timeout_s"),
+            ws.get("timeout_s"),
+            w.get("timeout_s"),
+        ):
+            if (fv := _ffloat(raw)) is not None and fv > 0:
+                return fv
+    return _DEFAULT_FORMAL_TIMEOUT_S
 
-    try:
-        parsed = json.loads(body)
-    except json.JSONDecodeError:
-        parsed = None
 
-    if isinstance(parsed, dict):
-        cached_vals = [
-            num
-            for k in (
+def _parse_live_metrics(
+    body: str, cache_metric_keys: Sequence[str] = ()
+) -> tuple[float | None, float | None, float | None]:
+    custom = tuple(str(k).strip() for k in cache_metric_keys if str(k).strip())
+    with contextlib.suppress(json.JSONDecodeError):
+        if isinstance(d := json.loads(body), dict):
+            lower_map = {str(k).lower(): v for k, v in d.items()}
+
+            def _pk(ks: tuple[str, ...]) -> float | None:
+                vs = []
+                for k in ks:
+                    raw = d[k] if k in d else lower_map.get(k.lower())
+                    if raw is not None and (v := _ffloat(raw)) is not None:
+                        vs.append(v)
+                return max(vs) if vs else None
+
+            ck = custom or (
                 "cached_tokens",
                 "cached_tokens_sum",
                 "cached_tokens_max_series",
@@ -1295,179 +1178,192 @@ def _parse_live_metrics_body(body: str) -> tuple[float | None, float | None, flo
                 "evictable_tokens",
                 "num_cached_tokens",
             )
-            if k in parsed and (num := _strict_finite_num(parsed.get(k))) is not None
-        ]
-        running_vals = [
-            num
-            for k in ("running_requests", "num_running_reqs", "num_requests_running")
-            if k in parsed and (num := _strict_finite_num(parsed.get(k))) is not None
-        ]
-        queued_vals = [
-            num
-            for k in ("waiting_requests", "num_queue_reqs", "num_requests_waiting")
-            if k in parsed and (num := _strict_finite_num(parsed.get(k))) is not None
-        ]
-        return (
-            max(cached_vals) if cached_vals else None,
-            max(running_vals) if running_vals else None,
-            max(queued_vals) if queued_vals else None,
+            rk = ("running_requests", "num_running_reqs", "num_requests_running")
+            qk = ("waiting_requests", "num_queue_reqs", "num_requests_waiting")
+            return _pk(ck), _pk(rk), _pk(qk)
+    cv = rv = qv = None
+    custom_l = tuple(k.lower() for k in custom)
+    for ln in body.splitlines():
+        if not (st := ln.strip()) or st.startswith("#") or len(ps := st.split()) < 2:
+            continue
+        if (v := _ffloat(ps[-1])) is None:
+            continue
+        m = ps[0].split("{", 1)[0].lower()
+        is_cache = (
+            any(m == k or m.endswith((f":{k}", f"_{k}")) for k in custom_l)
+            if custom_l
+            else m.endswith(("cached_tokens", "evictable_tokens", "used_tokens"))
         )
-
-    cached: float | None = None
-    running: float | None = None
-    queued: float | None = None
-    for line in body.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        parts = stripped.split()
-        if len(parts) < 2:
-            continue
-        metric_name = parts[0].split("{", 1)[0].lower()
-        try:
-            val = float(parts[-1])
-        except ValueError:
-            continue
-        if not math.isfinite(val):
-            continue
-        if metric_name.endswith(("cached_tokens", "evictable_tokens", "used_tokens")):
-            cached = val if cached is None else max(cached, val)
-        elif "running_req" in metric_name or "requests_running" in metric_name:
-            running = val if running is None else max(running, val)
-        elif (
-            "queue_req" in metric_name
-            or "waiting_req" in metric_name
-            or "requests_waiting" in metric_name
-        ):
-            queued = val if queued is None else max(queued, val)
-    return cached, running, queued
+        if is_cache:
+            cv = v if cv is None else max(cv, v)
+        elif "running_req" in m or "requests_running" in m:
+            rv = v if rv is None else max(rv, v)
+        elif any(k in m for k in ("queue_req", "waiting_req", "requests_waiting")):
+            qv = v if qv is None else max(qv, v)
+    return cv, rv, qv
 
 
-def _flush_and_probe_endpoints_sync(
+def _flush_and_probe_sync(
     endpoints: list[str],
-    *,
     timeout_s: float = 5.0,
+    *,
+    cache_flush_paths: Sequence[str] = _DEFAULT_CACHE_FLUSH_PATHS,
+    metrics_path: str = _DEFAULT_METRICS_PATH,
+    cache_metric_keys: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Perform live HTTP cache flush and pre-score zero-cache observation across engine endpoints."""
-    instances: list[dict[str, Any]] = []
-    observed_cached_vals: list[float] = []
-    all_flushed = True
-    all_idle = True
-    all_cache_observed = True
-    all_ok = True
-
-    for base_url in endpoints:
-        flush_ok = False
-        flush_error: str | None = None
-        for path in ("/reset_cache", "/flush_cache"):
-            req = urllib.request.Request(
-                f"{base_url}{path}",
-                data=b"{}",
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
+    insts, obs, hdr = [], [], {"Content-Type": "application/json"}
+    af = ai = ao = aok = True
+    fpaths = tuple(cache_flush_paths) or _DEFAULT_CACHE_FLUSH_PATHS
+    mpath = f"/{metrics_path.lstrip('/')}" if metrics_path else _DEFAULT_METRICS_PATH
+    for base in endpoints:
+        fok, ferr = False, None
+        for ep in fpaths:
+            req = urllib.request.Request(f"{base}{ep}", data=b"{}", headers=hdr, method="POST")
             try:
-                with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                    if 200 <= resp.status < 300:
-                        flush_ok = True
-                        flush_error = None
+                with urllib.request.urlopen(req, timeout=timeout_s) as r:
+                    if 200 <= r.status < 300:
+                        fok, ferr = True, None
                         break
             except urllib.error.HTTPError as exc:
-                flush_error = f"HTTP {exc.code} on {path}"
-                if exc.code in (404, 405):
-                    continue
-                break
+                ferr = f"HTTP {exc.code} on {ep}"
+                if exc.code not in (404, 405):
+                    break
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
-                flush_error = str(exc)
+                ferr = str(exc)
                 break
-
-        probe_ok = False
-        cached_val: float | None = None
-        running_val: float | None = None
-        queued_val: float | None = None
-        probe_error: str | None = None
-        for attempt in range(3):
+        pok, cv, rv, qv, perr = False, None, None, None, None
+        for att in range(3):
             try:
-                with urllib.request.urlopen(f"{base_url}/metrics", timeout=timeout_s) as resp:
-                    if 200 <= resp.status < 300:
-                        body = resp.read().decode("utf-8", errors="replace")
-                        cached_val, running_val, queued_val = _parse_live_metrics_body(body)
-                        probe_ok = True
-                        probe_error = None
-                        if (
-                            cached_val is not None
-                            and cached_val == 0.0
-                            and (running_val is None or running_val == 0.0)
-                            and (queued_val is None or queued_val == 0.0)
-                        ):
+                with urllib.request.urlopen(f"{base}{mpath}", timeout=timeout_s) as r:
+                    if 200 <= r.status < 300:
+                        body = r.read().decode("utf-8", errors="replace")
+                        cv, rv, qv = _parse_live_metrics(body, cache_metric_keys)
+                        pok, perr = True, None
+                        if cv == 0.0 and not rv and not qv:
                             break
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
-                probe_error = str(exc)
-            if attempt < 2:
+                perr = str(exc)
+            if att < 2:
                 time.sleep(0.1)
+        cobs, idle = pok and cv is not None, pok and not rv and not qv
+        iok = fok and cobs and cv == 0.0 and idle
+        af, ai, ao, aok = af and fok, ai and idle, ao and cobs, aok and iok
+        if cobs and cv is not None:
+            obs.append(cv)
+        rec = {"url": base, "ok": iok, "flush_ok": fok, "flush_error": ferr, "probe_error": perr}
+        rec |= {"is_idle": idle, "cache_metric_observed": cobs}
+        rec |= {"cached_tokens": cv if pok else None, "num_running_reqs": rv if pok else None}
+        insts.append(rec | {"num_queue_reqs": qv if pok else None})
+    cok = bool(endpoints) and ao and bool(obs)
+    mc = (int(m) if (m := max(obs)).is_integer() else m) if cok else None
+    zok = bool(endpoints) and aok and af and ai and cok and mc is not None and float(mc) == 0.0
+    out: dict[str, Any] = {"ok": zok, "observed_at": _now(), "flush_requested": True}
+    out |= {"flush_ok": af, "cache_metric_observed": cok, "pre_score_max_cached_tokens": mc}
+    out |= {"all_instances_idle": ai, "zero_verified": zok, "disable_client_warmup": True}
+    return out | {"instances": insts}
 
-        inst_cache_observed = probe_ok and (cached_val is not None)
-        inst_idle = (
-            probe_ok
-            and (running_val is None or running_val == 0.0)
-            and (queued_val is None or queued_val == 0.0)
-        )
-        inst_ok = (
-            flush_ok and probe_ok and (cached_val is not None and cached_val == 0.0) and inst_idle
-        )
-        if not flush_ok:
-            all_flushed = False
-        if not inst_idle:
-            all_idle = False
-        if not inst_cache_observed:
-            all_cache_observed = False
-        if not inst_ok:
-            all_ok = False
-        if inst_cache_observed and cached_val is not None:
-            observed_cached_vals.append(cached_val)
 
-        instances.append(
-            {
-                "url": base_url,
-                "ok": inst_ok,
-                "flush_ok": flush_ok,
-                "flush_error": flush_error,
-                "probe_error": probe_error,
-                "is_idle": inst_idle,
-                "cache_metric_observed": inst_cache_observed,
-                "cached_tokens": cached_val if probe_ok else None,
-                "num_running_reqs": running_val if probe_ok else None,
-                "num_queue_reqs": queued_val if probe_ok else None,
-            }
-        )
-
-    cache_metric_observed = bool(endpoints) and all_cache_observed and bool(observed_cached_vals)
-    pre_score_max_cached: int | float | None = None
-    if cache_metric_observed:
-        max_cached = max(observed_cached_vals)
-        pre_score_max_cached = int(max_cached) if max_cached.is_integer() else max_cached
-
-    zero_verified = (
-        bool(endpoints)
-        and all_ok
-        and all_flushed
-        and all_idle
-        and cache_metric_observed
-        and pre_score_max_cached is not None
-        and float(pre_score_max_cached) == 0.0
+def _resolve_and_verify_bundle_scripts(bundle_dir: Path, man: dict[str, Any]) -> tuple[Path, Path]:
+    """Resolve and verify bundle launch/bench scripts consistently with `handoff_manifest`."""
+    scripts = man.get("scripts") if isinstance(man.get("scripts"), dict) else {}
+    specs = (
+        ("launch_script", "engine_launch", "engine_launch.sh"),
+        ("bench_script", "client_bench", "client_bench.sh"),
     )
-    return {
-        "ok": zero_verified,
-        "observed_at": _utc_now_iso(),
-        "flush_requested": True,
-        "flush_ok": all_flushed,
-        "cache_metric_observed": cache_metric_observed,
-        "pre_score_max_cached_tokens": pre_score_max_cached,
-        "all_instances_idle": all_idle,
-        "zero_verified": zero_verified,
-        "disable_client_warmup": True,
-        "instances": instances,
-    }
+    rels: list[str] = []
+    for top_key, nested_key, default_name in specs:
+        top_raw, nested_raw = man.get(top_key), scripts.get(nested_key)
+        top_val = top_raw.strip() if isinstance(top_raw, str) and top_raw.strip() else ""
+        nested_val = (
+            nested_raw.strip() if isinstance(nested_raw, str) and nested_raw.strip() else ""
+        )
+        if top_raw is not None and not top_val:
+            raise C.GateError(_G15, f"handoff_manifest.{top_key} must be a non-empty string")
+        if nested_raw is not None and not nested_val:
+            raise C.GateError(
+                _G15, f"handoff_manifest.scripts.{nested_key} must be a non-empty string"
+            )
+        if top_val and nested_val and top_val != nested_val:
+            msg = (
+                f"handoff_manifest script conflict: "
+                f"{top_key}={top_val!r} != scripts.{nested_key}={nested_val!r}"
+            )
+            raise C.GateError(_G15, msg)
+        rels.append(top_val or nested_val or default_name)
+
+    csums = man.get("sha256_checksums") if isinstance(man.get("sha256_checksums"), dict) else None
+    broot = bundle_dir.resolve()
+    paths_out: list[Path] = []
+    for rel in rels:
+        rel_p = Path(rel)
+        if rel_p.is_absolute():
+            raise C.GateError(_G15, f"handoff_manifest script path must be relative: {rel!r}")
+        target = bundle_dir / rel_p
+        if target.is_symlink():
+            raise C.GateError(_G15, f"handoff_manifest script must not be symlink: {rel!r}")
+        try:
+            norm_rel = target.resolve(strict=False).relative_to(broot).as_posix()
+        except ValueError as exc:
+            raise C.GateError(_G15, f"handoff_manifest script escapes bundle_dir: {rel!r}") from exc
+        if not target.is_file():
+            raise C.GateError(_G15, f"Missing required bundle script: {target}")
+        if csums is not None:
+            exp = csums.get(rel) if rel in csums else csums.get(norm_rel)
+            if not isinstance(exp, str) or not _SHA256_RE.fullmatch(exp.strip()):
+                raise C.GateError(_G15, f"Bundle script missing/invalid SHA-256 for {rel}")
+            if (act := _sha256_file(target)) != exp.strip().lower():
+                msg = f"Bundle script SHA-256 mismatch for {rel}: expected {exp}, got {act}"
+                raise C.GateError(_G15, msg)
+        paths_out.append(target)
+    return paths_out[0], paths_out[1]
+
+
+_terminate_process_group = C._terminate_process_group
+
+
+async def _run_script_to_logs(
+    script: Path,
+    label: str,
+    elog: Path,
+    penv: dict[str, str],
+    timeout_s: float,
+    *,
+    case_dir: Path | None = None,
+) -> None:
+    """Run a formal script redirecting stdout/stderr to disk files (never PIPE) with pg timeout."""
+    out_log = elog / f"{label}.stdout.log"
+    err_log = elog / f"{label}.stderr.log"
+    proc: asyncio.subprocess.Process | None = None
+    deadline = time.monotonic() + timeout_s
+    with out_log.open("wb") as out_fh, err_log.open("wb") as err_fh:
+        proc = await asyncio.create_subprocess_exec(
+            "bash",
+            str(script),
+            stdout=out_fh,
+            stderr=err_fh,
+            env=penv,
+            start_new_session=True,
+        )
+        try:
+            while True:
+                if case_dir is not None:
+                    check_stop_state(case_dir)
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError(f"{script.name} timed out after {timeout_s:.1f}s")
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=min(0.5, rem))
+                    break
+                except TimeoutError:
+                    continue
+        except BaseException:
+            await _terminate_process_group(proc)
+            raise
+    if proc.returncode != 0:
+        tail = ""
+        with contextlib.suppress(OSError):
+            tail = err_log.read_bytes()[-2048:].decode("utf-8", errors="replace")[:500]
+        raise RuntimeError(f"{script.name} exited with {proc.returncode}: {tail}")
 
 
 async def _default_formal_script_runner(
@@ -1478,105 +1374,83 @@ async def _default_formal_script_runner(
     launch_script: Path,
     bench_script: Path,
     manifest: dict[str, Any],
+    spec: dict[str, Any],
     commit_c: str,
     run_id: str,
     nodes: list[str],
     physical_device_count: int,
-    env: dict[str, str],
-    spec: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Pure-Python production 6-step execution of engine_launch.sh + live cache-zero + client_bench.sh."""
-    endpoints_file = run_dir / "health_endpoints.json"
-    proc_env = os.environ.copy()
-    proc_env.update(env)
-    proc_env["RSI_HEALTH_ENDPOINTS_FILE"] = str(endpoints_file)
-
-    # Step 2: Persist meta_and_git.json and execute engine_launch.sh (NEVER pre-fabricate cache_zero!).
-    meta_path = run_dir / "meta_and_git.json"
-    state_store.atomic_write_json(
-        meta_path,
-        {
-            "run_id": run_id,
-            "case_id": case_dir.name,
-            "commit_c": commit_c,
-            "commit_sha": commit_c,
-            "nodes": nodes,
-            "physical_device_count": physical_device_count,
-            "bundle_dir": str(bundle_dir.relative_to(case_dir)),
-            "locked_operating_point": manifest.get("locked_operating_point"),
-            "started_at": _utc_now_iso(),
-        },
+    fenv: dict[str, str],
+) -> None:
+    """Default 6-step formal script runner: archive stale cache/endpoint files, run via disk logs."""
+    elog = run_dir / "engine_logs"
+    ep_f = run_dir / "health_endpoints.json"
+    cz = run_dir / "pre_score_cache_zero.json"
+    for stale in (cz, ep_f):
+        if stale.exists() or stale.is_symlink():
+            os.replace(stale, stale.with_name(f"{stale.name}.prev"))
+    lop = manifest.get("locked_operating_point")
+    brel = str(bundle_dir.relative_to(case_dir))
+    penv = {**os.environ, **fenv, "RSI_HEALTH_ENDPOINTS_FILE": str(ep_f)}
+    timeout_s = _formal_script_timeout_s(spec)
+    meta: dict[str, Any] = {"run_id": run_id, "case_id": case_dir.name, "commit_c": commit_c}
+    meta |= {"commit_sha": commit_c, "nodes": nodes, "physical_device_count": physical_device_count}
+    meta |= {"bundle_dir": brel, "locked_operating_point": lop, "started_at": _now()}
+    _wjson(run_dir / "meta_and_git.json", meta)
+    check_stop_state(case_dir)
+    await _run_script_to_logs(
+        launch_script, "engine_launch", elog, penv, timeout_s, case_dir=case_dir
     )
-
-    launch_proc = await asyncio.create_subprocess_exec(
-        "bash",
-        str(launch_script),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=proc_env,
-    )
-    launch_out, launch_err = await launch_proc.communicate()
-    (run_dir / "engine_logs" / "engine_launch.stdout.log").write_bytes(launch_out)
-    (run_dir / "engine_logs" / "engine_launch.stderr.log").write_bytes(launch_err)
-    if launch_proc.returncode != 0:
-        raise RuntimeError(
-            f"engine_launch.sh exited with {launch_proc.returncode}: "
-            f"{launch_err.decode('utf-8', errors='replace')[:500]}"
+    check_stop_state(case_dir)
+    if not cz.exists() and (eps := _load_endpoints(ep_f, manifest, spec)):
+        fpaths, mpath, mkeys = _cache_probe_config(spec)
+        _wjson(
+            cz,
+            await asyncio.to_thread(
+                _flush_and_probe_sync,
+                eps,
+                cache_flush_paths=fpaths,
+                metrics_path=mpath,
+                cache_metric_keys=mkeys,
+            ),
         )
-
-    # Step 3: Live post-launch cache flush & pre-score cache-zero observation.
-    # If no live endpoints are provided and launch script did not emit a receipt, DO NOT fabricate one.
-    cache_zero_path = run_dir / "pre_score_cache_zero.json"
-    if not cache_zero_path.exists():
-        endpoints = _load_health_endpoints(endpoints_file, manifest, spec)
-        if endpoints:
-            receipt = await asyncio.to_thread(_flush_and_probe_endpoints_sync, endpoints)
-            state_store.atomic_write_json(cache_zero_path, receipt)
-
-    # Fail-closed gate BEFORE writing run_invocation.json or launching client_bench.sh!
-    if _spec_requires_zero_cache(spec):
-        cache_receipt = _read_json(cache_zero_path) if cache_zero_path.exists() else None
-        zc_violations = verifier.check_pre_score_cache_zero(cache_receipt)
-        if zc_violations:
-            raise GateError(
-                G15_FORMAL_CONTRACT_VIOLATION,
-                f"Pre-score zero-cache check failed before client launch: {'; '.join(zc_violations)}",
-                data={"cache_zero_path": str(cache_zero_path), "violations": zc_violations},
-            )
-
-    # Step 4: Execute client_bench.sh on the SINGLE locked operating point
-    invocation_path = run_dir / "run_invocation.json"
-    state_store.atomic_write_json(
-        invocation_path,
-        {
-            "run_id": run_id,
-            "case_id": case_dir.name,
-            "commit_c": commit_c,
-            "physical_device_count": physical_device_count,
-            "script": str(bench_script.relative_to(case_dir)),
-            "locked_operating_point": manifest.get("locked_operating_point"),
-            "disable_client_warmup": True,
-            "env": {k: env[k] for k in sorted(env)},
-            "invoked_at": _utc_now_iso(),
-        },
+    if _spec_requires_zero_cache(spec) and (
+        zcv := V.check_pre_score_cache_zero(_rjson(cz) if cz.exists() else None)
+    ):
+        msg = f"Pre-score zero-cache check failed before client launch: {'; '.join(zcv)}"
+        raise C.GateError(_G15, msg, data={"cache_zero_path": str(cz), "violations": zcv})
+    check_stop_state(case_dir)
+    inv: dict[str, Any] = {"run_id": run_id, "case_id": case_dir.name, "commit_c": commit_c}
+    inv |= {"physical_device_count": physical_device_count}
+    inv |= {"script": str(bench_script.relative_to(case_dir))}
+    inv |= {"locked_operating_point": lop, "disable_client_warmup": True}
+    inv |= {"env": {k: fenv[k] for k in sorted(fenv)}, "invoked_at": _now()}
+    _wjson(run_dir / "run_invocation.json", inv)
+    await _run_script_to_logs(
+        bench_script, "client_bench", elog, penv, timeout_s, case_dir=case_dir
     )
 
-    bench_proc = await asyncio.create_subprocess_exec(
-        "bash",
-        str(bench_script),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=proc_env,
-    )
-    bench_out, bench_err = await bench_proc.communicate()
-    (run_dir / "engine_logs" / "client_bench.stdout.log").write_bytes(bench_out)
-    (run_dir / "engine_logs" / "client_bench.stderr.log").write_bytes(bench_err)
-    if bench_proc.returncode != 0:
-        raise RuntimeError(
-            f"client_bench.sh exited with {bench_proc.returncode}: "
-            f"{bench_err.decode('utf-8', errors='replace')[:500]}"
-        )
-    return {"ok": True, "run_id": run_id}
+
+def _load_endpoints(ep_file: Path, man: dict[str, Any], spec: dict[str, Any] | None) -> list[str]:
+    urls: list[str] = []
+    if ep_file.is_file() and (raw := ep_file.read_text("utf-8", errors="replace").strip()):
+        parsed = None
+        with contextlib.suppress(json.JSONDecodeError):
+            parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            urls = [str(u).strip() for u in parsed if str(u).strip()]
+        elif isinstance(parsed, dict):
+            if isinstance(rl := (parsed.get("endpoints") or parsed.get("urls")), list):
+                urls = [str(u).strip() for u in rl if str(u).strip()]
+        else:
+            urls = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    if not urls:
+        cl = (spec or {}).get("cluster")
+        cl_ep = cl.get("health_endpoints") if isinstance(cl, dict) else None
+        for src in (man.get("health_endpoints"), man.get("engine_endpoints"), cl_ep):
+            if isinstance(src, list) and src:
+                urls = [str(u).strip() for u in src if str(u).strip()]
+                break
+    return [u.rstrip("/") for u in urls if u.startswith(("http://", "https://"))]
 
 
 async def _execute_six_step_formal_run(
@@ -1593,344 +1467,180 @@ async def _execute_six_step_formal_run(
     seal_root: Path | None,
     repo_root: Path | None,
     hooks: DaemonHooks | None,
-) -> tuple[str, dict[str, Any], BundleVerificationResult]:
+) -> tuple[str, dict[str, Any], C.BundleVerificationResult]:
     """Run Steps 1-6 pure-Python zero-cache formal execution with guaranteed finally cleanup."""
-    manifest = _read_json(bundle_dir / "handoff_manifest.json")
-    if not isinstance(manifest, dict):
-        raise GateError(
-            G15_FORMAL_CONTRACT_VIOLATION,
-            f"Missing or invalid handoff_manifest.json in {bundle_dir}",
+    if not isinstance(man := _rjson(bundle_dir / "handoff_manifest.json"), dict):
+        raise C.GateError(_G15, f"Missing or invalid handoff_manifest.json in {bundle_dir}")
+    if not _SHA_RE.fullmatch(sha := str(man.get("commit_sha") or "")):
+        raise C.GateError(_G15, f"handoff_manifest.json has invalid 40-char commit_sha: {sha!r}")
+    lp, bp = _resolve_and_verify_bundle_scripts(bundle_dir, man)
+    elog, craw = run_dir / "engine_logs", run_dir / "client_raw"
+    elog.mkdir(parents=True, exist_ok=True)
+    craw.mkdir(parents=True, exist_ok=True)
+    rroot = (repo_root or _repo_root_default()).resolve()
+    q_set = await _reprobe_quarantined_nodes(
+        case_dir, spec, loop_state, rroot, hooks, elog, seal_root
+    )
+    recon = _rjson(case_dir / "cluster_model_recon.json", {}) or {}
+    contract_nodes = _nodes(spec, recon)
+    anodes, pdc = [n for n in contract_nodes if n not in q_set], _pdc(spec)
+    if contract_nodes and not anodes:
+        missing = [n for n in contract_nodes if n in q_set]
+        msg = (
+            f"All {len(contract_nodes)} contract nodes are quarantined; "
+            f"clean nodes and run 'rsi resume' (quarantined={missing})"
         )
+        raise C.GateError(_G12, msg, data={"quarantined_nodes": missing})
+    rrel, brel = str(run_dir.relative_to(case_dir)), str(bundle_dir.relative_to(case_dir))
+    kind = "y0" if round_id == 0 else "s4"
+    fl = _in_flight(kind, run_id, run_tag, round_id, attempt_id, rrel, brel, sha)
+    loop_state["formal_run_in_flight"] = fl | {"nodes": anodes, "started_at": _now()}
+    _save_seal(case_dir, loop_state, seal_root)
+    ekw = {"case_id": case_dir.name, "role": C.ROLE_E2E, "tier": C.ROLE_TIERS[C.ROLE_E2E]}
+    ekw |= {"task_id": run_id, "allowed_nodes": anodes, "run_id": run_id}
+    ekw |= {"engine_log_dir": elog, "client_raw_dir": craw, "disable_client_warmup": True}
+    fenv = AR.build_agent_env(**ekw)
 
-    commit_c, launch_script, bench_script = _verify_bundle_script_checksums(bundle_dir, manifest)
-
-    engine_log_dir = run_dir / "engine_logs"
-    client_raw_dir = run_dir / "client_raw"
-    engine_log_dir.mkdir(parents=True, exist_ok=True)
-    client_raw_dir.mkdir(parents=True, exist_ok=True)
-
-    recon = _read_json(case_dir / "cluster_model_recon.json", {}) or {}
-    quarantined = set(loop_state.get("quarantined_nodes") or [])
-    all_nodes = _extract_spec_nodes(spec, recon)
-    active_nodes = [n for n in all_nodes if n not in quarantined]
-    pdc = _extract_physical_device_count(spec)
-
-    # Step 1: Mark in-flight run before touching cluster and refresh external seal.
-    loop_state["formal_run_in_flight"] = {
-        "kind": "y0" if round_id == 0 else "s4",
-        "run_id": run_id,
-        "run_tag": run_tag,
-        "round": round_id,
-        "attempt": attempt_id,
-        "run_dir": str(run_dir.relative_to(case_dir)),
-        "bundle_dir": str(bundle_dir.relative_to(case_dir)),
-        "commit_c": commit_c,
-        "nodes": active_nodes,
-        "started_at": _utc_now_iso(),
-    }
-    _save_loop_state_and_seal(case_dir, loop_state, seal_root=seal_root)
-
-    # Exact 10 RSI_* env vars with RSI_DISABLE_CLIENT_WARMUP="1"
-    formal_env = {
-        ENV_CASE_ID: case_dir.name,
-        ENV_ROLE: ROLE_E2E,
-        ENV_TASK_ID: run_id,
-        ENV_TIER: ROLE_TIERS[ROLE_E2E],
-        ENV_WORKTREE: "",
-        ENV_ALLOWED_NODES: ",".join(active_nodes),
-        ENV_RUN_ID: run_id,
-        ENV_ENGINE_LOG_DIR: str(engine_log_dir),
-        ENV_CLIENT_RAW_DIR: str(client_raw_dir),
-        ENV_DISABLE_CLIENT_WARMUP: "1",
-    }
-
+    stopped_g03 = False
     try:
-        if hooks is not None and hooks.formal_exec_fn is not None:
-            await _maybe_await(
-                hooks.formal_exec_fn(
-                    case_dir=case_dir,
-                    bundle_dir=bundle_dir,
-                    run_dir=run_dir,
-                    launch_script=launch_script,
-                    bench_script=bench_script,
-                    manifest=manifest,
-                    commit_c=commit_c,
-                    run_id=run_id,
-                    run_tag=run_tag,
-                    nodes=active_nodes,
-                    physical_device_count=pdc,
-                    env=formal_env,
-                )
-            )
+        if hooks and hooks.formal_exec_fn:
+            fkw = {"case_dir": case_dir, "bundle_dir": bundle_dir, "run_dir": run_dir}
+            fkw |= {"launch_script": lp, "bench_script": bp, "manifest": man, "commit_c": sha}
+            fkw |= {"run_id": run_id, "run_tag": run_tag, "nodes": anodes}
+            await _maybe_await(hooks.formal_exec_fn(**fkw, physical_device_count=pdc, env=fenv))
         else:
             await _default_formal_script_runner(
                 case_dir=case_dir,
                 bundle_dir=bundle_dir,
                 run_dir=run_dir,
-                launch_script=launch_script,
-                bench_script=bench_script,
-                manifest=manifest,
-                commit_c=commit_c,
-                run_id=run_id,
-                nodes=active_nodes,
-                physical_device_count=pdc,
-                env=formal_env,
+                launch_script=lp,
+                bench_script=bp,
+                manifest=man,
                 spec=spec,
+                commit_c=sha,
+                run_id=run_id,
+                nodes=anodes,
+                physical_device_count=pdc,
+                fenv=fenv,
             )
+    except C.GateError as exc:
+        if exc.gate_code == _G03:
+            stopped_g03 = True
+        raise
     finally:
-        # Step 5: Always pull logs first, run scoped cleanup, verify zero device usage / quarantine.
-        cleanup_receipt = await wave_scheduler.verify_node_clean_or_quarantine(
-            active_nodes,
-            case_id=case_dir.name,
-            run_tag=run_tag,
-            engine_log_dir=engine_log_dir,
-            quarantined_nodes=quarantined,
-            cluster_exec_fn=hooks.cluster_exec_fn if hooks else None,
-            spec=spec,
-            case_dir=case_dir,
-            repo_root=repo_root,
-        )
-        if cleanup_receipt.newly_quarantined:
-            loop_state["quarantined_nodes"] = sorted(quarantined)
-
-    # Step 6: Offline recomputation & formal contract verification (G15).
-    v_res = verifier.verify_bundle(
-        run_dir,
-        spec,
-        loop_state,
-        mode="formal_e2e",
-        case_dir=case_dir,
+        await _clean_nodes(case_dir, spec, loop_state, anodes, run_tag, elog, repo_root, hooks)
+        if stopped_g03:
+            loop_state["formal_run_in_flight"] = None
+            _save_seal(case_dir, loop_state, seal_root)
+    return (
+        sha,
+        man,
+        V.verify_bundle(run_dir, spec, loop_state, mode="formal_e2e", case_dir=case_dir),
     )
-    return commit_c, manifest, v_res
 
 
-# ---------------------------------------------------------------------------
-# Stage 0: S0_CONTRACT (Pure Python Freeze & External Seal)
-# ---------------------------------------------------------------------------
+def _commit_y0_ready(cdir, ls, yp, bpath, rec, *, write_rec=True, **kw):
+    ts, m = _now(), rec["metrics"]
+    rid, sha, op = rec["rid"], rec["sha"], rec["op"]
+    tps, sla, pdc = rec["tps"], rec["sla"], rec["pdc"]
+    if (vc := _pos_int(m.get("concurrency"), rnd=True)) is not None:
+        op["concurrency"] = op["candidate_concurrency"] = vc
+    if write_rec:
+        doc = {"schema_version": "rsi.y0_record.v1", "case_id": cdir.name, "y0_status": C.Y0_READY}
+        doc |= {"commit_sha": sha, "tok_s_per_unit": tps, "physical_device_count": pdc}
+        doc |= {"sla_satisfied": sla, "operating_point": op, "metrics": m, "recorded_at": ts}
+        _wjson(yp, doc | kw)
+    wt = _ptr(sha, bpath, op, tps, ts, source_round=0)
+    ls.update(y0_status=C.Y0_READY, working_trunk=wt, round_intent=C.INTENT_PERF_OPT)
+    if sla:
+        ls["best_champion"] = _ptr(sha, bpath, op, tps, ts, ledger_run_id=rid)
+    elif "best_champion" not in ls or ls.get("y0_status") != C.Y0_READY:
+        ls["best_champion"] = None
 
 
-def run_s0_freeze(
-    case_dir: Path,
-    seed_spec_path: Path,
-    seal_root: Path,
-) -> dict[str, Any]:
+def run_s0_freeze(case_dir: Path, seed_spec_path: Path, seal_root: Path) -> dict[str, Any]:
     """Validate seed contract (G01), create skeleton, freeze spec, and write external HMAC seal."""
-    resolved_case_dir = Path(case_dir).expanduser().resolve(strict=False)
-    resolved_seed = Path(seed_spec_path).expanduser().resolve(strict=False)
-    resolved_seal_root = Path(seal_root).expanduser().resolve(strict=False)
-
-    # Pure-Python validation via canonical state_store (raises G01_CASE_SPEC_INVALID on bad spec).
-    spec = state_store.load_case_spec(resolved_seed)
-    spec = dict(spec)
+    cdir = Path(case_dir).expanduser().resolve(strict=False)
+    sroot = Path(seal_root).expanduser().resolve(strict=False)
+    spec = dict(SS.load_case_spec(Path(seed_spec_path).expanduser().resolve(strict=False)))
     spec.setdefault("schema_version", "rsi.case_spec.v1")
-    spec.setdefault("created_at", _utc_now_iso())
-    if not spec.get("case_instance_id"):
-        spec["case_instance_id"] = str(uuid.uuid4())
-    case_id = str(spec.get("case_id") or resolved_case_dir.name)
-    case_instance_id = str(spec["case_instance_id"])
-
-    # Create canonical case directory layout & out-of-repo 0700 seal directory.
+    spec.setdefault("created_at", _now())
+    spec["case_instance_id"] = inst = str(spec.get("case_instance_id") or uuid.uuid4())
+    cid = str(spec.get("case_id") or cdir.name)
     for sub in ("accuracy", "dispatches", "rounds", "y0_bundle", "y0_run"):
-        (resolved_case_dir / sub).mkdir(parents=True, exist_ok=True)
-
-    seal_dir = paths.get_seal_dir(resolved_seal_root, case_instance_id, create=True)
-    arch_note_path = seal_dir / "architect_notes.md"
-    if not arch_note_path.exists():
-        arch_note_path.write_text("", encoding="utf-8")
-        os.chmod(arch_note_path, 0o600)
-    tokens_path = seal_dir / ".audit_tokens.json"
-    if not tokens_path.exists():
-        state_store.atomic_write_json(
-            tokens_path,
-            {"schema_version": "rsi.audit_tokens.v1", "tokens": []},
-            mode=0o600,
+        (cdir / sub).mkdir(parents=True, exist_ok=True)
+    sdir = paths.get_seal_dir(sroot, inst, create=True)
+    if not (np := sdir / "architect_notes.md").exists():
+        np.write_text("", encoding="utf-8")
+        os.chmod(np, 0o600)
+    if not (tp := sdir / ".audit_tokens.json").exists():
+        _wjson(tp, {"schema_version": "rsi.audit_tokens.v1", "tokens": []}, mode=0o600)
+    _wjson(cdir / "case_spec.json", spec)
+    if not (cdir / "e2e_ledger.jsonl").exists():
+        (cdir / "e2e_ledger.jsonl").write_text("", encoding="utf-8")
+    if not (sh_p := cdir / "shelved_hypotheses.json").exists():
+        _wjson(
+            sh_p, {"schema_version": "rsi.shelved_hypotheses.v1", "case_id": cid, "hypotheses": []}
         )
-
-    # Atomically write frozen case_spec.json, initial loop_state.json, empty ledger & shelved log.
-    state_store.atomic_write_json(resolved_case_dir / "case_spec.json", spec)
-    ledger_path = resolved_case_dir / "e2e_ledger.jsonl"
-    if not ledger_path.exists():
-        ledger_path.write_text("", encoding="utf-8")
-
-    shelved_path = resolved_case_dir / "shelved_hypotheses.json"
-    if not shelved_path.exists():
-        state_store.atomic_write_json(
-            shelved_path,
-            {
-                "schema_version": "rsi.shelved_hypotheses.v1",
-                "case_id": case_id,
-                "hypotheses": [],
-            },
-        )
-
-    loop_state: dict[str, Any] = {
-        "schema_version": "rsi.loop_state.v1",
-        "case_id": case_id,
-        "case_instance_id": case_instance_id,
-        "stage": S1_PREPARE,
-        "y0_status": None,
-        "s2_mode": None,
-        "round_intent": None,
-        "current_round": 0,
-        "current_attempt": 1,
-        "best_champion": None,
-        "working_trunk": None,
-        "active_agent_sessions": {
-            "architect_session_id": None,
-            "sizing_session_id": None,
-            "e2e_s3_s4_session_id": None,
-        },
-        "quarantined_nodes": [],
-        "formal_run_in_flight": None,
-        "active_failure_receipt": {
-            "present": False,
-            "gate_code": None,
-            "source_stage": None,
-            "summary": None,
-            "receipt_path": None,
-        },
-        "stopped_by_user": False,
-        "updated_at": _utc_now_iso(),
-    }
-    state_store.atomic_write_json(resolved_case_dir / "loop_state.json", loop_state)
-    _update_board_state(resolved_case_dir, loop_state)
-    seal_doc = state_store.seal_case(resolved_case_dir, resolved_seal_root, case_instance_id)
-
-    return {
-        "case_spec": spec,
-        "loop_state": loop_state,
-        "seal": seal_doc,
-    }
+    ls = {"schema_version": "rsi.loop_state.v1", "case_id": cid, "case_instance_id": inst}
+    ls |= {"stage": C.S1_PREPARE, "y0_status": None, "s2_mode": None, "round_intent": None}
+    ls |= {"current_round": 0, "current_attempt": 1, "best_champion": None, "working_trunk": None}
+    ls |= {"active_agent_sessions": {v: None for v in _SESS.values()}, "quarantined_nodes": []}
+    ls |= {"formal_run_in_flight": None, "active_failure_receipt": dict(_NO_FAIL)}
+    ls |= {"stopped_by_user": False, "updated_at": _now()}
+    _wjson(cdir / "loop_state.json", ls)
+    build_board_state(cdir)
+    return {"case_spec": spec, "loop_state": ls, "seal": SS.seal_case(cdir, sroot, inst)}
 
 
-# ---------------------------------------------------------------------------
-# Stage 1: S1_PREPARE (Profiler -> Architect -> E2E Y0 / boot_fix / NOT_RUNNABLE -> Sizing)
-# ---------------------------------------------------------------------------
-
-
-def _detect_s1_boot_failure(
-    y0_bundle_dir: Path,
-    e2e_result: SessionResult,
-    *,
-    case_dir: Path | None = None,
-) -> dict[str, Any]:
-    """Detect S1 original boot crash, `boot_fix`, or explicit `NOT_RUNNABLE` status (Exception 1)."""
-    resolved_case_dir = (case_dir or y0_bundle_dir.parent).resolve()
-    subset_lock_path = resolved_case_dir / "accuracy_subset_lock.json"
-    probe_path = y0_bundle_dir / "boot_probe_result.json"
-    manifest_path = y0_bundle_dir / "handoff_manifest.json"
-
-    probe = _read_json(probe_path) if probe_path.is_file() else None
-    manifest = _read_json(manifest_path) if manifest_path.is_file() else None
-    has_probe = isinstance(probe, dict) and bool(probe)
-    has_manifest = isinstance(manifest, dict) and bool(manifest)
-    has_subset_lock = subset_lock_path.is_file() and subset_lock_path.stat().st_size > 0
-
-    if e2e_result.exit_code == 127 or not has_subset_lock or (not has_probe and not has_manifest):
-        raise RuntimeError(
-            "S1 e2e failed to produce required accuracy_subset_lock.json and Y0 probe/manifest "
-            f"artifacts (status={e2e_result.status}, exit_code={e2e_result.exit_code}, "
-            f"error={e2e_result.error})"
-        )
-
-    probe_dict = probe if isinstance(probe, dict) else {}
-    manifest_dict = manifest if isinstance(manifest, dict) else {}
-
-    status_hint = str(manifest_dict.get("y0_status") or probe_dict.get("y0_status") or "").upper()
-    if (
-        status_hint == Y0_NOT_RUNNABLE
-        or probe_dict.get("not_runnable") is True
-        or manifest_dict.get("not_runnable") is True
-    ):
-        return {"status": Y0_NOT_RUNNABLE, "boot_fix_applied": False, "needs_boot_fix": False}
-
-    boot_fix_info = manifest_dict.get("boot_fix_applied") or {}
-    boot_fix_applied = isinstance(boot_fix_info, dict) and boot_fix_info.get("applied") is True
-    if boot_fix_applied:
-        if e2e_result.status != "COMPLETED" or e2e_result.exit_code != 0:
-            raise RuntimeError(
-                f"S1 e2e boot_fix session failed (status={e2e_result.status}, "
-                f"exit_code={e2e_result.exit_code}, error={e2e_result.error})"
-            )
-        return {"status": Y0_RUNNABLE, "boot_fix_applied": True, "needs_boot_fix": False}
-
-    boot_crashed = bool(
-        probe_dict.get("crashed") is True
-        or probe_dict.get("boot_failed") is True
-        or str(probe_dict.get("y0_status") or "").upper() == "BOOT_CRASH"
-    )
-    if boot_crashed:
+def _detect_s1_boot_failure(y0_b: Path, res: C.SessionResult, *, case_dir=None) -> dict[str, Any]:
+    lp = ((case_dir or y0_b.parent).resolve()) / "accuracy_subset_lock.json"
+    pr, man = _rjson(y0_b / "boot_probe_result.json"), _rjson(y0_b / "handoff_manifest.json")
+    hp, hm = isinstance(pr, dict) and bool(pr), isinstance(man, dict) and bool(man)
+    stat_s = f"(status={res.status}, exit_code={res.exit_code}, error={res.error})"
+    if res.exit_code == 127 or not (lp.is_file() and lp.stat().st_size > 0) or (not hp and not hm):
+        msg = f"S1 e2e missing accuracy_subset_lock.json or Y0 probe/manifest {stat_s}"
+        raise RuntimeError(msg)
+    pd, md = (pr if hp else {}), (man if hm else {})
+    hint = str(md.get("y0_status") or pd.get("y0_status") or "").upper()
+    is_nr = hint == C.Y0_NOT_RUNNABLE or pd.get("not_runnable") is True
+    if is_nr or md.get("not_runnable") is True:
+        return {"status": C.Y0_NOT_RUNNABLE, "boot_fix_applied": False, "needs_boot_fix": False}
+    if isinstance(bf := md.get("boot_fix_applied"), dict) and bf.get("applied") is True:
+        _ok(res, label="S1 e2e boot_fix")
+        return {"status": C.Y0_RUNNABLE, "boot_fix_applied": True, "needs_boot_fix": False}
+    crashed = pd.get("crashed") is True or pd.get("boot_failed") is True
+    if crashed or str(pd.get("y0_status") or "").upper() == "BOOT_CRASH":
         return {"status": "BOOT_CRASH", "boot_fix_applied": False, "needs_boot_fix": True}
-
-    if e2e_result.status != "COMPLETED" or e2e_result.exit_code != 0:
-        raise RuntimeError(
-            f"S1 e2e dispatch failed without boot crash probe or NOT_RUNNABLE declaration "
-            f"(status={e2e_result.status}, exit_code={e2e_result.exit_code}, "
-            f"error={e2e_result.error})"
-        )
-
-    if not has_manifest:
-        raise RuntimeError("S1 e2e completed without y0_bundle/handoff_manifest.json")
-
-    return {"status": Y0_RUNNABLE, "boot_fix_applied": False, "needs_boot_fix": False}
+    if res.status != "COMPLETED" or res.exit_code != 0 or not hm:
+        raise RuntimeError(f"S1 e2e failed without boot crash probe or NOT_RUNNABLE {stat_s}")
+    return {"status": C.Y0_RUNNABLE, "boot_fix_applied": False, "needs_boot_fix": False}
 
 
-async def _run_s1_boot_fix_audit(
-    case_dir: Path,
-    loop_state: dict[str, Any],
-    *,
-    y0_bundle_dir: Path,
-    commit_c: str,
-    seal_root: Path,
-    repo_root: Path | None,
-    hooks: DaemonHooks | None,
-) -> dict[str, Any]:
-    """Verify minimal semantically equivalent S1 `boot_fix` via zero-memory `auditor`."""
-    case_instance_id = str(loop_state["case_instance_id"])
-    token = state_store.issue_or_consume_audit_token(
-        seal_root,
-        case_instance_id,
-        action="issue",
-        run_dir=str(y0_bundle_dir),
-        commit_c=commit_c,
-    )
-    audit_receipt_path = y0_bundle_dir / "audit_receipt.json"
-    await _dispatch_role(
-        case_dir,
-        role=ROLE_AUDITOR,
-        task_id="s1_auditor_boot_fix",
-        stage=S1_PREPARE,
-        s2_mode=None,
-        round_intent=None,
-        input_paths=[
-            str(case_dir / "case_spec.json"),
-            str(y0_bundle_dir / "handoff_manifest.json"),
-            str(y0_bundle_dir / "engine_launch.sh"),
-            str(y0_bundle_dir / "client_bench.sh"),
-        ],
-        output_paths=[str(audit_receipt_path)],
-        inline_context=(
-            f"Verify S1 boot_fix is strictly minimal and semantically equivalent with zero "
-            f"optimization smuggling. One-time audit token: {token}"
-        ),
-        verify_cmd=(
-            f"python3 -m rsi audit-sign --case {case_dir.name} --run-dir {y0_bundle_dir} "
-            f"--verdict <PASS|REJECT> --notes <md> --audit-token {token}"
-        ),
-        resume_id=None,  # Permanent zero memory enforced!
-        allowed_nodes=(),
-        repo_root=repo_root,
-        hooks=hooks,
-    )
+def _s1_profiler_missing(recon_p: Path, replay_p: Path) -> list[str]:
+    miss: list[str] = []
+    recon = _rjson(recon_p)
+    if not isinstance(recon, dict) or not recon:
+        miss.append(f"{recon_p.name} missing or not a non-empty JSON object")
+    elif not (isinstance(recon.get("nodes"), list) and len(recon["nodes"]) > 0):
+        miss.append(f"{recon_p.name} missing non-empty 'nodes' list")
+    replay = _rjson(replay_p)
+    if not isinstance(replay, dict) or not replay:
+        miss.append(f"{replay_p.name} missing or not a non-empty JSON object")
+    return miss
 
-    receipt = _read_json(audit_receipt_path)
-    if not isinstance(receipt, dict) or str(receipt.get("verdict", "")).upper() != "PASS":
-        raise GateError(
-            G16_AUDITOR_REJECTED,
-            f"Zero-memory auditor rejected S1 boot_fix: {receipt}",
-            data={"receipt_path": str(audit_receipt_path)},
-        )
-    return receipt
+
+def _tail_elog_stderr(elog: Path, max_bytes: int = 2048) -> str:
+    if not elog.is_dir():
+        return ""
+    snippets: list[str] = []
+    for p in sorted(elog.glob("*.stderr.log")):
+        if not p.is_file():
+            continue
+        with contextlib.suppress(OSError):
+            if raw := p.read_bytes()[-max_bytes:].decode("utf-8", errors="replace").strip():
+                snippets.append(f"[{p.name}]\n{raw}")
+    return "\n\n".join(snippets)
 
 
 async def run_s1_prepare(
@@ -1941,397 +1651,384 @@ async def run_s1_prepare(
     repo_root: Path | None = None,
     seal_root: Path | None = None,
     hooks: DaemonHooks | None = None,
-) -> S1Outcome:
-    """Execute S1_PREPARE: profiler recon, architect initial modeling, e2e Y0/boot_fix/NOT_RUNNABLE, sizing init."""
+) -> C.S1Outcome:
+    """Execute S1_PREPARE: profiler recon, architect modeling, e2e Y0/boot_fix, sizing init."""
     check_stop_state(case_dir)
-    resolved_case_dir = Path(case_dir).resolve()
-    resolved_repo = (repo_root or _repo_root_default()).resolve()
-    resolved_seal_root = seal_root or paths.DEFAULT_SEAL_ROOT
+    cdir, rroot = Path(case_dir).resolve(), (repo_root or _repo_root_default()).resolve()
+    sroot = seal_root or paths.DEFAULT_SEAL_ROOT
+    y0_b, y0_r, sp = cdir / "y0_bundle", cdir / "y0_run", cdir / "case_spec.json"
+    y0_b.mkdir(parents=True, exist_ok=True)
+    y0_r.mkdir(parents=True, exist_ok=True)
+    recon_p, replay_p = cdir / "cluster_model_recon.json", cdir / "workload_replay.json"
+    arch_md, elog = cdir / "s1_architecture.md", y0_r / "engine_logs"
+    y0_rec_p, fb_p = y0_r / "y0_record.json", cdir / "accuracy/frozen_base.jsonl"
+    lock_p = cdir / "accuracy_subset_lock.json"
+    ctx = _Ctx(cdir, rroot, sroot, hooks, C.S1_PREPARE, loop_state, nodes=_nodes(spec), elog=elog)
 
-    initial_nodes = _extract_spec_nodes(spec)
-    y0_bundle_dir = resolved_case_dir / "y0_bundle"
-    y0_run_dir = resolved_case_dir / "y0_run"
-    y0_bundle_dir.mkdir(parents=True, exist_ok=True)
-    y0_run_dir.mkdir(parents=True, exist_ok=True)
+    def _fb_ready() -> bool:
+        return fb_p.is_file() and fb_p.stat().st_size > 0
 
-    # Step 1.1: Zero-memory profiler hardware recon & workload trace replay.
-    prof_res = await _dispatch_role(
-        resolved_case_dir,
-        role=ROLE_PROFILER,
-        task_id="s1_profiler",
-        stage=S1_PREPARE,
-        s2_mode=None,
-        round_intent=None,
-        input_paths=[str(resolved_case_dir / "case_spec.json")],
-        tool_docs=[
-            str(resolved_repo / "docs" / "tools" / "cluster_exec.md"),
-            str(resolved_repo / "docs" / "tools" / "trace_replay.md"),
-        ],
-        output_paths=[
-            str(resolved_case_dir / "cluster_model_recon.json"),
-            str(resolved_case_dir / "workload_replay.json"),
-        ],
-        resume_id=None,  # Permanent zero memory!
-        allowed_nodes=initial_nodes,
-        run_id=f"{resolved_case_dir.name}_s1_profiler",
-        engine_log_dir=y0_run_dir / "engine_logs",
-        repo_root=resolved_repo,
-        hooks=hooks,
-    )
-
-    recon_path = resolved_case_dir / "cluster_model_recon.json"
-    replay_path = resolved_case_dir / "workload_replay.json"
-    recon = _read_json(recon_path)
-    replay = _read_json(replay_path)
-    if (
-        prof_res.status != "COMPLETED"
-        or prof_res.exit_code != 0
-        or not recon_path.is_file()
-        or recon_path.stat().st_size == 0
-        or not isinstance(recon, dict)
-        or not recon
-        or not replay_path.is_file()
-        or replay_path.stat().st_size == 0
-        or not isinstance(replay, dict)
-        or not replay
-    ):
-        raise RuntimeError(
-            "S1 profiler failed to produce recon/replay artifacts "
-            f"(status={prof_res.status}, exit_code={prof_res.exit_code}, error={prof_res.error})"
-        )
-    active_nodes = _extract_spec_nodes(spec, recon)
-
-    # Step 1.2: Architect initial first-principles modeling (cross-round session created).
-    arch_res = await _dispatch_role(
-        resolved_case_dir,
-        role=ROLE_ARCHITECT,
-        task_id="s1_architect",
-        stage=S1_PREPARE,
-        s2_mode=None,
-        round_intent=None,
-        input_paths=[
-            str(resolved_case_dir / "case_spec.json"),
-            str(resolved_case_dir / "cluster_model_recon.json"),
-            str(resolved_case_dir / "workload_replay.json"),
-        ],
-        kb_nav={
-            "principles_path": str(resolved_repo / "kb" / "data" / "principles.json"),
-            "queries": ["python3 -m rsi kb find"],
-        },
-        output_paths=[
-            str(resolved_case_dir / "s1_architecture.md"),
-            str(resolved_case_dir / "shelved_hypotheses.json"),
-        ],
-        resume_id=loop_state.get("active_agent_sessions", {}).get("architect_session_id"),
-        allowed_nodes=(),
-        repo_root=resolved_repo,
-        hooks=hooks,
-    )
-    arch_md_path = resolved_case_dir / "s1_architecture.md"
-    if (
-        arch_res.status != "COMPLETED"
-        or arch_res.exit_code != 0
-        or not arch_md_path.is_file()
-        or arch_md_path.stat().st_size == 0
-    ):
-        raise RuntimeError(
-            "S1 architect failed to produce s1_architecture.md "
-            f"(status={arch_res.status}, exit_code={arch_res.exit_code}, error={arch_res.error})"
-        )
-    loop_state.setdefault("active_agent_sessions", {})["architect_session_id"] = arch_res.session_id
-
-    # Step 1.3: E2E generates y0_bundle, locks accuracy_subset_lock.json, probes boot.
-    e2e_res = await _dispatch_role(
-        resolved_case_dir,
-        role=ROLE_E2E,
-        task_id="s1_e2e_y0",
-        stage=S1_PREPARE,
-        s2_mode=None,
-        round_intent=None,
-        input_paths=[
-            str(resolved_case_dir / "case_spec.json"),
-            str(resolved_case_dir / "cluster_model_recon.json"),
-            str(resolved_case_dir / "s1_architecture.md"),
-        ],
-        tool_docs=[
-            str(resolved_repo / "docs" / "tools" / "cluster_exec.md"),
-            str(resolved_repo / "docs" / "tools" / "accuracy_harness.md"),
-            str(resolved_repo / "docs" / "tools" / "aiperf.md"),
-        ],
-        output_paths=[
-            str(y0_bundle_dir / "handoff_manifest.json"),
-            str(y0_bundle_dir / "engine_launch.sh"),
-            str(y0_bundle_dir / "client_bench.sh"),
-            str(resolved_case_dir / "accuracy_subset_lock.json"),
-        ],
-        inline_context=(
-            "Generate y0_bundle and lock accuracy_subset_lock.json. "
-            "IMPORTANT: engine_launch.sh MUST write a JSON array of ready instance HTTP base URLs "
-            '(e.g. ["http://127.0.0.1:8000"]) to "$RSI_HEALTH_ENDPOINTS_FILE" immediately after '
-            "engine instances become ready, so the daemon can flush KV cache and verify live "
-            "pre-score zero-cache metrics before launching client_bench.sh."
-        ),
-        resume_id=None,
-        allowed_nodes=active_nodes,
-        run_id=f"{resolved_case_dir.name}_s1_e2e_y0",
-        engine_log_dir=y0_run_dir / "engine_logs",
-        client_raw_dir=y0_run_dir / "client_raw",
-        repo_root=resolved_repo,
-        hooks=hooks,
-    )
-
-    boot_state = _detect_s1_boot_failure(y0_bundle_dir, e2e_res, case_dir=resolved_case_dir)
-    if boot_state["needs_boot_fix"]:
-        # Exception 1: Ask e2e to apply minimal semantically equivalent boot_fix or confirm NOT_RUNNABLE.
-        fix_res = await _dispatch_role(
-            resolved_case_dir,
-            role=ROLE_E2E,
-            task_id="s1_e2e_boot_fix",
-            stage=S1_PREPARE,
-            s2_mode=None,
-            round_intent=None,
-            input_paths=[
-                str(resolved_case_dir / "case_spec.json"),
-                str(y0_bundle_dir / "boot_probe_result.json"),
-            ],
-            output_paths=[
-                str(y0_bundle_dir / "handoff_manifest.json"),
-                str(resolved_case_dir / "accuracy_subset_lock.json"),
-            ],
-            inline_context=(
-                "Original engine boot crashed in S1. Apply minimal semantically equivalent "
-                "`boot_fix` (no performance tuning!) and set `boot_fix_applied.applied=true`, "
-                "or confirm `y0_status='NOT_RUNNABLE'` if target model/ops are unimplemented."
-            ),
-            resume_id=e2e_res.session_id,
-            resume_scope_matches=True,
-            allowed_nodes=active_nodes,
-            run_id=f"{resolved_case_dir.name}_s1_boot_fix",
-            engine_log_dir=y0_run_dir / "engine_logs",
-            repo_root=resolved_repo,
-            hooks=hooks,
-        )
-        boot_state = _detect_s1_boot_failure(y0_bundle_dir, fix_res, case_dir=resolved_case_dir)
-        if boot_state["status"] == "BOOT_CRASH":
-            raise RuntimeError(
-                "S1 e2e boot_fix failed to recover from BOOT_CRASH and did not declare Y0_NOT_RUNNABLE"
-            )
-
-    y0_record_path = y0_run_dir / "y0_record.json"
-    frozen_base_path = resolved_case_dir / "accuracy" / "frozen_base.jsonl"
-    case_instance_id = str(loop_state["case_instance_id"])
-
-    if boot_state["status"] == Y0_NOT_RUNNABLE:
-        # Unimplemented target: defer frozen_base.jsonl until first architecture_bringup S4 PASS.
-        y0_record = {
-            "schema_version": "rsi.y0_record.v1",
-            "case_id": resolved_case_dir.name,
-            "y0_status": Y0_NOT_RUNNABLE,
-            "tok_s_per_unit": 0.0,
-            "recorded_at": _utc_now_iso(),
-        }
-        state_store.atomic_write_json(y0_record_path, y0_record)
-        state_store.append_ledger_entry(
-            resolved_case_dir,
-            resolved_seal_root,
-            case_instance_id,
+    def _finalize_y0_not_runnable(*, reason: str | None = None) -> C.S1Outcome:
+        nr: dict[str, Any] = {"schema_version": "rsi.y0_record.v1", "case_id": cdir.name}
+        nr |= {"y0_status": C.Y0_NOT_RUNNABLE, "tok_s_per_unit": 0.0, "recorded_at": _now()}
+        if reason:
+            nr["reason"] = reason
+        _wjson(y0_rec_p, nr)
+        rid = f"{cdir.name}_y0_not_runnable"
+        ctx.ledger(rid, "Y0_NOT_RUNNABLE", 0, 1, None, _pdc(spec), "y0_run", "Y0_EXEMPT")
+        loop_state.update(
             {
-                "schema_version": "rsi.e2e_ledger_entry.v1",
-                "run_id": f"{resolved_case_dir.name}_y0_not_runnable",
-                "case_id": resolved_case_dir.name,
-                "entry_type": "Y0_NOT_RUNNABLE",
-                "round": 0,
-                "attempt": 1,
-                "commit_sha": None,
-                "base_trunk_sha": None,
-                "is_new_champion": False,
-                "tok_s_per_unit": 0.0,
-                "physical_device_count": _extract_physical_device_count(spec),
-                "sla_satisfied": False,
-                "formal_metrics": {},
-                "accuracy_score": 0.0,
-                "audit_verdict": "Y0_EXEMPT",
-                "audit_receipt_sha256": None,
-                "run_dir": "y0_run",
-                "recorded_at": _utc_now_iso(),
-            },
+                "y0_status": C.Y0_NOT_RUNNABLE,
+                "best_champion": None,
+                "working_trunk": None,
+                "formal_run_in_flight": None,
+                "round_intent": C.INTENT_BRINGUP,
+            }
         )
-        loop_state["y0_status"] = Y0_NOT_RUNNABLE
-        loop_state["best_champion"] = None
-        loop_state["working_trunk"] = None
-        loop_state["round_intent"] = INTENT_BRINGUP
-        outcome = S1Outcome(
-            y0_status=Y0_NOT_RUNNABLE,
-            y0_record_path=y0_record_path,
-            frozen_base_path=None,
+        return C.S1Outcome(C.Y0_NOT_RUNNABLE, y0_rec_p, None)
+
+    # Idempotently reuse an already-completed Y0 baseline (e.g. recovered after crash) and skip straight to s1_sizing.
+    y0_st = str(loop_state.get("y0_status") or "").strip().upper()
+    existing_y0 = _rjson(y0_rec_p)
+    if (
+        isinstance(existing_y0, dict)
+        and bool(existing_y0)
+        and y0_st in {C.Y0_READY, C.Y0_NOT_RUNNABLE}
+        and (y0_st == C.Y0_NOT_RUNNABLE or _fb_ready())
+        and _ledger_has_y0(cdir)
+    ):
+        outcome = C.S1Outcome(
+            y0_st, y0_rec_p, fb_p if (y0_st == C.Y0_READY and _fb_ready()) else None
         )
     else:
-        # Runnable (native or boot_fix): audit boot_fix if applied, then run 6-step zero-cache Y0.
-        manifest = _read_json(y0_bundle_dir / "handoff_manifest.json", {}) or {}
-        commit_c = str(
-            manifest.get("commit_sha") or (spec.get("target") or {}).get("base_commit") or ""
+        pdocs = ctx.docs(("cluster_exec.md", "trace_replay.md"))
+        pres = await ctx.run(C.ROLE_PROFILER, "s1_profiler", [sp], [recon_p, replay_p], docs=pdocs)
+        if (
+            pres.status == "COMPLETED"
+            and pres.exit_code == 0
+            and (pmiss := _s1_profiler_missing(recon_p, replay_p))
+        ):
+            p_ic = (
+                "Previous s1_profiler turn completed but missed required core keys: "
+                + "; ".join(pmiss)
+                + ". Deliver cluster_model_recon.json with a non-empty 'nodes' list "
+                "and a non-empty JSON object in workload_replay.json."
+            )
+            p_in = _dedup_paths([sp, *[p for p in (recon_p, replay_p) if p.exists()]])
+            pres = await ctx.run(
+                C.ROLE_PROFILER,
+                "s1_profiler",
+                p_in,
+                [recon_p, replay_p],
+                docs=pdocs,
+                ic=p_ic,
+                res=pres.session_id or None,
+                allow_same_task_followup=True,
+            )
+        _ok(pres, recon_p, replay_p, jdict=True, label="S1 profiler")
+        if pmiss := _s1_profiler_missing(recon_p, replay_p):
+            raise RuntimeError(f"S1 profiler missing required core keys: {'; '.join(pmiss)}")
+        ctx.nodes = _nodes(spec, _rjson(recon_p))
+
+        kb_s1 = {"principles_path": str(rroot / "kb/data/principles.json")}
+        kb_s1["queries"] = ["python3 -m rsi kb find"]
+        ain, aout = [sp, recon_p, replay_p], [arch_md, cdir / "shelved_hypotheses.json"]
+        ares = await ctx.run(C.ROLE_ARCHITECT, "s1_architect", ain, aout, sess="arch", kb=kb_s1)
+        _ok(ares, arch_md, label="S1 architect")
+
+        y0_outs = [y0_b / n for n in _S3_OUTS[:3]] + [lock_p, fb_p]
+        ctx.raw = y0_r / "client_raw"
+        e_in, edocs = [sp, recon_p, arch_md], ctx.docs(_E2E_DOCS)
+
+        def _s1_e2e_done() -> bool:
+            l_ok = lock_p.is_file() and lock_p.stat().st_size > 0
+            pr = _rjson(y0_b / "boot_probe_result.json")
+            md = _rjson(y0_b / "handoff_manifest.json")
+            if isinstance(pr, dict) and (
+                str(pr.get("y0_status") or "").upper() in {C.Y0_NOT_RUNNABLE, "BOOT_CRASH"}
+                or pr.get("not_runnable") is True
+                or pr.get("crashed") is True
+                or pr.get("boot_failed") is True
+            ):
+                return l_ok
+            if isinstance(md, dict) and (
+                str(md.get("y0_status") or "").upper() == C.Y0_NOT_RUNNABLE
+                or md.get("not_runnable") is True
+            ):
+                return l_ok
+            return l_ok and all(p.is_file() and p.stat().st_size > 0 for p in y0_outs)
+
+        eres = await ctx.run(
+            C.ROLE_E2E,
+            "s1_e2e_y0",
+            e_in,
+            y0_outs,
+            docs=edocs,
+            ic=_P_S1,
+            is_done_fn=_s1_e2e_done,
         )
-        audit_receipt_sha: str | None = None
-        if boot_state["boot_fix_applied"]:
-            await _run_s1_boot_fix_audit(
-                resolved_case_dir,
-                loop_state,
-                y0_bundle_dir=y0_bundle_dir,
-                commit_c=commit_c,
-                seal_root=resolved_seal_root,
-                repo_root=resolved_repo,
-                hooks=hooks,
-            )
-            audit_receipt_sha = _sha256_file(y0_bundle_dir / "audit_receipt.json")
-
-        y0_run_id = f"{resolved_case_dir.name}_y0_formal"
-        try:
-            commit_c, manifest, v_res = await _execute_six_step_formal_run(
-                resolved_case_dir,
-                spec,
-                loop_state,
-                bundle_dir=y0_bundle_dir,
-                run_dir=y0_run_dir,
-                run_id=y0_run_id,
-                run_tag=y0_run_id,
-                round_id=0,
-                attempt_id=1,
-                seal_root=resolved_seal_root,
-                repo_root=resolved_repo,
-                hooks=hooks,
-            )
-        except Exception:
-            loop_state["formal_run_in_flight"] = None
-            _save_loop_state_and_seal(
-                resolved_case_dir,
-                loop_state,
-                seal_root=resolved_seal_root,
-            )
-            raise
-
-        loop_state["formal_run_in_flight"] = None
-        if not v_res.passed:
-            _save_loop_state_and_seal(
-                resolved_case_dir,
-                loop_state,
-                seal_root=resolved_seal_root,
-            )
-            raise GateError(
-                v_res.gate_code or G15_FORMAL_CONTRACT_VIOLATION,
-                f"Y0 formal baseline verification failed: {v_res.violations}",
-                data={"violations": v_res.violations},
-            )
-
-        y0_tps = float(v_res.metrics.get("tok_s_per_unit", 0.0))
-        y0_sla = bool(verifier.evaluate_sla_tiers(v_res.metrics, spec))
-        y0_op = dict(manifest.get("locked_operating_point") or {})
-        verified_y0_c = _extract_verified_concurrency(v_res.metrics)
-        if verified_y0_c is not None:
-            y0_op["concurrency"] = verified_y0_c
-            y0_op["candidate_concurrency"] = verified_y0_c
-        y0_record = {
-            "schema_version": "rsi.y0_record.v1",
-            "case_id": resolved_case_dir.name,
-            "y0_status": Y0_READY,
-            "commit_sha": commit_c,
-            "tok_s_per_unit": y0_tps,
-            "physical_device_count": v_res.physical_device_count,
-            "sla_satisfied": y0_sla,
-            "operating_point": y0_op,
-            "metrics": v_res.metrics,
-            "boot_fix_applied": boot_state["boot_fix_applied"],
-            "recorded_at": _utc_now_iso(),
-        }
-        state_store.atomic_write_json(y0_record_path, y0_record)
-
-        state_store.append_ledger_entry(
-            resolved_case_dir,
-            resolved_seal_root,
-            case_instance_id,
-            {
-                "schema_version": "rsi.e2e_ledger_entry.v1",
-                "run_id": y0_run_id,
-                "case_id": resolved_case_dir.name,
-                "entry_type": "Y0_BASELINE",
-                "round": 0,
-                "attempt": 1,
-                "commit_sha": commit_c,
-                "base_trunk_sha": commit_c,
-                "is_new_champion": bool(y0_sla),
-                "tok_s_per_unit": y0_tps,
-                "physical_device_count": v_res.physical_device_count,
-                "sla_satisfied": y0_sla,
-                "formal_metrics": v_res.metrics,
-                "accuracy_score": 1.0,
-                "audit_verdict": "PASS" if boot_state["boot_fix_applied"] else "Y0_EXEMPT",
-                "audit_receipt_sha256": audit_receipt_sha,
-                "run_dir": "y0_run",
-                "recorded_at": _utc_now_iso(),
-            },
-        )
-
-        now_iso = _utc_now_iso()
-        loop_state["y0_status"] = Y0_READY
-        if y0_sla:
-            loop_state["best_champion"] = {
-                "commit": commit_c,
-                "bundle_path": "y0_bundle",
-                "operating_point": y0_op,
-                "tok_s_per_unit": y0_tps,
-                "ledger_run_id": y0_run_id,
-                "updated_at": now_iso,
+        e2e_sid = eres.session_id
+        bst = _detect_s1_boot_failure(y0_b, eres, case_dir=cdir)
+        if bst["needs_boot_fix"]:
+            bf_in = [sp, y0_b / "boot_probe_result.json"]
+            bf_out = [y0_outs[0], lock_p, fb_p]
+            bkw = {
+                "res": e2e_sid or None,
+                "rid": f"{cdir.name}_s1_boot_fix",
+                "ic": _P_BF,
+                "is_done_fn": _s1_e2e_done,
             }
+            fres = await ctx.run(C.ROLE_E2E, "s1_e2e_boot_fix", bf_in, bf_out, **bkw)
+            if fres.session_id:
+                e2e_sid = fres.session_id
+            bst = _detect_s1_boot_failure(y0_b, fres, case_dir=cdir)
+            if bst["status"] == "BOOT_CRASH":
+                raise RuntimeError("S1 e2e boot_fix failed to recover from BOOT_CRASH")
+
+        if bst["status"] == C.Y0_NOT_RUNNABLE:
+            outcome = _finalize_y0_not_runnable()
         else:
-            loop_state["best_champion"] = None
-        loop_state["working_trunk"] = {
-            "commit": commit_c,
-            "bundle_path": "y0_bundle",
-            "operating_point": y0_op,
-            "tok_s_per_unit": y0_tps,
-            "source_round": 0,
-            "updated_at": now_iso,
-        }
-        loop_state["round_intent"] = INTENT_PERF_OPT
-        outcome = S1Outcome(
-            y0_status=Y0_READY,
-            y0_record_path=y0_record_path,
-            frozen_base_path=frozen_base_path if frozen_base_path.exists() else None,
-        )
+            asha: str | None = None
+            bf_applied = bool(bst["boot_fix_applied"])
 
-    # Step 1.4: Sizing initializes sizing_model_state.json (cross-round session created).
-    sizing_res = await _dispatch_role(
-        resolved_case_dir,
-        role=ROLE_SIZING,
-        task_id="s1_sizing",
-        stage=S1_PREPARE,
-        s2_mode=None,
-        round_intent=loop_state.get("round_intent"),
-        input_paths=[
-            str(resolved_case_dir / "case_spec.json"),
-            str(resolved_case_dir / "cluster_model_recon.json"),
-            str(resolved_case_dir / "workload_replay.json"),
-            str(y0_record_path),
-        ],
-        output_paths=[str(resolved_case_dir / "sizing_model_state.json")],
-        resume_id=loop_state.get("active_agent_sessions", {}).get("sizing_session_id"),
-        allowed_nodes=(),
-        repo_root=resolved_repo,
-        hooks=hooks,
+            async def _audit_boot_fix_if_needed() -> None:
+                nonlocal asha, bf_applied
+                man_cur = _rjson(y0_b / "handoff_manifest.json", {}) or {}
+                if (
+                    not bf_applied
+                    and isinstance(bf_d := man_cur.get("boot_fix_applied"), dict)
+                    and bf_d.get("applied") is True
+                ):
+                    bf_applied = True
+                if not bf_applied or asha is not None:
+                    return
+                csha = str(
+                    man_cur.get("commit_sha") or (spec.get("target") or {}).get("base_commit") or ""
+                )
+                note = "Verify S1 boot_fix is minimal and semantically equivalent."
+                ar_p, ar = await ctx.auditor(
+                    y0_b, csha, "s1_auditor_boot_fix", [sp, *y0_outs[:3]], note
+                )
+                ver = str(ar.get("verdict") or "").strip().upper() if isinstance(ar, dict) else ""
+                if not ar_p.is_file() or not isinstance(ar, dict) or ver not in {"PASS", "REJECT"}:
+                    raise RuntimeError(
+                        "S1 boot_fix auditor execution failed without producing audit_receipt.json"
+                    )
+                if ver != "PASS":
+                    msg = f"Zero-memory auditor rejected S1 boot_fix: {ar}"
+                    raise C.GateError(_G16, msg, data={"receipt_path": str(ar_p)})
+                asha = _sha256_file(ar_p)
+
+            await _audit_boot_fix_if_needed()
+            y0_rid = f"{cdir.name}_y0_formal"
+
+            async def _run_y0_once() -> tuple[
+                bool, str, dict[str, Any], C.BundleVerificationResult | None, str, Exception | None
+            ]:
+                if not _fb_ready():
+                    loop_state["formal_run_in_flight"] = None
+                    ctx.save()
+                    return (
+                        False,
+                        "",
+                        {},
+                        None,
+                        f"Y0 is runnable but missing required baseline accuracy file: {fb_p}",
+                        None,
+                    )
+                try:
+                    s_sha, s_man, s_vres = await ctx.formal(spec, y0_b, y0_r, y0_rid, 0, 1)
+                except C.GateError as exc:
+                    loop_state["formal_run_in_flight"] = None
+                    ctx.save()
+                    if exc.gate_code == _G03:
+                        raise
+                    return False, "", {}, None, str(exc), exc
+                except Exception as exc:  # noqa: BLE001
+                    loop_state["formal_run_in_flight"] = None
+                    ctx.save()
+                    return False, "", {}, None, str(exc), exc
+                loop_state["formal_run_in_flight"] = None
+                if not s_vres.passed:
+                    ctx.save()
+                    vmsg = f"Y0 formal baseline verification failed: {s_vres.violations}"
+                    vexc = C.GateError(
+                        s_vres.gate_code or _G15, vmsg, data={"violations": s_vres.violations}
+                    )
+                    return False, s_sha, s_man, s_vres, vmsg, vexc
+                if not _fb_ready():
+                    ctx.save()
+                    return (
+                        False,
+                        s_sha,
+                        s_man,
+                        s_vres,
+                        f"Y0 formal run passed but required {fb_p} is missing or empty",
+                        None,
+                    )
+                return True, s_sha, s_man, s_vres, "", None
+
+            y0_ok, sha, man, vres, err1, exc1 = await _run_y0_once()
+            err2, exc2 = err1, exc1
+            if not y0_ok:
+                # Level 1 fallback: feed concrete failure/missing-file context & logs back to same s1_e2e session and retry Y0 once.
+                elog_tail = _tail_elog_stderr(elog)
+                fix_ic = (
+                    f"S1 Y0 baseline failed on attempt 1: {err1}\n"
+                    f"Engine logs dir: {elog}\n"
+                    f"Fix y0_bundle scripts/handoff_manifest.json and ensure {fb_p} and {lock_p} "
+                    "are valid before the single Y0 formal retry."
+                )
+                if elog_tail:
+                    fix_ic = f"{fix_ic}\n\nRecent engine stderr:\n{elog_tail}"
+                fix_in = _dedup_paths(
+                    [
+                        sp,
+                        recon_p,
+                        arch_md,
+                        *[
+                            p
+                            for p in (
+                                y0_b / "handoff_manifest.json",
+                                y0_b / "boot_probe_result.json",
+                                elog,
+                            )
+                            if p.exists()
+                        ],
+                    ]
+                )
+                fix_res = await ctx.run(
+                    C.ROLE_E2E,
+                    "s1_e2e_y0_fix",
+                    fix_in,
+                    y0_outs,
+                    docs=edocs,
+                    res=e2e_sid or None,
+                    rid=f"{cdir.name}_s1_e2e_y0_fix",
+                    ic=fix_ic,
+                    is_done_fn=_s1_e2e_done,
+                )
+                if fix_res.exit_code == 127:
+                    raise RuntimeError(f"S1 e2e Y0 repair crashed (exit_code=127): {fix_res.error}")
+                if (craw := y0_r / "client_raw").is_dir() and any(craw.iterdir()):
+                    arch_raw = y0_r / "client_raw.attempt1"
+                    if arch_raw.exists():
+                        shutil.rmtree(arch_raw)
+                    craw.rename(arch_raw)
+                await _audit_boot_fix_if_needed()
+                y0_ok, sha, man, vres, err2, exc2 = await _run_y0_once()
+
+            if not y0_ok:
+                # Level 2 fallback: escalate persistent Y0 failure to s1_architect (same arch session) unless env crash (exit 127).
+                if isinstance(exc2, FileNotFoundError):
+                    raise RuntimeError(f"S1 Y0 failed with environment crash: {err2}") from exc2
+                esc_p = cdir / "y0_escalation_decision.json"
+                elog_tail = _tail_elog_stderr(elog)
+                esc_ic = (
+                    "S1 Y0 baseline failed after Level-1 s1_e2e inplace repair.\n"
+                    f"- Attempt 1 error: {err1}\n"
+                    f"- Attempt 2 error: {err2}\n"
+                    f"- Engine logs dir: {elog}\n"
+                    f'Write `{esc_p}` with `{{"y0_status": "NOT_RUNNABLE", "reason": "..."}}` '
+                    "if baseline cannot run and should proceed via Round-1 bringup "
+                    "(requires existing accuracy_subset_lock.json), or update s1_architecture.md "
+                    'and record `{{"y0_status": "FAILED", "reason": "..."}}`.'
+                )
+                if elog_tail:
+                    esc_ic = f"{esc_ic}\n\nRecent engine stderr:\n{elog_tail}"
+                esc_in = _dedup_paths(
+                    [
+                        sp,
+                        recon_p,
+                        replay_p,
+                        arch_md,
+                        *[
+                            p
+                            for p in (
+                                y0_b / "handoff_manifest.json",
+                                y0_b / "boot_probe_result.json",
+                                elog,
+                            )
+                            if p.exists()
+                        ],
+                    ]
+                )
+                esc_res = await ctx.run(
+                    C.ROLE_ARCHITECT,
+                    "s1_architect_y0_escalation",
+                    esc_in,
+                    [arch_md, esc_p],
+                    sess="arch",
+                    ic=esc_ic,
+                )
+                if esc_res.exit_code == 127:
+                    raise RuntimeError(
+                        f"S1 architect Y0 escalation crashed (exit_code=127): {esc_res.error}"
+                    )
+                esc_doc = _rjson(esc_p)
+                esc_st = (
+                    str(esc_doc.get("y0_status") or esc_doc.get("decision") or "").strip().upper()
+                    if isinstance(esc_doc, dict)
+                    else ""
+                )
+                arch_nr = isinstance(esc_doc, dict) and (
+                    esc_st == C.Y0_NOT_RUNNABLE or esc_doc.get("not_runnable") is True
+                )
+                if arch_nr and lock_p.is_file() and lock_p.stat().st_size > 0:
+                    esc_reason = str(
+                        esc_doc.get("reason") or "s1_architect ruled Y0 NOT_RUNNABLE after retry"
+                    )
+                    outcome = _finalize_y0_not_runnable(reason=esc_reason)
+                else:
+                    fail_msg = (
+                        f"S1 Y0 failed after s1_e2e repair and s1_architect escalation: {err2}"
+                    )
+                    if isinstance(exc2, C.GateError):
+                        raise C.GateError(exc2.gate_code, fail_msg, data=exc2.data) from exc2
+                    raise RuntimeError(fail_msg) from exc2
+            else:
+                assert vres is not None
+                tps = float(vres.metrics.get("tok_s_per_unit", 0.0))
+                sla = bool(V.evaluate_sla_tiers(vres.metrics, spec))
+                op, pdc = (
+                    dict(man.get("locked_operating_point") or {}),
+                    vres.physical_device_count,
+                )
+                yrec = {"rid": y0_rid, "sha": sha, "op": op, "tps": tps, "sla": sla}
+                yrec |= {"pdc": pdc, "metrics": vres.metrics}
+                _commit_y0_ready(
+                    cdir, loop_state, y0_rec_p, "y0_bundle", yrec, boot_fix_applied=bf_applied
+                )
+                lkw = {
+                    "base_trunk_sha": sha,
+                    "is_new_champion": sla,
+                    "tps": tps,
+                    "sla_satisfied": sla,
+                }
+                lkw |= {"metrics": vres.metrics, "acc": 1.0, "audit_sha": asha}
+                ctx.ledger(
+                    y0_rid,
+                    "Y0_BASELINE",
+                    0,
+                    1,
+                    sha,
+                    pdc,
+                    "y0_run",
+                    "PASS" if bf_applied else "Y0_EXEMPT",
+                    **lkw,
+                )
+                outcome = C.S1Outcome(C.Y0_READY, y0_rec_p, fb_p)
+
+    sz_p = cdir / "sizing_model_state.json"
+    sz_in = _dedup_paths([sp, *[p for p in (recon_p, replay_p) if p.exists()], y0_rec_p])
+    sres = await ctx.run(
+        C.ROLE_SIZING, "s1_sizing", sz_in, [sz_p], sess="sizing", kb=_sizing_kb_nav(rroot, "s1")
     )
-    loop_state.setdefault("active_agent_sessions", {})["sizing_session_id"] = sizing_res.session_id
-
-    # Advance to S2_OPTIMIZE (round 1, attempt 1, DEV_OPT).
-    loop_state["stage"] = S2_OPTIMIZE
-    loop_state["s2_mode"] = S2_MODE_DEV_OPT
-    loop_state["current_round"] = 1
-    loop_state["current_attempt"] = 1
-    _save_loop_state_and_seal(resolved_case_dir, loop_state, seal_root=resolved_seal_root)
+    _ok(sres, sz_p, jdict=True, label="S1 sizing")
+    loop_state |= {"stage": C.S2_OPTIMIZE, "s2_mode": C.S2_MODE_DEV_OPT}
+    loop_state |= {"current_round": 1, "current_attempt": 1}
+    ctx.save()
     return outcome
-
-
-# ---------------------------------------------------------------------------
-# Stage 2: S2_OPTIMIZE (On-Demand io_scribe -> Architect -> Wave -> Sizing -> Review)
-# ---------------------------------------------------------------------------
 
 
 async def run_s2_wave(
@@ -2343,823 +2040,447 @@ async def run_s2_wave(
     repo_root: Path | None = None,
     seal_root: Path | None = None,
     hooks: DaemonHooks | None = None,
-) -> S2Outcome:
-    """Execute S2_OPTIMIZE with on-demand io_scribe (<=16KB inline), architect base_trunk choice, and wave execution."""
+) -> C.S2Outcome:
+    """Execute S2_OPTIMIZE with on-demand io_scribe, architect planning, wave execution, review."""
     check_stop_state(case_dir)
-    resolved_case_dir = Path(case_dir).resolve()
-    resolved_repo = (repo_root or _repo_root_default()).resolve()
-    resolved_seal_root = seal_root or paths.DEFAULT_SEAL_ROOT
-
-    spec = state_store.load_case_spec(resolved_case_dir)
-    loop_state = _load_loop_state(resolved_case_dir)
-    loop_state["stage"] = S2_OPTIMIZE
-    loop_state["s2_mode"] = s2_mode
-    loop_state["current_round"] = round_id
-    loop_state["current_attempt"] = attempt_id
-
-    round_dir = resolved_case_dir / "rounds" / f"r{round_id}" / f"attempt_{attempt_id}"
-    round_dir.mkdir(parents=True, exist_ok=True)
-    wave_manifest_path = round_dir / "wave_manifest.json"
-    brief_path = round_dir / "round_context_brief.md"
-
-    # Step 2.1: On-demand io_scribe check (<= 16KB inline directly; > 16KB offload to io_scribe).
-    raw_context_text, raw_log_dirs = _collect_round_context_payload(
-        resolved_case_dir,
-        round_id,
-        attempt_id,
-        loop_state,
+    cdir, rroot = Path(case_dir).resolve(), (repo_root or _repo_root_default()).resolve()
+    sroot = seal_root or paths.DEFAULT_SEAL_ROOT
+    spec, ls = SS.load_case_spec(cdir), _load_ls(cdir)
+    r_raw = _rjson(cdir / "cluster_model_recon.json")
+    recon = r_raw if isinstance(r_raw, dict) else {"nodes": _nodes(spec), "devices_per_node": 1}
+    pfx = f"r{round_id}_a{attempt_id}"
+    rdir = cdir / "rounds" / f"r{round_id}" / f"attempt_{attempt_id}"
+    rdir.mkdir(parents=True, exist_ok=True)
+    q_set = await _reprobe_quarantined_nodes(
+        cdir, spec, ls, rroot, hooks, rdir / "reprobe_logs", sroot
     )
-    arch_inputs: list[str] = [
-        str(resolved_case_dir / "case_spec.json"),
-        str(resolved_case_dir / "loop_state.json"),
-        str(resolved_case_dir / "e2e_ledger.jsonl"),
-        str(resolved_case_dir / "sizing_model_state.json"),
-        str(resolved_case_dir / "shelved_hypotheses.json"),
-    ]
-    if (resolved_case_dir / "s1_architecture.md").exists():
-        arch_inputs.append(str(resolved_case_dir / "s1_architecture.md"))
-
-    inline_for_arch: str | None = None
-    if should_invoke_io_scribe(raw_context_text, raw_log_dirs):
-        scribe_inputs = list(arch_inputs) + [str(d) for d in raw_log_dirs]
-        await _dispatch_role(
-            resolved_case_dir,
-            role=ROLE_IO_SCRIBE,
-            task_id=f"r{round_id}_a{attempt_id}_io_scribe",
-            stage=S2_OPTIMIZE,
-            s2_mode=s2_mode,
-            round_intent=loop_state.get("round_intent"),
-            input_paths=scribe_inputs,
-            output_paths=[str(brief_path)],
-            inline_context=(
-                "Distill large raw logs and multi-directory results into round_context_brief.md. "
-                "Preserve exact first error locations, counter_evidence entries, and raw file paths."
-            ),
-            resume_id=None,  # Permanent zero memory!
-            allowed_nodes=(),
-            repo_root=resolved_repo,
-            hooks=hooks,
+    if (all_n := _nodes(spec, recon)) and not [n for n in all_n if n not in q_set]:
+        raise C.GateError(
+            _G12, "All cluster nodes are quarantined; clean nodes and run 'rsi resume'"
         )
-        arch_inputs.insert(0, str(brief_path))
+    ls |= {"stage": C.S2_OPTIMIZE, "s2_mode": s2_mode}
+    ls |= {"current_round": round_id, "current_attempt": attempt_id}
+    ctx = _Ctx(cdir, rroot, sroot, hooks, C.S2_OPTIMIZE, ls)
+    wm_p, brief_p = rdir / "wave_manifest.json", rdir / "round_context_brief.md"
+    rc = _collect_round_context(cdir, round_id, attempt_id, ls)
+    ain = [cdir / n for n in _CORE_F]
+    if (cdir / "s1_architecture.md").exists():
+        ain.append(cdir / "s1_architecture.md")
+
+    inline_a: str | None = None
+    if should_invoke_io_scribe(rc.raw_ctx, rc.raw_dirs):
+        sc_in = _dedup_paths(
+            [*ain, *rc.failure_receipt_paths, *rc.feedback_paths, *rc.ce_paths, *rc.raw_dirs]
+        )
+        sc_ic_parts = [_P_SCR]
+        if rc.ledger_tail:
+            sc_ic_parts.append(rc.ledger_tail)
+        if rc.ce_summary:
+            sc_ic_parts.append(rc.ce_summary)
+        sc_ic = _tail("\n\n".join(sc_ic_parts))
+        sc = await ctx.run(C.ROLE_IO_SCRIBE, f"{pfx}_io_scribe", sc_in, [brief_p], ic=sc_ic)
+        if _ok(sc, brief_p):
+            ain = _dedup_paths([brief_p, *ain, *rc.failure_receipt_paths, *rc.ce_paths])
+            inline_a = _tail(rc.ce_summary) if rc.ce_summary else None
+        elif rc.ce_summary:
+            budget = max(2048, C.INLINE_CONTEXT_MAX_BYTES - len(rc.ce_summary.encode("utf-8")) - 32)
+            inline_a = _tail(f"{rc.ce_summary}\n\n{_tail(rc.raw_ctx, budget)}")
+        else:
+            inline_a = _tail(rc.raw_ctx)
     else:
-        inline_for_arch = raw_context_text
+        inline_a = rc.raw_ctx
 
-    # Step 2.2: Resume architect to pick base_trunk (100% authority) and write wave_manifest.json.
-    had_prev_manifest = wave_manifest_path.is_file()
-    prev_manifest_mtime = wave_manifest_path.stat().st_mtime_ns if had_prev_manifest else None
-    arch_sid = loop_state.get("active_agent_sessions", {}).get("architect_session_id")
-    arch_res = await _dispatch_role(
-        resolved_case_dir,
-        role=ROLE_ARCHITECT,
-        task_id=f"r{round_id}_a{attempt_id}_architect_plan",
-        stage=S2_OPTIMIZE,
-        s2_mode=s2_mode,
-        round_intent=loop_state.get("round_intent"),
-        input_paths=arch_inputs,
-        output_paths=[str(wave_manifest_path)],
-        inline_context=inline_for_arch,
-        resume_id=arch_sid,
-        allowed_nodes=(),
-        repo_root=resolved_repo,
-        hooks=hooks,
-    )
-    wave_manifest = _read_json(wave_manifest_path)
-    manifest_valid = isinstance(wave_manifest, dict) and isinstance(
-        wave_manifest.get("tasks"), list
-    )
-    manifest_fresh = manifest_valid and (
-        not had_prev_manifest or wave_manifest_path.stat().st_mtime_ns != prev_manifest_mtime
-    )
-    if (
-        (arch_res.status != "COMPLETED" or arch_res.exit_code != 0) and not manifest_fresh
-    ) or not manifest_valid:
-        raise RuntimeError(
-            f"S2 architect failed to produce valid wave_manifest.json at {wave_manifest_path} "
-            f"(status={arch_res.status}, exit_code={arch_res.exit_code}, error={arch_res.error})"
-        )
-    loop_state.setdefault("active_agent_sessions", {})["architect_session_id"] = arch_res.session_id
+    had_prev = wm_p.is_file()
+    prev_mt = wm_p.stat().st_mtime_ns if had_prev else None
+    at_p = f"{pfx}_architect_plan"
+    ares = await ctx.run(C.ROLE_ARCHITECT, at_p, ain, [wm_p], sess="arch", ic=inline_a)
+    wm = _rjson(wm_p)
+    wm_ok = isinstance(wm, dict) and isinstance(wm.get("tasks"), list)
+    wm_fresh = wm_ok and (not had_prev or wm_p.stat().st_mtime_ns != prev_mt)
+    if ((ares.status != "COMPLETED" or ares.exit_code != 0) and not wm_fresh) or not wm_ok:
+        st_s = f"(status={ares.status}, exit_code={ares.exit_code}, error={ares.error})"
+        raise RuntimeError(f"S2 architect failed to produce valid wave_manifest.json {st_s}")
+    if wm.get("round_intent"):
+        ls["round_intent"] = str(wm["round_intent"])
 
-    if wave_manifest.get("round_intent"):
-        loop_state["round_intent"] = str(wave_manifest["round_intent"])
+    eng_repo, base_c = _resolve_engine_repo(spec, cdir, hooks), _base_commit(wm, ls, spec)
+    tasks = list(wm.get("tasks") or [])
+    skip_st = {"PASSED", "SHELVED", "APPROVED_FOR_S3"}
+    rem: list[dict[str, Any]] = []
+    all_ok: list[str] = []
+    all_fail: list[str] = []
+    all_to: list[str] = []
+    all_ce: list[dict[str, Any]] = []
+    unsched: list[str] = []
+    mr_root = rdir / "module_runs"
 
-    resolved_engine_repo = _resolve_engine_repo(spec, resolved_case_dir, hooks)
-    base_commit = _resolve_base_commit(wave_manifest, loop_state, spec)
+    for t in tasks:
+        tid = str(t.get("task_id") or "").strip()
+        tst = str(t.get("status", "PENDING")).strip().upper()
+        if tst not in skip_st:
+            rem.append(t)
+            continue
+        if tst == "SHELVED" or not tid:
+            continue
+        # Preserve already-completed, verified same-wave tasks in the approvable candidate set.
+        tdir = mr_root / tid
+        wp = tdir / "worker_result.json"
+        wd = _rjson(wp)
+        role = str(t.get("role") or C.ROLE_WORKER)
+        wst = str((wd or {}).get("status") or "").strip().upper()
+        if isinstance(wd, dict):
+            ce = wd.get("counter_evidence") if role in C.COUNTER_EVIDENCE_ROLES else None
+            if isinstance(ce, dict) and (
+                ce.get("has_regression_or_anomaly") or ce.get("observations")
+            ):
+                all_ce.append({"task_id": tid, "role": role, "result_path": str(wp), **ce})
+            if role == C.ROLE_WORKER:
+                ok_prev = (
+                    wst in WS._WORKER_PASS
+                    and V.verify_bundle(tdir, spec, ls, mode="module_bench", case_dir=cdir).passed
+                )
+            elif role == C.ROLE_PROFILER:
+                ok_prev = wst not in WS._PROFILER_FAIL
+            else:
+                ok_prev = wst in WS._WORKER_PASS
+            if ok_prev:
+                all_ok.append(tid)
 
-    # Step 2.3: Drive wave_scheduler across sub-waves until all runnable pending tasks finish.
-    recon = _read_json(resolved_case_dir / "cluster_model_recon.json")
-    if not isinstance(recon, dict):
-        recon = {"nodes": _extract_spec_nodes(spec), "devices_per_node": 1}
+    edocs = ctx.docs(_E2E_DOCS)
+    pdocs = ctx.docs(("cluster_exec.md", "trace_replay.md"))
 
-    quarantined_set = set(loop_state.get("quarantined_nodes") or [])
-    all_tasks: list[dict[str, Any]] = list(wave_manifest.get("tasks") or [])
-    remaining: list[dict[str, Any]] = [
-        t
-        for t in all_tasks
-        if str(t.get("status", "PENDING")).upper() not in {"PASSED", "SHELVED", "APPROVED_FOR_S3"}
-    ]
-
-    all_succeeded: list[str] = []
-    all_failed: list[str] = []
-    all_timed_out: list[str] = []
-    all_counter_evidences: list[dict[str, Any]] = []
-
-    async def _invoke_wave_task(
-        *,
-        task: dict[str, Any],
-        pool: Any,
-        case_dir: Path,
-        round_dir: Path,
-        worktree: Path | None,
-        run_tag: str,
-        engine_log_dir: Path,
-        client_raw_dir: Path,
-        heartbeat_fn: Callable[[], None],
-    ) -> SessionResult:
-        task_id = str(task["task_id"])
-        role = str(task.get("role") or ROLE_WORKER)
-        task_run_dir = round_dir / "module_runs" / task_id
-        kb_domains = list(task.get("kb_domains") or [])
-        kb_nav = {
-            "topic_files": [
-                str(resolved_repo / "kb" / "data" / "topics" / f"{d}.json") for d in kb_domains
-            ],
-            "entry_ids": list(task.get("kb_ids") or []),
-            "queries": [f"python3 -m rsi kb show {d}" for d in kb_domains],
-        }
-        task_outputs = [
-            str(task_run_dir / "worker_result.json"),
-            str(task_run_dir / "launch_delta.json"),
-        ]
-        if task.get("pixelwise_exact") is False:
-            task_outputs.append(str(task_run_dir / "accuracy_min.jsonl"))
-
-        heartbeat_fn()
-        res = await _dispatch_role(
-            case_dir,
-            role=role,
-            task_id=task_id,
-            stage=S2_OPTIMIZE,
-            s2_mode=s2_mode,
-            round_intent=loop_state.get("round_intent"),
-            input_paths=[
-                str(case_dir / "case_spec.json"),
-                str(wave_manifest_path),
-                str(case_dir / "accuracy_subset_lock.json"),
-            ],
-            kb_nav=kb_nav,
-            tool_docs=[
-                str(resolved_repo / "docs" / "tools" / "cluster_exec.md"),
-                str(resolved_repo / "docs" / "tools" / "accuracy_harness.md"),
-                str(resolved_repo / "docs" / "tools" / "aiperf.md"),
-            ],
-            output_paths=task_outputs,
-            verify_cmd=(
-                f"python3 -m rsi verify-bundle --case {case_dir.name} "
-                f"--mode module_bench --dir {task_run_dir}"
-            ),
-            inline_context=json.dumps(task, ensure_ascii=False, indent=2),
-            resume_id=None,  # Cross-task zero memory for worker & permanent zero memory for profiler
-            resume_scope_matches=False,
-            worktree=worktree,
-            allowed_nodes=pool.nodes,
-            run_id=run_tag,
-            engine_log_dir=engine_log_dir,
-            client_raw_dir=client_raw_dir,
-            repo_root=resolved_repo,
-            hooks=hooks,
-        )
-        heartbeat_fn()
+    async def _inv(**kw: Any) -> C.SessionResult:
+        t, hb, cd = kw["task"], kw["heartbeat_fn"], kw["case_dir"]
+        tid, doms = str(t["task_id"]), list(t.get("kb_domains") or [])
+        role = str(t.get("role") or C.ROLE_WORKER)
+        tdir = kw["round_dir"] / "module_runs" / tid
+        if role == C.ROLE_PROFILER:
+            outs = [tdir / "worker_result.json"]
+            tin = [cd / "case_spec.json", wm_p]
+            for opt in (cd / "cluster_model_recon.json", cd / "workload_replay.json"):
+                if opt.exists():
+                    tin.append(opt)
+            vcmd, tdocs = None, pdocs
+        else:
+            outs = [tdir / "worker_result.json", tdir / "launch_delta.json"]
+            if t.get("pixelwise_exact") is False:
+                outs.append(tdir / "accuracy_min.jsonl")
+            tin = [cd / "case_spec.json", wm_p, cd / "accuracy_subset_lock.json"]
+            vcmd = f"python3 -m rsi verify-bundle --case {cd.name} --mode module_bench --dir {tdir}"
+            tdocs = edocs
+        kb = {"topic_files": _resolve_kb_domain_files(rroot, doms)}
+        kb["entry_ids"] = list(t.get("kb_ids") or [])
+        kb["queries"] = [f"python3 -m rsi kb show {d}" for d in doms]
+        rkw = {"kb": kb, "docs": tdocs, "rsm": False, "vcmd": vcmd, "wt": kw["worktree"]}
+        rkw |= {"ic": json.dumps(t, ensure_ascii=False, indent=2), "nodes": kw["pool"].nodes}
+        rkw |= {"rid": kw["run_tag"], "elog": kw["engine_log_dir"], "raw": kw["client_raw_dir"]}
+        hb()
+        res = await ctx.run(role, tid, tin, outs, **rkw)
+        hb()
         return res
 
-    while remaining:
-        check_stop_state(resolved_case_dir)
-        pools = wave_scheduler.build_node_pools(recon, remaining, quarantined_set)
-        if not pools:
+    while rem:
+        check_stop_state(cdir)
+        if not (pools := WS.build_node_pools(recon, rem, q_set)):
+            unsched = [str(t["task_id"]) for t in rem]
+            all_fail.extend(unsched)
             break
-        dispatched_ids = {p.task_id for p in pools}
-        batch = [t for t in remaining if str(t["task_id"]) in dispatched_ids]
+        disp = {p.task_id for p in pools}
+        batch = [t for t in rem if str(t["task_id"]) in disp]
+        wkw = {"invoke_fn": _inv, "quarantined_nodes": q_set, "engine_repo": eng_repo}
+        wkw |= {"heartbeat_timeout_s": hooks.heartbeat_timeout_s if hooks else None}
+        wkw |= {"cluster_exec_fn": hooks.cluster_exec_fn if hooks else None, "base_commit": base_c}
+        wkw |= {"spec": spec, "loop_state": ls, "repo_root": rroot}
+        rep = await WS.execute_wave(cdir, rdir, batch, pools, **wkw)
+        all_ok.extend(rep.succeeded)
+        all_fail.extend(rep.failed)
+        all_to.extend(rep.timed_out)
+        all_ce.extend(rep.counter_evidences)
+        ls["quarantined_nodes"] = sorted(q_set)
+        rem = [t for t in rem if str(t["task_id"]) not in disp]
 
-        report = await wave_scheduler.execute_wave(
-            resolved_case_dir,
-            round_dir,
-            batch,
-            pools,
-            invoke_fn=_invoke_wave_task,
-            quarantined_nodes=quarantined_set,
-            heartbeat_timeout_s=hooks.heartbeat_timeout_s if hooks else None,
-            cluster_exec_fn=hooks.cluster_exec_fn if hooks else None,
-            engine_repo=resolved_engine_repo,
-            base_commit=base_commit,
-            spec=spec,
-            loop_state=loop_state,
-            repo_root=resolved_repo,
-        )
-        all_succeeded.extend(report.succeeded)
-        all_failed.extend(report.failed)
-        all_timed_out.extend(report.timed_out)
-        all_counter_evidences.extend(report.counter_evidences)
-        loop_state["quarantined_nodes"] = sorted(quarantined_set)
-        remaining = [t for t in remaining if str(t["task_id"]) not in dispatched_ids]
-
-    # Step 2.4: Online sizing update + architect wave review & S3 candidate lock.
-    module_result_paths = [
-        str(round_dir / "module_runs" / str(t["task_id"]) / "worker_result.json")
-        for t in all_tasks
-        if (round_dir / "module_runs" / str(t["task_id"]) / "worker_result.json").exists()
+    all_ok = list(dict.fromkeys(all_ok))
+    mres = [p for t in tasks if (p := mr_root / str(t["task_id"]) / "worker_result.json").exists()]
+    sz_p = cdir / "sizing_model_state.json"
+    sz_extra = [
+        p
+        for p in (cdir / "e2e_ledger.jsonl", *_prev_sizing_inputs(cdir, round_id, attempt_id))
+        if p.exists()
     ]
-    sizing_sid = loop_state.get("active_agent_sessions", {}).get("sizing_session_id")
-    sizing_res = await _dispatch_role(
-        resolved_case_dir,
-        role=ROLE_SIZING,
-        task_id=f"r{round_id}_a{attempt_id}_sizing_online",
-        stage=S2_OPTIMIZE,
-        s2_mode=s2_mode,
-        round_intent=loop_state.get("round_intent"),
-        input_paths=[
-            str(resolved_case_dir / "case_spec.json"),
-            str(resolved_case_dir / "sizing_model_state.json"),
-            *module_result_paths,
-        ],
-        output_paths=[str(resolved_case_dir / "sizing_model_state.json")],
-        resume_id=sizing_sid,
-        allowed_nodes=(),
-        repo_root=resolved_repo,
-        hooks=hooks,
+    sz_in = _dedup_paths([cdir / "case_spec.json", sz_p, *sz_extra, *mres])
+    sres = await ctx.run(
+        C.ROLE_SIZING,
+        f"{pfx}_sizing_online",
+        sz_in,
+        [sz_p],
+        sess="sizing",
+        kb=_sizing_kb_nav(rroot, "s2"),
     )
-    loop_state.setdefault("active_agent_sessions", {})["sizing_session_id"] = sizing_res.session_id
+    _ok(sres, sz_p, jdict=True, label="S2 sizing_online")
 
-    wave_summary_inline = json.dumps(
-        {
-            "succeeded": all_succeeded,
-            "failed": all_failed,
-            "timed_out": all_timed_out,
-            "quarantined_nodes": sorted(quarantined_set),
-            "counter_evidences": all_counter_evidences,
-        },
-        ensure_ascii=False,
-        indent=2,
-    )
-    arch_rev_res = await _dispatch_role(
-        resolved_case_dir,
-        role=ROLE_ARCHITECT,
-        task_id=f"r{round_id}_a{attempt_id}_architect_review",
-        stage=S2_OPTIMIZE,
-        s2_mode=s2_mode,
-        round_intent=loop_state.get("round_intent"),
-        input_paths=[
-            str(wave_manifest_path),
-            str(resolved_case_dir / "shelved_hypotheses.json"),
-            str(resolved_case_dir / "sizing_model_state.json"),
-            *module_result_paths,
-        ],
-        output_paths=[
-            str(wave_manifest_path),
-            str(resolved_case_dir / "shelved_hypotheses.json"),
-        ],
-        inline_context=wave_summary_inline,
-        resume_id=loop_state["active_agent_sessions"]["architect_session_id"],
-        allowed_nodes=(),
-        repo_root=resolved_repo,
-        hooks=hooks,
-    )
-    if arch_rev_res.status != "COMPLETED" or arch_rev_res.exit_code != 0:
-        raise RuntimeError(
-            f"S2 architect_review failed (status={arch_rev_res.status}, "
-            f"exit_code={arch_rev_res.exit_code}, error={arch_rev_res.error})"
-        )
-    loop_state["active_agent_sessions"]["architect_session_id"] = arch_rev_res.session_id
+    summary = {"succeeded": all_ok, "failed": all_fail, "timed_out": all_to}
+    summary |= {"quarantined_nodes": sorted(q_set), "counter_evidences": all_ce}
+    summary["unscheduled_insufficient_nodes"] = unsched
+    sh_p = cdir / "shelved_hypotheses.json"
+    rev_in, sic = [wm_p, sh_p, sz_p, *mres], json.dumps(summary, ensure_ascii=False, indent=2)
+    at_r = f"{pfx}_architect_review"
+    rres = await ctx.run(C.ROLE_ARCHITECT, at_r, rev_in, [wm_p, sh_p], sess="arch", ic=sic)
+    _ok(rres, label="S2 architect_review")
 
-    final_manifest = _read_json(wave_manifest_path, {}) or {}
-    shelved_doc = _read_json(resolved_case_dir / "shelved_hypotheses.json", {}) or {}
-    shelved_list = shelved_doc.get("hypotheses") if isinstance(shelved_doc, dict) else []
-    shelved_count = len(shelved_list) if isinstance(shelved_list, list) else 0
-
-    approved_ids = verifier.resolve_approved_task_ids(
-        final_manifest,
-        shelved_doc,
-        all_succeeded,
-        round_id=round_id,
-    )
-
-    if not approved_ids:
-        loop_state["stage"] = S2_OPTIMIZE
-        loop_state["current_round"] = round_id
-        loop_state["current_attempt"] = attempt_id + 1
-        _save_loop_state_and_seal(resolved_case_dir, loop_state, seal_root=resolved_seal_root)
-        return S2Outcome(
-            wave_manifest_path=wave_manifest_path,
-            approved_task_ids=[],
-            shelved_count=shelved_count,
-        )
-
-    loop_state["stage"] = S3_INTEGRATE
-    _save_loop_state_and_seal(resolved_case_dir, loop_state, seal_root=resolved_seal_root)
-    return S2Outcome(
-        wave_manifest_path=wave_manifest_path,
-        approved_task_ids=approved_ids,
-        shelved_count=shelved_count,
-    )
-
-
-# ---------------------------------------------------------------------------
-# Stage 3: S3_INTEGRATE (Merge + Activation + Full Accuracy + Sizing C* + ABBA / Narrow Sweep)
-# NOTE: NEVER issues any token and NEVER invokes `auditor` in S3_INTEGRATE!
-# ---------------------------------------------------------------------------
+    sh = _rjson(sh_p, {}) or {}
+    wm_after = _rjson(wm_p, {}) or {}
+    approved = V.resolve_approved_task_ids(wm_after, sh, all_ok, round_id=round_id)
+    if approved:
+        ls.pop("last_s2_feedback", None)
+        ls["stage"] = C.S3_INTEGRATE
+    else:
+        reasons: list[str] = []
+        if not tasks:
+            reasons.append("wave_manifest.json contained no tasks")
+        if not all_ok:
+            reasons.append("no wave tasks passed verification")
+        else:
+            reasons.append(
+                f"verified tasks {all_ok} were shelved or not marked APPROVED_FOR_S3 in architect_review"
+            )
+        if all_fail:
+            reasons.append(f"failed={all_fail}")
+        if all_to:
+            reasons.append(f"timed_out={all_to}")
+        if unsched:
+            reasons.append(f"unscheduled_insufficient_nodes={unsched}")
+        if q_set:
+            reasons.append(f"quarantined_nodes={sorted(q_set)}")
+        fb_doc = {
+            "round": round_id,
+            "attempt": attempt_id,
+            "approved_task_ids": [],
+            "reason": "; ".join(reasons),
+            "succeeded": all_ok,
+            "failed": all_fail,
+            "timed_out": all_to,
+            "unscheduled_insufficient_nodes": unsched,
+            "quarantined_nodes": sorted(q_set),
+            "recorded_at": _now(),
+        }
+        _wjson(rdir / "s2_wave_feedback.json", fb_doc)
+        ls["last_s2_feedback"] = fb_doc
+        ls |= {"stage": C.S2_OPTIMIZE, "current_round": round_id, "current_attempt": attempt_id + 1}
+    ctx.save()
+    hyps = sh.get("hypotheses") if isinstance(sh, dict) else None
+    return C.S2Outcome(wm_p, approved, len(hyps) if isinstance(hyps, list) else 0)
 
 
 async def run_s3_integrate_and_select(
     case_dir: Path,
     round_id: int,
     attempt_id: int,
-    s2_outcome: S2Outcome,
+    s2_outcome: C.S2Outcome,
     *,
     repo_root: Path | None = None,
     seal_root: Path | None = None,
     hooks: DaemonHooks | None = None,
-) -> S3Outcome:
-    """Execute S3_INTEGRATE: merge, activation_proof, full accuracy, sizing C* -> ABBA / narrow Sweep."""
+) -> C.S3Outcome:
+    """Execute S3_INTEGRATE: merge, activation, accuracy, sizing C* -> ABBA/Sweep (NO auditor)."""
     check_stop_state(case_dir)
-    resolved_case_dir = Path(case_dir).resolve()
-    resolved_repo = (repo_root or _repo_root_default()).resolve()
-    resolved_seal_root = seal_root or paths.DEFAULT_SEAL_ROOT
-
-    spec = state_store.load_case_spec(resolved_case_dir)
-    loop_state = _load_loop_state(resolved_case_dir)
-    recon = _read_json(resolved_case_dir / "cluster_model_recon.json", {}) or {}
-    quarantined = set(loop_state.get("quarantined_nodes") or [])
-    active_nodes = [n for n in _extract_spec_nodes(spec, recon) if n not in quarantined]
-
-    round_dir = resolved_case_dir / "rounds" / f"r{round_id}" / f"attempt_{attempt_id}"
-    s3_bundle_dir = round_dir / "s3_bundle"
-    s3_log_dir = s3_bundle_dir / "engine_logs"
-    s3_raw_dir = s3_bundle_dir / "client_raw"
-    s3_bundle_dir.mkdir(parents=True, exist_ok=True)
-    s3_log_dir.mkdir(parents=True, exist_ok=True)
-    s3_raw_dir.mkdir(parents=True, exist_ok=True)
-
-    wave_manifest = _read_json(s2_outcome.wave_manifest_path, {}) or {}
-    resolved_engine_repo = _resolve_engine_repo(spec, resolved_case_dir, hooks)
-    base_commit = _resolve_base_commit(wave_manifest, loop_state, spec)
+    cdir, rroot = Path(case_dir).resolve(), (repo_root or _repo_root_default()).resolve()
+    sroot = seal_root or paths.DEFAULT_SEAL_ROOT
+    spec, ls = SS.load_case_spec(cdir), _load_ls(cdir)
+    pfx = f"r{round_id}_a{attempt_id}"
+    rdir = cdir / "rounds" / f"r{round_id}" / f"attempt_{attempt_id}"
+    s3_b = rdir / "s3_bundle"
+    s3_log, s3_raw = s3_b / "engine_logs", s3_b / "client_raw"
+    s3_log.mkdir(parents=True, exist_ok=True)
+    s3_raw.mkdir(parents=True, exist_ok=True)
+    wm = _rjson(s2_outcome.wave_manifest_path, {}) or {}
+    eng_repo, base_c = _resolve_engine_repo(spec, cdir, hooks), _base_commit(wm, ls, spec)
     s3_wt: Path | None = None
-    if resolved_engine_repo is not None and _is_local_git_repo(resolved_engine_repo):
-        effective_base = base_commit
-        if not effective_base or not _git_has_commit(resolved_engine_repo, effective_base):
-            effective_base = _git_head_commit(resolved_engine_repo)
-        if effective_base and _git_has_commit(resolved_engine_repo, effective_base):
-            s3_wt = wave_scheduler.prepare_task_worktree(
-                resolved_case_dir,
-                resolved_engine_repo,
-                task_id=f"r{round_id}_a{attempt_id}_s3_merge",
-                base_commit=effective_base,
-            )
+    if eng_repo and _is_git(eng_repo):
+        p = _git(eng_repo, "rev-parse", "--verify", "HEAD^{commit}")
+        head = h if (p.returncode == 0 and _SHA_RE.fullmatch(h := p.stdout.strip())) else None
+        eb = base_c if (base_c and _has_sha(eng_repo, base_c)) else head
+        if eb and _has_sha(eng_repo, eb):
+            wkw = {"task_id": f"{pfx}_s3_merge", "base_commit": eb}
+            s3_wt = WS.prepare_task_worktree(cdir, eng_repo, **wkw)
+    q_set = await _reprobe_quarantined_nodes(cdir, spec, ls, rroot, hooks, s3_log, sroot)
+    recon = _rjson(cdir / "cluster_model_recon.json", {}) or {}
+    all_n = _nodes(spec, recon)
+    anodes = [n for n in all_n if n not in q_set]
+    if all_n and not anodes:
+        raise C.GateError(
+            _G12, "All cluster nodes are quarantined; clean nodes and run 'rsi resume'"
+        )
+    ctx = _Ctx(cdir, rroot, sroot, hooks, C.S3_INTEGRATE, ls, s3_wt, anodes, s3_log, s3_raw)
+    app_ids = s2_outcome.approved_task_ids
 
-    s3_merge_ctx: dict[str, Any] = {
-        "approved_task_ids": s2_outcome.approved_task_ids,
-        "health_endpoints_requirement": (
-            "engine_launch.sh MUST write a JSON array of ready instance HTTP base URLs "
-            '(e.g. ["http://127.0.0.1:8000"]) to "$RSI_HEALTH_ENDPOINTS_FILE" immediately '
-            "after instances become ready so live pre-score zero-cache verification runs "
-            "before client_bench.sh."
-        ),
+    async def _fail(gate: str, msg: str, cat: str | None = None, tids=None) -> C.S3Outcome:
+        rp = await ctx.fail(round_id, attempt_id, gate, s3_log, msg, cat, tids or app_ids)
+        return C.S3Outcome(ok=False, failure_receipt_path=rp)
+
+    def _has_c(sha: str, md: dict[str, Any]) -> bool:
+        if not (eng_repo and _is_git(eng_repo)):
+            return True
+        rks = ("merge_worktree", "worktree", "repo_path", "engine_repo")
+        extra: list[Path] = []
+        for k in rks:
+            if isinstance(v := md.get(k), str) and (t := v.strip()):
+                p = Path(t).expanduser()
+                extra.append((cdir / p).resolve() if not p.is_absolute() else p.resolve())
+        sources: list[Path | None] = [s3_wt, *extra]
+        return bool(sha) and _ensure_commit_in_engine_repo(eng_repo, sha, sources)
+
+    async def _step(role, tid, inp, out, req_p, lbl, kw):
+        res = await ctx.run(role, tid, inp, out, **kw)
+        if not _ok(res, req_p, jdict=True):
+            st_s = f"(status={res.status}, exit_code={res.exit_code}, error={res.error})"
+            return await _fail(_G15, f"{lbl} dispatch failed {st_s}", "ABBA_FAIL")
+        return None
+
+    mctx = {"approved_task_ids": app_ids, "health_endpoints_requirement": _P_EP}
+    if s3_wt:
+        mctx["merge_worktree"] = str(s3_wt)
+    sp, man_p = cdir / "case_spec.json", s3_b / "handoff_manifest.json"
+    m_in = [sp, s2_outcome.wave_manifest_path, cdir / "accuracy_subset_lock.json"]
+    m_out = [s3_b / n for n in _S3_OUTS]
+    mkw = {"sess": "e2e", "res": None, "docs": ctx.docs(_E2E_DOCS), "rsm": False}
+    mkw["ic"] = json.dumps(mctx, ensure_ascii=False)
+    mres = await ctx.run(C.ROLE_E2E, f"{pfx}_s3_merge", m_in, m_out, **mkw)
+    if mres.status != "COMPLETED" or mres.exit_code != 0:
+        return await _fail(
+            _G13, mres.error or "S3 integration merge failed", "INTEGRATION_CONFLICT"
+        )
+
+    for t in wm.get("tasks") or []:
+        tid, ps = str(t.get("task_id", "")), t.get("activation_proof")
+        in_ap = tid in app_ids and isinstance(ps, dict)
+        if in_ap and not (ar := V.verify_activation_proof(s3_b, ps)).activated:
+            msg = ar.reason or f"activation_proof unmet for {tid}"
+            return await _fail(ar.gate_code or _G13, msg, "ACTIVATION_MISSING", [tid])
+    mman = _rjson(man_p, {}) or {}
+    msha = str(mman.get("commit_sha") or mman.get("commit_c") or "").strip()
+    if not _has_c(msha, mman):
+        msg = f"Merged commit_c {msha!r} not found in engine_repo {eng_repo}"
+        return await _fail(_G15, msg, "INTEGRATION_CONFLICT")
+
+    t_app = [t for t in (wm.get("tasks") or []) if str(t.get("task_id", "")) in app_ids]
+    rtau = any(bool(t.get("requires_natural_tau")) for t in t_app) or None
+    ak = {"mode": "s3_gate", "case_dir": cdir, "requires_natural_tau": rtau}
+    acc = V.verify_accuracy_gates(s3_b, spec, ls, **ak)
+    if not acc.passed:
+        return await _fail(
+            acc.gate_code or _G14,
+            "; ".join(acc.violations) or "S3 accuracy failed",
+            "ACCURACY_FAIL",
+        )
+
+    sz_rec_p = rdir / "sizing_recommendation.json"
+    sz_prev = _prev_sizing_inputs(cdir, round_id, attempt_id)
+    sz_in = _dedup_paths(
+        [sp, cdir / "sizing_model_state.json", cdir / "e2e_ledger.jsonl", man_p, *sz_prev]
+    )
+    skw, sz_t = {"sess": "sizing", "kb": _sizing_kb_nav(rroot, "s3")}, f"{pfx}_sizing_s3"
+    if err := await _step(C.ROLE_SIZING, sz_t, sz_in, [sz_rec_p], sz_rec_p, "S3 sizing", skw):
+        return err
+    sz_rec = _rjson(sz_rec_p, {}) or {}
+    y0_st, abba_p = str(ls.get("y0_status") or ""), s3_b / "abba_verdict.json"
+    ic_a = _P_ABBA_NR if y0_st == C.Y0_NOT_RUNNABLE else _P_ABBA
+    ab_in, ab_kw, ab_t = (
+        [sp, sz_rec_p, man_p],
+        {"res": mres.session_id, "ic": ic_a},
+        f"{pfx}_s3_abba",
+    )
+    if err := await _step(C.ROLE_E2E, ab_t, ab_in, [abba_p, man_p], abba_p, "S3 ABBA", ab_kw):
+        return err
+
+    av = _rjson(abba_p, {}) or {}
+    bench = spec.get("benchmark") if isinstance(spec.get("benchmark"), dict) else {}
+    slat = bench.get("sla_tiers") if "sla_tiers" in bench else spec.get("sla_tiers")
+    rkw: dict[str, Any] = {
+        "sla_tiers": slat if isinstance(slat, (list, dict)) else None,
+        "y0_status": y0_st,
     }
-    if s3_wt is not None:
-        s3_merge_ctx["merge_worktree"] = str(s3_wt)
-
-    # Step 3.1: Fresh per-(round, attempt) e2e merges approved tasks, verifies activation & full accuracy.
-    e2e_merge_res = await _dispatch_role(
-        resolved_case_dir,
-        role=ROLE_E2E,
-        task_id=f"r{round_id}_a{attempt_id}_s3_merge",
-        stage=S3_INTEGRATE,
-        s2_mode=loop_state.get("s2_mode"),
-        round_intent=loop_state.get("round_intent"),
-        input_paths=[
-            str(resolved_case_dir / "case_spec.json"),
-            str(s2_outcome.wave_manifest_path),
-            str(resolved_case_dir / "accuracy_subset_lock.json"),
-        ],
-        tool_docs=[
-            str(resolved_repo / "docs" / "tools" / "cluster_exec.md"),
-            str(resolved_repo / "docs" / "tools" / "accuracy_harness.md"),
-            str(resolved_repo / "docs" / "tools" / "aiperf.md"),
-        ],
-        output_paths=[
-            str(s3_bundle_dir / "handoff_manifest.json"),
-            str(s3_bundle_dir / "engine_launch.sh"),
-            str(s3_bundle_dir / "client_bench.sh"),
-            str(s3_bundle_dir / "full_accuracy.jsonl"),
-        ],
-        inline_context=json.dumps(s3_merge_ctx, ensure_ascii=False),
-        resume_id=None,  # New attempt -> strictly zero memory across rounds/attempts
-        resume_scope_matches=False,
-        worktree=s3_wt,
-        allowed_nodes=active_nodes,
-        run_id=f"{resolved_case_dir.name}_r{round_id}_a{attempt_id}_s3_merge",
-        engine_log_dir=s3_log_dir,
-        client_raw_dir=s3_raw_dir,
-        repo_root=resolved_repo,
-        hooks=hooks,
+    rec = reconcile_sizing_in_s3(sz_rec, av, av.get("narrow_sweep_results"), **rkw)
+    has_sweep_pts = isinstance(av.get("narrow_sweep_results"), list) and bool(
+        av.get("narrow_sweep_results")
     )
-    loop_state.setdefault("active_agent_sessions", {})["e2e_s3_s4_session_id"] = (
-        e2e_merge_res.session_id
-    )
-
-    if e2e_merge_res.status != "COMPLETED" or e2e_merge_res.exit_code != 0:
-        receipt_path = await route_failure_to_debug_fix(
-            resolved_case_dir,
-            round_id,
-            attempt_id,
-            failed_stage=S3_INTEGRATE,
-            gate_code=G13_ACTIVATION_PROOF_UNMET,
-            raw_log_dir=s3_log_dir,
-            error_summary=e2e_merge_res.error or "S3 integration merge failed",
-            suspected_task_ids=s2_outcome.approved_task_ids,
-            failure_category="INTEGRATION_CONFLICT",
-            repo_root=resolved_repo,
-            seal_root=resolved_seal_root,
-            hooks=hooks,
-        )
-        return S3Outcome(ok=False, failure_receipt_path=receipt_path)
-
-    # Verify activation_proof for merged tasks (G13).
-    for task in wave_manifest.get("tasks") or []:
-        tid = str(task.get("task_id", ""))
-        if tid not in s2_outcome.approved_task_ids:
-            continue
-        proof_spec = task.get("activation_proof")
-        if isinstance(proof_spec, dict):
-            act_res = verifier.verify_activation_proof(s3_bundle_dir, proof_spec)
-            if not act_res.activated:
-                receipt_path = await route_failure_to_debug_fix(
-                    resolved_case_dir,
-                    round_id,
-                    attempt_id,
-                    failed_stage=S3_INTEGRATE,
-                    gate_code=act_res.gate_code or G13_ACTIVATION_PROOF_UNMET,
-                    raw_log_dir=s3_log_dir,
-                    error_summary=act_res.reason or f"activation_proof unmet for {tid}",
-                    suspected_task_ids=[tid],
-                    failure_category="ACTIVATION_MISSING",
-                    repo_root=resolved_repo,
-                    seal_root=resolved_seal_root,
-                    hooks=hooks,
-                )
-                return S3Outcome(ok=False, failure_receipt_path=receipt_path)
-
-    def _collect_commit_search_roots(manifest_doc: dict[str, Any]) -> list[Path | None]:
-        roots: list[Path | None] = [
-            s3_wt,
-            s3_bundle_dir,
-            round_dir,
-            resolved_case_dir,
-            resolved_case_dir.parent,
+    if rec["sweep_triggered"] and (not rec["ok"] or not has_sweep_pts):
+        prev_abba_pts = [
+            dict(pt)
+            for pt in (rec.get("probed_points") or [])
+            if isinstance(pt, dict)
+            and pt.get("point_role") == "abba"
+            and (_pos_int(pt.get("concurrency")) or 0) > 0
+            and (_ffloat(pt.get("tok_s_per_unit")) or 0.0) > 0.0
         ]
-        for path_key in ("worktree", "merge_worktree", "repo_path", "engine_repo"):
-            raw_p = manifest_doc.get(path_key)
-            if isinstance(raw_p, str) and raw_p.strip():
-                roots.append(Path(raw_p.strip()))
-        return roots
+        sw_kw = {"res": mres.session_id, "ic": _P_SWEEP, "rid": f"{cdir.name}_{pfx}_s3_sweep"}
+        sw_in, sw_t, sw_out = [sp, sz_rec_p, abba_p], f"{pfx}_s3_narrow_sweep", [abba_p, man_p]
+        if err := await _step(C.ROLE_E2E, sw_t, sw_in, sw_out, abba_p, "S3 narrow sweep", sw_kw):
+            return err
+        av = _rjson(abba_p, {}) or {}
+        sw_raw = av.get("narrow_sweep_results")
+        combined_pts = [*prev_abba_pts, *(list(sw_raw) if isinstance(sw_raw, list) else [])]
+        rec = reconcile_sizing_in_s3(sz_rec, av, combined_pts or None, **rkw)
 
-    # Ensure merged commit_c exists in engine_repo (fetching from standalone clones if needed)
-    # so Round N+1 `git worktree add` can ALWAYS check out `working_trunk.commit`.
-    merged_manifest = _read_json(s3_bundle_dir / "handoff_manifest.json", {}) or {}
-    merged_commit_c = str(
-        merged_manifest.get("commit_sha") or merged_manifest.get("commit_c") or ""
-    ).strip()
-    if (
-        resolved_engine_repo is not None
-        and _is_local_git_repo(resolved_engine_repo)
-        and (
-            not merged_commit_c
-            or not _ensure_commit_in_engine_repo(
-                resolved_engine_repo,
-                merged_commit_c,
-                search_roots=_collect_commit_search_roots(merged_manifest),
-            )
-        )
-    ):
-        receipt_path = await route_failure_to_debug_fix(
-            resolved_case_dir,
-            round_id,
-            attempt_id,
-            failed_stage=S3_INTEGRATE,
-            gate_code=G15_FORMAL_CONTRACT_VIOLATION,
-            raw_log_dir=s3_log_dir,
-            error_summary=(
-                f"Merged commit_c {merged_commit_c!r} not found in engine_repo "
-                f"{resolved_engine_repo} after scanning local clones"
-            ),
-            suspected_task_ids=s2_outcome.approved_task_ids,
-            failure_category="INTEGRATION_CONFLICT",
-            repo_root=resolved_repo,
-            seal_root=resolved_seal_root,
-            hooks=hooks,
-        )
-        return S3Outcome(ok=False, failure_receipt_path=receipt_path)
-
-    # Step 3.2: Full accuracy gate (supports NOT_RUNNABLE first bringup via frozen_base=None).
-    requires_tau = any(
-        bool(t.get("requires_natural_tau"))
-        for t in (wave_manifest.get("tasks") or [])
-        if str(t.get("task_id", "")) in s2_outcome.approved_task_ids
-    )
-    acc_res = verifier.verify_accuracy_gates(
-        s3_bundle_dir,
-        spec,
-        loop_state,
-        mode="s3_gate",
-        case_dir=resolved_case_dir,
-        requires_natural_tau=requires_tau or None,
-    )
-    if not acc_res.passed:
-        receipt_path = await route_failure_to_debug_fix(
-            resolved_case_dir,
-            round_id,
-            attempt_id,
-            failed_stage=S3_INTEGRATE,
-            gate_code=acc_res.gate_code or G14_ACCURACY_OR_TAU_FAILED,
-            raw_log_dir=s3_log_dir,
-            error_summary="; ".join(acc_res.violations) or "S3 full accuracy gate failed",
-            suspected_task_ids=s2_outcome.approved_task_ids,
-            failure_category="ACCURACY_FAIL",
-            repo_root=resolved_repo,
-            seal_root=resolved_seal_root,
-            hooks=hooks,
-        )
-        return S3Outcome(ok=False, failure_receipt_path=receipt_path)
-
-    # Step 3.3: Sizing recommends C* and narrow_sweep_grid.
-    sizing_rec_path = round_dir / "sizing_recommendation.json"
-    sizing_res = await _dispatch_role(
-        resolved_case_dir,
-        role=ROLE_SIZING,
-        task_id=f"r{round_id}_a{attempt_id}_sizing_s3",
-        stage=S3_INTEGRATE,
-        s2_mode=loop_state.get("s2_mode"),
-        round_intent=loop_state.get("round_intent"),
-        input_paths=[
-            str(resolved_case_dir / "case_spec.json"),
-            str(resolved_case_dir / "sizing_model_state.json"),
-            str(resolved_case_dir / "e2e_ledger.jsonl"),
-            str(s3_bundle_dir / "handoff_manifest.json"),
-        ],
-        output_paths=[str(sizing_rec_path)],
-        resume_id=loop_state.get("active_agent_sessions", {}).get("sizing_session_id"),
-        allowed_nodes=(),
-        repo_root=resolved_repo,
-        hooks=hooks,
-    )
-    loop_state["active_agent_sessions"]["sizing_session_id"] = sizing_res.session_id
-    sizing_rec = _read_json(sizing_rec_path, {}) or {}
-
-    y0_status_cur = str(loop_state.get("y0_status") or "")
-    # Step 3.4: E2E executes ABBA (or candidate-only when Y0 is NOT_RUNNABLE) on recommended C*.
-    abba_verdict_path = s3_bundle_dir / "abba_verdict.json"
-    if y0_status_cur == Y0_NOT_RUNNABLE:
-        s3_abba_context = json.dumps(
-            {
-                "baseline_available": False,
-                "y0_status": Y0_NOT_RUNNABLE,
-                "mode": "candidate_only",
-                "instructions": (
-                    "Baseline A is NOT_RUNNABLE in round 1. Evaluate candidate-only strictly on "
-                    "sizing_recommendation.json concurrency_c_star with full SLA metrics; "
-                    "do not fabricate relative gain_pct vs baseline."
-                ),
-            },
-            ensure_ascii=False,
-        )
-    else:
-        s3_abba_context = (
-            "Run ABBA verification strictly on sizing_recommendation.json concurrency_c_star. "
-            "If prediction holds and SLA is met, lock C* directly without probing higher concurrency."
-        )
-    await _dispatch_role(
-        resolved_case_dir,
-        role=ROLE_E2E,
-        task_id=f"r{round_id}_a{attempt_id}_s3_abba",
-        stage=S3_INTEGRATE,
-        s2_mode=loop_state.get("s2_mode"),
-        round_intent=loop_state.get("round_intent"),
-        input_paths=[
-            str(resolved_case_dir / "case_spec.json"),
-            str(sizing_rec_path),
-            str(s3_bundle_dir / "handoff_manifest.json"),
-        ],
-        output_paths=[str(abba_verdict_path), str(s3_bundle_dir / "handoff_manifest.json")],
-        inline_context=s3_abba_context,
-        resume_id=e2e_merge_res.session_id,
-        resume_scope_matches=True,
-        worktree=s3_wt,
-        allowed_nodes=active_nodes,
-        run_id=f"{resolved_case_dir.name}_r{round_id}_a{attempt_id}_s3_abba",
-        engine_log_dir=s3_log_dir,
-        client_raw_dir=s3_raw_dir,
-        repo_root=resolved_repo,
-        hooks=hooks,
-    )
-
-    abba_verdict = _read_json(abba_verdict_path, {}) or {}
-    sla_tiers = (spec.get("benchmark") or {}).get("sla_tiers") or spec.get("sla_tiers") or []
-    reconciliation = reconcile_sizing_in_s3(
-        sizing_rec,
-        abba_verdict,
-        abba_verdict.get("narrow_sweep_results"),
-        sla_tiers=sla_tiers if isinstance(sla_tiers, list) else [],
-        y0_status=y0_status_cur,
-    )
-
-    # Exception 9: If C* missed SLA or prediction was miscalibrated and sweep points not yet probed,
-    # dispatch e2e for narrow Sweep over sizing_recommendation.narrow_sweep_grid.
-    if reconciliation["sweep_triggered"] and not reconciliation["ok"]:
-        await _dispatch_role(
-            resolved_case_dir,
-            role=ROLE_E2E,
-            task_id=f"r{round_id}_a{attempt_id}_s3_narrow_sweep",
-            stage=S3_INTEGRATE,
-            s2_mode=loop_state.get("s2_mode"),
-            round_intent=loop_state.get("round_intent"),
-            input_paths=[
-                str(resolved_case_dir / "case_spec.json"),
-                str(sizing_rec_path),
-                str(abba_verdict_path),
-            ],
-            output_paths=[str(abba_verdict_path), str(s3_bundle_dir / "handoff_manifest.json")],
-            inline_context=(
-                "Recommended C* missed SLA or sizing prediction drifted. Execute narrow Sweep "
-                "strictly across sizing_recommendation.narrow_sweep_grid and record results."
-            ),
-            resume_id=e2e_merge_res.session_id,
-            resume_scope_matches=True,
-            worktree=s3_wt,
-            allowed_nodes=active_nodes,
-            run_id=f"{resolved_case_dir.name}_r{round_id}_a{attempt_id}_s3_sweep",
-            engine_log_dir=s3_log_dir,
-            client_raw_dir=s3_raw_dir,
-            repo_root=resolved_repo,
-            hooks=hooks,
-        )
-        abba_verdict = _read_json(abba_verdict_path, {}) or {}
-        reconciliation = reconcile_sizing_in_s3(
-            sizing_rec,
-            abba_verdict,
-            abba_verdict.get("narrow_sweep_results"),
-            sla_tiers=sla_tiers if isinstance(sla_tiers, list) else [],
-            y0_status=y0_status_cur,
+    if rec["sweep_triggered"]:
+        _record_sizing_calibration_feedback(cdir, round_id, attempt_id, rec)
+    if not rec["ok"]:
+        return await _fail(
+            _G15, "ABBA and narrow Sweep found no SLA-compliant operating point", "ABBA_FAIL"
         )
 
-    if reconciliation["sweep_triggered"]:
-        _record_sizing_calibration_feedback(
-            resolved_case_dir,
-            round_id=round_id,
-            attempt_id=attempt_id,
-            reconciliation=reconciliation,
-        )
-
-    if not reconciliation["ok"]:
-        receipt_path = await route_failure_to_debug_fix(
-            resolved_case_dir,
-            round_id,
-            attempt_id,
-            failed_stage=S3_INTEGRATE,
-            gate_code=G15_FORMAL_CONTRACT_VIOLATION,
-            raw_log_dir=s3_log_dir,
-            error_summary="ABBA and narrow Sweep found no SLA-compliant operating point",
-            suspected_task_ids=s2_outcome.approved_task_ids,
-            failure_category="ABBA_FAIL",
-            repo_root=resolved_repo,
-            seal_root=resolved_seal_root,
-            hooks=hooks,
-        )
-        return S3Outcome(ok=False, failure_receipt_path=receipt_path)
-
-    # Persist locked operating point into handoff_manifest.json & abba_verdict.json.
-    # Always overwrite pool_config / split_config / topology from the winning measured point!
-    manifest = _read_json(s3_bundle_dir / "handoff_manifest.json", {}) or {}
-    locked_op = dict(manifest.get("locked_operating_point") or {})
-    locked_op["candidate_concurrency"] = reconciliation["selected_concurrency"]
-    locked_op["concurrency"] = reconciliation["selected_concurrency"]
-    locked_op["selection_method"] = reconciliation["selection_method"]
-
-    rec_op = (
-        sizing_rec.get("recommended_operating_point")
-        if isinstance(sizing_rec.get("recommended_operating_point"), dict)
-        else {}
-    )
-    selected_cfg = reconciliation.get("selected_config")
-    if not isinstance(selected_cfg, dict):
-        selected_cfg = _extract_op_config_fields(abba_verdict, rec_op)
-    if "pool_config" in selected_cfg:
-        locked_op["pool_config"] = selected_cfg["pool_config"]
-    else:
-        locked_op["pool_config"] = dict(rec_op.get("pool_config") or {})
-    for extra_cfg_key in ("split_config", "topology"):
-        if extra_cfg_key in selected_cfg:
-            locked_op[extra_cfg_key] = selected_cfg[extra_cfg_key]
+    man = _rjson(man_p, {}) or {}
+    lop = dict(man.get("locked_operating_point") or {})
+    rop = r if isinstance(r := sz_rec.get("recommended_operating_point"), dict) else {}
+    scfg = sc if isinstance(sc := rec.get("selected_config"), dict) else _op_cfg(av, rop)
+    sel_c = rec["selected_concurrency"]
+    lop |= {"candidate_concurrency": sel_c, "concurrency": sel_c}
+    lop["selection_method"] = rec["selection_method"]
+    lop["pool_config"] = scfg.get("pool_config", dict(rop.get("pool_config") or {}))
+    for k in ("split_config", "topology"):
+        if k in scfg:
+            lop[k] = scfg[k]
         else:
-            locked_op.pop(extra_cfg_key, None)
+            lop.pop(k, None)
+    _wjson(man_p, man | {"locked_operating_point": lop})
+    # Preserve original measured `concurrency` in abba_verdict.json; store chosen point separately.
+    av |= {
+        "selection_method": rec["selection_method"],
+        "sweep_triggered": rec["sweep_triggered"],
+        "selected_concurrency": sel_c,
+        "selected_operating_point": dict(lop),
+        "selected_pool_config": lop["pool_config"],
+        "probed_points": rec["probed_points"],
+        "sizing_error_pct": rec["sizing_error_pct"],
+        "signed_error_pct": rec.get("signed_error_pct"),
+        "observed_at_c_star_tok_s_per_unit": rec.get("observed_at_c_star_tok_s_per_unit"),
+        "accuracy_score": float(acc.cand_acc),
+        "passed": True,
+    }
+    if av.get("concurrency") is None and rec.get("measured_concurrency") is not None:
+        av["concurrency"] = rec["measured_concurrency"]
+    if str(av.get("verdict") or "").strip().upper() in {"FAIL", "REJECT"}:
+        av["verdict"] = "PASS"
+    if av.get("pool_config") is None:
+        av["pool_config"] = lop["pool_config"]
+    av |= {k: lop[k] for k in ("split_config", "topology") if k in lop}
+    if y0_st == C.Y0_NOT_RUNNABLE:
+        av["baseline_comparison_mode"] = "candidate_only_not_runnable"
+        for k in ("gain_pct", "relative_gain_pct", "baseline_tok_s_per_unit"):
+            av.pop(k, None)
+    _wjson(abba_p, av)
 
-    manifest["locked_operating_point"] = locked_op
-    state_store.atomic_write_json(s3_bundle_dir / "handoff_manifest.json", manifest)
-
-    abba_verdict["selection_method"] = reconciliation["selection_method"]
-    abba_verdict["sweep_triggered"] = reconciliation["sweep_triggered"]
-    abba_verdict["concurrency"] = reconciliation["selected_concurrency"]
-    abba_verdict["selected_concurrency"] = reconciliation["selected_concurrency"]
-    abba_verdict["pool_config"] = locked_op["pool_config"]
-    for extra_cfg_key in ("split_config", "topology"):
-        if extra_cfg_key in locked_op:
-            abba_verdict[extra_cfg_key] = locked_op[extra_cfg_key]
-    abba_verdict["sizing_error_pct"] = reconciliation["sizing_error_pct"]
-    abba_verdict["accuracy_score"] = float(acc_res.cand_acc)
-    if y0_status_cur == Y0_NOT_RUNNABLE:
-        abba_verdict["baseline_comparison_mode"] = "candidate_only_not_runnable"
-        for rel_key in ("gain_pct", "relative_gain_pct", "baseline_tok_s_per_unit"):
-            abba_verdict.pop(rel_key, None)
-    abba_verdict["passed"] = True
-    state_store.atomic_write_json(abba_verdict_path, abba_verdict)
-
-    # Step 3.5: Run s3_gate bundle verification (still NO auditor in S3!).
-    gate_res = verifier.verify_bundle(
-        s3_bundle_dir,
-        spec,
-        loop_state,
-        mode="s3_gate",
-        case_dir=resolved_case_dir,
-    )
-    if not gate_res.passed:
-        receipt_path = await route_failure_to_debug_fix(
-            resolved_case_dir,
-            round_id,
-            attempt_id,
-            failed_stage=S3_INTEGRATE,
-            gate_code=gate_res.gate_code or G15_FORMAL_CONTRACT_VIOLATION,
-            raw_log_dir=s3_log_dir,
-            error_summary="; ".join(gate_res.violations) or "s3_gate bundle verification failed",
-            suspected_task_ids=s2_outcome.approved_task_ids,
-            repo_root=resolved_repo,
-            seal_root=resolved_seal_root,
-            hooks=hooks,
-        )
-        return S3Outcome(ok=False, failure_receipt_path=receipt_path)
-
-    commit_c = gate_res.commit_c or str(manifest.get("commit_sha") or "")
-    if (
-        resolved_engine_repo is not None
-        and _is_local_git_repo(resolved_engine_repo)
-        and (
-            not commit_c
-            or not _ensure_commit_in_engine_repo(
-                resolved_engine_repo,
-                commit_c,
-                search_roots=_collect_commit_search_roots(manifest),
-            )
-        )
-    ):
-        receipt_path = await route_failure_to_debug_fix(
-            resolved_case_dir,
-            round_id,
-            attempt_id,
-            failed_stage=S3_INTEGRATE,
-            gate_code=G15_FORMAL_CONTRACT_VIOLATION,
-            raw_log_dir=s3_log_dir,
-            error_summary=(
-                f"Final S3 commit_c {commit_c!r} not found in engine_repo "
-                f"{resolved_engine_repo} after scanning local clones"
-            ),
-            suspected_task_ids=s2_outcome.approved_task_ids,
-            failure_category="INTEGRATION_CONFLICT",
-            repo_root=resolved_repo,
-            seal_root=resolved_seal_root,
-            hooks=hooks,
-        )
-        return S3Outcome(ok=False, failure_receipt_path=receipt_path)
-    loop_state["stage"] = S4_FORMAL
-    _update_board_state(
-        resolved_case_dir,
-        loop_state,
-        s3_reconciliation={
-            "recommended_concurrency": reconciliation["recommended_concurrency"],
-            "abba_verified": reconciliation["abba_verified"],
-            "sweep_triggered": reconciliation["sweep_triggered"],
-            "probed_points": reconciliation["probed_points"],
-            "selected_concurrency": reconciliation["selected_concurrency"],
-            "sizing_error_pct": reconciliation["sizing_error_pct"],
-        },
-    )
-    _save_loop_state_and_seal(resolved_case_dir, loop_state, seal_root=resolved_seal_root)
-
-    return S3Outcome(
-        ok=True,
-        s3_bundle_dir=s3_bundle_dir,
-        commit_c=commit_c,
-        locked_operating_point=locked_op,
-    )
-
-
-# ---------------------------------------------------------------------------
-# Stage 4: S4_FORMAL (Pure Python 6-Step Zero-Cache + Honest Ledger + Post-Run Zero-Memory Auditor)
-# ---------------------------------------------------------------------------
+    gres = V.verify_bundle(s3_b, spec, ls, mode="s3_gate", case_dir=cdir)
+    if not gres.passed:
+        return await _fail(gres.gate_code or _G15, "; ".join(gres.violations) or "s3_gate failed")
+    sha = gres.commit_c or str(man.get("commit_sha") or "")
+    if not _has_c(sha, man):
+        msg = f"Final S3 commit_c {sha!r} not found in engine_repo {eng_repo}"
+        return await _fail(_G15, msg, "INTEGRATION_CONFLICT")
+    ls["stage"] = C.S4_FORMAL
+    bks = ("recommended_concurrency", "abba_verified", "sweep_triggered", "probed_points")
+    bks += ("selected_concurrency", "sizing_error_pct")
+    ctx.save(s3_rec={k: rec[k] for k in bks})
+    return C.S3Outcome(True, s3_b, sha, lop)
 
 
 async def run_formal_bench(
@@ -3171,738 +2492,334 @@ async def run_formal_bench(
     repo_root: Path | None = None,
     seal_root: Path | None = None,
     hooks: DaemonHooks | None = None,
-) -> FormalOutcome:
-    """Execute S4_FORMAL: 6-step pure-Python zero-cache run, honest ledger append, post-run zero-memory auditor."""
+) -> C.FormalOutcome:
+    """Execute S4_FORMAL: 6-step pure-Python zero-cache run, ledger append, post-run auditor."""
     check_stop_state(case_dir)
-    resolved_case_dir = Path(case_dir).resolve()
-    resolved_bundle_dir = Path(s3_bundle_dir).resolve()
-    resolved_repo = (repo_root or _repo_root_default()).resolve()
-    resolved_seal_root = seal_root or paths.DEFAULT_SEAL_ROOT
+    cdir, bdir = Path(case_dir).resolve(), Path(s3_bundle_dir).resolve()
+    rroot = (repo_root or _repo_root_default()).resolve()
+    sroot = seal_root or paths.DEFAULT_SEAL_ROOT
+    spec, ls = SS.load_case_spec(cdir), _load_ls(cdir)
+    ctx = _Ctx(cdir, rroot, sroot, hooks, C.S4_FORMAL, ls)
+    rdir = cdir / "rounds" / f"r{round_id}" / f"attempt_{attempt_id}"
+    s4_r, s4_log = rdir / "s4_run", rdir / "s4_run/engine_logs"
+    rid = f"{cdir.name}_r{round_id}_a{attempt_id}_s4"
+    s4_log.mkdir(parents=True, exist_ok=True)
 
-    spec = state_store.load_case_spec(resolved_case_dir)
-    loop_state = _load_loop_state(resolved_case_dir)
-    case_instance_id = str(loop_state["case_instance_id"])
+    async def _fail(gate: str, msg: str, cat: str) -> C.FormalOutcome:
+        ls["formal_run_in_flight"] = None
+        ctx.save()
+        await ctx.fail(round_id, attempt_id, gate, s4_log, msg, cat)
+        return C.FormalOutcome(audit_verdict="CRASHED")
 
-    round_dir = resolved_case_dir / "rounds" / f"r{round_id}" / f"attempt_{attempt_id}"
-    s4_run_dir = round_dir / "s4_run"
-    s4_log_dir = s4_run_dir / "engine_logs"
-    s4_run_dir.mkdir(parents=True, exist_ok=True)
-    s4_log_dir.mkdir(parents=True, exist_ok=True)
-
-    run_id = f"{resolved_case_dir.name}_r{round_id}_a{attempt_id}_s4"
-    run_tag = run_id
-
-    # Idempotent two-phase recovery: if Step 1-6 already finished with a compliant s4_run
-    # awaiting post-run audit (not yet committed to e2e_ledger.jsonl), reuse it directly and
-    # skip re-running the formal benchmark!
-    in_flight = loop_state.get("formal_run_in_flight")
-    raw_if_round = in_flight.get("round") if isinstance(in_flight, dict) else None
-    raw_if_attempt = in_flight.get("attempt") if isinstance(in_flight, dict) else None
-    is_awaiting_audit = (
-        isinstance(in_flight, dict)
-        and str(in_flight.get("phase") or "").upper() == "AWAITING_AUDIT"
-        and raw_if_round is not None
-        and int(raw_if_round) == round_id
-        and raw_if_attempt is not None
-        and int(raw_if_attempt) == attempt_id
-    )
-    reused_existing = False
-    commit_c = ""
-    manifest: dict[str, Any] = {}
-    v_res: BundleVerificationResult | None = None
-
-    if not _ledger_has_final_run_id(resolved_case_dir, run_id) and (
-        is_awaiting_audit or (s4_run_dir / "client_raw").is_dir()
-    ):
-        cand_v_res = verifier.verify_bundle(
-            s4_run_dir,
-            spec,
-            loop_state,
-            mode="formal_e2e",
-            case_dir=resolved_case_dir,
-        )
-        if cand_v_res.passed:
-            manifest = _read_json(resolved_bundle_dir / "handoff_manifest.json", {}) or {}
-            commit_c = cand_v_res.commit_c or str(
-                manifest.get("commit_sha")
-                or (in_flight.get("commit_c") if isinstance(in_flight, dict) else "")
-                or ""
-            )
-            v_res = cand_v_res
-            reused_existing = True
-
-    if not reused_existing:
+    inf = ls.get("formal_run_in_flight")
+    is_aw = isinstance(inf, dict) and str(inf.get("phase") or "").upper() == "AWAITING_AUDIT"
+    await_ok = is_aw and inf.get("round") == round_id and inf.get("attempt") == attempt_id
+    sha, man, vres = "", {}, None
+    can_res = not _ledger_has_final(cdir, rid) and (await_ok or (s4_r / "client_raw").is_dir())
+    if can_res and (cv := V.verify_bundle(s4_r, spec, ls, mode="formal_e2e", case_dir=cdir)).passed:
+        man = _rjson(bdir / "handoff_manifest.json", {}) or {}
+        inf_sha = inf.get("commit_c") if isinstance(inf, dict) else ""
+        sha, vres = cv.commit_c or str(man.get("commit_sha") or inf_sha or ""), cv
+    if vres is None:
         try:
-            commit_c, manifest, v_res = await _execute_six_step_formal_run(
-                resolved_case_dir,
-                spec,
-                loop_state,
-                bundle_dir=resolved_bundle_dir,
-                run_dir=s4_run_dir,
-                run_id=run_id,
-                run_tag=run_tag,
-                round_id=round_id,
-                attempt_id=attempt_id,
-                seal_root=resolved_seal_root,
-                repo_root=resolved_repo,
-                hooks=hooks,
-            )
-        except GateError as exc:
-            loop_state["formal_run_in_flight"] = None
-            _save_loop_state_and_seal(resolved_case_dir, loop_state, seal_root=resolved_seal_root)
-            await route_failure_to_debug_fix(
-                resolved_case_dir,
-                round_id,
-                attempt_id,
-                failed_stage=S4_FORMAL,
-                gate_code=exc.gate_code,
-                raw_log_dir=s4_log_dir,
-                error_summary=exc.detail,
-                failure_category="FORMAL_CONTRACT_FAIL",
-                repo_root=resolved_repo,
-                seal_root=resolved_seal_root,
-                hooks=hooks,
-            )
-            return FormalOutcome(audit_verdict="CRASHED")
+            sha, man, vres = await ctx.formal(spec, bdir, s4_r, rid, round_id, attempt_id)
+        except C.GateError as exc:
+            if exc.gate_code == _G03:
+                ls["formal_run_in_flight"] = None
+                ctx.save()
+                raise
+            return await _fail(exc.gate_code, exc.detail, "FORMAL_CONTRACT_FAIL")
         except Exception as exc:  # noqa: BLE001
-            loop_state["formal_run_in_flight"] = None
-            _save_loop_state_and_seal(resolved_case_dir, loop_state, seal_root=resolved_seal_root)
-            await route_failure_to_debug_fix(
-                resolved_case_dir,
-                round_id,
-                attempt_id,
-                failed_stage=S4_FORMAL,
-                gate_code=G15_FORMAL_CONTRACT_VIOLATION,
-                raw_log_dir=s4_log_dir,
-                error_summary=f"S4 formal benchmark crashed: {exc}",
-                failure_category="RUNTIME_CRASH",
-                repo_root=resolved_repo,
-                seal_root=resolved_seal_root,
-                hooks=hooks,
-            )
-            return FormalOutcome(audit_verdict="CRASHED")
+            return await _fail(_G15, f"S4 formal benchmark crashed: {exc}", "RUNTIME_CRASH")
+        if not vres.passed:
+            msg = "; ".join(vres.violations) or "formal_e2e contract check failed"
+            return await _fail(vres.gate_code or _G15, msg, "FORMAL_CONTRACT_FAIL")
 
-        if not v_res.passed:
-            loop_state["formal_run_in_flight"] = None
-            _save_loop_state_and_seal(resolved_case_dir, loop_state, seal_root=resolved_seal_root)
-            await route_failure_to_debug_fix(
-                resolved_case_dir,
-                round_id,
-                attempt_id,
-                failed_stage=S4_FORMAL,
-                gate_code=v_res.gate_code or G15_FORMAL_CONTRACT_VIOLATION,
-                raw_log_dir=s4_log_dir,
-                error_summary="; ".join(v_res.violations) or "formal_e2e contract check failed",
-                failure_category="FORMAL_CONTRACT_FAIL",
-                repo_root=resolved_repo,
-                seal_root=resolved_seal_root,
-                hooks=hooks,
-            )
-            return FormalOutcome(audit_verdict="CRASHED")
+    idoc = dict(ls.get("formal_run_in_flight") or {})
+    rrel, brel = str(s4_r.relative_to(cdir)), str(bdir.relative_to(cdir))
+    m_at = idoc.get("measurement_completed_at") or _now()
+    fl = _in_flight("s4", rid, rid, round_id, attempt_id, rrel, brel, sha, phase="AWAITING_AUDIT")
+    ls["formal_run_in_flight"] = idoc | fl | {"measurement_completed_at": m_at}
+    ctx.save()
 
-    assert v_res is not None
-
-    # Persist AWAITING_AUDIT before invoking zero-memory auditor (NEVER append S4_FORMAL_PASS before audit!).
-    in_flight_doc = dict(loop_state.get("formal_run_in_flight") or {})
-    in_flight_doc.update(
-        {
-            "kind": "s4",
-            "run_id": run_id,
-            "run_tag": run_tag,
-            "round": round_id,
-            "attempt": attempt_id,
-            "run_dir": str(s4_run_dir.relative_to(resolved_case_dir)),
-            "bundle_dir": str(resolved_bundle_dir.relative_to(resolved_case_dir)),
-            "commit_c": commit_c,
-            "phase": "AWAITING_AUDIT",
-            "measurement_completed_at": in_flight_doc.get("measurement_completed_at")
-            or _utc_now_iso(),
-        }
-    )
-    loop_state["formal_run_in_flight"] = in_flight_doc
-    _save_loop_state_and_seal(resolved_case_dir, loop_state, seal_root=resolved_seal_root)
-
-    # Post-run Step 7: Issue one-time audit token and invoke PERMANENT ZERO-MEMORY auditor.
-    audit_token = state_store.issue_or_consume_audit_token(
-        resolved_seal_root,
-        case_instance_id,
-        action="issue",
-        run_dir=str(s4_run_dir),
-        commit_c=commit_c,
-    )
-    audit_receipt_path = s4_run_dir / "audit_receipt.json"
-    await _dispatch_role(
-        resolved_case_dir,
-        role=ROLE_AUDITOR,
-        task_id=f"r{round_id}_a{attempt_id}_auditor",
-        stage=S4_FORMAL,
-        s2_mode=loop_state.get("s2_mode"),
-        round_intent=loop_state.get("round_intent"),
-        input_paths=[
-            str(resolved_case_dir / "case_spec.json"),
-            str(resolved_bundle_dir / "handoff_manifest.json"),
-            str(resolved_bundle_dir / "full_accuracy.jsonl"),
-            str(resolved_bundle_dir / "abba_verdict.json"),
-            str(s4_run_dir / "meta_and_git.json"),
-            str(s4_run_dir / "run_invocation.json"),
-            str(s4_run_dir / "pre_score_cache_zero.json"),
-            str(s4_run_dir / "client_raw"),
-            str(s4_log_dir),
-        ],
-        output_paths=[str(audit_receipt_path)],
-        inline_context=(
-            f"Independent zero-memory post-run audit for commit_c={commit_c}. "
-            f"One-time audit token: {audit_token}"
-        ),
-        verify_cmd=(
-            f"python3 -m rsi audit-sign --case {resolved_case_dir.name} --run-dir {s4_run_dir} "
-            f"--verdict <PASS|REJECT> --notes <md> --audit-token {audit_token}"
-        ),
-        resume_id=None,  # Permanent zero memory strictly enforced!
-        allowed_nodes=(),
-        repo_root=resolved_repo,
-        hooks=hooks,
-    )
-
-    audit_receipt = _read_json(audit_receipt_path)
-    receipt_commit = str(
-        (audit_receipt or {}).get("commit_c") or (audit_receipt or {}).get("commit_sha") or ""
-    )
-    raw_verdict = str((audit_receipt or {}).get("verdict") or "REJECT").upper()
-    commit_bound_ok = bool(receipt_commit) and receipt_commit.lower() == commit_c.lower()
-    audit_passed = isinstance(audit_receipt, dict) and raw_verdict == "PASS" and commit_bound_ok
-    final_verdict: Literal["PASS", "REJECT"] = "PASS" if audit_passed else "REJECT"
-    receipt_sha256 = _sha256_file(audit_receipt_path) if audit_receipt_path.exists() else None
-
-    # Compute metrics, single-source SLA, verified actual concurrency, and verified accuracy score.
-    tok_s_per_unit = float(v_res.metrics.get("tok_s_per_unit", 0.0))
-    sla_satisfied = bool(verifier.evaluate_sla_tiers(v_res.metrics, spec))
-    locked_op = dict(manifest.get("locked_operating_point") or {})
-    verified_concurrency = _extract_verified_concurrency(v_res.metrics)
-    if verified_concurrency is not None:
-        locked_op["concurrency"] = verified_concurrency
-        locked_op["candidate_concurrency"] = verified_concurrency
-
-    acc_gate = verifier.verify_accuracy_gates(
-        resolved_bundle_dir,
-        spec,
-        loop_state,
-        mode="s3_gate",
-        case_dir=resolved_case_dir,
-    )
-    verified_accuracy_score = float(acc_gate.cand_acc) if acc_gate.passed else 0.0
-
-    prev_champ = loop_state.get("best_champion")
-    is_new_champion = False
-    if audit_passed and sla_satisfied:
-        if not isinstance(prev_champ, dict) or prev_champ.get("tok_s_per_unit") is None:
-            is_new_champion = True
-        else:
-            cmp_res = reconcile_champion_comparison(
-                prev_champ,
-                {
-                    "operating_point": locked_op,
-                    "tok_s_per_unit": tok_s_per_unit,
-                    "sla_satisfied": sla_satisfied,
-                },
-            )
-            is_new_champion = bool(cmp_res["candidate_beats_baseline"])
-
-    # Unconditional 100% honest ledger append ONCE after post-run audit verdict is known.
-    wave_manifest = _read_json(round_dir / "wave_manifest.json", {}) or {}
-    base_trunk_sha = (wave_manifest.get("base_trunk") or {}).get("commit_sha") or (
-        wave_manifest.get("base_trunk") or {}
-    ).get("commit")
-    ledger_entry: dict[str, Any] = {
-        "schema_version": "rsi.e2e_ledger_entry.v1",
-        "run_id": run_id,
-        "case_id": resolved_case_dir.name,
-        "entry_type": "S4_FORMAL_PASS" if audit_passed else "S4_FORMAL_REJECTED",
-        "round": round_id,
-        "attempt": attempt_id,
-        "commit_sha": commit_c,
-        "base_trunk_sha": base_trunk_sha,
-        "is_new_champion": is_new_champion,
-        "tok_s_per_unit": tok_s_per_unit,
-        "physical_device_count": v_res.physical_device_count,
-        "sla_satisfied": sla_satisfied,
-        "formal_metrics": v_res.metrics,
-        "accuracy_score": verified_accuracy_score,
-        "audit_verdict": final_verdict,
-        "audit_receipt_sha256": receipt_sha256,
-        "run_dir": str(s4_run_dir.relative_to(resolved_case_dir)),
-        "recorded_at": _utc_now_iso(),
-    }
-    if _ledger_has_final_run_id(resolved_case_dir, run_id):
-        ledger_sha = ""
-    else:
-        ledger_sha = state_store.append_ledger_entry(
-            resolved_case_dir,
-            resolved_seal_root,
-            case_instance_id,
-            ledger_entry,
+    b_ns = ("handoff_manifest.json", "full_accuracy.jsonl", "abba_verdict.json")
+    r_ns = ("meta_and_git.json", "run_invocation.json", "pre_score_cache_zero.json")
+    aud_in = [cdir / "case_spec.json", *(bdir / n for n in b_ns), *(s4_r / n for n in r_ns)]
+    aud_in.extend([s4_r / "client_raw", s4_log])
+    note = f"Independent zero-memory post-run audit for commit_c={sha}."
+    ar_p, ar = await ctx.auditor(s4_r, sha, f"r{round_id}_a{attempt_id}_auditor", aud_in, note)
+    raw_verdict = str(ar.get("verdict") or "").strip().upper() if isinstance(ar, dict) else ""
+    if not ar_p.is_file() or not isinstance(ar, dict) or raw_verdict not in {"PASS", "REJECT"}:
+        if ar_p.exists() or ar_p.is_symlink():
+            os.replace(ar_p, s4_r / "audit_receipt.invalid.json")
+        ls["stage"] = C.S4_FORMAL
+        ls["formal_run_in_flight"] = idoc | fl | {"measurement_completed_at": m_at}
+        ctx.save()
+        raise RuntimeError(
+            "S4 auditor execution failed without producing audit_receipt.json; "
+            "formal run preserved in AWAITING_AUDIT"
         )
-    loop_state["formal_run_in_flight"] = None
-
-    if not audit_passed:
-        _save_loop_state_and_seal(resolved_case_dir, loop_state, seal_root=resolved_seal_root)
-        reason = f"Auditor rejected S4 formal run (verdict={raw_verdict}, commit_bound_ok={commit_bound_ok})"
-        await route_failure_to_debug_fix(
-            resolved_case_dir,
+    rsha = str(ar.get("commit_c") or ar.get("commit_sha") or "").strip()
+    rver = raw_verdict
+    bound = bool(rsha) and rsha.lower() == sha.lower()
+    files_ok = True
+    files_reason = ""
+    if rver == "PASS" and "files_sha256" in ar:
+        ares = V.verify_audit_and_commit_binding(s4_r, expected_commit=sha, require_receipt=True)
+        files_ok = ares.passed
+        if not files_ok:
+            files_reason = "; ".join(ares.violations)
+    aok = rver == "PASS" and bound and files_ok
+    tps = float(vres.metrics.get("tok_s_per_unit", 0.0))
+    sla = bool(V.evaluate_sla_tiers(vres.metrics, spec))
+    lop = dict(man.get("locked_operating_point") or {})
+    if (vc := _pos_int(vres.metrics.get("concurrency"), rnd=True)) is not None:
+        lop["concurrency"] = lop["candidate_concurrency"] = vc
+    acc_g = V.verify_accuracy_gates(bdir, spec, ls, mode="s3_gate", case_dir=cdir)
+    pch = ls.get("best_champion")
+    cand_rec = {"operating_point": lop, "tok_s_per_unit": tps, "sla_satisfied": sla}
+    no_prev = not isinstance(pch, dict) or pch.get("tok_s_per_unit") is None
+    beats = no_prev or reconcile_champion_comparison(pch, cand_rec)["candidate_beats_baseline"]
+    new_ch, lsha = bool(aok and sla and beats), ""
+    if not _ledger_has_final(cdir, rid):
+        bt = (_rjson(rdir / "wave_manifest.json", {}) or {}).get("base_trunk") or {}
+        bsha = bt.get("commit_sha") or bt.get("commit")
+        lkw = {"base_trunk_sha": bsha, "is_new_champion": new_ch, "tps": tps, "sla_satisfied": sla}
+        lkw |= {"metrics": vres.metrics, "acc": float(acc_g.cand_acc) if acc_g.passed else 0.0}
+        lkw["audit_sha"] = _sha256_file(ar_p) if ar_p.exists() else None
+        et, verd = ("S4_FORMAL_PASS", "PASS") if aok else ("S4_FORMAL_REJECTED", "REJECT")
+        pdc = vres.physical_device_count
+        lsha = ctx.ledger(rid, et, round_id, attempt_id, sha, pdc, rrel, verd, **lkw)
+    ls["formal_run_in_flight"] = None
+    if not aok:
+        ctx.save()
+        notes = ""
+        for nk in ("notes_excerpt", "notes", "rejection_reason", "reason"):
+            if isinstance(nv := ar.get(nk), str) and nv.strip():
+                notes = nv.strip()
+                break
+        msg = (
+            f"Auditor rejected S4 formal run "
+            f"(verdict={rver}, commit_bound_ok={bound}, files_sha256_ok={files_ok})"
+        )
+        if files_reason:
+            msg = f"{msg}: {files_reason}"
+        elif notes:
+            msg = f"{msg}: {notes}"
+        extra_ev = [ar_p] if ar_p.exists() else []
+        await ctx.fail(
             round_id,
             attempt_id,
-            failed_stage=S4_FORMAL,
-            gate_code=G16_AUDITOR_REJECTED,
-            raw_log_dir=s4_log_dir,
-            error_summary=reason,
-            failure_category="AUDITOR_REJECT",
-            repo_root=resolved_repo,
-            seal_root=resolved_seal_root,
-            hooks=hooks,
+            _G16,
+            s4_log,
+            msg,
+            "AUDITOR_REJECT",
+            extra_evidence_paths=extra_ev,
         )
-        return FormalOutcome(
-            ledger_entry_sha256=ledger_sha,
-            audit_verdict="REJECT",
-            best_champion_updated=False,
-            frozen_base_newly_locked=False,
-        )
+        return C.FormalOutcome(lsha, "REJECT", False, False)
 
-    # Deferred frozen_base.jsonl lock for first architecture_bringup after NOT_RUNNABLE.
-    frozen_base_newly_locked = False
-    frozen_base_path = resolved_case_dir / "accuracy" / "frozen_base.jsonl"
-    full_acc_path = resolved_bundle_dir / "full_accuracy.jsonl"
-    if (
-        loop_state.get("y0_status") == Y0_NOT_RUNNABLE
-        and not frozen_base_path.exists()
-        and full_acc_path.exists()
-    ):
-        frozen_base_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(full_acc_path, frozen_base_path)
-        loop_state["y0_status"] = Y0_READY
-        frozen_base_newly_locked = True
-
-    # Dual-pointer update:
-    # - working_trunk ALWAYS updates on auditor PASS (regardless of score: 80, 115, or 205).
-    # - best_champion ONLY updates when SLA satisfied AND strictly higher than historical max.
-    now_iso = _utc_now_iso()
-    rel_bundle = str(resolved_bundle_dir.relative_to(resolved_case_dir))
-    loop_state["working_trunk"] = {
-        "commit": commit_c,
-        "bundle_path": rel_bundle,
-        "operating_point": locked_op,
-        "tok_s_per_unit": tok_s_per_unit,
-        "source_round": round_id,
-        "updated_at": now_iso,
-    }
-    if is_new_champion:
-        loop_state["best_champion"] = {
-            "commit": commit_c,
-            "bundle_path": rel_bundle,
-            "operating_point": locked_op,
-            "tok_s_per_unit": tok_s_per_unit,
-            "ledger_run_id": run_id,
-            "updated_at": now_iso,
-        }
-
-    # Clear active failure banner and advance directly to next round S2_OPTIMIZE (DEV_OPT).
-    loop_state["active_failure_receipt"] = {
-        "present": False,
-        "gate_code": None,
-        "source_stage": None,
-        "summary": None,
-        "receipt_path": None,
-    }
-    loop_state["active_agent_sessions"]["e2e_s3_s4_session_id"] = None
-    loop_state["stage"] = S2_OPTIMIZE
-    loop_state["s2_mode"] = S2_MODE_DEV_OPT
-    loop_state["current_round"] = round_id + 1
-    loop_state["current_attempt"] = 1
-
-    extra_seal = (
-        [str(audit_receipt_path.relative_to(resolved_case_dir))]
-        if audit_receipt_path.exists()
-        else None
-    )
-    _save_loop_state_and_seal(
-        resolved_case_dir,
-        loop_state,
-        seal_root=resolved_seal_root,
-        extra_rel_paths=extra_seal,
-    )
-
-    return FormalOutcome(
-        ledger_entry_sha256=ledger_sha,
-        audit_verdict="PASS",
-        best_champion_updated=is_new_champion,
-        frozen_base_newly_locked=frozen_base_newly_locked,
-    )
-
-
-# ---------------------------------------------------------------------------
-# Exceptions 2 & 3: Interrupted Formal Run Reconciliation (<= 30s Probe)
-# ---------------------------------------------------------------------------
+    fb_l, fb_p, fa_p = False, cdir / "accuracy/frozen_base.jsonl", bdir / "full_accuracy.jsonl"
+    if ls.get("y0_status") == C.Y0_NOT_RUNNABLE and not fb_p.exists() and fa_p.exists():
+        fb_p.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(fa_p, fb_p)
+        ls["y0_status"], fb_l = C.Y0_READY, True
+    ts = _now()
+    ls["working_trunk"] = _ptr(sha, brel, lop, tps, ts, source_round=round_id)
+    if new_ch:
+        ls["best_champion"] = _ptr(sha, brel, lop, tps, ts, ledger_run_id=rid)
+    ls["active_failure_receipt"] = dict(_NO_FAIL)
+    ls.setdefault("active_agent_sessions", {})["e2e_s3_s4_session_id"] = None
+    ls |= {"stage": C.S2_OPTIMIZE, "s2_mode": C.S2_MODE_DEV_OPT}
+    ls |= {"current_round": round_id + 1, "current_attempt": 1}
+    ctx.save(extra=[str(ar_p.relative_to(cdir))] if ar_p.exists() else None)
+    return C.FormalOutcome(lsha, "PASS", new_ch, fb_l)
 
 
 async def _default_remote_probe(
+    nodes,
+    rtag,
+    rroot: Path,
+    spec,
+    cdir: Path,
+    elog: Path,
     *,
-    nodes: list[str],
-    run_tag: str,
-    repo_root: Path,
-    spec: dict[str, Any] | None = None,
-    case_dir: Path | None = None,
-    engine_log_dir: Path | None = None,
+    timeout_s: float = 60.0,
 ) -> dict[str, Any]:
-    tool_path = repo_root / "tools" / "managed_cluster_exec.py"
-    if not tool_path.exists() or not nodes:
-        return {"alive": False, "healthy": False}
-
-    argv: list[str] = [
-        sys.executable,
-        str(tool_path),
-        "--probe-only",
-        "--nodes",
-        ",".join(nodes),
-        "--run-tag",
-        run_tag,
-    ]
-    if case_dir is not None:
-        argv.extend(["--case-id", Path(case_dir).name])
-    if isinstance(spec, dict) and isinstance(spec.get("cluster"), dict):
-        active_probe_cmd = str(
-            spec["cluster"].get("active_probe_cmd")
-            or spec["cluster"].get("run_active_probe_cmd")
-            or ""
-        ).strip()
-        if active_probe_cmd:
-            argv.extend(["--active-probe-cmd", active_probe_cmd])
-    if hasattr(wave_scheduler, "_resolve_cluster_exec_options"):
-        cfg_path, jump_tpl, probe_cmd, cleanup_tpl, _ = (
-            wave_scheduler._resolve_cluster_exec_options(
-                spec=spec,
-                case_dir=case_dir,
-                engine_log_dir=engine_log_dir,
-            )
-        )
-        if cfg_path is not None:
-            argv.extend(["--config", str(cfg_path)])
-        if jump_tpl:
-            argv.extend(["--jump-cmd-template", jump_tpl])
-        if probe_cmd:
-            argv.extend(["--idle-probe-cmd", probe_cmd])
-        if cleanup_tpl:
-            argv.extend(["--cleanup-cmd-template", cleanup_tpl])
-
-    proc = await asyncio.create_subprocess_exec(
-        *argv,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    out, _ = await proc.communicate()
+    unknown: dict[str, Any] = {"probe_succeeded": False, "alive": None, "healthy": False}
+    tool = rroot / "tools/managed_cluster_exec.py"
+    if not tool.exists() or not nodes:
+        return unknown
+    eff_to = max(1.0, float(timeout_s))
+    argv = [sys.executable, str(tool), "--probe-only", "--nodes", ",".join(nodes)]
+    argv += ["--run-tag", rtag, "--case-id", cdir.name, "--timeout-s", f"{eff_to:.1f}"]
+    cl = spec.get("cluster") if isinstance(spec, dict) else None
+    ap = ""
+    if isinstance(cl, dict):
+        ap = str(cl.get("active_probe_cmd") or cl.get("run_active_probe_cmd") or "").strip()
+    if ap:
+        argv.extend(["--active-probe-cmd", ap])
+    okw = {"spec": spec, "case_dir": cdir, "engine_log_dir": elog}
+    cfg_p, jt, pc, ct, _ = WS._resolve_cluster_exec_options(**okw)
+    opts = (("--config", str(cfg_p) if cfg_p else None), ("--jump-cmd-template", jt))
+    for fl, val in (*opts, ("--idle-probe-cmd", pc), ("--cleanup-cmd-template", ct)):
+        if val:
+            argv.extend([fl, val])
+    pipe = asyncio.subprocess.PIPE
+    proc: asyncio.subprocess.Process | None = None
     try:
-        parsed = json.loads(out.decode("utf-8", errors="replace").strip() or "{}")
-        if isinstance(parsed, dict):
-            probe_ok = parsed.get("probe_succeeded", True) is not False
-            return {
-                "alive": bool(parsed.get("run_active", False)) and probe_ok,
-                "healthy": bool(parsed.get("healthy", probe_ok)) and probe_ok,
-                "probe_succeeded": probe_ok,
-            }
+        proc = await asyncio.create_subprocess_exec(
+            *argv, stdout=pipe, stderr=pipe, start_new_session=True
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=eff_to + 5.0)
+    except asyncio.CancelledError:
+        if proc is not None:
+            await _terminate_process_group(proc)
+        raise
+    except (TimeoutError, OSError, ValueError, RuntimeError):
+        if proc is not None:
+            await _terminate_process_group(proc)
+        return unknown
+    if proc.returncode != 0:
+        return unknown
+    raw = out.decode("utf-8", errors="replace").strip()
+    if not raw:
+        return unknown
+    try:
+        d = json.loads(raw)
     except json.JSONDecodeError:
-        pass
-    return {"alive": False, "healthy": False, "probe_succeeded": False}
+        return unknown
+    if not isinstance(d, dict) or d.get("probe_succeeded") is not True:
+        return unknown
+    return {
+        "probe_succeeded": True,
+        "alive": bool(d.get("run_active", False)),
+        "healthy": bool(d.get("healthy", True)),
+        "all_devices_clean": bool(d.get("all_devices_clean", False)),
+        "postrun_devices": d.get("postrun_devices") or [],
+    }
 
 
 async def _reconcile_interrupted_formal_run_async(
     case_dir: Path,
     spec: dict[str, Any],
-    loop_state: dict[str, Any],
+    ls: dict[str, Any],
     *,
     repo_root: Path | None = None,
     seal_root: Path | None = None,
     hooks: DaemonHooks | None = None,
     probe_timeout_s: float = 30.0,
-) -> Literal["NOOP", "REATTACHED", "RECOVERED_FROM_RAW", "ROLLED_BACK_TO_DEBUG_FIX"]:
-    """Reconcile an in-flight formal run after disconnect/restart within bounded <=30s probe."""
-    in_flight = loop_state.get("formal_run_in_flight")
-    if not isinstance(in_flight, dict):
+) -> Literal[
+    "NOOP",
+    "REATTACHED",
+    "PROBE_UNKNOWN",
+    "RECOVERED_FROM_RAW",
+    "ROLLED_BACK_TO_DEBUG_FIX",
+]:
+    if not isinstance(inf := ls.get("formal_run_in_flight"), dict):
         return "NOOP"
-
-    resolved_case_dir = Path(case_dir).resolve()
-    resolved_repo = (repo_root or _repo_root_default()).resolve()
-    resolved_seal_root = seal_root or paths.DEFAULT_SEAL_ROOT
-    case_instance_id = str(loop_state["case_instance_id"])
-
-    run_dir_rel = str(in_flight.get("run_dir") or "")
-    run_dir = (resolved_case_dir / run_dir_rel).resolve()
-    run_tag = str(in_flight.get("run_tag") or in_flight.get("run_id") or "")
-    run_id = str(in_flight.get("run_id") or run_tag)
-    nodes = list(in_flight.get("nodes") or _extract_spec_nodes(spec))
-    raw_r = in_flight.get("round")
-    if raw_r is None:
-        raw_r = loop_state.get("current_round")
-    round_id = int(raw_r) if raw_r is not None else 0
-    raw_a = in_flight.get("attempt")
-    if raw_a is None:
-        raw_a = loop_state.get("current_attempt")
-    attempt_id = int(raw_a) if raw_a is not None else 1
-    commit_c = in_flight.get("commit_c")
-    phase = str(in_flight.get("phase") or "").upper()
-    kind = str(in_flight.get("kind") or "").strip().lower()
-    if kind == "y0":
-        is_s4_run = False
-    elif kind == "s4":
-        is_s4_run = True
+    cdir, rroot = Path(case_dir).resolve(), (repo_root or _repo_root_default()).resolve()
+    sroot, inst = seal_root or paths.DEFAULT_SEAL_ROOT, str(ls["case_instance_id"])
+    rrel = str(inf.get("run_dir") or "")
+    rdir, rtag = (cdir / rrel).resolve(), str(inf.get("run_tag") or inf.get("run_id") or "")
+    rid, nodes = str(inf.get("run_id") or rtag), list(inf.get("nodes") or _nodes(spec))
+    r_raw, a_raw = inf.get("round"), inf.get("attempt")
+    rnd = int(r_raw if r_raw is not None else (ls.get("current_round") or 0))
+    att = int(a_raw if a_raw is not None else (ls.get("current_attempt") or 1))
+    sha, phase = inf.get("commit_c"), str(inf.get("phase") or "").upper()
+    kind = str(inf.get("kind") or "").strip().lower()
+    if kind in ("s4", "y0"):
+        is_s4 = kind == "s4"
     else:
-        is_s4_run = (
-            round_id >= 1
-            or str(loop_state.get("stage") or "") == S4_FORMAL
-            or run_dir.name == "s4_run"
-        )
+        is_s4 = rnd >= 1 or ls.get("stage") == C.S4_FORMAL or rdir.name == "s4_run"
 
-    # Idempotency guard: if a final ledger entry for this run_id already exists, just clear flag.
-    if run_id and _ledger_has_final_run_id(resolved_case_dir, run_id):
-        loop_state["formal_run_in_flight"] = None
-        _save_loop_state_and_seal(resolved_case_dir, loop_state, seal_root=resolved_seal_root)
+    if rid and _ledger_has_final(cdir, rid):
+        ls["formal_run_in_flight"] = None
+        _save_seal(cdir, ls, sroot)
         return "NOOP"
-
-    # Two-phase post-measurement / pre-audit recovery:
-    # NEVER fabricate an un-audited S4_FORMAL_PASS ledger entry and NEVER re-run the formal bench!
     if phase == "AWAITING_AUDIT":
-        v_check = verifier.verify_bundle(
-            run_dir,
-            spec,
-            loop_state,
-            mode="formal_e2e",
-            case_dir=resolved_case_dir,
-        )
-        if v_check.passed:
-            if is_s4_run:
-                loop_state["stage"] = S4_FORMAL
-            in_flight_keep = dict(in_flight)
-            in_flight_keep["phase"] = "AWAITING_AUDIT"
-            if v_check.commit_c:
-                in_flight_keep["commit_c"] = v_check.commit_c
-            loop_state["formal_run_in_flight"] = in_flight_keep
-            _save_loop_state_and_seal(resolved_case_dir, loop_state, seal_root=resolved_seal_root)
+        vc = V.verify_bundle(rdir, spec, ls, mode="formal_e2e", case_dir=cdir)
+        if vc.passed:
+            if is_s4:
+                ls["stage"] = C.S4_FORMAL
+            upd = {"phase": "AWAITING_AUDIT"} | ({"commit_c": vc.commit_c} if vc.commit_c else {})
+            ls["formal_run_in_flight"] = inf | upd
+            _save_seal(cdir, ls, sroot)
             return "RECOVERED_FROM_RAW"
 
-    bounded_timeout = min(max(float(probe_timeout_s), 0.1), 30.0)
+    eff_probe_to = min(max(float(probe_timeout_s), 0.1), 60.0)
     try:
-        if hooks is not None and hooks.remote_probe_fn is not None:
-            probe_res = await asyncio.wait_for(
-                _maybe_await(
-                    hooks.remote_probe_fn(
-                        case_dir=resolved_case_dir,
-                        run_dir=run_dir,
-                        run_tag=run_tag,
-                        nodes=nodes,
-                        in_flight=in_flight,
-                    )
-                ),
-                timeout=bounded_timeout,
-            )
+        if hooks and hooks.remote_probe_fn:
+            pkw = {"case_dir": cdir, "run_dir": rdir, "run_tag": rtag}
+            coro = _maybe_await(hooks.remote_probe_fn(**pkw, nodes=nodes, in_flight=inf))
         else:
-            probe_res = await asyncio.wait_for(
-                _default_remote_probe(
-                    nodes=nodes,
-                    run_tag=run_tag,
-                    repo_root=resolved_repo,
-                    spec=spec,
-                    case_dir=resolved_case_dir,
-                    engine_log_dir=run_dir / "engine_logs",
-                ),
-                timeout=bounded_timeout,
+            coro = _default_remote_probe(
+                nodes, rtag, rroot, spec, cdir, rdir / "engine_logs", timeout_s=eff_probe_to
             )
+        pres = await asyncio.wait_for(coro, timeout=eff_probe_to)
     except TimeoutError:
-        probe_res = {"alive": False, "healthy": False, "timed_out": True}
-
-    # Case A: Remote process still alive & healthy -> re-attach and wait for completion.
-    if (
-        isinstance(probe_res, dict)
-        and probe_res.get("alive") is True
-        and probe_res.get("healthy", True) is not False
-    ):
-        wait_fn = probe_res.get("wait_fn")
-        if callable(wait_fn):
-            await _maybe_await(wait_fn())
+        pres = {"probe_succeeded": False, "alive": None, "healthy": False, "timed_out": True}
+    probe_ok = isinstance(pres, dict) and pres.get("probe_succeeded") is not False
+    if probe_ok and pres.get("alive") is True and pres.get("healthy", True) is not False:
+        if callable(wf := pres.get("wait_fn")):
+            await _maybe_await(wf())
         return "REATTACHED"
 
-    # Case B1 (Exception 3): Remote exited, check if complete raw export can be recovered.
-    recovered_entry = verifier.recover_uncommitted_export(
-        run_dir, resolved_case_dir, spec, loop_state
-    )
-    if recovered_entry is not None:
-        if is_s4_run:
-            # S4 formal runs MUST still pass independent zero-memory auditor before S4_FORMAL_PASS!
-            # Transition in-flight marker to AWAITING_AUDIT so run_formal_bench resumes directly
-            # at auditor without launching the formal benchmark a second time.
-            upgraded = dict(in_flight)
-            upgraded.update(
-                {
-                    "kind": "s4",
-                    "run_id": run_id,
-                    "run_tag": run_tag,
-                    "round": round_id,
-                    "attempt": attempt_id,
-                    "run_dir": run_dir_rel,
-                    "commit_c": recovered_entry.get("commit_sha") or commit_c,
-                    "phase": "AWAITING_AUDIT",
-                    "measurement_completed_at": upgraded.get("measurement_completed_at")
-                    or _utc_now_iso(),
-                }
-            )
-            loop_state["stage"] = S4_FORMAL
-            loop_state["formal_run_in_flight"] = upgraded
-            _save_loop_state_and_seal(resolved_case_dir, loop_state, seal_root=resolved_seal_root)
+    if (rent := V.recover_uncommitted_export(rdir, cdir, spec, ls)) is not None:
+        if is_s4:
+            ls["stage"] = C.S4_FORMAL
+            m_at = inf.get("measurement_completed_at") or _now()
+            bpath, rsha = str(inf.get("bundle_dir") or ""), rent.get("commit_sha") or sha
+            fl = _in_flight("s4", rid, rtag, rnd, att, rrel, bpath, rsha, phase="AWAITING_AUDIT")
+            ls["formal_run_in_flight"] = inf | fl | {"measurement_completed_at": m_at}
+            _save_seal(cdir, ls, sroot)
             return "RECOVERED_FROM_RAW"
-
-        # Exempt Y0 baseline recovery (never route round=0 Y0 into S4_FORMAL!).
-        recovered_entry["entry_type"] = "Y0_BASELINE"
-        recovered_entry["round"] = 0
-        recovered_entry["recovered_from_raw"] = True
-        state_store.append_ledger_entry(
-            resolved_case_dir,
-            resolved_seal_root,
-            case_instance_id,
-            recovered_entry,
-        )
-        y0_record_path = run_dir / "y0_record.json"
-        rec_commit = str(recovered_entry.get("commit_sha") or commit_c or "")
-        rec_tps = float(recovered_entry.get("tok_s_per_unit") or 0.0)
-        rec_sla = bool(recovered_entry.get("sla_satisfied"))
-        rec_metrics = (
-            dict(recovered_entry.get("formal_metrics") or {})
-            if isinstance(recovered_entry.get("formal_metrics"), dict)
-            else {}
-        )
-        run_inv_doc = _read_json(run_dir / "run_invocation.json", {}) or {}
-        rec_op = dict(run_inv_doc.get("locked_operating_point") or {})
-        verified_rec_c = _extract_verified_concurrency(rec_metrics)
-        if verified_rec_c is not None:
-            rec_op["concurrency"] = verified_rec_c
-            rec_op["candidate_concurrency"] = verified_rec_c
-        now_iso = _utc_now_iso()
-        if not y0_record_path.exists():
-            state_store.atomic_write_json(
-                y0_record_path,
-                {
-                    "schema_version": "rsi.y0_record.v1",
-                    "case_id": resolved_case_dir.name,
-                    "y0_status": Y0_READY,
-                    "commit_sha": rec_commit,
-                    "tok_s_per_unit": rec_tps,
-                    "physical_device_count": int(
-                        recovered_entry.get("physical_device_count")
-                        or _extract_physical_device_count(spec)
-                    ),
-                    "sla_satisfied": rec_sla,
-                    "operating_point": rec_op,
-                    "metrics": rec_metrics,
-                    "recovered_from_raw": True,
-                    "recorded_at": now_iso,
-                },
-            )
-        loop_state["y0_status"] = Y0_READY
-        if rec_sla:
-            loop_state["best_champion"] = {
-                "commit": rec_commit,
-                "bundle_path": str(in_flight.get("bundle_dir") or "y0_bundle"),
-                "operating_point": rec_op,
-                "tok_s_per_unit": rec_tps,
-                "ledger_run_id": str(recovered_entry.get("run_id") or run_id),
-                "updated_at": now_iso,
-            }
-        loop_state["working_trunk"] = {
-            "commit": rec_commit,
-            "bundle_path": str(in_flight.get("bundle_dir") or "y0_bundle"),
-            "operating_point": rec_op,
-            "tok_s_per_unit": rec_tps,
-            "source_round": 0,
-            "updated_at": now_iso,
+        rent.update(entry_type="Y0_BASELINE", round=0, recovered_from_raw=True)
+        _aledger(cdir, sroot, inst, rent)
+        rmet = dict(rent["formal_metrics"]) if isinstance(rent.get("formal_metrics"), dict) else {}
+        rinv = _rjson(rdir / "run_invocation.json", {}) or {}
+        rop = dict(rinv.get("locked_operating_point") or {})
+        yp, bpath = rdir / "y0_record.json", str(inf.get("bundle_dir") or "y0_bundle")
+        r_rid, r_sha = str(rent.get("run_id") or rid), str(rent.get("commit_sha") or sha or "")
+        yrec = {
+            "rid": r_rid,
+            "sha": r_sha,
+            "op": rop,
+            "tps": float(rent.get("tok_s_per_unit") or 0.0),
         }
-        loop_state["round_intent"] = INTENT_PERF_OPT
-        if (resolved_case_dir / "sizing_model_state.json").is_file():
-            loop_state["stage"] = S2_OPTIMIZE
-            loop_state["current_round"] = 1
-            loop_state["current_attempt"] = 1
-            loop_state["s2_mode"] = S2_MODE_DEV_OPT
+        yrec |= {"sla": bool(rent.get("sla_satisfied")), "metrics": rmet}
+        yrec["pdc"] = int(rent.get("physical_device_count") or _pdc(spec))
+        ykw = {"write_rec": not yp.exists(), "recovered_from_raw": True}
+        _commit_y0_ready(cdir, ls, yp, bpath, yrec, **ykw)
+        ls["formal_run_in_flight"] = None
+        if (cdir / "sizing_model_state.json").is_file():
+            ls |= {"stage": C.S2_OPTIMIZE, "s2_mode": C.S2_MODE_DEV_OPT}
+            ls |= {"current_round": 1, "current_attempt": 1}
         else:
-            loop_state["stage"] = S1_PREPARE
-            loop_state["current_round"] = 0
-            loop_state["current_attempt"] = 1
-        loop_state["formal_run_in_flight"] = None
-        _save_loop_state_and_seal(resolved_case_dir, loop_state, seal_root=resolved_seal_root)
+            ls |= {"stage": C.S1_PREPARE, "current_round": 0, "current_attempt": 1}
+        _save_seal(cdir, ls, sroot)
         return "RECOVERED_FROM_RAW"
 
-    # Case B2 (Exception 2): Remote dead & raw export incomplete -> pull logs, zero devices,
-    # append INTERRUPTED_INCOMPLETE to ledger, and route to DEBUG_FIX (zero deadlock).
-    engine_log_dir = run_dir / "engine_logs"
-    engine_log_dir.mkdir(parents=True, exist_ok=True)
-    quarantined = set(loop_state.get("quarantined_nodes") or [])
-    cleanup_receipt = await wave_scheduler.verify_node_clean_or_quarantine(
-        nodes,
-        case_id=resolved_case_dir.name,
-        run_tag=run_tag,
-        engine_log_dir=engine_log_dir,
-        quarantined_nodes=quarantined,
-        cluster_exec_fn=hooks.cluster_exec_fn if hooks else None,
-        spec=spec,
-        case_dir=resolved_case_dir,
-        repo_root=resolved_repo,
-    )
-    if cleanup_receipt.newly_quarantined:
-        loop_state["quarantined_nodes"] = sorted(quarantined)
+    if not probe_ok:
+        return "PROBE_UNKNOWN"
 
-    state_store.append_ledger_entry(
-        resolved_case_dir,
-        resolved_seal_root,
-        case_instance_id,
-        {
-            "schema_version": "rsi.e2e_ledger_entry.v1",
-            "run_id": run_id,
-            "case_id": resolved_case_dir.name,
-            "entry_type": "INTERRUPTED_INCOMPLETE",
-            "status": "INTERRUPTED_INCOMPLETE",
-            "round": round_id,
-            "attempt": attempt_id,
-            "commit_sha": commit_c,
-            "base_trunk_sha": None,
-            "is_new_champion": False,
-            "tok_s_per_unit": 0.0,
-            "physical_device_count": _extract_physical_device_count(spec),
-            "sla_satisfied": False,
-            "formal_metrics": {},
-            "accuracy_score": 0.0,
-            "audit_verdict": "INTERRUPTED_INCOMPLETE",
-            "audit_receipt_sha256": None,
-            "run_dir": run_dir_rel,
-            "recorded_at": _utc_now_iso(),
-        },
-    )
-    loop_state["formal_run_in_flight"] = None
-    if not is_s4_run:
-        loop_state["stage"] = S1_PREPARE
-        loop_state["current_round"] = 0
-        loop_state["current_attempt"] = 1
-        _save_loop_state_and_seal(resolved_case_dir, loop_state, seal_root=resolved_seal_root)
+    elog = rdir / "engine_logs"
+    elog.mkdir(parents=True, exist_ok=True)
+    await _clean_nodes(cdir, spec, ls, nodes, rtag, elog, rroot, hooks)
+    et = "INTERRUPTED_INCOMPLETE"
+    _write_ledger(cdir, sroot, inst, rid, et, rnd, att, sha, _pdc(spec), rrel, et, status=et)
+    ls["formal_run_in_flight"] = None
+    if not is_s4:
+        ls |= {"stage": C.S1_PREPARE, "current_round": 0, "current_attempt": 1}
+        _save_seal(cdir, ls, sroot)
         return "ROLLED_BACK_TO_DEBUG_FIX"
-
-    _save_loop_state_and_seal(resolved_case_dir, loop_state, seal_root=resolved_seal_root)
-
-    await route_failure_to_debug_fix(
-        resolved_case_dir,
-        round_id,
-        attempt_id,
-        failed_stage=S4_FORMAL,
-        gate_code=G15_FORMAL_CONTRACT_VIOLATION,
-        raw_log_dir=engine_log_dir,
-        error_summary="Interrupted formal benchmark exited with incomplete raw export",
-        failure_category="RUNTIME_CRASH",
-        repo_root=resolved_repo,
-        seal_root=resolved_seal_root,
-        hooks=hooks,
-    )
+    _save_seal(cdir, ls, sroot)
+    ctx = _Ctx(cdir, rroot, sroot, hooks, C.S4_FORMAL, ls)
+    msg = "Interrupted formal benchmark exited with incomplete raw export"
+    await ctx.fail(rnd, att, _G15, elog, msg, "RUNTIME_CRASH")
     return "ROLLED_BACK_TO_DEBUG_FIX"
+
+
+_reconcile_async = _reconcile_interrupted_formal_run_async
 
 
 def reconcile_interrupted_formal_run(
@@ -3915,60 +2832,22 @@ def reconcile_interrupted_formal_run(
     hooks: DaemonHooks | None = None,
     probe_timeout_s: float = 30.0,
 ) -> Any:
-    """Reconcile interrupted formal runs; supports both async `(case_dir, spec, loop_state)`
-    and sync CLI `(case_dir, repo_root, seal_root)` call conventions.
-    """
-    if isinstance(spec_or_repo_root, (Path, str)) and isinstance(
-        loop_state_or_seal_root, (Path, str)
-    ):
-        resolved_case = Path(case_dir).resolve()
-        resolved_repo = Path(spec_or_repo_root).resolve()
-        resolved_seal = Path(loop_state_or_seal_root).resolve()
-        spec = state_store.load_case_spec(resolved_case)
-        loop_state = _load_loop_state(resolved_case)
+    """Reconcile interrupted formal runs (async `(case, spec, ls)` or sync `(case, repo, seal)`)."""
+    rkw = {"hooks": hooks, "probe_timeout_s": probe_timeout_s}
+    a, b = spec_or_repo_root, loop_state_or_seal_root
+    if isinstance(a, (Path, str)) and isinstance(b, (Path, str)):
+        cdir, rr, sr = Path(case_dir).resolve(), Path(a).resolve(), Path(b).resolve()
+        rkw |= {"repo_root": rr, "seal_root": sr}
         return asyncio.run(
             _reconcile_interrupted_formal_run_async(
-                resolved_case,
-                spec,
-                loop_state,
-                repo_root=resolved_repo,
-                seal_root=resolved_seal,
-                hooks=hooks,
-                probe_timeout_s=probe_timeout_s,
+                cdir, SS.load_case_spec(cdir), _load_ls(cdir), **rkw
             )
         )
-    return _reconcile_interrupted_formal_run_async(
-        case_dir,
-        spec_or_repo_root,  # type: ignore[arg-type]
-        loop_state_or_seal_root,  # type: ignore[arg-type]
-        repo_root=repo_root,
-        seal_root=seal_root,
-        hooks=hooks,
-        probe_timeout_s=probe_timeout_s,
-    )
+    rkw |= {"repo_root": repo_root, "seal_root": seal_root}
+    return _reconcile_interrupted_formal_run_async(case_dir, a, b, **rkw)  # type: ignore[arg-type]
 
 
 _reconcile_interrupted_formal_run = reconcile_interrupted_formal_run
-
-
-# ---------------------------------------------------------------------------
-# Sole Exception Rollback Funnel: route_failure_to_debug_fix
-# ---------------------------------------------------------------------------
-
-
-def _infer_failure_category(
-    failed_stage: Literal["S3_INTEGRATE", "S4_FORMAL"],
-    gate_code: str | None,
-) -> str:
-    if gate_code == G13_ACTIVATION_PROOF_UNMET:
-        return "ACTIVATION_MISSING"
-    if gate_code == G14_ACCURACY_OR_TAU_FAILED:
-        return "ACCURACY_FAIL"
-    if gate_code == G16_AUDITOR_REJECTED:
-        return "AUDITOR_REJECT"
-    if gate_code == G15_FORMAL_CONTRACT_VIOLATION:
-        return "FORMAL_CONTRACT_FAIL" if failed_stage == S4_FORMAL else "ABBA_FAIL"
-    return "INTEGRATION_CONFLICT" if failed_stage == S3_INTEGRATE else "RUNTIME_CRASH"
 
 
 async def route_failure_to_debug_fix(
@@ -3982,107 +2861,88 @@ async def route_failure_to_debug_fix(
     error_summary: str,
     suspected_task_ids: list[str] | None = None,
     failure_category: str | None = None,
+    extra_evidence_paths: Sequence[Path] | None = None,
     repo_root: Path | None = None,
     seal_root: Path | None = None,
     hooks: DaemonHooks | None = None,
 ) -> Path:
     """Sole rollback funnel: write `failure_receipt.json` and transition to S2_OPTIMIZE (DEBUG_FIX)."""
-    resolved_case_dir = Path(case_dir).resolve()
-    resolved_repo = (repo_root or _repo_root_default()).resolve()
-    resolved_seal_root = seal_root or paths.DEFAULT_SEAL_ROOT
-    resolved_log_dir = Path(raw_log_dir).resolve()
+    cdir, rroot = Path(case_dir).resolve(), (repo_root or _repo_root_default()).resolve()
+    sroot, ldir = seal_root or paths.DEFAULT_SEAL_ROOT, Path(raw_log_dir).resolve()
+    pfx = f"r{round_id}_a{attempt_id}"
+    rdir = cdir / "rounds" / f"r{round_id}" / f"attempt_{attempt_id}"
+    rdir.mkdir(parents=True, exist_ok=True)
+    rcpt_p, brief_p = rdir / "failure_receipt.json", rdir / "round_context_brief.md"
+    extra_ps = _dedup_paths(
+        [Path(p).resolve() for p in (extra_evidence_paths or ()) if Path(p).exists()]
+    )
+    ls = _load_ls(cdir)
+    ctx = _Ctx(cdir, rroot, sroot, hooks, failed_stage, ls)
+    distilled, brief_ok = error_summary, False
+    if should_invoke_io_scribe(error_summary, [ldir]):
+        ic = f"Summarize failure logs for {failed_stage} ({gate_code}): {error_summary}"
+        skw = {"ic": ic, "s2_mode": C.S2_MODE_DEBUG_FIX}
+        sc_in = _dedup_paths([ldir, *extra_ps])
+        sc = await ctx.run(C.ROLE_IO_SCRIBE, f"{pfx}_failure_scribe", sc_in, [brief_p], **skw)
+        if _ok(sc, brief_p):
+            distilled = brief_p.read_text("utf-8")
+            if error_summary and error_summary not in distilled:
+                distilled = f"{error_summary}\n\n{distilled}"
+            brief_ok = True
+        else:
+            distilled = _tail(error_summary)
 
-    round_dir = resolved_case_dir / "rounds" / f"r{round_id}" / f"attempt_{attempt_id}"
-    round_dir.mkdir(parents=True, exist_ok=True)
-    receipt_path = round_dir / "failure_receipt.json"
-    brief_path = round_dir / "round_context_brief.md"
+    def _rel_ev(p: Path) -> str:
+        return str(p.relative_to(cdir)) if p.is_relative_to(cdir) else str(p)
 
-    loop_state = _load_loop_state(resolved_case_dir)
-    distilled_summary = error_summary
+    ev_ps = _dedup_paths([ldir, *([brief_p] if brief_ok else []), *extra_ps])
+    ev_strs = [_rel_ev(p) for p in ev_ps if p.exists()]
+    audit_ev = next((_rel_ev(p) for p in extra_ps if p.name == "audit_receipt.json"), None)
 
-    # On-demand io_scribe only when raw failure logs exceed 16KB threshold.
-    if should_invoke_io_scribe(error_summary, [resolved_log_dir]):
-        await _dispatch_role(
-            resolved_case_dir,
-            role=ROLE_IO_SCRIBE,
-            task_id=f"r{round_id}_a{attempt_id}_failure_scribe",
-            stage=failed_stage,
-            s2_mode=S2_MODE_DEBUG_FIX,
-            round_intent=loop_state.get("round_intent"),
-            input_paths=[str(resolved_log_dir)],
-            output_paths=[str(brief_path)],
-            inline_context=f"Summarize failure logs for {failed_stage} ({gate_code}): {error_summary}",
-            resume_id=None,  # Permanent zero memory!
-            allowed_nodes=(),
-            repo_root=resolved_repo,
-            hooks=hooks,
-        )
-        if brief_path.exists():
-            distilled_summary = brief_path.read_text(encoding="utf-8")
+    if hooks and hooks.backend_runner:
+        fin = _dedup_paths([ldir, *extra_ps, *([brief_p] if brief_ok else [])])
+        rid_e2e = ls.get("active_agent_sessions", {}).get("e2e_s3_s4_session_id")
+        ek = {"ic": _tail(distilled), "res": rid_e2e, "s2_mode": C.S2_MODE_DEBUG_FIX}
+        await ctx.run(C.ROLE_E2E, f"{pfx}_failure_receipt", fin, [rcpt_p], **ek)
 
-    # Optionally let e2e enrich failure_receipt.json when backend is active; always ensure receipt exists.
-    if hooks is not None and hooks.backend_runner is not None:
-        await _dispatch_role(
-            resolved_case_dir,
-            role=ROLE_E2E,
-            task_id=f"r{round_id}_a{attempt_id}_failure_receipt",
-            stage=failed_stage,
-            s2_mode=S2_MODE_DEBUG_FIX,
-            round_intent=loop_state.get("round_intent"),
-            input_paths=[str(resolved_log_dir)]
-            + ([str(brief_path)] if brief_path.exists() else []),
-            output_paths=[str(receipt_path)],
-            inline_context=distilled_summary[:INLINE_CONTEXT_MAX_BYTES],
-            resume_id=loop_state.get("active_agent_sessions", {}).get("e2e_s3_s4_session_id"),
-            resume_scope_matches=True,
-            allowed_nodes=(),
-            repo_root=resolved_repo,
-            hooks=hooks,
-        )
-
-    if not receipt_path.exists():
-        evidence_paths: list[str] = []
-        if resolved_log_dir.exists() and resolved_log_dir.is_relative_to(resolved_case_dir):
-            evidence_paths.append(str(resolved_log_dir.relative_to(resolved_case_dir)))
-        if brief_path.exists():
-            evidence_paths.append(str(brief_path.relative_to(resolved_case_dir)))
-        receipt_doc = {
-            "schema_version": "rsi.failure_receipt.v1",
-            "case_id": resolved_case_dir.name,
-            "round": round_id,
-            "attempt": attempt_id,
-            "failed_stage": failed_stage,
-            "triggered_gate_id": gate_code or "NONE",
-            "failure_category": failure_category
-            or _infer_failure_category(failed_stage, gate_code),
-            "io_scribe_summary": distilled_summary,
-            "evidence_paths": evidence_paths,
-            "suspected_task_ids": list(suspected_task_ids or []),
-            "recommended_debug_focus": error_summary,
-            "created_at": _utc_now_iso(),
-        }
-        state_store.atomic_write_json(receipt_path, receipt_doc)
-
-    # Atomically roll back to S2_OPTIMIZE (DEBUG_FIX) and increment attempt.
-    loop_state["stage"] = S2_OPTIMIZE
-    loop_state["s2_mode"] = S2_MODE_DEBUG_FIX
-    loop_state["current_round"] = round_id
-    loop_state["current_attempt"] = attempt_id + 1
-    loop_state.setdefault("active_agent_sessions", {})["e2e_s3_s4_session_id"] = None
-    loop_state["active_failure_receipt"] = {
-        "present": True,
-        "gate_code": gate_code,
-        "source_stage": failed_stage,
-        "summary": error_summary[:500],
-        "receipt_path": str(receipt_path.relative_to(resolved_case_dir)),
-    }
-    _save_loop_state_and_seal(resolved_case_dir, loop_state, seal_root=resolved_seal_root)
-    return receipt_path
-
-
-# ---------------------------------------------------------------------------
-# Main Five-Stage Continuous Loop Engine (Zero Auto-Stop!)
-# ---------------------------------------------------------------------------
+    if rcpt_p.exists() and isinstance(existing_doc := _rjson(rcpt_p), dict):
+        merged_ev = list(dict.fromkeys([*(existing_doc.get("evidence_paths") or []), *ev_strs]))
+        changed = merged_ev != (existing_doc.get("evidence_paths") or [])
+        if merged_ev:
+            existing_doc["evidence_paths"] = merged_ev
+        if audit_ev and not existing_doc.get("audit_receipt_path"):
+            existing_doc["audit_receipt_path"] = audit_ev
+            changed = True
+        if error_summary and error_summary not in str(
+            existing_doc.get("recommended_debug_focus") or ""
+        ):
+            prev_focus = str(existing_doc.get("recommended_debug_focus") or "").strip()
+            existing_doc["recommended_debug_focus"] = (
+                f"{error_summary}\n{prev_focus}" if prev_focus else error_summary
+            )
+            changed = True
+        if changed:
+            _wjson(rcpt_p, existing_doc)
+    else:
+        cat_map = {_G13: "ACTIVATION_MISSING", _G14: "ACCURACY_FAIL", _G16: "AUDITOR_REJECT"}
+        cat_map[_G15] = "FORMAL_CONTRACT_FAIL" if failed_stage == C.S4_FORMAL else "ABBA_FAIL"
+        def_cat = "INTEGRATION_CONFLICT" if failed_stage == C.S3_INTEGRATE else "RUNTIME_CRASH"
+        fcat = failure_category or cat_map.get(gate_code or "", def_cat)
+        doc: dict[str, Any] = {"schema_version": "rsi.failure_receipt.v1", "case_id": cdir.name}
+        doc |= {"round": round_id, "attempt": attempt_id, "failed_stage": failed_stage}
+        doc |= {"triggered_gate_id": gate_code or "NONE", "failure_category": fcat}
+        doc |= {"io_scribe_summary": distilled, "evidence_paths": ev_strs}
+        if audit_ev:
+            doc["audit_receipt_path"] = audit_ev
+        doc |= {"suspected_task_ids": list(suspected_task_ids or [])}
+        _wjson(rcpt_p, doc | {"recommended_debug_focus": error_summary, "created_at": _now()})
+    ls.setdefault("active_agent_sessions", {})["e2e_s3_s4_session_id"] = None
+    afr = {"present": True, "gate_code": gate_code, "source_stage": failed_stage}
+    afr |= {"summary": error_summary[:500], "receipt_path": str(rcpt_p.relative_to(cdir))}
+    ls |= {"stage": C.S2_OPTIMIZE, "s2_mode": C.S2_MODE_DEBUG_FIX, "current_round": round_id}
+    ls |= {"current_attempt": attempt_id + 1, "active_failure_receipt": afr}
+    ctx.save()
+    return rcpt_p
 
 
 async def run_case_daemon(
@@ -4092,161 +2952,78 @@ async def run_case_daemon(
     *,
     hooks: DaemonHooks | None = None,
     max_steps: int | None = None,
-) -> DaemonExitStatus:
+) -> C.DaemonExitStatus:
     """Continuously drive S0 -> S1 -> (S2 -> S3 -> S4)* until user writes `stop_state.json`."""
-    resolved_case_dir = Path(case_dir).resolve()
-    resolved_repo = Path(repo_root).resolve()
-    resolved_seal_root = Path(seal_root).resolve()
+    cdir, rroot = Path(case_dir).resolve(), Path(repo_root).resolve()
+    sroot = Path(seal_root).resolve()
+    check_stop_state(cdir)
+    spec, ls = SS.load_case_spec(cdir), _load_ls(cdir)
+    SS.verify_hmac_seal(cdir, sroot, str(ls["case_instance_id"]))
+    ckw = {"repo_root": rroot, "seal_root": sroot, "hooks": hooks}
 
-    # 1. Fail fast if already stopped by user at startup (exit code 11 -> G03).
-    check_stop_state(resolved_case_dir)
-
-    # 2. Load contract & state, verify external HMAC seal (G01 / G02).
-    spec = state_store.load_case_spec(resolved_case_dir)
-    loop_state = _load_loop_state(resolved_case_dir)
-    case_instance_id = str(loop_state["case_instance_id"])
-    state_store.verify_hmac_seal(resolved_case_dir, resolved_seal_root, case_instance_id)
-
-    # 3. Reconcile any interrupted formal run before entering the loop.
-    if loop_state.get("formal_run_in_flight"):
-        await reconcile_interrupted_formal_run(
-            resolved_case_dir,
-            spec,
-            loop_state,
-            repo_root=resolved_repo,
-            seal_root=resolved_seal_root,
-            hooks=hooks,
+    def _exit(reason: str) -> C.DaemonExitStatus:
+        rnd, stg = int(ls.get("current_round", 0) or 0), str(ls.get("stage", ""))
+        return C.DaemonExitStatus(
+            reason, stg, rnd, ls.get("best_champion"), ls.get("working_trunk")
         )
-        loop_state = _load_loop_state(resolved_case_dir)
 
-    steps = 0
-    last_s2_outcome: S2Outcome | None = None
+    if ls.get("formal_run_in_flight"):
+        rec_action = await reconcile_interrupted_formal_run(cdir, spec, ls, **ckw)
+        ls = _load_ls(cdir)
+        if rec_action in {"REATTACHED", "PROBE_UNKNOWN"}:
+            return _exit(rec_action)
+    steps, last_s2 = 0, None
 
     while True:
-        # Graceful exit ONLY when user explicitly created stop_state.json (stopped=True).
         try:
-            check_stop_state(resolved_case_dir)
-        except GateError as exc:
-            if exc.gate_code == G03_CASE_STOPPED_BY_USER:
-                return DaemonExitStatus(
-                    reason=G03_CASE_STOPPED_BY_USER,
-                    final_stage=str(loop_state.get("stage", "")),
-                    current_round=int(loop_state.get("current_round", 0) or 0),
-                    best_champion=loop_state.get("best_champion"),
-                    working_trunk=loop_state.get("working_trunk"),
-                )
+            check_stop_state(cdir)
+        except C.GateError as exc:
+            if exc.gate_code == _G03:
+                return _exit(_G03)
             raise
-
         if max_steps is not None and steps >= max_steps:
-            return DaemonExitStatus(
-                reason="MAX_STEPS_REACHED",
-                final_stage=str(loop_state.get("stage", "")),
-                current_round=int(loop_state.get("current_round", 0) or 0),
-                best_champion=loop_state.get("best_champion"),
-                working_trunk=loop_state.get("working_trunk"),
-            )
-
-        stage = str(loop_state.get("stage", S1_PREPARE))
-        raw_cur_round = loop_state.get("current_round")
-        round_id = (
-            int(raw_cur_round) if raw_cur_round is not None else (0 if stage == S1_PREPARE else 1)
-        )
-        raw_cur_attempt = loop_state.get("current_attempt")
-        attempt_id = int(raw_cur_attempt) if raw_cur_attempt is not None else 1
-
-        if stage == S0_CONTRACT:
-            loop_state["stage"] = S1_PREPARE
-            _save_loop_state_and_seal(
-                resolved_case_dir,
-                loop_state,
-                seal_root=resolved_seal_root,
-            )
-        elif stage == S1_PREPARE:
-            await run_s1_prepare(
-                resolved_case_dir,
-                spec,
-                loop_state,
-                repo_root=resolved_repo,
-                seal_root=resolved_seal_root,
-                hooks=hooks,
-            )
-        elif stage == S2_OPTIMIZE:
-            mode: Literal["DEV_OPT", "DEBUG_FIX"] = (
-                S2_MODE_DEBUG_FIX
-                if loop_state.get("s2_mode") == S2_MODE_DEBUG_FIX
-                else S2_MODE_DEV_OPT
-            )
-            last_s2_outcome = await run_s2_wave(
-                resolved_case_dir,
-                round_id,
-                attempt_id,
-                s2_mode=mode,
-                repo_root=resolved_repo,
-                seal_root=resolved_seal_root,
-                hooks=hooks,
-            )
-        elif stage == S3_INTEGRATE:
-            if last_s2_outcome is None:
-                wm_path = (
-                    resolved_case_dir
-                    / "rounds"
-                    / f"r{round_id}"
-                    / f"attempt_{attempt_id}"
-                    / "wave_manifest.json"
-                )
-                wm = _read_json(wm_path, {}) or {}
-                shelved_doc = _read_json(resolved_case_dir / "shelved_hypotheses.json", {}) or {}
-                approved = verifier.resolve_approved_task_ids(
-                    wm,
-                    shelved_doc,
-                    None,
-                    round_id=round_id,
-                )
-                if not approved:
-                    loop_state["stage"] = S2_OPTIMIZE
-                    loop_state["current_round"] = round_id
-                    loop_state["current_attempt"] = attempt_id + 1
-                    _save_loop_state_and_seal(
-                        resolved_case_dir,
-                        loop_state,
-                        seal_root=resolved_seal_root,
+            return _exit("MAX_STEPS_REACHED")
+        st = str(ls.get("stage", C.S1_PREPARE))
+        cur_r = ls.get("current_round")
+        rid = int(cur_r) if cur_r is not None else (0 if st == C.S1_PREPARE else 1)
+        aid = int(ls["current_attempt"]) if ls.get("current_attempt") is not None else 1
+        try:
+            if st == C.S0_CONTRACT:
+                ls["stage"] = C.S1_PREPARE
+                _save_seal(cdir, ls, sroot)
+            elif st == C.S1_PREPARE:
+                await run_s1_prepare(cdir, spec, ls, **ckw)
+            elif st == C.S2_OPTIMIZE:
+                is_dbg = ls.get("s2_mode") == C.S2_MODE_DEBUG_FIX
+                mode = C.S2_MODE_DEBUG_FIX if is_dbg else C.S2_MODE_DEV_OPT
+                last_s2 = await run_s2_wave(cdir, rid, aid, s2_mode=mode, **ckw)
+            elif st == C.S3_INTEGRATE:
+                if last_s2 is None:
+                    wm_p = cdir / "rounds" / f"r{rid}" / f"attempt_{aid}" / "wave_manifest.json"
+                    sh = _rjson(cdir / "shelved_hypotheses.json", {}) or {}
+                    app = V.resolve_approved_task_ids(
+                        _rjson(wm_p, {}) or {}, sh, None, round_id=rid
                     )
-                    steps += 1
-                    loop_state = _load_loop_state(resolved_case_dir)
-                    continue
-                last_s2_outcome = S2Outcome(
-                    wave_manifest_path=wm_path,
-                    approved_task_ids=approved,
-                )
-            await run_s3_integrate_and_select(
-                resolved_case_dir,
-                round_id,
-                attempt_id,
-                last_s2_outcome,
-                repo_root=resolved_repo,
-                seal_root=resolved_seal_root,
-                hooks=hooks,
-            )
-            last_s2_outcome = None
-        elif stage == S4_FORMAL:
-            s3_bundle_dir = (
-                resolved_case_dir
-                / "rounds"
-                / f"r{round_id}"
-                / f"attempt_{attempt_id}"
-                / "s3_bundle"
-            )
-            await run_formal_bench(
-                resolved_case_dir,
-                round_id,
-                attempt_id,
-                s3_bundle_dir,
-                repo_root=resolved_repo,
-                seal_root=resolved_seal_root,
-                hooks=hooks,
-            )
-        else:
-            raise ValueError(f"Unknown RSI stage in loop_state.json: {stage!r}")
-
-        steps += 1
-        loop_state = _load_loop_state(resolved_case_dir)
+                    if not app:
+                        ls |= {
+                            "stage": C.S2_OPTIMIZE,
+                            "current_round": rid,
+                            "current_attempt": aid + 1,
+                        }
+                        _save_seal(cdir, ls, sroot)
+                        steps, ls = steps + 1, _load_ls(cdir)
+                        continue
+                    last_s2 = C.S2Outcome(wm_p, app)
+                await run_s3_integrate_and_select(cdir, rid, aid, last_s2, **ckw)
+                last_s2 = None
+            elif st == C.S4_FORMAL:
+                bdir = cdir / "rounds" / f"r{rid}" / f"attempt_{aid}" / "s3_bundle"
+                await run_formal_bench(cdir, rid, aid, bdir, **ckw)
+            else:
+                raise ValueError(f"Unknown RSI stage in loop_state.json: {st!r}")
+        except C.GateError as exc:
+            if exc.gate_code == _G03:
+                ls = _load_ls(cdir)
+                return _exit(_G03)
+            raise
+        steps, ls = steps + 1, _load_ls(cdir)

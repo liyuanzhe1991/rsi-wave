@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import os
+import signal
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -330,3 +335,357 @@ class DaemonExitStatus(SerializableMixin):
     current_round: int
     best_champion: dict[str, Any] | None = None
     working_trunk: dict[str, Any] | None = None
+
+
+# 5. Single-Source Deliverable Schemas (15 Core JSON Artifacts)
+DELIVERABLE_SCHEMAS: dict[str, dict[str, Any]] = {
+    "case_spec.json": {
+        "required": ["schema_version", "framework_version", "case_id", "target", "benchmark"],
+        "types": {
+            "schema_version": "str ('rsi.case_spec.v1')",
+            "framework_version": "str ('v3')",
+            "case_id": "str",
+            "target": "dict (engine_repo_url, base_commit, node_count, devices_per_node, physical_device_count, allowed_nodes)",
+            "benchmark": "dict (tool, scenario, formal_window_spec, sla_tiers)",
+        },
+    },
+    "cluster_model_recon.json": {
+        "required": [
+            "schema_version",
+            "case_id",
+            "nodes",
+            "node_count",
+            "devices_per_node",
+            "physical_device_count",
+        ],
+        "types": {
+            "schema_version": "str ('rsi.cluster_model_recon.v1')",
+            "case_id": "str",
+            "nodes": "list[dict] (node_id, devices_per_node, healthy, topology_tags)",
+            "node_count": "int (>0)",
+            "devices_per_node": "int (>0)",
+            "physical_device_count": "int (>0)",
+            "memory_bandwidth_gb_s": "float (optional, [MEASURED])",
+        },
+    },
+    "workload_replay.json": {
+        "required": [
+            "schema_version",
+            "source_trace_sha256",
+            "detected_time_unit",
+            "normalized_duration_s",
+            "block_size",
+            "total_requests",
+            "input_len_quantiles",
+            "output_len_quantiles",
+            "infinite_cache_reuse_upper_bound",
+        ],
+        "types": {
+            "schema_version": "str ('rsi.workload_replay.v1')",
+            "source_trace_sha256": "str (64-hex)",
+            "detected_time_unit": "str ('s'|'ms'|'us'|'ns')",
+            "normalized_duration_s": "float (>0)",
+            "block_size": "int (>0)",
+            "total_requests": "int (>0)",
+            "input_len_quantiles": "dict (p50, p90, p99, max)",
+            "output_len_quantiles": "dict (p50, p90, p99, max)",
+            "infinite_cache_reuse_upper_bound": "float (0..1, offline upper bound)",
+        },
+    },
+    "accuracy_subset_lock.json": {
+        "required": [
+            "schema_version",
+            "dataset_name",
+            "total_questions",
+            "min_decode_tokens",
+            "full_subset_ids",
+            "min_subset_ids",
+            "long_context_ids",
+            "questions",
+        ],
+        "types": {
+            "schema_version": "str ('rsi.accuracy_subset_lock.v1')",
+            "dataset_name": "str",
+            "total_questions": "int (>0)",
+            "min_decode_tokens": "int (>=2)",
+            "full_subset_ids": "list[str]",
+            "min_subset_ids": "list[str]",
+            "long_context_ids": "list[str]",
+            "questions": "list[dict] (question_id, expected_answer, is_long_context)",
+        },
+    },
+    "boot_probe_result.json": {
+        "required": ["y0_status", "reason"],
+        "types": {
+            "y0_status": "str ('RUNNABLE'|'NOT_RUNNABLE'|'BOOT_CRASH')",
+            "crashed": "bool (optional)",
+            "not_runnable": "bool (optional)",
+            "boot_fix_possible": "bool (optional)",
+            "reason": "str",
+        },
+    },
+    "wave_manifest.json": {
+        "required": [
+            "case_id",
+            "round",
+            "attempt",
+            "s2_mode",
+            "round_intent",
+            "base_trunk",
+            "tasks",
+        ],
+        "types": {
+            "case_id": "str",
+            "round": "int (>=1)",
+            "attempt": "int (>=1)",
+            "s2_mode": "str ('DEV_OPT'|'DEBUG_FIX')",
+            "round_intent": "str ('architecture_bringup'|'perf_optimization')",
+            "base_trunk": "dict (commit, commit_sha: 40-hex)",
+            "approved_task_ids": "list[str] (optional, explicit S3 whitelist)",
+            "tasks": "list[dict] (task_id, role, status, node_count_requested, pixelwise_exact, activation_proof)",
+        },
+    },
+    "shelved_hypotheses.json": {
+        "required": ["schema_version", "case_id", "hypotheses"],
+        "types": {
+            "schema_version": "str ('rsi.shelved_hypotheses.v1')",
+            "case_id": "str",
+            "hypotheses": "list[dict] (hypothesis_id/task_id, category, reason, evidence_path, reopen_condition)",
+        },
+    },
+    "worker_result.json": {
+        "required": [
+            "case_id",
+            "task_id",
+            "round",
+            "attempt",
+            "base_commit_sha",
+            "result_commit_sha",
+            "status",
+            "pixelwise_exact",
+            "activation_verified",
+            "activation_proof",
+            "performance_summary",
+            "counter_evidence",
+        ],
+        "types": {
+            "case_id": "str",
+            "task_id": "str",
+            "round": "int (>=1)",
+            "attempt": "int (>=1)",
+            "base_commit_sha": "str (40-hex)",
+            "result_commit_sha": "str (40-hex)",
+            "status": "str ('PASS'|'FAIL')",
+            "pixelwise_exact": "bool",
+            "activation_verified": "bool",
+            "activation_proof": "dict (proof_type, locator, expected_predicate, forbidden_fallbacks)",
+            "performance_summary": "dict (concurrency, measured_tok_s_per_unit)",
+            "counter_evidence": "dict | None",
+        },
+    },
+    "launch_delta.json": {
+        "required": [
+            "schema_version",
+            "task_id",
+            "env_add_or_override",
+            "env_remove",
+            "cli_args_add",
+            "cli_args_remove",
+        ],
+        "types": {
+            "schema_version": "str ('rsi.launch_delta.v1')",
+            "task_id": "str",
+            "env_add_or_override": "dict[str, str]",
+            "env_remove": "list[str]",
+            "cli_args_add": "list[str]",
+            "cli_args_remove": "list[str]",
+            "requires_rebuild": "bool (optional)",
+        },
+    },
+    "sizing_model_state.json": {
+        "required": [
+            "schema_version",
+            "case_id",
+            "model_version",
+            "calibration_residuals",
+            "updated_at",
+        ],
+        "types": {
+            "schema_version": "str ('rsi.sizing_model_state.v1')",
+            "case_id": "str",
+            "model_version": "int (>=1)",
+            "calibration_residuals": "list[dict]",
+            "pending_calibrations": "list[dict] (optional)",
+            "updated_at": "str (ISO-8601 UTC)",
+        },
+    },
+    "sizing_recommendation.json": {
+        "required": ["recommended_operating_point", "narrow_sweep_grid"],
+        "types": {
+            "recommended_operating_point": "dict (concurrency_c_star: int, predicted_tok_s_per_unit: float, pool_config: dict)",
+            "narrow_sweep_grid": "list[int | dict]",
+        },
+    },
+    "handoff_manifest.json": {
+        "required": ["commit_sha", "locked_operating_point", "sha256_checksums"],
+        "types": {
+            "commit_sha": "str (40-hex)",
+            "merged_task_ids": "list[str] (required in S3)",
+            "locked_operating_point": "dict (candidate_concurrency: int, pool_config: dict)",
+            "sha256_checksums": "dict (engine_launch.sh, client_bench.sh -> 64-hex)",
+            "y0_status": "str (S1: 'RUNNABLE'|'NOT_RUNNABLE')",
+            "boot_fix_applied": "dict (S1: applied: bool, reason: str)",
+        },
+    },
+    "abba_verdict.json": {
+        "required": [
+            "passed",
+            "abba_verified",
+            "selection_method",
+            "concurrency",
+            "selected_concurrency",
+            "measured_tok_s_per_unit",
+            "metrics",
+            "pool_config",
+        ],
+        "types": {
+            "passed": "bool",
+            "abba_verified": "bool",
+            "selection_method": "str ('abba_direct'|'narrow_sweep')",
+            "concurrency": "int (>0)",
+            "selected_concurrency": "int (>0)",
+            "measured_tok_s_per_unit": "float (>0)",
+            "metrics": "dict[str, float] (SLA latency/error metrics)",
+            "pool_config": "dict",
+            "narrow_sweep_results": "list[dict] (optional)",
+        },
+    },
+    "failure_receipt.json": {
+        "required": [
+            "failed_stage",
+            "triggered_gate_id",
+            "failure_category",
+            "error_summary",
+            "suspected_task_ids",
+            "counter_evidence",
+        ],
+        "types": {
+            "failed_stage": "str",
+            "triggered_gate_id": "str (G01..G16)",
+            "failure_category": "str",
+            "error_summary": "str",
+            "suspected_task_ids": "list[str]",
+            "counter_evidence": "dict (evidence_path, observation)",
+        },
+    },
+    "audit_receipt.json": {
+        "required": [
+            "schema_version",
+            "case_id",
+            "case_instance_id",
+            "verdict",
+            "commit_c",
+            "run_dir",
+            "notes_sha256",
+            "files_sha256",
+            "token_sha256",
+            "signed_at",
+        ],
+        "types": {
+            "schema_version": "str ('rsi.audit_receipt.v1')",
+            "case_id": "str",
+            "case_instance_id": "str",
+            "verdict": "str ('PASS'|'REJECT')",
+            "commit_c": "str (40-hex)",
+            "run_dir": "str",
+            "notes_sha256": "str (64-hex)",
+            "files_sha256": "dict[str, str]",
+            "token_sha256": "str (64-hex)",
+            "signed_at": "str (ISO-8601 UTC)",
+        },
+    },
+}
+
+
+# 6. Unified Managed Process-Group Subprocess Runner
+async def _terminate_process_group(
+    proc: asyncio.subprocess.Process,
+    *,
+    grace_s: float = 5.0,
+) -> None:
+    """Send SIGTERM to process group, wait grace period, then escalate to SIGKILL."""
+    if proc.returncode is not None:
+        return
+    pid = proc.pid
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    except (PermissionError, OSError):
+        with contextlib.suppress(ProcessLookupError, OSError):
+            proc.terminate()
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=grace_s)
+        return
+    except (TimeoutError, asyncio.CancelledError):
+        pass
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except (PermissionError, OSError):
+        with contextlib.suppress(ProcessLookupError, OSError):
+            proc.kill()
+    with contextlib.suppress(TimeoutError, asyncio.CancelledError, OSError):
+        await asyncio.wait_for(proc.wait(), timeout=2.0)
+
+
+def _open_proc_logs(stdout_path: Path, stderr_path: Path) -> tuple[Any, Any]:
+    stdout_path.parent.mkdir(parents=True, exist_ok=True)
+    stderr_path.parent.mkdir(parents=True, exist_ok=True)
+    out_f = stdout_path.open("wb")
+    try:
+        err_f = stderr_path.open("wb")
+    except Exception:
+        out_f.close()
+        raise
+    return out_f, err_f
+
+
+async def run_managed_proc(
+    argv: Sequence[str],
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    stdout_path: Path,
+    stderr_path: Path,
+    timeout_s: float | None = None,
+) -> tuple[int, bool]:
+    """Run subprocess in its own session with disk-file stdout/stderr and pgid cleanup.
+
+    Writes stdout/stderr directly to disk files (never PIPE + communicate()) so detached
+    child processes inheriting fd 1/2 cannot cause EOF deadlocks. Returns ``(exit_code, timed_out)``.
+    """
+    out_f, err_f = _open_proc_logs(Path(stdout_path), Path(stderr_path))
+    with out_f, err_f:
+        proc = await asyncio.create_subprocess_exec(
+            *[str(arg) for arg in argv],
+            stdout=out_f,
+            stderr=err_f,
+            cwd=str(cwd) if cwd is not None else None,
+            env=env,
+            start_new_session=True,
+        )
+        try:
+            if timeout_s is not None:
+                await asyncio.wait_for(proc.wait(), timeout=timeout_s)
+            else:
+                await proc.wait()
+            return int(proc.returncode or 0), False
+        except TimeoutError:
+            await _terminate_process_group(proc)
+            rc = proc.returncode if proc.returncode is not None else 124
+            return int(rc), True
+        except asyncio.CancelledError:
+            await _terminate_process_group(proc)
+            raise

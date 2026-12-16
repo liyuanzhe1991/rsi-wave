@@ -77,3 +77,62 @@
 | `S1_PREPARE` | `cases/<case_id>/y0_bundle/{handoff_manifest.json, engine_launch.sh, client_bench.sh}`<br>`cases/<case_id>/accuracy_subset_lock.json`<br>`cases/<case_id>/accuracy/frozen_base.jsonl`（可运行时） | 脚本 SHA-256 与清单完整；若 `NOT_RUNNABLE` 则规范登记并锁定题库；设备归零 |
 | `S3_INTEGRATE` 成功 | `cases/<case_id>/rounds/r{N}/attempt_{M}/s3_bundle/{handoff_manifest.json, engine_launch.sh, client_bench.sh, full_accuracy.jsonl, abba_verdict.json}` | `python3 -m rsi verify-bundle --mode s3_gate` 退出码 `0`（含 `G13`/`G14` 通过）；节点设备归零（无 `G12`） |
 | 失败收口 | `cases/<case_id>/rounds/r{N}/attempt_{M}/failure_receipt.json` | `failure_receipt.json` 字段完整合法；现场日志已完整归档且设备归零 |
+
+#### 唯一输出交付物精确最小 JSON 字段骨架
+
+1. **`handoff_manifest.json`**（`y0_bundle/` 与 `s3_bundle/` 共用清单骨架；`y0_status` 与 `boot_fix_applied` 用于 `S1_PREPARE`）：
+```json
+{
+  "commit_sha": "<40-hex>",
+  "merged_task_ids": ["<task_id>"],
+  "locked_operating_point": {
+    "candidate_concurrency": 64,
+    "pool_config": {}
+  },
+  "sha256_checksums": {
+    "engine_launch.sh": "<64-hex>",
+    "client_bench.sh": "<64-hex>"
+  },
+  "y0_status": "RUNNABLE",
+  "boot_fix_applied": {
+    "applied": false,
+    "reason": ""
+  }
+}
+```
+字段约束：`commit_sha` 为 40 位 hex；`merged_task_ids` 必须与 `wave_manifest.json` 获批任务集严格一致；`y0_status` 在 `S1_PREPARE` 时为 `"RUNNABLE" | "NOT_RUNNABLE"`；`boot_fix_applied.applied` 为严格 `bool`。
+
+2. **`abba_verdict.json`**（`s3_bundle/abba_verdict.json`）：
+```json
+{
+  "passed": true,
+  "abba_verified": true,
+  "selection_method": "abba_direct",
+  "concurrency": 64,
+  "selected_concurrency": 64,
+  "measured_tok_s_per_unit": 120.5,
+  "metrics": {
+    "ttft_p99_ms": 0.0,
+    "tpot_p99_ms": 0.0,
+    "error_rate": 0.0
+  },
+  "pool_config": {},
+  "narrow_sweep_results": []
+}
+```
+字段约束：`passed`、`abba_verified` 为严格 `bool`；`selection_method` 仅限 `"abba_direct" | "narrow_sweep"`；`concurrency` / `selected_concurrency` 为正整数；`measured_tok_s_per_unit` 为正浮点数；`metrics` 为满足合同 `sla_tiers` 的实测延迟与错误率字典；`pool_config` 为获选配置；`narrow_sweep_results` 为触发窄扫时的各点实测列表。
+
+3. **`failure_receipt.json`**（失败收口唯一异常回执）：
+```json
+{
+  "failed_stage": "S3_INTEGRATE",
+  "triggered_gate_id": "G13_ACTIVATION_PROOF_UNMET",
+  "failure_category": "<category>",
+  "error_summary": "<concise_root_cause>",
+  "suspected_task_ids": ["<task_id>"],
+  "counter_evidence": {
+    "evidence_path": "<path_to_log_or_export>",
+    "observation": "<factual_observation>"
+  }
+}
+```

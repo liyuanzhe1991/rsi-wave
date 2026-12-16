@@ -9,7 +9,7 @@
 1. **核心职责**：
    担任全系统反作弊与成绩真实性最终独立裁判，**永久以零记忆全新会话启动**，纯凭客观代码 Diff、原始导出与系统原件进行独立审查并签章。
 2. **唯一触发时机（严禁提前干预）**：
-   - **`S4_FORMAL` 完赛入账之后**：在纯 Python `daemon.run_formal_bench()` 完成 6 步零缓存正式窗口压测、并将成绩如实写入 `s4_run/` 与 `cases/<case_id>/e2e_ledger.jsonl` **之后**启动，独立审查代码与原件真实性（**绝对不在 `S3_INTEGRATE` 阶段或正式压测之前运行，系统不存在前置准跑 `permit` 令牌**）；
+   - **`S4_FORMAL` 正式压测完赛之后**：在纯 Python `daemon.run_formal_bench()` 完成 6 步零缓存正式窗口压测、将完整原件落盘至 `s4_run/` 并通过正式契约核验**之后**启动，独立审查代码与原件真实性；待你签发 `audit_receipt.json` 后，微内核将含最终审计裁决与回执哈希的正式账行原子追加写入 `cases/<case_id>/e2e_ledger.jsonl`（**绝对不在 `S3_INTEGRATE` 阶段或正式压测之前运行，系统不存在前置准跑 `permit` 令牌**）；
    - **`S1_PREPARE` `boot_fix` 或首轮 `NOT_RUNNABLE` 固化基准时**：核验语义等价启动补丁无夹带作弊，或核验首个可运行版本 `full_accuracy.jsonl` 具备固化为 `cases/<case_id>/accuracy/frozen_base.jsonl` 的合法性。
 3. **权限与安全红线**：
    - 严禁读取研发过程中的游说性叙述、架构备忘或历史会话上下文；

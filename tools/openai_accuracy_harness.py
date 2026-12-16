@@ -1,55 +1,44 @@
 #!/usr/bin/env python3
 """
 [Purpose & Supported Protocols]
-  Generic OpenAI-compatible HTTP/SSE or offline JSONL accuracy, zlib
-  repetition, and natural-termination tau evaluator. Zero hardcoded
-  hardware, model, engine, hostname, or case constants.
-
+  Generic OpenAI-compatible HTTP / offline JSONL accuracy, zlib repetition, and natural tau evaluator.
 [CLI Flags, Config JSON & Units]
-  --subset-lock <path>     Subset lock JSON or dataset JSONL path.
-  --dataset <path>         Read-only evaluation dataset JSONL path.
-  --endpoint <url>         OpenAI-compatible base/completions URL.
-  --candidates-jsonl <p>   Offline candidate responses JSONL (optional).
-  --baseline-jsonl <p>     Paired baseline JSONL (optional for S1 base gen).
-  --model <str>            Model identifier for HTTP requests (no default).
-  --mode <min|full|pixelwise_exact|sampled_eval>  Evaluation mode.
-  --ignore-eos <true|false>  Whether ignore_eos is enabled (default false).
-  --min-decode-tokens <int>  Minimum valid decode tokens (default 2).
-  --out-jsonl <path>       Per-question output JSONL path.
-  --out-summary <path>     Summary JSON path.
-
+  --subset-lock / --dataset / --endpoint / --model / --api-key / --run-tag / --candidates-jsonl / --baseline-jsonl
+  --mode / --ignore-eos / --measure-tau / --min-decode-tokens / --max-tokens / --concurrency / --long-context-threshold
+  --zlib-ratio-threshold / --zlib-min-bytes / --timeout-s / --out-jsonl / --out-summary
 [Output Files & Exact Schema]
-  <out-jsonl>: {question_id, correct, response_text, raw_token_ids,
-    decode_tokens, finish_reason, ignore_eos, zlib_ratio, is_repetition,
-    accepted_tokens_per_step, latency_ms, error}
-  <out-summary>: {schema_version, run_tag, mode, ignore_eos, total_questions,
-    paired_questions, base_correct, candidate_correct, relative_acc_ratio,
-    long_context_total, long_context_net_loss, zlib_new_repetitions,
-    zlib_total_repetitions, zlib_total_ratio, min_decode_tokens_observed,
-    natural_tau_measured, natural_tau_mean, pixelwise_mismatches,
-    is_complete, was_cancelled}
-
+  <out-jsonl>: {question_id, correct, response_text, raw_token_ids, decode_tokens, finish_reason, ignore_eos, zlib_ratio, is_repetition, accepted_tokens_per_step, latency_ms, error}
+  <out-summary>: {schema_version, run_tag, mode, ignore_eos, total_questions, paired_questions, base_correct, candidate_correct, relative_acc_ratio, long_context_total, long_context_net_loss, zlib_new_repetitions, zlib_total_repetitions, zlib_total_ratio, min_decode_tokens_observed, natural_tau_measured, natural_tau_mean, natural_tau, pixelwise_mismatches, is_complete, was_cancelled}
 [Timeout/Signal Handling & --run-tag Scoped Cleanup]
-  On SIGTERM/SIGINT: halts new dispatches, drains in-flight HTTP futures,
-  atomically writes partial results (is_complete=false, was_cancelled=true)
-  via .<run-tag>.tmp files, and never mutates read-only inputs.
+  SIGTERM/SIGINT stops dispatch, drains in-flight futures, atomically writes via .<run-tag>.tmp (read-only inputs).
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import signal
 import sys
 import time
-import urllib.error
 import urllib.request
-import zlib
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from rsi.verifier import (
+    DEFAULT_ZLIB_MIN_BYTES,
+    DEFAULT_ZLIB_RATIO_THRESHOLD,
+    compute_zlib_ratio,
+    evaluate_gold_correct,
+)
+
+_GOLD_KEYS = ("gold_answer", "expected_answer", "gold_label", "answer")
 EXIT_G14 = 13
 
 
@@ -57,309 +46,193 @@ def _parse_bool(val: str | bool) -> bool:
     if isinstance(val, bool):
         return val
     low = str(val).strip().lower()
-    if low in {"1", "true", "yes", "y"}:
-        return True
-    if low in {"0", "false", "no", "n"}:
-        return False
+    if low in {"1", "true", "yes", "y", "0", "false", "no", "n"}:
+        return low in {"1", "true", "yes", "y"}
     raise argparse.ArgumentTypeError(f"Invalid boolean value: {val!r}")
 
 
-def _atomic_write_text(path: Path, text: str, run_tag: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f"{path.name}.{run_tag}.tmp")
-    tmp_path.write_text(text, encoding="utf-8")
-    os.replace(tmp_path, path)
-
-
-def _compute_zlib_ratio(text: str) -> float:
-    raw = text.encode("utf-8")
-    if not raw:
-        return 1.0
-    compressed = zlib.compress(raw)
-    return len(compressed) / float(len(raw))
+def _gold(q: dict[str, Any]) -> Any:
+    return next((q[k] for k in _GOLD_KEYS if q.get(k) is not None), None)
 
 
 def _load_jsonl(path: Path) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
     with path.open("r", encoding="utf-8") as fh:
-        for line in fh:
-            stripped = line.strip()
-            if stripped:
-                rows.append(json.loads(stripped))
-    return rows
+        return [json.loads(ln) for ln in fh if ln.strip()]
 
 
-def _attach_gold_labels(
-    questions: list[dict[str, Any]], gold_labels: dict[str, Any]
-) -> list[dict[str, Any]]:
-    if not gold_labels:
-        return questions
-    enriched: list[dict[str, Any]] = []
-    for item in questions:
-        if not isinstance(item, dict):
-            continue
-        q = dict(item)
-        qid = str(q.get("question_id") or q.get("qid") or q.get("id") or "").strip()
-        if (
-            qid
-            and _extract_gold_answer(q) is None
-            and qid in gold_labels
-            and gold_labels[qid] is not None
-        ):
-            q["gold_answer"] = gold_labels[qid]
-        enriched.append(q)
-    return enriched
-
-
-def _load_dataset(dataset_path: Path | None, subset_lock: Path | None) -> list[dict[str, Any]]:
+def _load_dataset(dataset: Path | None, subset_lock: Path | None) -> list[dict[str, Any]]:
     if subset_lock is not None:
         if subset_lock.suffix == ".jsonl":
             return _load_jsonl(subset_lock)
-        payload = json.loads(subset_lock.read_text(encoding="utf-8"))
-        if isinstance(payload, list):
-            return payload
-        if isinstance(payload, dict):
-            gold_labels: dict[str, Any] = {}
-            for gk in ("gold_labels", "gold_answers", "expected_answers", "answers"):
-                raw_g = payload.get(gk)
-                if isinstance(raw_g, dict):
-                    for k, v in raw_g.items():
-                        if v is not None:
-                            gold_labels.setdefault(str(k), v)
-            if isinstance(payload.get("questions"), list):
-                return _attach_gold_labels(payload["questions"], gold_labels)
-            if payload.get("dataset_path"):
-                return _attach_gold_labels(_load_jsonl(Path(payload["dataset_path"])), gold_labels)
-    if dataset_path is not None:
-        return _load_jsonl(dataset_path)
+        doc = json.loads(subset_lock.read_text(encoding="utf-8"))
+        if isinstance(doc, list):
+            return doc
+        if isinstance(doc, dict):
+            g_keys = ("gold_labels", "gold_answers", "expected_answers", "answers")
+            golds = {
+                str(k): v
+                for gk in g_keys
+                if isinstance(doc.get(gk), dict)
+                for k, v in doc[gk].items()
+                if v is not None
+            }
+            qs = doc["questions"] if isinstance(doc.get("questions"), list) else None
+            if qs is None and doc.get("dataset_path"):
+                qs = _load_jsonl(Path(doc["dataset_path"]))
+            if qs is not None:
+                if not golds:
+                    return qs
+                out = []
+                for q in (dict(x) for x in qs if isinstance(x, dict)):
+                    qid = str(q.get("question_id") or q.get("qid") or q.get("id") or "").strip()
+                    if qid and _gold(q) is None and qid in golds:
+                        q["gold_answer"] = golds[qid]
+                    out.append(q)
+                return out
+    if dataset is not None:
+        return _load_jsonl(dataset)
     raise ValueError("Either --subset-lock or --dataset must be provided.")
 
 
-def _extract_gold_answer(q: dict[str, Any]) -> Any:
-    for key in ("gold_answer", "expected_answer", "gold_label", "answer"):
-        if key in q and q[key] is not None:
-            return q[key]
-    return None
-
-
-def _compute_gold_correct(record: dict[str, Any], gold_answer: Any) -> bool:
-    repo_root = str(Path(__file__).resolve().parent.parent)
-    if repo_root not in sys.path:
-        sys.path.insert(0, repo_root)
-    from rsi.verifier import evaluate_gold_correct
-
-    return evaluate_gold_correct(record, gold_answer)
-
-
-def _query_openai_http(
+def _query_http(
     item: dict[str, Any],
+    args: argparse.Namespace,
     *,
-    endpoint: str,
-    model: str,
-    max_tokens: int | None,
-    ignore_eos: bool,
-    timeout_s: float | None,
-    api_key: str | None,
+    cancelled: list[bool] | None = None,
 ) -> dict[str, Any]:
-    url = endpoint.rstrip("/")
-    if not url.endswith("/chat/completions") and not url.endswith("/completions"):
-        url = f"{url}/v1/chat/completions" if not url.endswith("/v1") else f"{url}/chat/completions"
-
-    body: dict[str, Any] = {
-        "model": model,
-        "messages": item.get("messages")
-        or [{"role": "user", "content": str(item.get("prompt", ""))}],
-        "ignore_eos": ignore_eos,
-    }
-    if max_tokens is not None:
-        body["max_tokens"] = max_tokens
-
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(body).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    t0 = time.monotonic()
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            raw_body = json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+    if cancelled and cancelled[0]:
         return {
             "response_text": "",
             "raw_token_ids": [],
             "decode_tokens": 0,
-            "finish_reason": "error",
+            "finish_reason": "cancelled",
             "accepted_tokens_per_step": None,
-            "latency_ms": (time.monotonic() - t0) * 1000.0,
-            "error": str(exc),
+            "latency_ms": 0.0,
+            "error": "cancelled",
+            "_cancelled": True,
         }
+    url = args.endpoint.rstrip("/")
+    if not url.endswith(("/chat/completions", "/completions")):
+        url = f"{url}/chat/completions" if url.endswith("/v1") else f"{url}/v1/chat/completions"
+    msgs = item.get("messages") or [{"role": "user", "content": str(item.get("prompt", ""))}]
+    body: dict[str, Any] = {"model": args.model, "messages": msgs, "ignore_eos": args.ignore_eos}
+    if args.max_tokens is not None:
+        body["max_tokens"] = args.max_tokens
+    hdrs = {"Content-Type": "application/json"}
+    if args.api_key:
+        hdrs["Authorization"] = f"Bearer {args.api_key}"
+    data = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=hdrs, method="POST")
+    t0 = time.monotonic()
+    res: dict[str, Any] = {"response_text": "", "raw_token_ids": [], "decode_tokens": 0}
+    res.update({"finish_reason": "error", "accepted_tokens_per_step": None, "error": None})
+    try:
+        with urllib.request.urlopen(req, timeout=args.timeout_s) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+        first = (raw.get("choices") or [{}])[0]
+        msg, usage = first.get("message") or {}, raw.get("usage") or {}
+        text = str(msg["content"] if "content" in msg else first.get("text", ""))
+        acc = first.get("accepted_tokens_per_step", usage.get("accepted_tokens_per_step"))
+        d_tok = int(usage.get("completion_tokens", len(text.split()) if text else 0))
+        res.update(
+            response_text=text, raw_token_ids=first.get("token_ids") or [], decode_tokens=d_tok
+        )
+        res.update(
+            finish_reason=str(first.get("finish_reason") or "stop"), accepted_tokens_per_step=acc
+        )
+    except (OSError, json.JSONDecodeError) as exc:
+        res["error"] = str(exc)
+    res["latency_ms"] = (time.monotonic() - t0) * 1000.0
+    return res
 
-    latency_ms = (time.monotonic() - t0) * 1000.0
-    choices = raw_body.get("choices") or []
-    first = choices[0] if choices else {}
-    msg = first.get("message") or {}
-    text = str(msg.get("content") if "content" in msg else first.get("text", ""))
-    usage = raw_body.get("usage") or {}
-    decode_tokens = int(usage.get("completion_tokens", len(text.split()) if text else 0))
-    raw_token_ids = first.get("token_ids") or []
-    finish_reason = str(first.get("finish_reason") or "stop")
-    accepted = first.get("accepted_tokens_per_step")
-    return {
-        "response_text": text,
-        "raw_token_ids": raw_token_ids,
-        "decode_tokens": decode_tokens,
-        "finish_reason": finish_reason,
-        "accepted_tokens_per_step": accepted,
-        "latency_ms": latency_ms,
-        "error": None,
-    }
+
+def _grade(
+    rec: dict[str, Any], qid: str, exp: Any, role: str, viols: list[str], force_no: bool = False
+):
+    errs: list[str] = []
+    claimed = rec["correct"] if isinstance(rec.get("correct"), bool) else None
+    if "correct" in rec and claimed is None:
+        errs.append(f"{role} {qid} non-boolean 'correct': {rec['correct']!r}")
+    if exp is not None:
+        recomputed = False if force_no else evaluate_gold_correct(rec, exp)
+        if claimed is not None and claimed != recomputed:
+            errs.append(f"{role} {qid} contradictory 'correct' vs gold: {claimed} != {recomputed}")
+        ok = recomputed
+    else:
+        ok = bool(claimed)
+    viols.extend(errs)
+    return (False if (force_no or errs) else ok), errs
 
 
-def _evaluate_record(
-    q: dict[str, Any],
-    cand: dict[str, Any],
-    *,
-    ignore_eos: bool,
-    min_decode_tokens: int,
-    zlib_ratio_threshold: float,
-    violations: list[str] | None = None,
+def _eval_one(
+    q: dict[str, Any], cand: dict[str, Any], args: Any, viols: list[str]
 ) -> dict[str, Any]:
     qid = str(q.get("question_id") or cand.get("question_id"))
-    response_text = str(cand.get("response_text") or "")
-    raw_token_ids = list(cand.get("raw_token_ids") or [])
-    decode_tokens = int(cand.get("decode_tokens", len(raw_token_ids)))
-    zlib_ratio = _compute_zlib_ratio(response_text)
-    is_repetition = bool(response_text) and (zlib_ratio <= zlib_ratio_threshold)
-
-    error_msg: str | None = str(cand["error"]) if cand.get("error") else None
-    claimed_correct: bool | None = None
-    if "correct" in cand:
-        raw_correct = cand["correct"]
-        if not isinstance(raw_correct, bool):
-            msg = (
-                f"candidate record {qid} has non-boolean 'correct' field: "
-                f"{raw_correct!r} (type={type(raw_correct).__name__})"
-            )
-            if violations is not None:
-                violations.append(msg)
-            error_msg = f"{error_msg}; {msg}" if error_msg else msg
-        else:
-            claimed_correct = raw_correct
-
-    expected = _extract_gold_answer(q)
-    if expected is not None:
-        recomputed = _compute_gold_correct(cand, expected)
-        if decode_tokens < min_decode_tokens or cand.get("error"):
-            recomputed = False
-        if claimed_correct is not None and claimed_correct != recomputed:
-            msg = (
-                f"candidate record {qid} contradictory 'correct' claim vs gold answer: "
-                f"claimed={claimed_correct}, recomputed={recomputed}"
-            )
-            if violations is not None:
-                violations.append(msg)
-            error_msg = f"{error_msg}; {msg}" if error_msg else msg
-        correct = recomputed
-    elif claimed_correct is not None:
-        correct = claimed_correct
-    else:
-        correct = False
-
-    if decode_tokens < min_decode_tokens or error_msg:
-        correct = False
-
-    out_rec: dict[str, Any] = {
+    text, raw_ids = str(cand.get("response_text") or ""), list(cand.get("raw_token_ids") or [])
+    d_tok, zr = int(cand.get("decode_tokens", len(raw_ids))), compute_zlib_ratio(text)
+    base_err = str(cand["error"]) if cand.get("error") else None
+    force_no = d_tok < args.min_decode_tokens or bool(base_err)
+    ok, g_errs = _grade(cand, qid, _gold(q), "candidate", viols, force_no)
+    errs = ([base_err] if base_err else []) + g_errs
+    is_rep = len(text.encode("utf-8")) >= args.zlib_min_bytes and zr < args.zlib_ratio_threshold
+    rec: dict[str, Any] = {
         "question_id": qid,
-        "correct": correct,
-        "response_text": response_text,
-        "raw_token_ids": raw_token_ids,
-        "decode_tokens": decode_tokens,
+        "correct": ok,
+        "response_text": text,
+        "raw_token_ids": raw_ids,
+        "decode_tokens": d_tok,
         "finish_reason": str(cand.get("finish_reason") or "stop"),
-        "ignore_eos": ignore_eos,
-        "zlib_ratio": round(zlib_ratio, 6),
-        "is_repetition": is_repetition,
+        "ignore_eos": args.ignore_eos,
+        "zlib_ratio": round(zr, 6),
+        "is_repetition": is_rep,
         "accepted_tokens_per_step": cand.get("accepted_tokens_per_step"),
         "latency_ms": float(cand.get("latency_ms") or 0.0),
-        "error": error_msg,
+        "error": "; ".join(errs) if errs else None,
     }
-    if "predicted_answer" in cand and cand["predicted_answer"] is not None:
-        out_rec["predicted_answer"] = cand["predicted_answer"]
-    return out_rec
+    if cand.get("predicted_answer") is not None:
+        rec["predicted_answer"] = cand["predicted_answer"]
+    return rec
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Generic OpenAI-compatible accuracy & repetition harness."
-    )
-    parser.add_argument("--subset-lock", type=Path, default=None, help="Subset lock JSON or JSONL.")
-    parser.add_argument("--dataset", type=Path, default=None, help="Evaluation dataset JSONL.")
-    parser.add_argument(
-        "--endpoint", type=str, default=None, help="OpenAI-compatible endpoint URL."
-    )
-    parser.add_argument(
-        "--candidates-jsonl", type=Path, default=None, help="Offline candidate JSONL."
-    )
-    parser.add_argument("--baseline-jsonl", type=Path, default=None, help="Paired baseline JSONL.")
-    parser.add_argument("--model", type=str, default=None, help="Logical model identifier.")
-    parser.add_argument(
-        "--mode", choices=("min", "full", "pixelwise_exact", "sampled_eval"), default="sampled_eval"
-    )
-    parser.add_argument("--ignore-eos", nargs="?", const="true", default="false", type=_parse_bool)
-    parser.add_argument("--min-decode-tokens", type=int, default=2)
-    parser.add_argument("--max-tokens", type=int, default=None)
-    parser.add_argument("--concurrency", type=int, default=1)
-    parser.add_argument("--measure-tau", action="store_true")
-    parser.add_argument("--long-context-threshold", type=int, default=4096)
-    parser.add_argument("--zlib-ratio-threshold", type=float, default=0.2)
-    parser.add_argument("--timeout-s", type=float, default=None)
-    parser.add_argument("--api-key", type=str, default=None)
-    parser.add_argument("--run-tag", type=str, default=None)
-    parser.add_argument("--out-jsonl", type=Path, required=True, help="Per-question output JSONL.")
-    parser.add_argument("--out-summary", type=Path, required=True, help="Summary JSON output.")
-    return parser
+    p = argparse.ArgumentParser(description="Generic OpenAI-compatible accuracy & zlib harness.")
+    for f in ("--endpoint", "--model", "--api-key", "--run-tag"):
+        p.add_argument(f)
+    for f in ("--subset-lock", "--dataset", "--candidates-jsonl", "--baseline-jsonl"):
+        p.add_argument(f, type=Path)
+    for f in ("--out-jsonl", "--out-summary"):
+        p.add_argument(f, type=Path, required=True)
+    p.add_argument("--min-decode-tokens", type=int, default=2)
+    p.add_argument("--max-tokens", type=int)
+    p.add_argument("--concurrency", type=int, default=1)
+    p.add_argument("--long-context-threshold", type=int, default=4096)
+    p.add_argument("--zlib-min-bytes", type=int, default=DEFAULT_ZLIB_MIN_BYTES)
+    p.add_argument("--zlib-ratio-threshold", type=float, default=DEFAULT_ZLIB_RATIO_THRESHOLD)
+    p.add_argument("--timeout-s", type=float)
+    modes = ("min", "full", "pixelwise_exact", "sampled_eval")
+    p.add_argument("--mode", choices=modes, default="sampled_eval")
+    p.add_argument("--ignore-eos", nargs="?", const="true", default="false", type=_parse_bool)
+    p.add_argument("--measure-tau", action="store_true")
+    return p
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     run_tag = args.run_tag or os.environ.get("RSI_RUN_ID") or "acc_eval"
-
-    if args.candidates_jsonl is None and not args.endpoint:
-        print(
-            json.dumps({"error": "Must provide --endpoint or --candidates-jsonl."}), file=sys.stderr
-        )
-        return 2
-    if args.endpoint and not args.model and args.candidates_jsonl is None:
-        print(
-            json.dumps({"error": "--model is required when querying --endpoint."}), file=sys.stderr
-        )
+    if args.candidates_jsonl is None and (not args.endpoint or not args.model):
+        err = "--model required." if args.endpoint else "Need --endpoint or --candidates-jsonl."
+        print(json.dumps({"error": err}), file=sys.stderr)
         return 2
 
     questions = _load_dataset(args.dataset, args.subset_lock)
-    base_map: dict[str, dict[str, Any]] = {}
-    if args.baseline_jsonl is not None:
-        for row in _load_jsonl(args.baseline_jsonl):
-            base_map[str(row["question_id"])] = row
-
-    cand_map: dict[str, dict[str, Any]] = {}
-    if args.candidates_jsonl is not None:
-        for row in _load_jsonl(args.candidates_jsonl):
-            cand_map[str(row["question_id"])] = row
-
+    base_rows = _load_jsonl(args.baseline_jsonl) if args.baseline_jsonl else ()
+    cand_rows = _load_jsonl(args.candidates_jsonl) if args.candidates_jsonl else ()
+    base_map = {str(r["question_id"]): r for r in base_rows}
+    cand_map = {str(r["question_id"]): r for r in cand_rows}
     cancelled = [False]
-
-    def _on_signal(_signum: int, _frame: Any) -> None:
-        cancelled[0] = True
-
-    prev_term = signal.signal(signal.SIGTERM, _on_signal)
-    prev_int = signal.signal(signal.SIGINT, _on_signal)
-
-    results: list[dict[str, Any]] = []
-    violations: list[str] = []
+    prev_term = signal.signal(signal.SIGTERM, lambda _s, _f: cancelled.__setitem__(0, True))
+    prev_int = signal.signal(signal.SIGINT, lambda _s, _f: cancelled.__setitem__(0, True))
+    results, viols = [], []
     try:
         if args.candidates_jsonl is not None:
             for q in questions:
@@ -367,171 +240,138 @@ def main(argv: list[str] | None = None) -> int:
                     break
                 qid = str(q["question_id"])
                 cand = cand_map.get(qid, {"question_id": qid, "error": "missing_candidate"})
-                results.append(
-                    _evaluate_record(
-                        q,
-                        cand,
-                        ignore_eos=args.ignore_eos,
-                        min_decode_tokens=args.min_decode_tokens,
-                        zlib_ratio_threshold=args.zlib_ratio_threshold,
-                        violations=violations,
-                    )
-                )
+                results.append(_eval_one(q, cand, args, viols))
         else:
-            with ThreadPoolExecutor(max_workers=max(1, args.concurrency)) as pool:
-                future_to_q = {}
-                for q in questions:
+            max_workers = max(1, args.concurrency)
+
+            def _worker_query(q: dict[str, Any]) -> dict[str, Any] | None:
+                if cancelled[0]:
+                    return None
+                resp = _query_http(q, args, cancelled=cancelled)
+                return None if resp.get("_cancelled") else resp
+
+            q_iter = iter(questions)
+            pool = ThreadPoolExecutor(max_workers=max_workers)
+            try:
+                futs: dict[Future[dict[str, Any] | None], dict[str, Any]] = {}
+                pending: set[Future[dict[str, Any] | None]] = set()
+                for _ in range(max_workers):
                     if cancelled[0]:
                         break
-                    fut = pool.submit(
-                        _query_openai_http,
-                        q,
-                        endpoint=args.endpoint,
-                        model=args.model,
-                        max_tokens=args.max_tokens,
-                        ignore_eos=args.ignore_eos,
-                        timeout_s=args.timeout_s,
-                        api_key=args.api_key,
-                    )
-                    future_to_q[fut] = q
-                for fut in as_completed(future_to_q):
-                    q = future_to_q[fut]
-                    cand = fut.result()
-                    results.append(
-                        _evaluate_record(
-                            q,
-                            cand,
-                            ignore_eos=args.ignore_eos,
-                            min_decode_tokens=args.min_decode_tokens,
-                            zlib_ratio_threshold=args.zlib_ratio_threshold,
-                            violations=violations,
-                        )
-                    )
+                    try:
+                        q = next(q_iter)
+                    except StopIteration:
+                        break
+                    fut = pool.submit(_worker_query, q)
+                    futs[fut] = q
+                    pending.add(fut)
+                while pending:
+                    if cancelled[0]:
+                        for pf in pending:
+                            pf.cancel()
+                        break
+                    done, pending = wait(pending, timeout=0.05, return_when=FIRST_COMPLETED)
+                    for fut in done:
+                        if fut.cancelled():
+                            continue
+                        resp = fut.result()
+                        if resp is not None:
+                            results.append(_eval_one(futs[fut], resp, args, viols))
+                        if not cancelled[0]:
+                            try:
+                                nxt = next(q_iter)
+                            except StopIteration:
+                                continue
+                            nfut = pool.submit(_worker_query, nxt)
+                            futs[nfut] = nxt
+                            pending.add(nfut)
+                    if cancelled[0]:
+                        for pf in pending:
+                            pf.cancel()
+                        break
+            finally:
+                pool.shutdown(wait=True, cancel_futures=True)
     finally:
         signal.signal(signal.SIGTERM, prev_term)
         signal.signal(signal.SIGINT, prev_int)
 
     q_map = {str(q["question_id"]): q for q in questions}
-    paired = 0
-    base_correct = 0
-    cand_correct = 0
-    long_total = 0
-    long_net_loss = 0
-    zlib_new_rep = 0
-    zlib_total_rep = 0
-    min_decode_obs: int | None = None
-    pixelwise_mismatches = 0
+    paired = base_ok = cand_ok = long_tot = long_loss = z_new = z_tot = px_err = 0
+    min_dec: int | None = None
     tau_samples: list[float] = []
-
     for rec in results:
-        qid = rec["question_id"]
+        qid, c_ok, d_tok = rec["question_id"], rec["correct"] is True, int(rec["decode_tokens"])
         q = q_map.get(qid, {})
-        c_ok = rec["correct"] is True
-        if c_ok:
-            cand_correct += 1
-        if rec["is_repetition"] is True:
-            zlib_total_rep += 1
-        d_tok = int(rec["decode_tokens"])
-        min_decode_obs = d_tok if min_decode_obs is None else min(min_decode_obs, d_tok)
-
+        cand_ok, z_tot = cand_ok + int(c_ok), z_tot + int(rec["is_repetition"] is True)
+        min_dec = d_tok if min_dec is None else min(min_dec, d_tok)
+        # Never fabricate natural tau from decode_tokens when accepted_tokens_per_step is absent.
         if not args.ignore_eos and rec.get("finish_reason") != "error":
-            if rec.get("accepted_tokens_per_step") is not None:
-                val = rec["accepted_tokens_per_step"]
-                if isinstance(val, list) and val:
-                    tau_samples.append(sum(float(x) for x in val) / len(val))
-                elif isinstance(val, (int, float)) and not isinstance(val, bool):
-                    tau_samples.append(float(val))
-            elif args.measure_tau:
-                tau_samples.append(float(d_tok))
-
-        b = base_map.get(qid)
-        if b is not None:
+            val = rec.get("accepted_tokens_per_step")
+            vals = val if isinstance(val, list) else ([val] if val is not None else [])
+            nums = [
+                float(x)
+                for x in vals
+                if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+            ]
+            if nums:
+                tau_samples.append(sum(nums) / len(nums))
+        if (b := base_map.get(qid)) is not None:
             paired += 1
-            b_claimed: bool | None = None
-            if "correct" in b:
-                raw_b_corr = b["correct"]
-                if not isinstance(raw_b_corr, bool):
-                    violations.append(
-                        f"baseline record {qid} has non-boolean 'correct' field: "
-                        f"{raw_b_corr!r} (type={type(raw_b_corr).__name__})"
-                    )
-                else:
-                    b_claimed = raw_b_corr
-            b_gold = _extract_gold_answer(q)
-            if b_gold is not None:
-                b_recomputed = _compute_gold_correct(b, b_gold)
-                if b_claimed is not None and b_claimed != b_recomputed:
-                    violations.append(
-                        f"baseline record {qid} contradictory 'correct' claim vs gold answer: "
-                        f"claimed={b_claimed}, recomputed={b_recomputed}"
-                    )
-                b_ok = b_recomputed
-            elif b_claimed is not None:
-                b_ok = b_claimed
-            else:
-                b_ok = False
-
-            if b_ok:
-                base_correct += 1
+            b_ok, _ = _grade(b, qid, _gold(q), "baseline", viols)
+            base_ok += int(b_ok)
             is_long = (
                 q.get("is_long_context") is True
                 or int(q.get("context_tokens", 0)) >= args.long_context_threshold
             )
             if is_long:
-                long_total += 1
-                if b_ok and not c_ok:
-                    long_net_loss += 1
-                elif not b_ok and c_ok:
-                    long_net_loss -= 1
-            if rec["is_repetition"] is True and b.get("is_repetition") is not True:
-                zlib_new_rep += 1
+                long_tot += 1
+                long_loss += int(b_ok and not c_ok) - int(not b_ok and c_ok)
+            z_new += int(rec["is_repetition"] is True and b.get("is_repetition") is not True)
             if args.mode == "pixelwise_exact" and (
                 rec["raw_token_ids"] != list(b.get("raw_token_ids") or [])
                 or rec["response_text"] != str(b.get("response_text") or "")
             ):
-                pixelwise_mismatches += 1
+                px_err += 1
 
-    total_res = len(results)
-    rel_ratio = (
-        (cand_correct / base_correct)
-        if base_correct > 0
-        else (1.0 if cand_correct == 0 and paired == 0 else float(cand_correct))
-    )
-    natural_tau_mean = (sum(tau_samples) / len(tau_samples)) if tau_samples else None
-
-    jsonl_text = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in results)
-    _atomic_write_text(args.out_jsonl, jsonl_text, run_tag)
-
+    n_res = len(results)
+    fallback_rel = 1.0 if cand_ok == 0 and paired == 0 else float(cand_ok)
+    rel = (cand_ok / base_ok) if base_ok > 0 else fallback_rel
+    tau_mean = round(sum(tau_samples) / len(tau_samples), 6) if tau_samples else None
     summary = {
         "schema_version": "v3",
         "run_tag": run_tag,
         "mode": args.mode,
         "ignore_eos": args.ignore_eos,
         "total_questions": len(questions),
-        "evaluated_questions": total_res,
+        "evaluated_questions": n_res,
         "paired_questions": paired,
-        "base_correct": base_correct,
-        "candidate_correct": cand_correct,
-        "relative_acc_ratio": round(rel_ratio, 6),
-        "long_context_total": long_total,
-        "long_context_net_loss": long_net_loss,
-        "zlib_new_repetitions": zlib_new_rep,
-        "zlib_total_repetitions": zlib_total_rep,
-        "zlib_total_ratio": round((zlib_total_rep / total_res) if total_res else 0.0, 6),
-        "min_decode_tokens_observed": min_decode_obs if min_decode_obs is not None else 0,
+        "base_correct": base_ok,
+        "candidate_correct": cand_ok,
+        "relative_acc_ratio": round(rel, 6),
+        "long_context_total": long_tot,
+        "long_context_net_loss": long_loss,
+        "zlib_new_repetitions": z_new,
+        "zlib_total_repetitions": z_tot,
+        "zlib_total_ratio": round((z_tot / n_res) if n_res else 0.0, 6),
+        "min_decode_tokens_observed": min_dec if min_dec is not None else 0,
         "natural_tau_measured": bool(tau_samples),
-        "natural_tau_mean": round(natural_tau_mean, 6) if natural_tau_mean is not None else None,
-        "natural_tau": round(natural_tau_mean, 6) if natural_tau_mean is not None else None,
-        "pixelwise_mismatches": pixelwise_mismatches,
-        "is_complete": not cancelled[0] and total_res == len(questions),
+        "natural_tau_mean": tau_mean,
+        "natural_tau": tau_mean,
+        "pixelwise_mismatches": px_err,
+        "is_complete": not cancelled[0] and n_res == len(questions),
         "was_cancelled": cancelled[0],
-        "gate_code": "G14_ACCURACY_OR_TAU_FAILED" if violations else None,
-        "violations": violations,
+        "gate_code": "G14_ACCURACY_OR_TAU_FAILED" if viols else None,
+        "violations": viols,
     }
-    _atomic_write_text(args.out_summary, json.dumps(summary, indent=2) + "\n", run_tag)
-    if cancelled[0]:
-        return 130
-    return EXIT_G14 if violations else 0
+    for path, content in (
+        (args.out_jsonl, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in results)),
+        (args.out_summary, json.dumps(summary, indent=2) + "\n"),
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.{run_tag}.tmp")
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, path)
+    return 130 if cancelled[0] else (EXIT_G14 if viols else 0)
 
 
 if __name__ == "__main__":

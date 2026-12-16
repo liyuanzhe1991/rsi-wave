@@ -1,32 +1,15 @@
 #!/usr/bin/env python3
 """
 [Purpose & Supported Protocols]
-  Generic offline trace JSONL analyzer and controlled replay generator.
-  Validates explicit time units and computes block-aligned prefix cache
-  reuse upper bounds under an infinite-capacity assumption.
-
+  Generic offline trace JSONL analyzer & replay generator with O(total blocks) Radix Tree prefix cache bounds (nested AIPerf & flat JSONL).
 [CLI Flags, Config JSON & Units]
-  --trace <path>               Input trace JSONL path (read-only).
-  --time-unit <ns|us|ms|s|auto>  Required timestamp unit (auto reads record unit).
-  --block-size <int>           KV prefix cache block size in tokens (> 0).
-  --scale <float>              Arrival time scale factor (default 1.0).
-  --max-requests <int>         Optional truncation limit for preview.
-  --out / --out-json <path>    Output workload_replay.json path.
-  --emit-replay-jsonl <path>   Optional normalized replay JSONL output.
-  --run-tag <tag>              Scoped run tag (fallback: RSI_RUN_ID).
-
+  --trace / --time-unit <ns|us|ms|s|auto> / --block-size (>0) / --scale / --max-requests / --out (--out-json) / --emit-replay-jsonl / --run-tag
 [Output Files & Exact Schema]
-  <out>: {schema_version, source_trace_sha256, detected_time_unit,
-    normalized_duration_s, block_size, total_requests,
-    input_len_quantiles{p50,p90,p99,max}, output_len_quantiles{p50,p90,p99,max},
-    uncached_miss_len_quantiles{p50,p90,p99,max},
-    block_aligned_prefix_hit_upper_bound, infinite_cache_reuse_upper_bound,
-    boundary_notes}
-
+  <out>: {schema_version, source_trace_sha256, detected_time_unit, normalized_duration_s, block_size, total_requests,
+    input_len_quantiles, output_len_quantiles, uncached_miss_len_quantiles ({p50,p90,p99,max}),
+    block_aligned_prefix_hit_upper_bound, infinite_cache_reuse_upper_bound, boundary_notes}
 [Timeout/Signal Handling & --run-tag Scoped Cleanup]
-  Streams --trace read-only. Writes outputs via <path>.<run-tag>.tmp and
-  atomically replaces on completion. On SIGTERM/SIGINT, removes only
-  .<run-tag>.tmp files without touching source trace or target outputs.
+  Streams --trace read-only; atomically replaces via .<run-tag>.tmp; cleans only .<run-tag>.tmp on SIGTERM/SIGINT.
 """
 
 from __future__ import annotations
@@ -34,210 +17,207 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import math
 import os
 import signal
 import sys
 from pathlib import Path
 from typing import Any
 
-UNIT_TO_SECONDS: dict[str, float] = {
-    "ns": 1e-9,
-    "us": 1e-6,
-    "ms": 1e-3,
-    "s": 1.0,
-}
+UNIT_TO_SECONDS = {"ns": 1e-9, "us": 1e-6, "ms": 1e-3, "s": 1.0}
+_IN_K = ("input_tokens", "input_length", "prompt_tokens", "num_input_tokens", "isl")
+_OUT_K = ("output_tokens", "output_length", "completion_tokens", "num_output_tokens", "osl")
+_M_OUT_K = ("output_sequence_length", "output_token_count", "usage_completion_tokens")
+_SKIP_K = ("was_cancelled", "cancelled", "is_cancelled", "was_canceled", "canceled")
+_ERR_K = ("context_overflow_skip", "has_error", "is_error", "failed")
+_OK_STATUS = frozenset({"ok", "success", "succeeded", "complete", "completed"})
+_REPLAY_K = ("request_id", "arrival_offset_s", "input_tokens", "output_tokens", "session_id")
 
 
-def _quantile(sorted_vals: list[int], q: float) -> float:
-    if not sorted_vals:
-        return 0.0
-    if len(sorted_vals) == 1:
-        return float(sorted_vals[0])
-    pos = q * (len(sorted_vals) - 1)
-    lo = math.floor(pos)
-    hi = math.ceil(pos)
-    if lo == hi:
-        return float(sorted_vals[lo])
-    frac = pos - lo
-    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
+class _TraceError(Exception):
+    def __init__(self, idx: int, **kw: Any) -> None:
+        self.payload = {"record_index": idx, **kw}
 
 
-def _quantiles_dict(vals: list[int]) -> dict[str, float]:
-    s = sorted(vals)
-    return {
-        "p50": round(_quantile(s, 0.50), 3),
-        "p90": round(_quantile(s, 0.90), 3),
-        "p99": round(_quantile(s, 0.99), 3),
-        "max": float(s[-1]) if s else 0.0,
-    }
+def _quantiles(vals: list[int]) -> dict[str, float]:
+    if not vals:
+        return {"p50": 0.0, "p90": 0.0, "p99": 0.0, "max": 0.0}
+    s, n = sorted(vals), len(vals)
+    out = {"max": float(s[-1])}
+    for k, q in (("p50", 0.50), ("p90", 0.90), ("p99", 0.99)):
+        pos, lo = q * (n - 1), int(q * (n - 1))
+        out[k] = round(s[lo] + (s[min(n - 1, lo + 1)] - s[lo]) * (pos - lo), 3)
+    return out
 
 
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
+def _pick(sources: tuple[dict[str, Any], ...], keys: tuple[str, ...]) -> Any:
+    return next((s[k] for k in keys for s in sources if s.get(k) is not None), None)
+
+
+def _resolve_sid(srcs: tuple[dict[str, Any], ...]) -> str | None:
+    for k in ("session_id", "conversation_id", "chat_id"):
+        for v in (s.get(k) for s in srcs):
+            if (isinstance(v, str) and v.strip()) or type(v) is int:
+                return v.strip() if isinstance(v, str) else str(v)
+    sn = _pick(srcs, ("session_num",))
+    ok = type(sn) is int or (isinstance(sn, str) and bool(sn.strip()))
+    return f"session_{sn.strip() if isinstance(sn, str) else sn}" if ok else None
+
+
+def _skip_aiperf(rec: dict[str, Any], meta: dict[str, Any]) -> bool:
+    if meta.get("cancellation_time_ns") is not None:
+        return True
+    for s in (meta, rec):
+        ph, st = _pick((s,), ("benchmark_phase", "phase_kind", "phase")), s.get("status")
+        if ph is not None and str(ph).strip().lower() != "profiling":
+            return True
+        if isinstance(st, str) and st.strip().lower() not in _OK_STATUS:
+            return True
+        if s.get("error") not in (None, False, "") or any(s.get(k) for k in _SKIP_K + _ERR_K):
+            return True
+    return False
+
+
+def _walk_radix(root: dict[Any, Any], blocks: list[Any], extra_output_blocks: list[Any]) -> int:
+    """Walk and insert prefix blocks in O(total blocks); return matched prefix block count."""
+    node, hits, match = root, 0, True
+    for key in blocks:
+        nxt = node.get(key) if match else None
+        if nxt is not None:
+            node, hits = nxt, hits + 1
+        else:
+            match = False
+            node = node.setdefault(key, {})
+    for key in extra_output_blocks:
+        node = node.setdefault(key, {})
+    return hits
+
+
+def _parse_record(
+    rec: Any, idx: int, tu: str, bs: int, scale: float, base_ns: list[int | None]
+) -> tuple[str, float, int, int, list[Any], list[Any], str | None, str, bool] | None:
+    if not isinstance(rec, dict) or "aiperf_version" in rec:
+        raise _TraceError(idx, error="invalid per-request trace record")
+    meta, metrics = rec.get("metadata"), rec.get("metrics")
+    is_n = isinstance(meta, dict) and isinstance(metrics, dict)
+    if is_n:
+        if _skip_aiperf(rec, meta):
+            return None
+        srcs: tuple[dict[str, Any], ...] = (rec, meta)
+        start_ns = meta.get("request_start_ns")
+        rec_u = "ns" if (start_ns is not None or tu == "auto") else None
+        v_in = _pick((metrics,), ("input_sequence_length", "usage_prompt_tokens"))
+        v_out = _pick((metrics,), _M_OUT_K)
+        raw_in = v_in.get("value") if isinstance(v_in, dict) else v_in
+        raw_in = _pick((rec,), _IN_K) if raw_in is None else raw_in
+        raw_out = v_out.get("value") if isinstance(v_out, dict) else v_out
+    else:
+        srcs, start_ns = (rec,), None
+        rec_u = _pick(srcs, ("unit", "time_unit"))
+        raw_in, raw_out = _pick(srcs, _IN_K), _pick(srcs, _OUT_K)
+    valid_u = isinstance(rec_u, str) and rec_u in UNIT_TO_SECONDS
+    if (tu == "auto" or rec_u is not None) and not valid_u:
+        kw = {"unit": rec_u} if rec_u is not None else {}
+        raise _TraceError(idx, error_code="SCHEMA_UNIT_MISSING", **kw)
+    if tu != "auto" and valid_u and rec_u != tu:
+        raise _TraceError(idx, error_code="TIME_UNIT_CONFLICT", expected=tu, found=rec_u)
+    u_use = rec_u if valid_u else tu
+    if is_n and start_ns is not None:
+        base_ns[0] = int(start_ns) if base_ns[0] is None else base_ns[0]
+        off_s = (int(start_ns) - base_ns[0]) * 1e-9 * scale
+    elif is_n:
+        off_s = 0.0
+    else:
+        raw_t = _pick(srcs, ("arrival_offset", "timestamp", "arrival_time"))
+        off_s = (float(raw_t) if raw_t is not None else 0.0) * UNIT_TO_SECONDS[u_use] * scale
+    hids = v if isinstance((v := _pick(srcs, ("block_hashes", "hash_ids"))), list) else []
+    tids = v if isinstance((v := _pick(srcs, ("prompt_token_ids",))), list) else []
+    if is_n and raw_in is None and not tids and not hids:
+        raise _TraceError(idx, error="missing input_sequence_length")
+    in_len = int(raw_in) if raw_in is not None else (len(tids) or len(hids) * bs)
+    out_len = int(raw_out) if raw_out is not None else 0
+    if in_len < 0 or out_len < 0:
+        raise _TraceError(idx, error="negative token length")
+    sid = _resolve_sid(srcs)
+    req_id = f"req_{idx}" if (r := _pick(srcs, ("request_id", "x_request_id"))) is None else str(r)
+    full, blocks, extra = in_len // bs, [], []
+    if hids:
+        blocks = [("h", str(h)) for h in hids[:full]]
+    elif tids:
+        end = (min(len(tids), full * bs) // bs) * bs
+        blocks = [("t", tuple(tids[i : i + bs])) for i in range(0, end, bs)]
+    elif sid is not None:
+        blocks = [("s", sid, b) for b in range(full)]
+        extra = [("s", sid, b) for b in range(full, (in_len + out_len) // bs)] if out_len else []
+    return u_use, off_s, in_len, out_len, blocks, extra, sid, req_id, is_n
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Generic offline trace analyzer & prefix reuse upper-bound estimator."
-    )
-    parser.add_argument("--trace", type=Path, required=True, help="Input trace JSONL path.")
-    parser.add_argument(
-        "--time-unit",
-        choices=("ns", "us", "ms", "s", "auto"),
-        required=True,
-        help="Timestamp physical unit (ns|us|ms|s|auto).",
-    )
-    parser.add_argument(
-        "--block-size", type=int, required=True, help="Cache block size in tokens (> 0)."
-    )
-    parser.add_argument("--scale", type=float, default=1.0, help="Time-axis scale factor.")
-    parser.add_argument(
-        "--max-requests", type=int, default=None, help="Optional max request count."
-    )
-    parser.add_argument(
-        "--out", "--out-json", dest="out_json", type=Path, required=True, help="Output JSON path."
-    )
-    parser.add_argument(
-        "--emit-replay-jsonl", type=Path, default=None, help="Optional normalized replay JSONL."
-    )
-    parser.add_argument("--run-tag", type=str, default=None, help="Scoped run tag.")
-    return parser
+    p = argparse.ArgumentParser(description="Generic O(L) offline trace & prefix reuse analyzer.")
+    p.add_argument("--trace", type=Path, required=True)
+    p.add_argument("--time-unit", choices=("ns", "us", "ms", "s", "auto"), required=True)
+    p.add_argument("--block-size", type=int, required=True)
+    p.add_argument("--scale", type=float, default=1.0)
+    p.add_argument("--max-requests", type=int)
+    p.add_argument("--out", "--out-json", dest="out_json", type=Path, required=True)
+    p.add_argument("--emit-replay-jsonl", type=Path)
+    p.add_argument("--run-tag")
+    return p
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     run_tag = args.run_tag or os.environ.get("RSI_RUN_ID") or "trace_replay"
-
-    if args.block_size <= 0:
-        print(json.dumps({"error": "--block-size must be > 0"}), file=sys.stderr)
-        return 2
-    if not args.trace.is_file():
-        print(json.dumps({"error": f"Trace file not found: {args.trace}"}), file=sys.stderr)
+    if args.block_size <= 0 or not (0 < args.scale < float("inf")) or not args.trace.is_file():
+        print(json.dumps({"error": "invalid --block-size, --scale, or --trace"}), file=sys.stderr)
         return 2
 
-    tmp_files: list[Path] = []
-    out_tmp = args.out_json.with_name(f"{args.out_json.name}.{run_tag}.tmp")
-    tmp_files.append(out_tmp)
-    replay_tmp = (
-        args.emit_replay_jsonl.with_name(f"{args.emit_replay_jsonl.name}.{run_tag}.tmp")
-        if args.emit_replay_jsonl is not None
-        else None
-    )
-    if replay_tmp is not None:
-        tmp_files.append(replay_tmp)
-
-    def _cleanup_tmps() -> None:
-        for p in tmp_files:
-            try:
-                if p.exists():
-                    p.unlink()
-            except OSError:
-                pass
-
+    dsts = [p for p in (args.out_json, args.emit_replay_jsonl) if p]
+    outputs = [(p, p.with_name(f"{p.name}.{run_tag}.tmp")) for p in dsts]
     interrupted = [False]
-
-    def _on_signal(_signum: int, _frame: Any) -> None:
-        interrupted[0] = True
-
-    prev_term = signal.signal(signal.SIGTERM, _on_signal)
-    prev_int = signal.signal(signal.SIGINT, _on_signal)
+    prev_term = signal.signal(signal.SIGTERM, lambda _s, _f: interrupted.__setitem__(0, True))
+    prev_int = signal.signal(signal.SIGINT, lambda _s, _f: interrupted.__setitem__(0, True))
+    tu, bs, scale = args.time_unit, args.block_size, args.scale
 
     try:
-        detected_unit: str | None = None if args.time_unit == "auto" else args.time_unit
-        seen_blocks: set[tuple[int, ...]] = set()
-        input_lens: list[int] = []
-        output_lens: list[int] = []
-        miss_lens: list[int] = []
-        total_input_tokens = 0
-        total_hit_tokens = 0
-        min_offset_s: float | None = None
-        max_offset_s: float | None = None
-        replay_lines: list[str] = []
-
+        detected, radix, base_ns = (None if tu == "auto" else tu), {}, [None]
+        in_lens, out_lens, miss_lens, replay = [], [], [], []
+        tot_in, tot_hit, min_s, max_s = 0, 0, None, None
+        with args.trace.open("rb") as fbin:
+            trace_sha = hashlib.file_digest(fbin, "sha256").hexdigest()
         with args.trace.open("r", encoding="utf-8") as fh:
             for idx, line in enumerate(fh):
                 if interrupted[0]:
-                    _cleanup_tmps()
                     return 130
-                if args.max_requests is not None and idx >= args.max_requests:
+                if args.max_requests is not None and len(in_lens) >= args.max_requests:
                     break
-                stripped = line.strip()
-                if not stripped:
+                if not line.strip():
                     continue
-                rec = json.loads(stripped)
-                rec_unit = rec.get("unit")
-                if args.time_unit == "auto":
-                    if rec_unit not in UNIT_TO_SECONDS:
-                        print(
-                            json.dumps({"error_code": "SCHEMA_UNIT_MISSING", "record_index": idx}),
-                            file=sys.stderr,
-                        )
-                        return 2
-                    if detected_unit is None:
-                        detected_unit = str(rec_unit)
-                unit_use = str(rec_unit) if rec_unit in UNIT_TO_SECONDS else str(detected_unit)
-                offset_s = (
-                    float(rec.get("arrival_offset", 0.0)) * UNIT_TO_SECONDS[unit_use] * args.scale
-                )
-                min_offset_s = offset_s if min_offset_s is None else min(min_offset_s, offset_s)
-                max_offset_s = offset_s if max_offset_s is None else max(max_offset_s, offset_s)
-
-                token_ids = rec.get("prompt_token_ids") or []
-                in_len = int(rec.get("input_tokens", len(token_ids)))
-                out_len = int(rec.get("output_tokens", 0))
-                input_lens.append(in_len)
-                output_lens.append(out_len)
-                total_input_tokens += in_len
-
-                hit_tokens = 0
-                if isinstance(token_ids, list) and len(token_ids) >= args.block_size:
-                    num_full_blocks = len(token_ids) // args.block_size
-                    for b_idx in range(num_full_blocks):
-                        blk = tuple(token_ids[: (b_idx + 1) * args.block_size])
-                        if blk in seen_blocks:
-                            hit_tokens += args.block_size
-                        else:
-                            seen_blocks.add(blk)
-                miss_len = max(0, in_len - hit_tokens)
-                miss_lens.append(miss_len)
-                total_hit_tokens += hit_tokens
-
-                if replay_tmp is not None:
-                    replay_lines.append(
-                        json.dumps(
-                            {
-                                "request_id": rec.get("request_id", f"req_{idx}"),
-                                "arrival_offset_s": round(offset_s, 9),
-                                "input_tokens": in_len,
-                                "output_tokens": out_len,
-                                "session_id": rec.get("session_id"),
-                            }
-                        )
-                        + "\n"
-                    )
-
-        duration_s = (
-            (max_offset_s - min_offset_s)
-            if (min_offset_s is not None and max_offset_s is not None)
-            else 0.0
-        )
-        hit_ub = (total_hit_tokens / total_input_tokens) if total_input_tokens > 0 else 0.0
-
+                parsed = _parse_record(json.loads(line), idx, tu, bs, scale, base_ns)
+                if parsed is None:
+                    continue
+                u_use, off_s, in_len, out_len, blocks, extra, sid, req_id, is_n = parsed
+                detected = detected or u_use
+                min_s = off_s if min_s is None else min(min_s, off_s)
+                max_s = off_s if max_s is None else max(max_s, off_s)
+                hit_tok = min(in_len, _walk_radix(radix, blocks, extra) * bs)
+                in_lens.append(in_len)
+                out_lens.append(out_len)
+                miss_lens.append(max(0, in_len - hit_tok))
+                tot_in, tot_hit = tot_in + in_len, tot_hit + hit_tok
+                if args.emit_replay_jsonl is not None:
+                    replay.append((is_n, off_s, req_id, in_len, out_len, sid))
+        dur_s = (max_s - min_s) if (min_s is not None and max_s is not None) else 0.0
+        hit_ub = (tot_hit / tot_in) if tot_in > 0 else 0.0
         summary = {
             "schema_version": "v3",
-            "source_trace_sha256": _sha256_file(args.trace),
-            "detected_time_unit": detected_unit or args.time_unit,
-            "normalized_duration_s": round(duration_s, 6),
-            "block_size": args.block_size,
-            "total_requests": len(input_lens),
-            "input_len_quantiles": _quantiles_dict(input_lens),
-            "output_len_quantiles": _quantiles_dict(output_lens),
-            "uncached_miss_len_quantiles": _quantiles_dict(miss_lens),
+            "source_trace_sha256": trace_sha,
+            "detected_time_unit": detected or tu,
+            "normalized_duration_s": round(dur_s, 6),
+            "block_size": bs,
+            "total_requests": len(in_lens),
+            "input_len_quantiles": _quantiles(in_lens),
+            "output_len_quantiles": _quantiles(out_lens),
+            "uncached_miss_len_quantiles": _quantiles(miss_lens),
             "block_aligned_prefix_hit_upper_bound": round(hit_ub, 6),
             "infinite_cache_reuse_upper_bound": round(hit_ub, 6),
             "boundary_notes": (
@@ -245,20 +225,22 @@ def main(argv: list[str] | None = None) -> int:
                 "and ideal block alignment; online capacity-constrained hit rate is strictly lower."
             ),
         }
-
-        args.out_json.parent.mkdir(parents=True, exist_ok=True)
-        out_tmp.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-        os.replace(out_tmp, args.out_json)
-
-        if replay_tmp is not None and args.emit_replay_jsonl is not None:
-            args.emit_replay_jsonl.parent.mkdir(parents=True, exist_ok=True)
-            replay_tmp.write_text("".join(replay_lines), encoding="utf-8")
-            os.replace(replay_tmp, args.emit_replay_jsonl)
+        rl: list[str] = []
+        for isn, t, rid, il, ol, sid in replay:
+            off = round(t - (min_s or 0.0) if isn else t, 9)
+            rl.append(json.dumps(dict(zip(_REPLAY_K, (rid, off, il, ol, sid), strict=True))) + "\n")
+        payloads = (json.dumps(summary, indent=2) + "\n", "".join(rl))
+        for (dst, tmp), text in zip(outputs, payloads, strict=False):
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(text, encoding="utf-8")
+            os.replace(tmp, dst)
         return 0
-    except Exception:
-        _cleanup_tmps()
-        raise
+    except _TraceError as exc:
+        print(json.dumps(exc.payload), file=sys.stderr)
+        return 2
     finally:
+        for _, tmp in outputs:
+            tmp.unlink(missing_ok=True)
         signal.signal(signal.SIGTERM, prev_term)
         signal.signal(signal.SIGINT, prev_int)
 

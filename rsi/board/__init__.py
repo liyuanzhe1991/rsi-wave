@@ -2,6 +2,6 @@
 
 from __future__ import annotations
 
-from rsi.board.server import build_board_state, serve_boards
+from rsi.board.server import build_board_state, compute_board_state, serve_boards
 
-__all__ = ["build_board_state", "serve_boards"]
+__all__ = ["build_board_state", "compute_board_state", "serve_boards"]

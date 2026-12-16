@@ -37,7 +37,7 @@
 
 1. **首轮无基线直验客观标准答案**：
    - 在 `S1_PREPARE` 阶段，`accuracy_subset_lock.json` 已预先锁定包含客观标准答案（`expected_answer`，即 Gold Labels）的评测集。
-   - 在首个可运行版本到达前（`frozen_base.jsonl` 尚不存在），调用 `openai_accuracy_harness.py` 时省略 `--baseline-jsonl`，直接对照 `--dataset` 中的客观标准答案 `expected_answer` 判定每题 `correct` 与主集客观准确率，同时强制执行最小解码长度与 `zlib` 复读率上限校验（`S2` 的 `accuracy_min.jsonl` 与 `S3` 的 `full_accuracy.jsonl` 均适用）。
+   - 在首个可运行版本到达前（`frozen_base.jsonl` 尚不存在），调用 `openai_accuracy_harness.py` 时省略 `--baseline-jsonl`，直接对照 `--subset-lock` / `--dataset` 中的客观标准答案 `expected_answer` 判定每题 `correct`（仅提取剥离 `<think>...</think>` 后的最后一次显式答案标记如 `Final answer:` / `\boxed{}` 或末行最终答案，绝不将推理过程中途提及的金标误判为正确），同时强制执行最小解码长度与 `zlib` 复读率上限校验（默认字节下限 `128B`、压缩比阈值 `0.25`，与 `rsi.verifier` 单源一致）。
 2. **首轮 PASS 后固化基准**：
    - 一旦该首个可运行版本通过 `S4_FORMAL` 正式压测与 `auditor` 独立盲审（`verdict == "PASS"`），微内核随即将该版本在 `S3` 产出的 `full_accuracy.jsonl` 正式固化为 `cases/<case_id>/accuracy/frozen_base.jsonl`。
    - 自此之后的所有后续轮次均自动切换回标准 `frozen_base.jsonl` 逐题配对验收口径。
