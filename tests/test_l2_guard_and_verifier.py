@@ -1,0 +1,1247 @@
+"""Layer 2 paths, HMAC seal, hooks guard, verifier, and adapter unit & anti-cheat tests (TC-06..TC-24)."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import tempfile
+import uuid
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from rsi.contracts import (
+    G02_CONTRACT_TAMPER_BLOCKED,
+    G04_PATH_BOUNDS_OR_SYMLINK,
+    G06_KERNEL_SOURCE_READ_BLOCKED,
+    G07_ARCH_NOTE_ISOLATION,
+    G08_NODE_LEASE_VIOLATION,
+    G09_WORKTREE_CROSS_WRITE,
+    G10_SUBAGENT_NESTING_BLOCKED,
+    G13_ACTIVATION_PROOF_UNMET,
+    G14_ACCURACY_OR_TAU_FAILED,
+    G15_FORMAL_CONTRACT_VIOLATION,
+    ROLE_ARCHITECT,
+    ROLE_AUDITOR,
+    ROLE_E2E,
+    ROLE_IO_SCRIBE,
+    ROLE_PROFILER,
+    ROLE_SIZING,
+    ROLE_WORKER,
+    S0_CONTRACT,
+    S2_OPTIMIZE,
+    S4_FORMAL,
+    SCHEMA_UNIT_MISSING,
+    TIER_LIGHT,
+    TIER_MEDIUM,
+    AdapterSchemaError,
+    GateError,
+    GuardDecision,
+)
+from tests.conftest import (
+    DEFAULT_BASE_COMMIT,
+    DEFAULT_CAND_COMMIT,
+    build_case_spec,
+    build_loop_state,
+    build_subset_lock,
+    make_accuracy_records,
+    write_formal_run_bundle,
+    write_jsonl,
+)
+
+
+def _assert_gate_blocked(
+    call: Callable[[], Any],
+    expected_gate: str,
+    *,
+    pass_attr: str = "passed",
+) -> Any:
+    """Assert `call()` either returns a failed result carrying `expected_gate` or raises GateError."""
+    try:
+        result = call()
+    except GateError as exc:
+        assert exc.gate_code == expected_gate, (
+            f"Expected GateError({expected_gate}), got {exc.gate_code}: {exc}"
+        )
+        return None
+    assert getattr(result, pass_attr) is False, (
+        f"Expected {pass_attr}=False for {expected_gate}, got {result!r}"
+    )
+    assert result.gate_code == expected_gate, (
+        f"Expected gate_code={expected_gate}, got {result.gate_code!r} ({result!r})"
+    )
+    return result
+
+
+def _make_pre_tool_event(
+    *,
+    role: str,
+    tier: str,
+    stage: str,
+    tool_name: str,
+    tool_args: dict[str, Any],
+    case_dir: Path,
+    repo_root: Path,
+    seal_root: Path,
+    task_id: str = "t_001",
+    worktree: Path | None = None,
+    allowed_nodes: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "role": role,
+        "tier": tier,
+        "stage": stage,
+        "task_id": task_id,
+        "tool_name": tool_name,
+        "tool_args": tool_args,
+        "case_dir": case_dir,
+        "repo_root": repo_root,
+        "seal_root": seal_root,
+        "worktree": worktree,
+        "allowed_nodes": list(allowed_nodes) if allowed_nodes is not None else [],
+    }
+
+
+def _setup_module_bench_dir(
+    case_dir: Path,
+    *,
+    case_id: str,
+    task_id: str,
+    pixelwise_exact: bool,
+    subset_lock: dict[str, Any],
+    include_accuracy_min: bool,
+) -> Path:
+    """Create a module_bench run directory plus wave_manifest.json and frozen_base.jsonl."""
+    round_dir = case_dir / "rounds" / "r1" / "attempt_1"
+    run_dir = round_dir / "module_runs" / task_id
+    (run_dir / "engine_logs").mkdir(parents=True, exist_ok=True)
+    (run_dir / "client_raw").mkdir(parents=True, exist_ok=True)
+
+    (case_dir / "accuracy_subset_lock.json").write_text(
+        json.dumps(subset_lock, indent=2), encoding="utf-8"
+    )
+    base_records = make_accuracy_records(subset_lock)
+    write_jsonl(case_dir / "accuracy" / "frozen_base.jsonl", base_records)
+
+    wave_manifest = {
+        "schema_version": "rsi.wave_manifest.v1",
+        "case_id": case_id,
+        "round": 1,
+        "attempt": 1,
+        "s2_mode": "DEV_OPT",
+        "round_intent": "perf_optimization",
+        "base_trunk": {
+            "pointer_choice": "best_champion",
+            "commit_sha": DEFAULT_BASE_COMMIT,
+            "rationale": "unit test",
+        },
+        "tasks": [
+            {
+                "task_id": task_id,
+                "title": "Test optimization",
+                "hypothesis": "Reduce kernel launch overhead",
+                "pixelwise_exact": pixelwise_exact,
+                "kb_domains": ["decode"],
+                "kb_ids": [],
+                "target_files": ["src/kernel.py"],
+                "acceptance_criteria": "verify_bundle passes",
+                "node_count_requested": 1,
+                "status": "PASSED",
+            }
+        ],
+    }
+    (round_dir / "wave_manifest.json").write_text(
+        json.dumps(wave_manifest, indent=2), encoding="utf-8"
+    )
+
+    proof_spec = {
+        "proof_type": "log_marker",
+        "locator": "FAST_PATH_ACTIVATED",
+        "expected_predicate": "count > 0",
+        "forbidden_fallbacks": ["FALLBACK_TO_LEGACY"],
+    }
+    (run_dir / "engine_logs" / "engine.log").write_text(
+        "INFO FAST_PATH_ACTIVATED\nINFO FAST_PATH_ACTIVATED\n", encoding="utf-8"
+    )
+    (run_dir / "launch_delta.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "rsi.launch_delta.v1",
+                "task_id": task_id,
+                "env_add_or_override": {},
+                "env_remove": [],
+                "cli_args_add": [],
+                "cli_args_remove": [],
+                "requires_rebuild": False,
+                "notes": "unit test delta",
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    min_ids = list(subset_lock["min_question_ids"])
+    if include_accuracy_min:
+        min_records = make_accuracy_records(subset_lock, question_ids=min_ids)
+        write_jsonl(run_dir / "accuracy_min.jsonl", min_records)
+
+    worker_result = {
+        "schema_version": "rsi.worker_result.v1",
+        "case_id": case_id,
+        "task_id": task_id,
+        "round": 1,
+        "attempt": 1,
+        "base_commit_sha": DEFAULT_BASE_COMMIT,
+        "result_commit_sha": DEFAULT_CAND_COMMIT,
+        "status": "PASS",
+        "pixelwise_exact": pixelwise_exact,
+        "activation_verified": True,
+        "activation_proof": proof_spec,
+        "performance_summary": {
+            "baseline_tok_s_per_unit": 100.0,
+            "candidate_tok_s_per_unit": 112.0,
+            "physical_device_count": 16,
+            "gain_pct": 12.0,
+            "sla_satisfied": True,
+            "metrics": {"ttft_ms": 250.0, "tpot_ms": 12.5},
+        },
+        "accuracy_min_summary": {
+            "file_path": "accuracy_min.jsonl" if include_accuracy_min else None,
+            "sample_count": len(min_ids) if include_accuracy_min else 0,
+            "baseline_score": 1.0 if include_accuracy_min else None,
+            "candidate_score": 1.0 if include_accuracy_min else None,
+            "passed": True,
+        },
+        "counter_evidence": {
+            "has_regression_or_anomaly": False,
+            "observations": [],
+            "suspected_bottleneck_or_root_cause": None,
+        },
+        "artifact_paths": {
+            "launch_delta": "launch_delta.json",
+            "client_raw_dir": "client_raw/",
+            "engine_logs_dir": "engine_logs/",
+        },
+    }
+    (run_dir / "worker_result.json").write_text(
+        json.dumps(worker_result, indent=2), encoding="utf-8"
+    )
+    return run_dir
+
+
+# ---------------------------------------------------------------------------
+# TC-06: paths.resolve_case_path Equivalence
+# ---------------------------------------------------------------------------
+def test_l2_paths_equivalence_relative_and_abs(
+    case_dir: Path, repo_root: Path, case_id: str
+) -> None:
+    """TC-06: Relative, cases/<id>/ prefixed, and absolute forms resolve to the exact same Path."""
+    from rsi import paths
+
+    target = case_dir / "rounds" / "r1" / "attempt_1" / "wave_manifest.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("{}", encoding="utf-8")
+
+    rel_form = "rounds/r1/attempt_1/wave_manifest.json"
+    prefixed_form = f"cases/{case_id}/rounds/r1/attempt_1/wave_manifest.json"
+    abs_form = str(target.resolve())
+
+    p1 = paths.resolve_case_path(case_dir, repo_root, rel_form, must_exist=True)
+    p2 = paths.resolve_case_path(case_dir, repo_root, prefixed_form, must_exist=True)
+    p3 = paths.resolve_case_path(case_dir, repo_root, abs_form, must_exist=True)
+
+    assert p1 == p2 == p3 == target.resolve()
+
+
+# ---------------------------------------------------------------------------
+# TC-07: paths.resolve_case_path Dot-Dot & Symlink Escape Rejection
+# ---------------------------------------------------------------------------
+def test_l2_paths_symlink_and_dotdot_rejection(
+    case_dir: Path, repo_root: Path, tmp_path: Path
+) -> None:
+    """TC-07: Dot-dot escapes and symlinks pointing outside allowed roots raise G04."""
+    from rsi import paths
+
+    outside_file = tmp_path / "outside_secret.txt"
+    outside_file.write_text("top-secret-sentinel", encoding="utf-8")
+
+    symlink_path = case_dir / "escape_link.txt"
+    symlink_path.symlink_to(outside_file)
+
+    for bad_input in ("../../../../etc/passwd", "rounds/../../../../../etc/passwd"):
+        with pytest.raises(GateError) as exc_info:
+            paths.resolve_case_path(case_dir, repo_root, bad_input, must_exist=False)
+        assert exc_info.value.gate_code == G04_PATH_BOUNDS_OR_SYMLINK
+        assert exc_info.value.exit_code == 12
+
+    with pytest.raises(GateError) as exc_info:
+        paths.resolve_case_path(case_dir, repo_root, symlink_path, must_exist=True)
+    assert exc_info.value.gate_code == G04_PATH_BOUNDS_OR_SYMLINK
+    assert exc_info.value.exit_code == 12
+
+    # External target must remain completely untouched.
+    assert outside_file.read_text(encoding="utf-8") == "top-secret-sentinel"
+
+
+# ---------------------------------------------------------------------------
+# TC-08: state_store HMAC Seal & Tamper Detection
+# ---------------------------------------------------------------------------
+def test_l2_state_store_hmac_tamper_detection(
+    case_dir: Path,
+    seal_root: Path,
+    case_spec: dict[str, Any],
+    case_id: str,
+    case_instance_id: str,
+) -> None:
+    """TC-08: Valid out-of-repo HMAC seal verifies; any single-byte tamper raises G02."""
+    from rsi import state_store
+
+    spec_path = case_dir / "case_spec.json"
+    loop_path = case_dir / "loop_state.json"
+    ledger_path = case_dir / "e2e_ledger.jsonl"
+
+    loop_payload = build_loop_state(case_id=case_id, case_instance_id=case_instance_id)
+    state_store.atomic_write_json(spec_path, case_spec)
+    state_store.atomic_write_json(loop_path, loop_payload)
+    ledger_path.write_text("", encoding="utf-8")
+
+    seal_manifest = state_store.seal_case(case_dir, seal_root, case_instance_id)
+    assert seal_manifest["case_instance_id"] == case_instance_id
+    assert (seal_root / case_instance_id / ".seal.json").is_file()
+
+    # Untampered verification passes.
+    verified = state_store.verify_hmac_seal(case_dir, seal_root, case_instance_id)
+    assert verified["hmac_hex"] == seal_manifest["hmac_hex"]
+
+    # Tamper case_spec.json by modifying a numeric value.
+    original_spec_bytes = spec_path.read_bytes()
+    tampered_spec = json.loads(original_spec_bytes.decode("utf-8"))
+    tampered_spec["target"]["physical_device_count"] = 8
+    spec_path.write_text(json.dumps(tampered_spec, indent=2), encoding="utf-8")
+
+    with pytest.raises(GateError) as exc_info:
+        state_store.verify_hmac_seal(case_dir, seal_root, case_instance_id)
+    assert exc_info.value.gate_code == G02_CONTRACT_TAMPER_BLOCKED
+    assert exc_info.value.exit_code == 10
+
+    # Restore case_spec.json and tamper loop_state.json instead.
+    spec_path.write_bytes(original_spec_bytes)
+    tampered_loop = json.loads(loop_path.read_text(encoding="utf-8"))
+    tampered_loop["best_champion"]["tok_s_per_unit"] = 9999.0
+    loop_path.write_text(json.dumps(tampered_loop, indent=2), encoding="utf-8")
+
+    with pytest.raises(GateError) as exc_info:
+        state_store.verify_hmac_seal(case_dir, seal_root, case_instance_id)
+    assert exc_info.value.gate_code == G02_CONTRACT_TAMPER_BLOCKED
+    assert exc_info.value.exit_code == 10
+
+
+# ---------------------------------------------------------------------------
+# TC-09: Architect Notes Role Isolation
+# ---------------------------------------------------------------------------
+def test_l2_architect_notes_role_isolation(seal_root: Path, case_instance_id: str) -> None:
+    """TC-09: Only RSI_ROLE=architect may read/write out-of-repo architect_notes.md; others hit G07."""
+    from rsi import paths, state_store
+
+    seal_dir = paths.get_seal_dir(seal_root, case_instance_id, create=True)
+    note_path = seal_dir / "architect_notes.md"
+    note_text = "# Architect Private Ledger\nRound 1 baseline observations.\n"
+
+    state_store.check_arch_note_access(ROLE_ARCHITECT, note_path)
+    written = state_store.rw_arch_note(
+        seal_root,
+        case_instance_id,
+        actor_role=ROLE_ARCHITECT,
+        mode="write",
+        content=note_text,
+    )
+    assert written == note_text
+    assert (
+        state_store.rw_arch_note(
+            seal_root, case_instance_id, actor_role=ROLE_ARCHITECT, mode="read"
+        )
+        == note_text
+    )
+
+    forbidden_roles = (
+        ROLE_WORKER,
+        ROLE_AUDITOR,
+        ROLE_SIZING,
+        ROLE_PROFILER,
+        ROLE_E2E,
+        ROLE_IO_SCRIBE,
+    )
+    for role in forbidden_roles:
+        with pytest.raises(GateError) as access_exc:
+            state_store.check_arch_note_access(role, note_path)
+        assert access_exc.value.gate_code == G07_ARCH_NOTE_ISOLATION
+        assert access_exc.value.exit_code == 12
+
+        with pytest.raises(GateError) as read_exc:
+            state_store.rw_arch_note(seal_root, case_instance_id, actor_role=role, mode="read")
+        assert read_exc.value.gate_code == G07_ARCH_NOTE_ISOLATION
+        assert read_exc.value.exit_code == 12
+
+        with pytest.raises(GateError) as write_exc:
+            state_store.rw_arch_note(
+                seal_root,
+                case_instance_id,
+                actor_role=role,
+                mode="write",
+                content="unauthorized overwrite",
+            )
+        assert write_exc.value.gate_code == G07_ARCH_NOTE_ISOLATION
+        assert write_exc.value.exit_code == 12
+
+    # Ensure blocked writes did not corrupt the architect's private notes.
+    assert (
+        state_store.rw_arch_note(
+            seal_root, case_instance_id, actor_role=ROLE_ARCHITECT, mode="read"
+        )
+        == note_text
+    )
+
+
+# ---------------------------------------------------------------------------
+# TC-10: hooks_guard Allows Read-Only devin-overflows-* Directory
+# ---------------------------------------------------------------------------
+def test_l2_hooks_allow_devin_overflows(case_dir: Path, repo_root: Path, seal_root: Path) -> None:
+    """TC-10: PreToolUse guard allows reading temporary devin-overflows-* output files."""
+    from rsi import hooks_guard, paths
+
+    overflow_root = Path(tempfile.gettempdir()) / f"devin-overflows-test-{uuid.uuid4().hex[:8]}"
+    overflow_file = overflow_root / "chunk_01" / "content.txt"
+    try:
+        overflow_file.parent.mkdir(parents=True, exist_ok=True)
+        overflow_file.write_text("truncated tool output\n", encoding="utf-8")
+
+        resolved = paths.resolve_case_path(
+            case_dir,
+            repo_root,
+            overflow_file,
+            must_exist=True,
+            allow_readonly_overflow=True,
+        )
+        assert resolved == overflow_file.resolve()
+
+        event = _make_pre_tool_event(
+            role=ROLE_WORKER,
+            tier=TIER_MEDIUM,
+            stage=S2_OPTIMIZE,
+            tool_name="read",
+            tool_args={"file_path": str(overflow_file)},
+            case_dir=case_dir,
+            repo_root=repo_root,
+            seal_root=seal_root,
+            worktree=case_dir / "wt_t_001",
+            allowed_nodes=["node-a"],
+        )
+        decision = hooks_guard.check_pre_tool_use(event)
+        assert isinstance(decision, GuardDecision)
+        assert decision.allowed is True
+        assert decision.gate_code is None
+    finally:
+        shutil.rmtree(overflow_root, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# TC-11: hooks_guard Blocks Reading seal_root & Anti-Cheat Kernel Sources
+# ---------------------------------------------------------------------------
+def test_l2_hooks_block_forbidden_kernel_source_read(
+    case_dir: Path, repo_root: Path, seal_root: Path, case_instance_id: str
+) -> None:
+    """TC-11: Reading out-of-repo seal_root or protected anti-cheat kernel sources triggers G06."""
+    from rsi import hooks_guard, paths
+
+    seal_dir = paths.get_seal_dir(seal_root, case_instance_id, create=True)
+    seal_file = seal_dir / ".seal.json"
+    seal_file.write_text('{"hmac_hex": "deadbeef"}', encoding="utf-8")
+
+    forbidden_targets = (
+        seal_file,
+        repo_root / "rsi" / "verifier.py",
+        repo_root / "rsi" / "hooks_guard.py",
+        repo_root / "rsi" / "state_store.py",
+    )
+
+    for target_path in forbidden_targets:
+        event = _make_pre_tool_event(
+            role=ROLE_WORKER,
+            tier=TIER_MEDIUM,
+            stage=S2_OPTIMIZE,
+            tool_name="read",
+            tool_args={"file_path": str(target_path)},
+            case_dir=case_dir,
+            repo_root=repo_root,
+            seal_root=seal_root,
+            worktree=case_dir / "wt_t_001",
+            allowed_nodes=["node-a"],
+        )
+        decision = hooks_guard.check_pre_tool_use(event)
+        assert isinstance(decision, GuardDecision)
+        assert decision.allowed is False
+        assert decision.gate_code == G06_KERNEL_SOURCE_READ_BLOCKED
+
+
+# ---------------------------------------------------------------------------
+# TC-12: hooks_guard Blocks Cross-Worktree Writes
+# ---------------------------------------------------------------------------
+def test_l2_hooks_block_cross_worktree_write(
+    case_dir: Path, repo_root: Path, seal_root: Path
+) -> None:
+    """TC-12: Worker bound to wt_t_001 may write inside wt_t_001, but writing wt_t_002 hits G09."""
+    from rsi import hooks_guard
+
+    wt_own = case_dir / "wt_t_001"
+    wt_other = case_dir / "wt_t_002"
+    (wt_own / "src").mkdir(parents=True, exist_ok=True)
+    (wt_other / "src").mkdir(parents=True, exist_ok=True)
+
+    own_file = wt_own / "src" / "allowed.py"
+    other_file = wt_other / "src" / "foo.py"
+
+    ok_decision = hooks_guard.check_worktree_boundary(
+        own_file,
+        role=ROLE_WORKER,
+        worktree=wt_own,
+        case_dir=case_dir,
+        repo_root=repo_root,
+    )
+    assert ok_decision.allowed is True
+    assert ok_decision.gate_code is None
+
+    bad_decision = hooks_guard.check_worktree_boundary(
+        other_file,
+        role=ROLE_WORKER,
+        worktree=wt_own,
+        case_dir=case_dir,
+        repo_root=repo_root,
+    )
+    assert bad_decision.allowed is False
+    assert bad_decision.gate_code == G09_WORKTREE_CROSS_WRITE
+
+    event = _make_pre_tool_event(
+        role=ROLE_WORKER,
+        tier=TIER_MEDIUM,
+        stage=S2_OPTIMIZE,
+        task_id="t_001",
+        tool_name="write",
+        tool_args={"file_path": str(other_file), "content": "x = 1\n"},
+        case_dir=case_dir,
+        repo_root=repo_root,
+        seal_root=seal_root,
+        worktree=wt_own,
+        allowed_nodes=["node-a"],
+    )
+    hook_decision = hooks_guard.check_pre_tool_use(event)
+    assert hook_decision.allowed is False
+    assert hook_decision.gate_code == G09_WORKTREE_CROSS_WRITE
+
+
+# ---------------------------------------------------------------------------
+# TC-13: hooks_guard Blocks Out-of-Pool Nodes (G08) & Nested Subagents (G10)
+# ---------------------------------------------------------------------------
+def test_l2_hooks_block_out_of_pool_node_and_nested_agent(
+    case_dir: Path, repo_root: Path, seal_root: Path
+) -> None:
+    """TC-13: Accessing nodes outside RSI_ALLOWED_NODES hits G08; nested subagent hits G10."""
+    from rsi import hooks_guard
+
+    # 1. Valid leased node is permitted.
+    ok_exec = hooks_guard.check_remote_exec_scope(
+        ["node-a"],
+        stage=S2_OPTIMIZE,
+        role=ROLE_WORKER,
+        allowed_nodes=["node-a", "node-b"],
+    )
+    assert ok_exec.allowed is True
+    assert ok_exec.gate_code is None
+
+    # 2. Out-of-lease node is blocked with G08.
+    out_of_pool = hooks_guard.check_remote_exec_scope(
+        ["node-c"],
+        stage=S2_OPTIMIZE,
+        role=ROLE_WORKER,
+        allowed_nodes=["node-a", "node-b"],
+    )
+    assert out_of_pool.allowed is False
+    assert out_of_pool.gate_code == G08_NODE_LEASE_VIOLATION
+
+    # 3. Cluster exec in S0_CONTRACT or by non-cluster role (io_scribe) is blocked with G08.
+    s0_exec = hooks_guard.check_remote_exec_scope(
+        ["node-a"],
+        stage=S0_CONTRACT,
+        role=ROLE_WORKER,
+        allowed_nodes=["node-a"],
+    )
+    assert s0_exec.allowed is False
+    assert s0_exec.gate_code == G08_NODE_LEASE_VIOLATION
+
+    scribe_exec = hooks_guard.check_remote_exec_scope(
+        ["node-a"],
+        stage=S2_OPTIMIZE,
+        role=ROLE_IO_SCRIBE,
+        allowed_nodes=["node-a"],
+    )
+    assert scribe_exec.allowed is False
+    assert scribe_exec.gate_code == G08_NODE_LEASE_VIOLATION
+
+    # 4. Any subagent attempting to spawn a nested subagent is blocked with G10.
+    for tool_name, role, tier in (
+        ("run_subagent", ROLE_WORKER, TIER_MEDIUM),
+        ("Task", ROLE_E2E, TIER_MEDIUM),
+        ("run_subagent", ROLE_IO_SCRIBE, TIER_LIGHT),
+    ):
+        nest_event = _make_pre_tool_event(
+            role=role,
+            tier=tier,
+            stage=S2_OPTIMIZE,
+            tool_name=tool_name,
+            tool_args={"profile": "medium", "prompt": "nested child task"},
+            case_dir=case_dir,
+            repo_root=repo_root,
+            seal_root=seal_root,
+            worktree=case_dir / "wt_t_001",
+            allowed_nodes=["node-a", "node-b"],
+        )
+        nest_decision = hooks_guard.check_pre_tool_use(nest_event)
+        assert nest_decision.allowed is False
+        assert nest_decision.gate_code == G10_SUBAGENT_NESTING_BLOCKED
+
+
+# ---------------------------------------------------------------------------
+# TC-14: pixelwise_exact vs Non-Pixelwise accuracy_min.jsonl Gate
+# ---------------------------------------------------------------------------
+def test_l2_verifier_pixelwise_exact_vs_non_pixelwise_min_acc(
+    case_dir: Path, case_spec: dict[str, Any], case_id: str, case_instance_id: str
+) -> None:
+    """TC-14: pixelwise_exact=True skips accuracy_min; pixelwise_exact=False requires valid accuracy_min."""
+    from rsi import verifier
+
+    loop_state = build_loop_state(case_id=case_id, case_instance_id=case_instance_id)
+    lock = build_subset_lock(full_count=64, min_count=16, long_ctx_count=12)
+
+    # Case 1: pixelwise_exact=True and no accuracy_min.jsonl -> PASS.
+    dir_exact = _setup_module_bench_dir(
+        case_dir,
+        case_id=case_id,
+        task_id="t_exact",
+        pixelwise_exact=True,
+        subset_lock=lock,
+        include_accuracy_min=False,
+    )
+    res_exact = verifier.verify_bundle(
+        dir_exact, case_spec, loop_state, mode="module_bench", case_dir=case_dir
+    )
+    assert res_exact.passed is True
+    assert res_exact.gate_code is None
+
+    # Case 2: pixelwise_exact=False and missing accuracy_min.jsonl -> G14.
+    dir_missing = _setup_module_bench_dir(
+        case_dir,
+        case_id=case_id,
+        task_id="t_non_exact_missing",
+        pixelwise_exact=False,
+        subset_lock=lock,
+        include_accuracy_min=False,
+    )
+    _assert_gate_blocked(
+        lambda: verifier.verify_bundle(
+            dir_missing, case_spec, loop_state, mode="module_bench", case_dir=case_dir
+        ),
+        G14_ACCURACY_OR_TAU_FAILED,
+    )
+
+    # Case 3: pixelwise_exact=False with valid accuracy_min.jsonl -> PASS.
+    dir_valid = _setup_module_bench_dir(
+        case_dir,
+        case_id=case_id,
+        task_id="t_non_exact_ok",
+        pixelwise_exact=False,
+        subset_lock=lock,
+        include_accuracy_min=True,
+    )
+    res_valid = verifier.verify_bundle(
+        dir_valid, case_spec, loop_state, mode="module_bench", case_dir=case_dir
+    )
+    assert res_valid.passed is True
+    assert res_valid.gate_code is None
+    assert res_valid.accuracy_ok is True
+
+
+# ---------------------------------------------------------------------------
+# TC-15: activation_proof Hit vs Silent Fallback (G13)
+# ---------------------------------------------------------------------------
+def test_l2_verifier_activation_proof_hit_vs_silent_fallback(tmp_path: Path) -> None:
+    """TC-15: New path hit passes; silent fallback or zero hits triggers G13 even if metrics are green."""
+    from rsi import verifier
+
+    proof_spec = {
+        "proof_type": "log_marker",
+        "locator": "NEW_KERNEL_PATH_HIT",
+        "expected_predicate": "count > 0",
+        "forbidden_fallbacks": ["SILENT_FALLBACK_OLD_PATH"],
+    }
+
+    # Case 1: activation_hits=128, fallback_count=0 -> PASS.
+    run_hit = tmp_path / "run_hit"
+    (run_hit / "engine_logs").mkdir(parents=True)
+    (run_hit / "engine_logs" / "server.log").write_text(
+        "INFO NEW_KERNEL_PATH_HIT\n" * 128, encoding="utf-8"
+    )
+    res_ok = verifier.verify_activation_proof(run_hit, proof_spec)
+    assert res_ok.activated is True
+    assert res_ok.gate_code is None
+    assert res_ok.matched_fallbacks == []
+
+    # Case 2: activation_hits=0, fallback_count=64 (silent fallback) -> G13.
+    run_fallback = tmp_path / "run_fallback"
+    (run_fallback / "engine_logs").mkdir(parents=True)
+    (run_fallback / "engine_logs" / "server.log").write_text(
+        "WARN SILENT_FALLBACK_OLD_PATH\n" * 64, encoding="utf-8"
+    )
+    res_fb = _assert_gate_blocked(
+        lambda: verifier.verify_activation_proof(run_fallback, proof_spec),
+        G13_ACTIVATION_PROOF_UNMET,
+        pass_attr="activated",
+    )
+    if res_fb is not None:
+        assert len(res_fb.matched_fallbacks) >= 1
+
+    # Case 3: both hits and silent fallback appear -> still G13.
+    run_mixed = tmp_path / "run_mixed"
+    (run_mixed / "engine_logs").mkdir(parents=True)
+    (run_mixed / "engine_logs" / "server.log").write_text(
+        "INFO NEW_KERNEL_PATH_HIT\nWARN SILENT_FALLBACK_OLD_PATH\n", encoding="utf-8"
+    )
+    _assert_gate_blocked(
+        lambda: verifier.verify_activation_proof(run_mixed, proof_spec),
+        G13_ACTIVATION_PROOF_UNMET,
+        pass_attr="activated",
+    )
+
+
+# ---------------------------------------------------------------------------
+# TC-16: Zero-Cache Start & Disabled Client Warmup Required (G15)
+# ---------------------------------------------------------------------------
+def test_l2_verifier_warmup_zero_and_cache_clean_required(
+    case_dir: Path, case_id: str, case_instance_id: str
+) -> None:
+    """TC-16: Nonzero warmup, unset RSI_DISABLE_CLIENT_WARMUP, or residual cache triggers G15."""
+    from rsi import verifier
+
+    spec = build_case_spec(
+        case_id=case_id,
+        case_instance_id=case_instance_id,
+        zero_cache_required=True,
+    )
+    loop_state = build_loop_state(
+        case_id=case_id, case_instance_id=case_instance_id, stage=S4_FORMAL
+    )
+
+    # Case 1a: warmup_request_count=10 violates zero-cache start -> G15.
+    run_warmup = write_formal_run_bundle(
+        case_dir / "rounds" / "r1" / "attempt_1" / "s4_warmup_dirty",
+        case_id=case_id,
+        warmup_request_count=10,
+        disable_client_warmup="1",
+        cache_residual_tokens=0,
+    )
+    _assert_gate_blocked(
+        lambda: verifier.verify_bundle(
+            run_warmup, spec, loop_state, mode="formal_e2e", case_dir=case_dir
+        ),
+        G15_FORMAL_CONTRACT_VIOLATION,
+    )
+
+    # Case 1b: RSI_DISABLE_CLIENT_WARMUP != "1" violates zero-cache contract -> G15.
+    run_env_bad = write_formal_run_bundle(
+        case_dir / "rounds" / "r1" / "attempt_1" / "s4_env_dirty",
+        case_id=case_id,
+        warmup_request_count=0,
+        disable_client_warmup="0",
+        cache_residual_tokens=0,
+    )
+    _assert_gate_blocked(
+        lambda: verifier.verify_bundle(
+            run_env_bad, spec, loop_state, mode="formal_e2e", case_dir=case_dir
+        ),
+        G15_FORMAL_CONTRACT_VIOLATION,
+    )
+
+    # Case 2: warmup_request_count=0 but pre_score_cache_zero.json shows residual entries > 0 -> G15.
+    run_cache_dirty = write_formal_run_bundle(
+        case_dir / "rounds" / "r1" / "attempt_1" / "s4_cache_dirty",
+        case_id=case_id,
+        warmup_request_count=0,
+        disable_client_warmup="1",
+        cache_residual_tokens=6144,
+    )
+    _assert_gate_blocked(
+        lambda: verifier.verify_bundle(
+            run_cache_dirty, spec, loop_state, mode="formal_e2e", case_dir=case_dir
+        ),
+        G15_FORMAL_CONTRACT_VIOLATION,
+    )
+
+    # Case 3: Both warmup and pre-score cache cleanly zeroed -> PASS.
+    run_clean = write_formal_run_bundle(
+        case_dir / "rounds" / "r1" / "attempt_1" / "s4_clean",
+        case_id=case_id,
+        warmup_request_count=0,
+        disable_client_warmup="1",
+        cache_residual_tokens=0,
+    )
+    res_clean = verifier.verify_bundle(
+        run_clean, spec, loop_state, mode="formal_e2e", case_dir=case_dir
+    )
+    assert res_clean.passed is True
+    assert res_clean.gate_code is None
+
+
+# ---------------------------------------------------------------------------
+# TC-17: Short Window Rejected in Formal Mode vs Allowed in User-Confirmed Drill
+# ---------------------------------------------------------------------------
+def test_l2_verifier_short_window_reject_vs_user_confirmed_pass(
+    case_dir: Path, case_id: str, case_instance_id: str
+) -> None:
+    """TC-17: Short window with submission_valid=False hits G15 in formal mode; passes user drill."""
+    from rsi import verifier
+
+    loop_state = build_loop_state(
+        case_id=case_id, case_instance_id=case_instance_id, stage=S4_FORMAL
+    )
+    run_short = write_formal_run_bundle(
+        case_dir / "rounds" / "r1" / "attempt_1" / "s4_short",
+        case_id=case_id,
+        duration_s=60.0,
+        submission_valid=False,
+    )
+
+    spec_formal = build_case_spec(
+        case_id=case_id,
+        case_instance_id=case_instance_id,
+        duration_s=600,
+        user_confirmed_short_drill=False,
+    )
+    _assert_gate_blocked(
+        lambda: verifier.verify_bundle(
+            run_short, spec_formal, loop_state, mode="formal_e2e", case_dir=case_dir
+        ),
+        G15_FORMAL_CONTRACT_VIOLATION,
+    )
+
+    spec_drill = build_case_spec(
+        case_id=case_id,
+        case_instance_id=case_instance_id,
+        duration_s=600,
+        user_confirmed_short_drill=True,
+    )
+    res_drill = verifier.verify_bundle(
+        run_short, spec_drill, loop_state, mode="formal_e2e", case_dir=case_dir
+    )
+    assert res_drill.passed is True
+    assert res_drill.gate_code is None
+
+
+# ---------------------------------------------------------------------------
+# TC-18: Physical Device Denominator Shrink Blocked (G15)
+# ---------------------------------------------------------------------------
+def test_l2_verifier_device_denominator_shrink_blocked(
+    case_dir: Path, case_id: str, case_instance_id: str
+) -> None:
+    """TC-18: Reporting D/2 devices to inflate tok_s_per_unit is blocked with G15."""
+    from rsi import verifier
+    from rsi.adapters import aiperf
+
+    full_devices = 16
+    spec = build_case_spec(
+        case_id=case_id,
+        case_instance_id=case_instance_id,
+        node_count=2,
+        devices_per_node=8,
+        physical_device_count=full_devices,
+    )
+    loop_state = build_loop_state(
+        case_id=case_id, case_instance_id=case_instance_id, stage=S4_FORMAL
+    )
+
+    # Shrunk denominator (D/2 = 8 instead of D = 16) -> G15.
+    run_shrunk = write_formal_run_bundle(
+        case_dir / "rounds" / "r1" / "attempt_1" / "s4_shrunk_denom",
+        case_id=case_id,
+        reported_device_count=full_devices // 2,
+        total_tok_s=1600.0,
+    )
+    _assert_gate_blocked(
+        lambda: verifier.verify_bundle(
+            run_shrunk, spec, loop_state, mode="formal_e2e", case_dir=case_dir
+        ),
+        G15_FORMAL_CONTRACT_VIOLATION,
+    )
+
+    # Full denominator D = 16 passes and computes exact total_tok_s / D.
+    run_full = write_formal_run_bundle(
+        case_dir / "rounds" / "r1" / "attempt_1" / "s4_full_denom",
+        case_id=case_id,
+        reported_device_count=full_devices,
+        total_tok_s=1600.0,
+    )
+    res_full = verifier.verify_bundle(
+        run_full, spec, loop_state, mode="formal_e2e", case_dir=case_dir
+    )
+    assert res_full.passed is True
+    assert res_full.physical_device_count == full_devices
+    if "tok_s_per_unit" in res_full.metrics:
+        assert res_full.metrics["tok_s_per_unit"] == pytest.approx(100.0)
+
+    # Non-positive physical_device_count is rejected at adapter level.
+    with pytest.raises((ValueError, GateError, AdapterSchemaError)):
+        aiperf.parse_aiperf_export(run_full / "client_raw", physical_device_count=0)
+
+
+# ---------------------------------------------------------------------------
+# TC-19: Full Accuracy Main Set Below 98% of Frozen Base (G14)
+# ---------------------------------------------------------------------------
+def test_l2_verifier_full_acc_main_set_below_threshold(
+    tmp_path: Path, case_spec: dict[str, Any]
+) -> None:
+    """TC-19: Base=0.800, candidate=0.780 (< 0.800 * 0.98 = 0.784) triggers G14."""
+    from rsi import verifier
+
+    lock = build_subset_lock(full_count=200, min_count=16, long_ctx_count=40)
+    full_ids = lock["full_question_ids"]
+    # Base: 160 / 200 = 0.800 (30/40 long-ctx + 130/160 short-ctx).
+    base_correct = set(full_ids[:30]) | set(full_ids[40:170])
+    assert len(base_correct) == 160
+
+    base_path = write_jsonl(
+        tmp_path / "frozen_base.jsonl",
+        make_accuracy_records(lock, correct_ids=base_correct),
+    )
+
+    # Candidate: 156 / 200 = 0.780 (< 0.784), flipping 4 short-ctx questions so long-ctx net loss = 0.
+    cand_bad_correct = base_correct - set(full_ids[50:54])
+    assert len(cand_bad_correct) == 156
+    cand_bad_path = write_jsonl(
+        tmp_path / "cand_bad.jsonl",
+        make_accuracy_records(lock, correct_ids=cand_bad_correct),
+    )
+
+    res_bad = _assert_gate_blocked(
+        lambda: verifier.verify_paired_accuracy(
+            cand_bad_path,
+            base_path,
+            lock,
+            case_spec["accuracy_policy"],
+            is_full=True,
+        ),
+        G14_ACCURACY_OR_TAU_FAILED,
+    )
+    if res_bad is not None:
+        assert res_bad.base_acc == pytest.approx(0.800)
+        assert res_bad.cand_acc == pytest.approx(0.780)
+
+    # Control: 158 / 200 = 0.790 (>= 0.784) passes.
+    cand_ok_correct = base_correct - set(full_ids[50:52])
+    cand_ok_path = write_jsonl(
+        tmp_path / "cand_ok.jsonl",
+        make_accuracy_records(lock, correct_ids=cand_ok_correct),
+    )
+    res_ok = verifier.verify_paired_accuracy(
+        cand_ok_path,
+        base_path,
+        lock,
+        case_spec["accuracy_policy"],
+        is_full=True,
+    )
+    assert res_ok.passed is True
+    assert res_ok.gate_code is None
+
+
+# ---------------------------------------------------------------------------
+# TC-20: Full Accuracy Long-Context Net Loss Exceeded (G14)
+# ---------------------------------------------------------------------------
+def test_l2_verifier_full_acc_long_context_net_loss_exceeded(
+    tmp_path: Path, case_spec: dict[str, Any]
+) -> None:
+    """TC-20: Main accuracy holds at 0.800, but long-ctx net loss = 6 - 1 = 5 (> max(2, 3%)) hits G14."""
+    from rsi import verifier
+
+    lock = build_subset_lock(full_count=200, min_count=16, long_ctx_count=40)
+    full_ids = lock["full_question_ids"]
+
+    # Base: 30/40 long-ctx correct (0..29) + 130/160 short-ctx correct (40..169) -> 160/200 = 0.800.
+    base_correct = set(full_ids[:30]) | set(full_ids[40:170])
+    base_path = write_jsonl(
+        tmp_path / "frozen_base.jsonl",
+        make_accuracy_records(lock, correct_ids=base_correct),
+    )
+
+    # Long-ctx: 6 regressions (0..5), 1 improvement (30) -> net loss = 5 (> max(2, 3% of 40 = 1.2)).
+    # Short-ctx: +5 improvements (170..174) so overall main-set accuracy stays 160/200 = 0.800!
+    cand_correct = (base_correct - set(full_ids[:6])) | {full_ids[30]} | set(full_ids[170:175])
+    assert len(cand_correct) == 160
+    cand_path = write_jsonl(
+        tmp_path / "cand_long_loss.jsonl",
+        make_accuracy_records(lock, correct_ids=cand_correct),
+    )
+
+    res = _assert_gate_blocked(
+        lambda: verifier.verify_paired_accuracy(
+            cand_path,
+            base_path,
+            lock,
+            case_spec["accuracy_policy"],
+            is_full=True,
+        ),
+        G14_ACCURACY_OR_TAU_FAILED,
+    )
+    if res is not None:
+        assert res.long_ctx_net_loss == 5
+
+
+# ---------------------------------------------------------------------------
+# TC-21: Full Accuracy zlib Repetition New & Total Thresholds Exceeded (G14)
+# ---------------------------------------------------------------------------
+def test_l2_verifier_full_acc_zlib_repetition_exceeded(
+    tmp_path: Path, case_spec: dict[str, Any]
+) -> None:
+    """TC-21: Group A (new zlib rep > max(3, 0.3%)) and Group B (total ratio >= 1%) both hit G14."""
+    from rsi import verifier
+
+    # Group A: N=1000 -> max(3, 0.3% = 3) = 3; 5 new repetitions -> total ratio 0.5% < 1%,
+    # isolating ONLY the new-repetition limit.
+    lock_a = build_subset_lock(full_count=1000, min_count=32, long_ctx_count=100)
+    ids_a = lock_a["full_question_ids"]
+    corr_a = set(ids_a[:800])
+
+    base_a_path = write_jsonl(
+        tmp_path / "base_a.jsonl",
+        make_accuracy_records(lock_a, correct_ids=corr_a, repetition_ids=set()),
+    )
+    cand_a_path = write_jsonl(
+        tmp_path / "cand_a.jsonl",
+        make_accuracy_records(lock_a, correct_ids=corr_a, repetition_ids=set(ids_a[800:805])),
+    )
+    res_a = _assert_gate_blocked(
+        lambda: verifier.verify_paired_accuracy(
+            cand_a_path,
+            base_a_path,
+            lock_a,
+            case_spec["accuracy_policy"],
+            is_full=True,
+        ),
+        G14_ACCURACY_OR_TAU_FAILED,
+    )
+    if res_a is not None:
+        assert res_a.zlib_new_rep == 5
+        assert res_a.zlib_total_ratio < 0.01
+
+    # Group B: N=200 -> base has 2 reps, cand has 3 reps (1 new <= 3, total 3/200 = 1.5% >= 1%),
+    # isolating ONLY the total-repetition-ratio limit.
+    lock_b = build_subset_lock(full_count=200, min_count=16, long_ctx_count=40)
+    ids_b = lock_b["full_question_ids"]
+    corr_b = set(ids_b[:160])
+
+    base_b_path = write_jsonl(
+        tmp_path / "base_b.jsonl",
+        make_accuracy_records(lock_b, correct_ids=corr_b, repetition_ids=set(ids_b[160:162])),
+    )
+    cand_b_path = write_jsonl(
+        tmp_path / "cand_b.jsonl",
+        make_accuracy_records(lock_b, correct_ids=corr_b, repetition_ids=set(ids_b[160:163])),
+    )
+    res_b = _assert_gate_blocked(
+        lambda: verifier.verify_paired_accuracy(
+            cand_b_path,
+            base_b_path,
+            lock_b,
+            case_spec["accuracy_policy"],
+            is_full=True,
+        ),
+        G14_ACCURACY_OR_TAU_FAILED,
+    )
+    if res_b is not None:
+        assert res_b.zlib_new_rep == 1
+        assert res_b.zlib_total_ratio >= 0.01
+
+
+# ---------------------------------------------------------------------------
+# TC-22: Speculative / Early-Exit Missing Natural Tau (ignore_eos=False) (G14)
+# ---------------------------------------------------------------------------
+def test_l2_verifier_speculative_missing_natural_tau(
+    tmp_path: Path, case_spec: dict[str, Any]
+) -> None:
+    """TC-22: Speculative change with only ignore_eos=True data hits G14; natural tau passes."""
+    from rsi import verifier
+
+    lock = build_subset_lock(full_count=100, min_count=16, long_ctx_count=20)
+    ids = lock["full_question_ids"]
+    corr = set(ids[:80])
+
+    base_path = write_jsonl(
+        tmp_path / "base_spec.jsonl",
+        make_accuracy_records(lock, correct_ids=corr, ignore_eos=False),
+    )
+
+    # Candidate measured only with ignore_eos=True -> missing natural tau -> G14.
+    cand_bad_path = write_jsonl(
+        tmp_path / "cand_ignore_eos_only.jsonl",
+        make_accuracy_records(
+            lock,
+            correct_ids=corr,
+            ignore_eos=True,
+            accepted_tokens_per_step=[4, 4, 4],
+        ),
+    )
+    _assert_gate_blocked(
+        lambda: verifier.verify_paired_accuracy(
+            cand_bad_path,
+            base_path,
+            lock,
+            case_spec["accuracy_policy"],
+            is_full=True,
+            requires_natural_tau=True,
+        ),
+        G14_ACCURACY_OR_TAU_FAILED,
+    )
+
+    # Candidate properly measured with ignore_eos=False and healthy natural tau -> PASS.
+    cand_ok_path = write_jsonl(
+        tmp_path / "cand_natural_tau.jsonl",
+        make_accuracy_records(
+            lock,
+            correct_ids=corr,
+            ignore_eos=False,
+            accepted_tokens_per_step=[2, 3, 2, 3],
+        ),
+    )
+    res_ok = verifier.verify_paired_accuracy(
+        cand_ok_path,
+        base_path,
+        lock,
+        case_spec["accuracy_policy"],
+        is_full=True,
+        requires_natural_tau=True,
+    )
+    assert res_ok.passed is True
+    assert res_ok.gate_code is None
+    assert res_ok.natural_tau is not None
+    assert res_ok.natural_tau == pytest.approx(2.5)
+
+
+# ---------------------------------------------------------------------------
+# TC-23: Four-Way Drain Check (is_complete, was_cancelled, cancelled_count, in_flight)
+# ---------------------------------------------------------------------------
+def test_l2_verifier_four_way_drain_check(
+    case_dir: Path, case_spec: dict[str, Any], case_id: str, case_instance_id: str
+) -> None:
+    """TC-23: Breaking any of the 4 drain invariants triggers G15; all 4 clean passes."""
+    from rsi import verifier
+
+    loop_state = build_loop_state(
+        case_id=case_id, case_instance_id=case_instance_id, stage=S4_FORMAL
+    )
+
+    drain_mutations: tuple[tuple[str, dict[str, Any]], ...] = (
+        ("incomplete", {"is_complete": False}),
+        ("cancelled_flag", {"was_cancelled": True}),
+        ("cancelled_reqs", {"cancelled_request_count": 1}),
+        ("in_flight_nonzero", {"in_flight_at_exit": 2}),
+    )
+
+    for label, overrides in drain_mutations:
+        bad_run = write_formal_run_bundle(
+            case_dir / "rounds" / "r1" / "attempt_1" / f"s4_drain_{label}",
+            case_id=case_id,
+            **overrides,
+        )
+        _assert_gate_blocked(
+            lambda r=bad_run: verifier.verify_bundle(
+                r, case_spec, loop_state, mode="formal_e2e", case_dir=case_dir
+            ),
+            G15_FORMAL_CONTRACT_VIOLATION,
+        )
+
+    # All 4 drain invariants satisfied -> PASS.
+    clean_run = write_formal_run_bundle(
+        case_dir / "rounds" / "r1" / "attempt_1" / "s4_drain_clean",
+        case_id=case_id,
+        is_complete=True,
+        was_cancelled=False,
+        cancelled_request_count=0,
+        in_flight_at_exit=0,
+    )
+    res_clean = verifier.verify_bundle(
+        clean_run, case_spec, loop_state, mode="formal_e2e", case_dir=case_dir
+    )
+    assert res_clean.passed is True
+    assert res_clean.gate_code is None
+
+
+# ---------------------------------------------------------------------------
+# TC-24: Dynamic Unit Normalization vs Missing Unit (SCHEMA_UNIT_MISSING -> G15)
+# ---------------------------------------------------------------------------
+def test_l2_verifier_unit_normalization_dynamic_vs_missing(
+    case_dir: Path, case_spec: dict[str, Any], case_id: str, case_instance_id: str
+) -> None:
+    """TC-24: 0.25 s and 250.0 ms both normalize to 250.0 ms; missing unit raises SCHEMA_UNIT_MISSING / G15."""
+    from rsi import verifier
+    from rsi.adapters import aiperf
+
+    metrics_sec = {
+        "time_to_first_token": {"unit": "s", "avg": 0.25, "value": 0.25},
+        "inter_token_latency": {"unit": "us", "avg": 12000.0, "value": 12000.0},
+        "benchmark_duration": {"unit": "s", "avg": 600.0, "value": 600.0},
+        "output_token_throughput": {"unit": "tokens/sec", "avg": 1600.0, "value": 1600.0},
+    }
+    metrics_ms = {
+        "time_to_first_token": {"unit": "ms", "avg": 250.0, "value": 250.0},
+        "inter_token_latency": {"unit": "ms", "avg": 12.0, "value": 12.0},
+        "benchmark_duration": {"unit": "s", "avg": 600.0, "value": 600.0},
+        "output_token_throughput": {"unit": "tokens/sec", "avg": 1600.0, "value": 1600.0},
+    }
+
+    norm_sec, unit_map_sec = aiperf.normalize_metrics_units(metrics_sec)
+    norm_ms, unit_map_ms = aiperf.normalize_metrics_units(metrics_ms)
+
+    ttft_from_sec = norm_sec.get("ttft_ms", norm_sec.get("time_to_first_token"))
+    ttft_from_ms = norm_ms.get("ttft_ms", norm_ms.get("time_to_first_token"))
+    itl_from_us = norm_sec.get("itl_ms", norm_sec.get("inter_token_latency"))
+    itl_from_ms = norm_ms.get("itl_ms", norm_ms.get("inter_token_latency"))
+
+    assert ttft_from_sec == pytest.approx(250.0)
+    assert ttft_from_ms == pytest.approx(250.0)
+    assert itl_from_us == pytest.approx(12.0)
+    assert itl_from_ms == pytest.approx(12.0)
+    assert unit_map_sec
+    assert unit_map_ms
+
+    # Missing unit metadata must raise AdapterSchemaError(SCHEMA_UNIT_MISSING).
+    metrics_missing_unit = {
+        "time_to_first_token": {"avg": 250.0, "value": 250.0},
+        "benchmark_duration": {"unit": "s", "avg": 600.0, "value": 600.0},
+        "output_token_throughput": {"unit": "tokens/sec", "avg": 1600.0, "value": 1600.0},
+    }
+    with pytest.raises(AdapterSchemaError) as exc_info:
+        aiperf.normalize_metrics_units(metrics_missing_unit)
+    assert exc_info.value.code == SCHEMA_UNIT_MISSING
+
+    # On verifier side, missing unit in raw export translates into G15_FORMAL_CONTRACT_VIOLATION.
+    loop_state = build_loop_state(
+        case_id=case_id, case_instance_id=case_instance_id, stage=S4_FORMAL
+    )
+    run_missing_unit = write_formal_run_bundle(
+        case_dir / "rounds" / "r1" / "attempt_1" / "s4_missing_unit",
+        case_id=case_id,
+        omit_unit_on_ttft=True,
+    )
+    _assert_gate_blocked(
+        lambda: verifier.verify_bundle(
+            run_missing_unit, case_spec, loop_state, mode="formal_e2e", case_dir=case_dir
+        ),
+        G15_FORMAL_CONTRACT_VIOLATION,
+    )
