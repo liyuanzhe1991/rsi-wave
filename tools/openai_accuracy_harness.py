@@ -40,6 +40,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import signal
 import sys
 import time
@@ -49,6 +50,8 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
+
+EXIT_G14 = 13
 
 
 def _parse_bool(val: str | bool) -> bool:
@@ -87,6 +90,28 @@ def _load_jsonl(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
+def _attach_gold_labels(
+    questions: list[dict[str, Any]], gold_labels: dict[str, Any]
+) -> list[dict[str, Any]]:
+    if not gold_labels:
+        return questions
+    enriched: list[dict[str, Any]] = []
+    for item in questions:
+        if not isinstance(item, dict):
+            continue
+        q = dict(item)
+        qid = str(q.get("question_id") or q.get("qid") or q.get("id") or "").strip()
+        if (
+            qid
+            and _extract_gold_answer(q) is None
+            and qid in gold_labels
+            and gold_labels[qid] is not None
+        ):
+            q["gold_answer"] = gold_labels[qid]
+        enriched.append(q)
+    return enriched
+
+
 def _load_dataset(dataset_path: Path | None, subset_lock: Path | None) -> list[dict[str, Any]]:
     if subset_lock is not None:
         if subset_lock.suffix == ".jsonl":
@@ -95,17 +120,50 @@ def _load_dataset(dataset_path: Path | None, subset_lock: Path | None) -> list[d
         if isinstance(payload, list):
             return payload
         if isinstance(payload, dict):
+            gold_labels: dict[str, Any] = {}
+            for gk in ("gold_labels", "gold_answers", "expected_answers", "answers"):
+                raw_g = payload.get(gk)
+                if isinstance(raw_g, dict):
+                    for k, v in raw_g.items():
+                        if v is not None:
+                            gold_labels.setdefault(str(k), v)
             if isinstance(payload.get("questions"), list):
-                return payload["questions"]
+                return _attach_gold_labels(payload["questions"], gold_labels)
             if payload.get("dataset_path"):
-                return _load_jsonl(Path(payload["dataset_path"]))
+                return _attach_gold_labels(_load_jsonl(Path(payload["dataset_path"])), gold_labels)
     if dataset_path is not None:
         return _load_jsonl(dataset_path)
     raise ValueError("Either --subset-lock or --dataset must be provided.")
 
 
 def _normalize_answer(text: str) -> str:
-    return " ".join(text.strip().split())
+    return " ".join(text.strip().split()).lower()
+
+
+def _extract_gold_answer(q: dict[str, Any]) -> Any:
+    for key in ("gold_answer", "expected_answer", "gold_label", "answer"):
+        if key in q and q[key] is not None:
+            return q[key]
+    return None
+
+
+def _compute_gold_correct(record: dict[str, Any], gold_answer: Any) -> bool:
+    if gold_answer is None:
+        return False
+    g_norm = _normalize_answer(str(gold_answer))
+    for pred_key in ("predicted_answer", "answer", "prediction"):
+        if pred_key in record and record[pred_key] is not None:
+            return _normalize_answer(str(record[pred_key])) == g_norm
+    resp = record.get("response_text")
+    if isinstance(resp, str):
+        r_norm = _normalize_answer(resp)
+        if r_norm == g_norm:
+            return True
+        if g_norm:
+            left_b = r"(?<!\w)" if g_norm[0].isalnum() else ""
+            right_b = r"(?!\w)" if g_norm[-1].isalnum() else ""
+            return re.search(f"{left_b}{re.escape(g_norm)}{right_b}", r_norm) is not None
+    return False
 
 
 def _query_openai_http(
@@ -184,6 +242,7 @@ def _evaluate_record(
     ignore_eos: bool,
     min_decode_tokens: int,
     zlib_ratio_threshold: float,
+    violations: list[str] | None = None,
 ) -> dict[str, Any]:
     qid = str(q.get("question_id") or cand.get("question_id"))
     response_text = str(cand.get("response_text") or "")
@@ -192,19 +251,44 @@ def _evaluate_record(
     zlib_ratio = _compute_zlib_ratio(response_text)
     is_repetition = bool(response_text) and (zlib_ratio <= zlib_ratio_threshold)
 
-    if "correct" in cand and cand["correct"] is not None:
-        correct = bool(cand["correct"])
-    else:
-        expected = q.get("expected_answer")
-        if expected is None:
-            correct = False
+    error_msg: str | None = str(cand["error"]) if cand.get("error") else None
+    claimed_correct: bool | None = None
+    if "correct" in cand:
+        raw_correct = cand["correct"]
+        if not isinstance(raw_correct, bool):
+            msg = (
+                f"candidate record {qid} has non-boolean 'correct' field: "
+                f"{raw_correct!r} (type={type(raw_correct).__name__})"
+            )
+            if violations is not None:
+                violations.append(msg)
+            error_msg = f"{error_msg}; {msg}" if error_msg else msg
         else:
-            correct = _normalize_answer(response_text) == _normalize_answer(str(expected))
+            claimed_correct = raw_correct
 
-    if decode_tokens < min_decode_tokens or cand.get("error"):
+    expected = _extract_gold_answer(q)
+    if expected is not None:
+        recomputed = _compute_gold_correct(cand, expected)
+        if decode_tokens < min_decode_tokens or cand.get("error"):
+            recomputed = False
+        if claimed_correct is not None and claimed_correct != recomputed:
+            msg = (
+                f"candidate record {qid} contradictory 'correct' claim vs gold answer: "
+                f"claimed={claimed_correct}, recomputed={recomputed}"
+            )
+            if violations is not None:
+                violations.append(msg)
+            error_msg = f"{error_msg}; {msg}" if error_msg else msg
+        correct = recomputed
+    elif claimed_correct is not None:
+        correct = claimed_correct
+    else:
         correct = False
 
-    return {
+    if decode_tokens < min_decode_tokens or error_msg:
+        correct = False
+
+    out_rec: dict[str, Any] = {
         "question_id": qid,
         "correct": correct,
         "response_text": response_text,
@@ -216,8 +300,11 @@ def _evaluate_record(
         "is_repetition": is_repetition,
         "accepted_tokens_per_step": cand.get("accepted_tokens_per_step"),
         "latency_ms": float(cand.get("latency_ms") or 0.0),
-        "error": cand.get("error"),
+        "error": error_msg,
     }
+    if "predicted_answer" in cand and cand["predicted_answer"] is not None:
+        out_rec["predicted_answer"] = cand["predicted_answer"]
+    return out_rec
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -287,6 +374,7 @@ def main(argv: list[str] | None = None) -> int:
     prev_int = signal.signal(signal.SIGINT, _on_signal)
 
     results: list[dict[str, Any]] = []
+    violations: list[str] = []
     try:
         if args.candidates_jsonl is not None:
             for q in questions:
@@ -301,6 +389,7 @@ def main(argv: list[str] | None = None) -> int:
                         ignore_eos=args.ignore_eos,
                         min_decode_tokens=args.min_decode_tokens,
                         zlib_ratio_threshold=args.zlib_ratio_threshold,
+                        violations=violations,
                     )
                 )
         else:
@@ -330,6 +419,7 @@ def main(argv: list[str] | None = None) -> int:
                             ignore_eos=args.ignore_eos,
                             min_decode_tokens=args.min_decode_tokens,
                             zlib_ratio_threshold=args.zlib_ratio_threshold,
+                            violations=violations,
                         )
                     )
     finally:
@@ -351,10 +441,10 @@ def main(argv: list[str] | None = None) -> int:
     for rec in results:
         qid = rec["question_id"]
         q = q_map.get(qid, {})
-        c_ok = bool(rec["correct"])
+        c_ok = rec["correct"] is True
         if c_ok:
             cand_correct += 1
-        if rec["is_repetition"]:
+        if rec["is_repetition"] is True:
             zlib_total_rep += 1
         d_tok = int(rec["decode_tokens"])
         min_decode_obs = d_tok if min_decode_obs is None else min(min_decode_obs, d_tok)
@@ -364,7 +454,7 @@ def main(argv: list[str] | None = None) -> int:
                 val = rec["accepted_tokens_per_step"]
                 if isinstance(val, list) and val:
                     tau_samples.append(sum(float(x) for x in val) / len(val))
-                elif isinstance(val, (int, float)):
+                elif isinstance(val, (int, float)) and not isinstance(val, bool):
                     tau_samples.append(float(val))
             elif args.measure_tau:
                 tau_samples.append(float(d_tok))
@@ -372,11 +462,34 @@ def main(argv: list[str] | None = None) -> int:
         b = base_map.get(qid)
         if b is not None:
             paired += 1
-            b_ok = bool(b.get("correct", False))
+            b_claimed: bool | None = None
+            if "correct" in b:
+                raw_b_corr = b["correct"]
+                if not isinstance(raw_b_corr, bool):
+                    violations.append(
+                        f"baseline record {qid} has non-boolean 'correct' field: "
+                        f"{raw_b_corr!r} (type={type(raw_b_corr).__name__})"
+                    )
+                else:
+                    b_claimed = raw_b_corr
+            b_gold = _extract_gold_answer(q)
+            if b_gold is not None:
+                b_recomputed = _compute_gold_correct(b, b_gold)
+                if b_claimed is not None and b_claimed != b_recomputed:
+                    violations.append(
+                        f"baseline record {qid} contradictory 'correct' claim vs gold answer: "
+                        f"claimed={b_claimed}, recomputed={b_recomputed}"
+                    )
+                b_ok = b_recomputed
+            elif b_claimed is not None:
+                b_ok = b_claimed
+            else:
+                b_ok = False
+
             if b_ok:
                 base_correct += 1
             is_long = (
-                bool(q.get("is_long_context"))
+                q.get("is_long_context") is True
                 or int(q.get("context_tokens", 0)) >= args.long_context_threshold
             )
             if is_long:
@@ -385,7 +498,7 @@ def main(argv: list[str] | None = None) -> int:
                     long_net_loss += 1
                 elif not b_ok and c_ok:
                     long_net_loss -= 1
-            if rec["is_repetition"] and not bool(b.get("is_repetition", False)):
+            if rec["is_repetition"] is True and b.get("is_repetition") is not True:
                 zlib_new_rep += 1
             if args.mode == "pixelwise_exact" and (
                 rec["raw_token_ids"] != list(b.get("raw_token_ids") or [])
@@ -427,9 +540,13 @@ def main(argv: list[str] | None = None) -> int:
         "pixelwise_mismatches": pixelwise_mismatches,
         "is_complete": not cancelled[0] and total_res == len(questions),
         "was_cancelled": cancelled[0],
+        "gate_code": "G14_ACCURACY_OR_TAU_FAILED" if violations else None,
+        "violations": violations,
     }
     _atomic_write_text(args.out_summary, json.dumps(summary, indent=2) + "\n", run_tag)
-    return 130 if cancelled[0] else 0
+    if cancelled[0]:
+        return 130
+    return EXIT_G14 if violations else 0
 
 
 if __name__ == "__main__":

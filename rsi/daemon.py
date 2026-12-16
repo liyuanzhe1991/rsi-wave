@@ -11,7 +11,12 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
@@ -19,7 +24,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from rsi import agent_runner, paths, state_store, wave_scheduler
+from rsi import agent_runner, paths, state_store, verifier, wave_scheduler
 from rsi.contracts import (
     COUNTER_EVIDENCE_ROLES,
     ENV_ALLOWED_NODES,
@@ -661,7 +666,7 @@ def _call_recover_uncommitted_export(
         "is_new_champion": False,
         "tok_s_per_unit": float(v_res.metrics.get("tok_s_per_unit", 0.0)),
         "physical_device_count": v_res.physical_device_count,
-        "sla_satisfied": _evaluate_sla_satisfied(spec, v_res.metrics),
+        "sla_satisfied": _call_evaluate_sla_tiers(v_res.metrics, spec),
         "formal_metrics": v_res.metrics,
         "accuracy_score": 0.0,
         "audit_verdict": "PENDING_AUDIT",
@@ -672,42 +677,159 @@ def _call_recover_uncommitted_export(
     }
 
 
+def _call_evaluate_sla_tiers(metrics: dict[str, Any], spec: dict[str, Any]) -> bool:
+    """Single-source SLA evaluation delegated strictly to `rsi.verifier`."""
+    return bool(verifier.evaluate_sla_tiers(metrics, spec))
+
+
+def _call_verify_accuracy_gates(
+    run_dir: Path,
+    spec: dict[str, Any],
+    loop_state: dict[str, Any],
+    *,
+    mode: Literal["module_bench", "s3_gate"],
+    case_dir: Path,
+    requires_natural_tau: bool | None = None,
+) -> AccuracyGateResult:
+    return verifier.verify_accuracy_gates(
+        run_dir,
+        spec,
+        loop_state,
+        mode=mode,
+        case_dir=case_dir,
+        requires_natural_tau=requires_natural_tau,
+    )
+
+
+def _extract_verified_concurrency(metrics: dict[str, Any]) -> int | None:
+    raw = metrics.get("concurrency")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        val = round(float(raw))
+        if val > 0:
+            return val
+    return None
+
+
+def _ledger_has_final_run_id(case_dir: Path, run_id: str) -> bool:
+    ledger_path = case_dir / "e2e_ledger.jsonl"
+    if not ledger_path.is_file():
+        return False
+    try:
+        for line in ledger_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if (
+                isinstance(row, dict)
+                and str(row.get("run_id") or "") == run_id
+                and str(row.get("entry_type") or "")
+                in {"S4_FORMAL_PASS", "S4_FORMAL_REJECTED", "Y0_BASELINE"}
+            ):
+                return True
+    except (OSError, json.JSONDecodeError):
+        return False
+    return False
+
+
+def _is_local_git_repo(candidate: Path) -> bool:
+    if not candidate.is_dir():
+        return False
+    if (candidate / ".git").exists():
+        return True
+    proc = subprocess.run(
+        ["git", "-C", str(candidate), "rev-parse", "--git-dir"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    return proc.returncode == 0
+
+
+def _coerce_local_repo_path(raw: Any, case_dir: Path) -> Path | None:
+    if isinstance(raw, Path):
+        cand = raw.expanduser()
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        if text.startswith("file://"):
+            text = urllib.parse.unquote(urllib.parse.urlparse(text).path)
+        elif "://" in text or (":" in text and "@" in text.split(":", 1)[0]):
+            return None
+        cand = Path(text).expanduser()
+    else:
+        return None
+
+    if not cand.is_absolute():
+        rel = (case_dir / cand).resolve()
+        if _is_local_git_repo(rel):
+            return rel
+    resolved = cand.resolve()
+    if _is_local_git_repo(resolved):
+        return resolved
+    return None
+
+
+def _resolve_engine_repo(
+    spec: dict[str, Any],
+    case_dir: Path,
+    hooks: DaemonHooks | None = None,
+) -> Path | None:
+    """Resolve the real local Git engine repository from hooks, case_spec, or case_dir/engine_src."""
+    if hooks is not None and hooks.engine_repo is not None:
+        return Path(hooks.engine_repo).expanduser().resolve()
+
+    engine_sec = spec.get("engine") if isinstance(spec.get("engine"), dict) else {}
+    target_sec = spec.get("target") if isinstance(spec.get("target"), dict) else {}
+    for raw in (
+        engine_sec.get("src_dir"),
+        engine_sec.get("engine_src_dir"),
+        target_sec.get("engine_repo_url"),
+        target_sec.get("engine_src_dir"),
+        case_dir / "engine_src",
+    ):
+        resolved = _coerce_local_repo_path(raw, case_dir)
+        if resolved is not None:
+            return resolved
+    return None
+
+
+def _resolve_base_commit(
+    wave_manifest: dict[str, Any],
+    loop_state: dict[str, Any],
+    spec: dict[str, Any],
+) -> str | None:
+    """Resolve a 40-char base commit SHA from wave_manifest -> working_trunk -> champion -> spec."""
+    base_trunk = (
+        wave_manifest.get("base_trunk") if isinstance(wave_manifest.get("base_trunk"), dict) else {}
+    )
+    working_trunk = (
+        loop_state.get("working_trunk") if isinstance(loop_state.get("working_trunk"), dict) else {}
+    )
+    best_champ = (
+        loop_state.get("best_champion") if isinstance(loop_state.get("best_champion"), dict) else {}
+    )
+    target_sec = spec.get("target") if isinstance(spec.get("target"), dict) else {}
+    engine_sec = spec.get("engine") if isinstance(spec.get("engine"), dict) else {}
+    for raw in (
+        base_trunk.get("commit"),
+        base_trunk.get("commit_sha"),
+        working_trunk.get("commit"),
+        working_trunk.get("commit_sha"),
+        best_champ.get("commit"),
+        best_champ.get("commit_sha"),
+        target_sec.get("base_commit"),
+        engine_sec.get("base_commit"),
+    ):
+        cand = str(raw or "").strip()
+        if _COMMIT_SHA_RE.fullmatch(cand):
+            return cand
+    return None
+
+
 # ---------------------------------------------------------------------------
 # SLA & Anti-Cheat Comparison Math
 # ---------------------------------------------------------------------------
-
-
-def _evaluate_sla_satisfied(spec: dict[str, Any], metrics: dict[str, Any]) -> bool:
-    if "sla_satisfied" in metrics and isinstance(metrics["sla_satisfied"], bool):
-        return metrics["sla_satisfied"]
-    benchmark = spec.get("benchmark") or {}
-    sla_tiers = benchmark.get("sla_tiers")
-    if sla_tiers is None:
-        sla_tiers = spec.get("sla_tiers") or []
-    if not isinstance(sla_tiers, list):
-        return True
-
-    for tier in sla_tiers:
-        if not isinstance(tier, dict):
-            continue
-        metric_name = str(tier.get("metric") or "")
-        op = str(tier.get("op") or "lte")
-        threshold = tier.get("threshold")
-        if not metric_name or threshold is None or metric_name not in metrics:
-            continue
-        val = float(metrics[metric_name])
-        thr = float(threshold)
-        if op in ("lt", "<") and not (val < thr):
-            return False
-        if op in ("lte", "<=") and not (val <= thr):
-            return False
-        if op in ("gt", ">") and not (val > thr):
-            return False
-        if op in ("gte", ">=") and not (val >= thr):
-            return False
-        if op in ("eq", "==") and val != thr:
-            return False
-    return True
 
 
 def _parse_concurrency_key(raw: Any) -> int | None:
@@ -842,6 +964,15 @@ def reconcile_champion_comparison(
     }
 
 
+def _point_sla_satisfied(point: dict[str, Any], spec_stub: dict[str, Any]) -> bool:
+    metrics = point.get("measured_metrics") or point.get("metrics")
+    if isinstance(metrics, dict) and metrics:
+        if point.get("sla_satisfied") is False or point.get("sla_met") is False:
+            return False
+        return _call_evaluate_sla_tiers(metrics, spec_stub)
+    return point.get("sla_satisfied") is True or point.get("sla_met") is True
+
+
 def reconcile_sizing_in_s3(
     sizing_pred: dict[str, Any],
     abba_result: dict[str, Any],
@@ -849,6 +980,7 @@ def reconcile_sizing_in_s3(
     *,
     sla_tiers: list[dict[str, Any]] | None = None,
     tolerance_pct: float = 10.0,
+    y0_status: str | None = None,
 ) -> dict[str, Any]:
     """Decide direct adoption of sizing `C*` vs narrow `Sweep` fallback in `S3_INTEGRATE`.
 
@@ -856,38 +988,44 @@ def reconcile_sizing_in_s3(
     higher concurrency). Only when SLA is violated or prediction is miscalibrated, select from
     narrow sweep points and return error residual for `sizing_model_state.json`.
     """
+    abba_dict = abba_result if isinstance(abba_result, dict) else {}
     rec_op = sizing_pred.get("recommended_operating_point") or {}
-    c_star = int(rec_op.get("concurrency_c_star") or abba_result.get("concurrency") or 1)
+    c_star = int(rec_op.get("concurrency_c_star") or abba_dict.get("concurrency") or 0)
     pred_tps = float(rec_op.get("predicted_tok_s_per_unit", 0.0) or 0.0)
     measured_tps = float(
-        abba_result.get("measured_tok_s_per_unit")
-        or abba_result.get("candidate_tok_s_per_unit")
-        or abba_result.get("tok_s_per_unit")
+        abba_dict.get("measured_tok_s_per_unit")
+        or abba_dict.get("candidate_tok_s_per_unit")
+        or abba_dict.get("tok_s_per_unit")
         or 0.0
     )
 
     spec_stub = {"benchmark": {"sla_tiers": sla_tiers or []}}
-    metrics_dict = dict(abba_result.get("measured_metrics") or abba_result.get("metrics") or {})
-    if "sla_satisfied" in abba_result:
-        sla_met = bool(abba_result["sla_satisfied"])
-    elif "sla_met" in abba_result:
-        sla_met = bool(abba_result["sla_met"])
-    else:
-        sla_met = _evaluate_sla_satisfied(spec_stub, metrics_dict)
+    verdict_str = str(abba_dict.get("verdict") or "").strip().upper()
+    explicit_fail = (
+        not abba_dict
+        or abba_dict.get("passed") is False
+        or abba_dict.get("abba_verified") is False
+        or verdict_str in {"FAIL", "REJECT"}
+    )
+    sla_met = (not explicit_fail) and _point_sla_satisfied(abba_dict, spec_stub)
 
     if pred_tps > 0 and measured_tps > 0:
         error_pct = abs(measured_tps - pred_tps) / pred_tps * 100.0
-    else:
-        error_pct = float(abba_result.get("sizing_error_pct", 0.0) or 0.0)
-
-    if "prediction_accurate" in abba_result:
-        pred_accurate = bool(abba_result["prediction_accurate"])
-    else:
         pred_accurate = error_pct <= tolerance_pct
+    elif measured_tps > 0:
+        error_pct = float(abba_dict.get("sizing_error_pct", 0.0) or 0.0)
+        pred_accurate = error_pct <= tolerance_pct
+    else:
+        error_pct = 100.0 if pred_tps > 0 else 0.0
+        pred_accurate = False
 
-    # Direct adoption: accurate prediction + SLA satisfied -> lock C* with ZERO extra probing.
-    if sla_met and pred_accurate:
-        return {
+    c_star_valid = (
+        not explicit_fail and c_star > 0 and measured_tps > 0 and sla_met and pred_accurate
+    )
+
+    # Direct adoption: valid measurement + accurate prediction + SLA satisfied -> lock C*.
+    if c_star_valid:
+        out: dict[str, Any] = {
             "ok": True,
             "selection_method": "abba_direct",
             "sweep_triggered": False,
@@ -906,9 +1044,12 @@ def reconcile_sizing_in_s3(
                 }
             ],
         }
+        if y0_status == Y0_NOT_RUNNABLE:
+            out["baseline_comparison_mode"] = "candidate_only_not_runnable"
+        return out
 
     # Fallback: narrow Sweep across provided probed points.
-    points = list(probed_points or abba_result.get("narrow_sweep_results") or [])
+    points = list(probed_points or abba_dict.get("narrow_sweep_results") or [])
     compliant: list[dict[str, Any]] = []
     normalized_probed: list[dict[str, Any]] = [
         {
@@ -923,7 +1064,7 @@ def reconcile_sizing_in_s3(
             continue
         pt_c = int(pt.get("concurrency", 0) or 0)
         pt_tps = float(pt.get("tok_s_per_unit", 0.0) or 0.0)
-        pt_sla = bool(pt.get("sla_met", pt.get("sla_satisfied", False)))
+        pt_sla = _point_sla_satisfied(pt, spec_stub)
         normalized_probed.append(
             {
                 "concurrency": pt_c,
@@ -932,7 +1073,7 @@ def reconcile_sizing_in_s3(
                 "point_role": "narrow_sweep",
             }
         )
-        if pt_sla and pt_c > 0:
+        if pt_sla and pt_c > 0 and pt_tps > 0:
             compliant.append({"concurrency": pt_c, "tok_s_per_unit": pt_tps, **pt})
 
     if not compliant:
@@ -950,7 +1091,7 @@ def reconcile_sizing_in_s3(
         }
 
     best = max(compliant, key=lambda item: float(item["tok_s_per_unit"]))
-    return {
+    out = {
         "ok": True,
         "selection_method": "narrow_sweep",
         "sweep_triggered": True,
@@ -962,6 +1103,9 @@ def reconcile_sizing_in_s3(
         "abba_verified": True,
         "probed_points": normalized_probed,
     }
+    if y0_status == Y0_NOT_RUNNABLE:
+        out["baseline_comparison_mode"] = "candidate_only_not_runnable"
+    return out
 
 
 def _record_sizing_calibration_feedback(
@@ -1104,6 +1248,196 @@ def _verify_bundle_script_checksums(
     return commit_c, launch_path, bench_path
 
 
+def _load_health_endpoints(
+    endpoints_file: Path,
+    manifest: dict[str, Any],
+    spec: dict[str, Any] | None = None,
+) -> list[str]:
+    urls: list[str] = []
+    if endpoints_file.is_file():
+        raw_text = endpoints_file.read_text(encoding="utf-8", errors="replace").strip()
+        if raw_text:
+            parsed: Any = None
+            try:
+                parsed = json.loads(raw_text)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, list):
+                urls.extend(str(u).strip() for u in parsed if str(u).strip())
+            elif isinstance(parsed, dict):
+                raw_list = parsed.get("endpoints") or parsed.get("urls") or []
+                if isinstance(raw_list, list):
+                    urls.extend(str(u).strip() for u in raw_list if str(u).strip())
+            else:
+                urls.extend(ln.strip() for ln in raw_text.splitlines() if ln.strip())
+
+    if not urls:
+        for src in (
+            manifest.get("health_endpoints"),
+            manifest.get("engine_endpoints"),
+            ((spec or {}).get("cluster") or {}).get("health_endpoints")
+            if isinstance((spec or {}).get("cluster"), dict)
+            else None,
+        ):
+            if isinstance(src, list):
+                urls.extend(str(u).strip() for u in src if str(u).strip())
+                if urls:
+                    break
+    return [u.rstrip("/") for u in urls if u.startswith(("http://", "https://"))]
+
+
+def _parse_live_metrics_body(body: str) -> tuple[float, float, float]:
+    """Parse `(cached_tokens, running_reqs, queue_reqs)` from JSON or Prometheus text."""
+    try:
+        parsed = json.loads(body)
+    except json.JSONDecodeError:
+        parsed = None
+
+    if isinstance(parsed, dict):
+        cached = max(
+            float(parsed.get(k, 0.0) or 0.0)
+            for k in (
+                "cached_tokens",
+                "cached_tokens_sum",
+                "cached_tokens_max_series",
+                "residual_cached_tokens",
+                "evictable_tokens",
+            )
+        )
+        running = max(
+            float(parsed.get(k, 0.0) or 0.0)
+            for k in ("running_requests", "num_running_reqs", "num_requests_running")
+        )
+        queued = max(
+            float(parsed.get(k, 0.0) or 0.0)
+            for k in ("waiting_requests", "num_queue_reqs", "num_requests_waiting")
+        )
+        return cached, running, queued
+
+    cached = 0.0
+    running = 0.0
+    queued = 0.0
+    for line in body.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        parts = stripped.split()
+        if len(parts) < 2:
+            continue
+        metric_name = parts[0].split("{", 1)[0].lower()
+        try:
+            val = float(parts[-1])
+        except ValueError:
+            continue
+        if metric_name.endswith(("cached_tokens", "evictable_tokens", "used_tokens")):
+            cached = max(cached, val)
+        elif "running_req" in metric_name or "requests_running" in metric_name:
+            running = max(running, val)
+        elif (
+            "queue_req" in metric_name
+            or "waiting_req" in metric_name
+            or "requests_waiting" in metric_name
+        ):
+            queued = max(queued, val)
+    return cached, running, queued
+
+
+def _flush_and_probe_endpoints_sync(
+    endpoints: list[str],
+    *,
+    timeout_s: float = 5.0,
+) -> dict[str, Any]:
+    """Perform live HTTP cache flush and pre-score zero-cache observation across engine endpoints."""
+    instances: list[dict[str, Any]] = []
+    max_cached = 0.0
+    all_flushed = True
+    all_idle = True
+    all_ok = True
+
+    for base_url in endpoints:
+        flush_ok = False
+        flush_error: str | None = None
+        for path in ("/reset_cache", "/flush_cache"):
+            req = urllib.request.Request(
+                f"{base_url}{path}",
+                data=b"{}",
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                    if 200 <= resp.status < 300:
+                        flush_ok = True
+                        flush_error = None
+                        break
+            except urllib.error.HTTPError as exc:
+                flush_error = f"HTTP {exc.code} on {path}"
+                if exc.code in (404, 405):
+                    continue
+                break
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                flush_error = str(exc)
+                break
+
+        probe_ok = False
+        cached_val = -1.0
+        running_val = -1.0
+        queued_val = -1.0
+        probe_error: str | None = None
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(f"{base_url}/metrics", timeout=timeout_s) as resp:
+                    if 200 <= resp.status < 300:
+                        body = resp.read().decode("utf-8", errors="replace")
+                        cached_val, running_val, queued_val = _parse_live_metrics_body(body)
+                        probe_ok = True
+                        probe_error = None
+                        if cached_val <= 0.0 and running_val <= 0.0 and queued_val <= 0.0:
+                            break
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                probe_error = str(exc)
+            if attempt < 2:
+                time.sleep(0.1)
+
+        inst_idle = probe_ok and running_val <= 0.0 and queued_val <= 0.0
+        inst_ok = flush_ok and probe_ok and cached_val <= 0.0 and inst_idle
+        if not flush_ok:
+            all_flushed = False
+        if not inst_idle:
+            all_idle = False
+        if not inst_ok:
+            all_ok = False
+        if probe_ok:
+            max_cached = max(max_cached, cached_val)
+
+        instances.append(
+            {
+                "url": base_url,
+                "ok": inst_ok,
+                "flush_ok": flush_ok,
+                "flush_error": flush_error,
+                "probe_error": probe_error,
+                "is_idle": inst_idle,
+                "cached_tokens": cached_val if probe_ok else None,
+                "num_running_reqs": running_val if probe_ok else None,
+                "num_queue_reqs": queued_val if probe_ok else None,
+            }
+        )
+
+    zero_verified = bool(endpoints) and all_ok and all_flushed and all_idle and max_cached <= 0.0
+    return {
+        "ok": zero_verified,
+        "observed_at": _utc_now_iso(),
+        "flush_requested": True,
+        "flush_ok": all_flushed,
+        "pre_score_max_cached_tokens": int(max_cached) if max_cached.is_integer() else max_cached,
+        "all_instances_idle": all_idle,
+        "zero_verified": zero_verified,
+        "disable_client_warmup": True,
+        "instances": instances,
+    }
+
+
 async def _default_formal_script_runner(
     *,
     case_dir: Path,
@@ -1117,28 +1451,15 @@ async def _default_formal_script_runner(
     nodes: list[str],
     physical_device_count: int,
     env: dict[str, str],
+    spec: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Pure-Python production 6-step execution of engine_launch.sh + client_bench.sh."""
+    """Pure-Python production 6-step execution of engine_launch.sh + live cache-zero + client_bench.sh."""
+    endpoints_file = run_dir / "health_endpoints.json"
     proc_env = os.environ.copy()
     proc_env.update(env)
+    proc_env["RSI_HEALTH_ENDPOINTS_FILE"] = str(endpoints_file)
 
-    # Step 2: Record pre-score cache zero receipt if script/harness hasn't pre-written it.
-    cache_zero_path = run_dir / "pre_score_cache_zero.json"
-    if not cache_zero_path.exists():
-        state_store.atomic_write_json(
-            cache_zero_path,
-            {
-                "ok": True,
-                "observed_at": _utc_now_iso(),
-                "flush_requested": True,
-                "pre_score_max_cached_tokens": 0,
-                "all_instances_idle": True,
-                "zero_verified": True,
-                "disable_client_warmup": True,
-            },
-        )
-
-    # Step 3: Execute engine_launch.sh
+    # Step 2: Persist meta_and_git.json and execute engine_launch.sh (NEVER pre-fabricate cache_zero!).
     meta_path = run_dir / "meta_and_git.json"
     state_store.atomic_write_json(
         meta_path,
@@ -1171,6 +1492,15 @@ async def _default_formal_script_runner(
             f"{launch_err.decode('utf-8', errors='replace')[:500]}"
         )
 
+    # Step 3: Live post-launch cache flush & pre-score cache-zero observation.
+    # If no live endpoints are provided and launch script did not emit a receipt, DO NOT fabricate one.
+    cache_zero_path = run_dir / "pre_score_cache_zero.json"
+    if not cache_zero_path.exists():
+        endpoints = _load_health_endpoints(endpoints_file, manifest, spec)
+        if endpoints:
+            receipt = await asyncio.to_thread(_flush_and_probe_endpoints_sync, endpoints)
+            state_store.atomic_write_json(cache_zero_path, receipt)
+
     # Step 4: Execute client_bench.sh on the SINGLE locked operating point
     invocation_path = run_dir / "run_invocation.json"
     state_store.atomic_write_json(
@@ -1179,6 +1509,7 @@ async def _default_formal_script_runner(
             "run_id": run_id,
             "case_id": case_dir.name,
             "commit_c": commit_c,
+            "physical_device_count": physical_device_count,
             "script": str(bench_script.relative_to(case_dir)),
             "locked_operating_point": manifest.get("locked_operating_point"),
             "disable_client_warmup": True,
@@ -1300,6 +1631,7 @@ async def _execute_six_step_formal_run(
                 nodes=active_nodes,
                 physical_device_count=pdc,
                 env=formal_env,
+                spec=spec,
             )
     finally:
         # Step 5: Always pull logs first, run scoped cleanup, verify zero device usage / quarantine.
@@ -1310,6 +1642,8 @@ async def _execute_six_step_formal_run(
             engine_log_dir=engine_log_dir,
             quarantined_nodes=quarantined,
             cluster_exec_fn=hooks.cluster_exec_fn if hooks else None,
+            spec=spec,
+            case_dir=case_dir,
             repo_root=repo_root,
         )
         if cleanup_receipt.newly_quarantined:
@@ -1433,28 +1767,66 @@ def run_s0_freeze(
 def _detect_s1_boot_failure(
     y0_bundle_dir: Path,
     e2e_result: SessionResult,
+    *,
+    case_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Detect S1 original boot crash, `boot_fix`, or `NOT_RUNNABLE` status (Exception 1)."""
-    probe = _read_json(y0_bundle_dir / "boot_probe_result.json", {}) or {}
-    manifest = _read_json(y0_bundle_dir / "handoff_manifest.json", {}) or {}
+    """Detect S1 original boot crash, `boot_fix`, or explicit `NOT_RUNNABLE` status (Exception 1)."""
+    resolved_case_dir = (case_dir or y0_bundle_dir.parent).resolve()
+    subset_lock_path = resolved_case_dir / "accuracy_subset_lock.json"
+    probe_path = y0_bundle_dir / "boot_probe_result.json"
+    manifest_path = y0_bundle_dir / "handoff_manifest.json"
 
-    status_hint = str(manifest.get("y0_status") or probe.get("y0_status") or "").upper()
-    if status_hint == Y0_NOT_RUNNABLE or probe.get("not_runnable") is True:
+    probe = _read_json(probe_path) if probe_path.is_file() else None
+    manifest = _read_json(manifest_path) if manifest_path.is_file() else None
+    has_probe = isinstance(probe, dict) and bool(probe)
+    has_manifest = isinstance(manifest, dict) and bool(manifest)
+    has_subset_lock = subset_lock_path.is_file() and subset_lock_path.stat().st_size > 0
+
+    if e2e_result.exit_code == 127 or not has_subset_lock or (not has_probe and not has_manifest):
+        raise RuntimeError(
+            "S1 e2e failed to produce required accuracy_subset_lock.json and Y0 probe/manifest "
+            f"artifacts (status={e2e_result.status}, exit_code={e2e_result.exit_code}, "
+            f"error={e2e_result.error})"
+        )
+
+    probe_dict = probe if isinstance(probe, dict) else {}
+    manifest_dict = manifest if isinstance(manifest, dict) else {}
+
+    status_hint = str(manifest_dict.get("y0_status") or probe_dict.get("y0_status") or "").upper()
+    if (
+        status_hint == Y0_NOT_RUNNABLE
+        or probe_dict.get("not_runnable") is True
+        or manifest_dict.get("not_runnable") is True
+    ):
         return {"status": Y0_NOT_RUNNABLE, "boot_fix_applied": False, "needs_boot_fix": False}
 
-    boot_fix_info = manifest.get("boot_fix_applied") or {}
-    boot_fix_applied = bool(boot_fix_info.get("applied") is True)
+    boot_fix_info = manifest_dict.get("boot_fix_applied") or {}
+    boot_fix_applied = isinstance(boot_fix_info, dict) and boot_fix_info.get("applied") is True
     if boot_fix_applied:
+        if e2e_result.status != "COMPLETED" or e2e_result.exit_code != 0:
+            raise RuntimeError(
+                f"S1 e2e boot_fix session failed (status={e2e_result.status}, "
+                f"exit_code={e2e_result.exit_code}, error={e2e_result.error})"
+            )
         return {"status": Y0_RUNNABLE, "boot_fix_applied": True, "needs_boot_fix": False}
 
     boot_crashed = bool(
-        probe.get("crashed") is True
-        or probe.get("boot_failed") is True
-        or e2e_result.status != "COMPLETED"
-        or e2e_result.exit_code != 0
+        probe_dict.get("crashed") is True
+        or probe_dict.get("boot_failed") is True
+        or str(probe_dict.get("y0_status") or "").upper() == "BOOT_CRASH"
     )
     if boot_crashed:
         return {"status": "BOOT_CRASH", "boot_fix_applied": False, "needs_boot_fix": True}
+
+    if e2e_result.status != "COMPLETED" or e2e_result.exit_code != 0:
+        raise RuntimeError(
+            f"S1 e2e dispatch failed without boot crash probe or NOT_RUNNABLE declaration "
+            f"(status={e2e_result.status}, exit_code={e2e_result.exit_code}, "
+            f"error={e2e_result.error})"
+        )
+
+    if not has_manifest:
+        raise RuntimeError("S1 e2e completed without y0_bundle/handoff_manifest.json")
 
     return {"status": Y0_RUNNABLE, "boot_fix_applied": False, "needs_boot_fix": False}
 
@@ -1539,7 +1911,7 @@ async def run_s1_prepare(
     y0_run_dir.mkdir(parents=True, exist_ok=True)
 
     # Step 1.1: Zero-memory profiler hardware recon & workload trace replay.
-    await _dispatch_role(
+    prof_res = await _dispatch_role(
         resolved_case_dir,
         role=ROLE_PROFILER,
         task_id="s1_profiler",
@@ -1563,7 +1935,26 @@ async def run_s1_prepare(
         hooks=hooks,
     )
 
-    recon = _read_json(resolved_case_dir / "cluster_model_recon.json", {}) or {}
+    recon_path = resolved_case_dir / "cluster_model_recon.json"
+    replay_path = resolved_case_dir / "workload_replay.json"
+    recon = _read_json(recon_path)
+    replay = _read_json(replay_path)
+    if (
+        prof_res.status != "COMPLETED"
+        or prof_res.exit_code != 0
+        or not recon_path.is_file()
+        or recon_path.stat().st_size == 0
+        or not isinstance(recon, dict)
+        or not recon
+        or not replay_path.is_file()
+        or replay_path.stat().st_size == 0
+        or not isinstance(replay, dict)
+        or not replay
+    ):
+        raise RuntimeError(
+            "S1 profiler failed to produce recon/replay artifacts "
+            f"(status={prof_res.status}, exit_code={prof_res.exit_code}, error={prof_res.error})"
+        )
     active_nodes = _extract_spec_nodes(spec, recon)
 
     # Step 1.2: Architect initial first-principles modeling (cross-round session created).
@@ -1592,6 +1983,17 @@ async def run_s1_prepare(
         repo_root=resolved_repo,
         hooks=hooks,
     )
+    arch_md_path = resolved_case_dir / "s1_architecture.md"
+    if (
+        arch_res.status != "COMPLETED"
+        or arch_res.exit_code != 0
+        or not arch_md_path.is_file()
+        or arch_md_path.stat().st_size == 0
+    ):
+        raise RuntimeError(
+            "S1 architect failed to produce s1_architecture.md "
+            f"(status={arch_res.status}, exit_code={arch_res.exit_code}, error={arch_res.error})"
+        )
     loop_state.setdefault("active_agent_sessions", {})["architect_session_id"] = arch_res.session_id
 
     # Step 1.3: E2E generates y0_bundle, locks accuracy_subset_lock.json, probes boot.
@@ -1627,7 +2029,7 @@ async def run_s1_prepare(
         hooks=hooks,
     )
 
-    boot_state = _detect_s1_boot_failure(y0_bundle_dir, e2e_res)
+    boot_state = _detect_s1_boot_failure(y0_bundle_dir, e2e_res, case_dir=resolved_case_dir)
     if boot_state["needs_boot_fix"]:
         # Exception 1: Ask e2e to apply minimal semantically equivalent boot_fix or confirm NOT_RUNNABLE.
         fix_res = await _dispatch_role(
@@ -1658,13 +2060,17 @@ async def run_s1_prepare(
             repo_root=resolved_repo,
             hooks=hooks,
         )
-        boot_state = _detect_s1_boot_failure(y0_bundle_dir, fix_res)
+        boot_state = _detect_s1_boot_failure(y0_bundle_dir, fix_res, case_dir=resolved_case_dir)
+        if boot_state["status"] == "BOOT_CRASH":
+            raise RuntimeError(
+                "S1 e2e boot_fix failed to recover from BOOT_CRASH and did not declare Y0_NOT_RUNNABLE"
+            )
 
     y0_record_path = y0_run_dir / "y0_record.json"
     frozen_base_path = resolved_case_dir / "accuracy" / "frozen_base.jsonl"
     case_instance_id = str(loop_state["case_instance_id"])
 
-    if boot_state["status"] == Y0_NOT_RUNNABLE or boot_state["status"] == "BOOT_CRASH":
+    if boot_state["status"] == Y0_NOT_RUNNABLE:
         # Unimplemented target: defer frozen_base.jsonl until first architecture_bringup S4 PASS.
         y0_record = {
             "schema_version": "rsi.y0_record.v1",
@@ -1752,8 +2158,12 @@ async def run_s1_prepare(
             )
 
         y0_tps = float(v_res.metrics.get("tok_s_per_unit", 0.0))
-        y0_sla = _evaluate_sla_satisfied(spec, v_res.metrics)
-        y0_op = manifest.get("locked_operating_point") or {}
+        y0_sla = _call_evaluate_sla_tiers(v_res.metrics, spec)
+        y0_op = dict(manifest.get("locked_operating_point") or {})
+        verified_y0_c = _extract_verified_concurrency(v_res.metrics)
+        if verified_y0_c is not None:
+            y0_op["concurrency"] = verified_y0_c
+            y0_op["candidate_concurrency"] = verified_y0_c
         y0_record = {
             "schema_version": "rsi.y0_record.v1",
             "case_id": resolved_case_dir.name,
@@ -1782,7 +2192,7 @@ async def run_s1_prepare(
                 "attempt": 1,
                 "commit_sha": commit_c,
                 "base_trunk_sha": commit_c,
-                "is_new_champion": True,
+                "is_new_champion": bool(y0_sla),
                 "tok_s_per_unit": y0_tps,
                 "physical_device_count": v_res.physical_device_count,
                 "sla_satisfied": y0_sla,
@@ -1797,14 +2207,17 @@ async def run_s1_prepare(
 
         now_iso = _utc_now_iso()
         loop_state["y0_status"] = Y0_READY
-        loop_state["best_champion"] = {
-            "commit": commit_c,
-            "bundle_path": "y0_bundle",
-            "operating_point": y0_op,
-            "tok_s_per_unit": y0_tps,
-            "ledger_run_id": y0_run_id,
-            "updated_at": now_iso,
-        }
+        if y0_sla:
+            loop_state["best_champion"] = {
+                "commit": commit_c,
+                "bundle_path": "y0_bundle",
+                "operating_point": y0_op,
+                "tok_s_per_unit": y0_tps,
+                "ledger_run_id": y0_run_id,
+                "updated_at": now_iso,
+            }
+        else:
+            loop_state["best_champion"] = None
         loop_state["working_trunk"] = {
             "commit": commit_c,
             "bundle_path": "y0_bundle",
@@ -1927,6 +2340,8 @@ async def run_s2_wave(
         inline_for_arch = raw_context_text
 
     # Step 2.2: Resume architect to pick base_trunk (100% authority) and write wave_manifest.json.
+    had_prev_manifest = wave_manifest_path.is_file()
+    prev_manifest_mtime = wave_manifest_path.stat().st_mtime_ns if had_prev_manifest else None
     arch_sid = loop_state.get("active_agent_sessions", {}).get("architect_session_id")
     arch_res = await _dispatch_role(
         resolved_case_dir,
@@ -1943,20 +2358,27 @@ async def run_s2_wave(
         repo_root=resolved_repo,
         hooks=hooks,
     )
+    wave_manifest = _read_json(wave_manifest_path)
+    manifest_valid = isinstance(wave_manifest, dict) and isinstance(
+        wave_manifest.get("tasks"), list
+    )
+    manifest_fresh = manifest_valid and (
+        not had_prev_manifest or wave_manifest_path.stat().st_mtime_ns != prev_manifest_mtime
+    )
+    if (
+        (arch_res.status != "COMPLETED" or arch_res.exit_code != 0) and not manifest_fresh
+    ) or not manifest_valid:
+        raise RuntimeError(
+            f"S2 architect failed to produce valid wave_manifest.json at {wave_manifest_path} "
+            f"(status={arch_res.status}, exit_code={arch_res.exit_code}, error={arch_res.error})"
+        )
     loop_state.setdefault("active_agent_sessions", {})["architect_session_id"] = arch_res.session_id
 
-    wave_manifest = _read_json(wave_manifest_path, {}) or {}
     if wave_manifest.get("round_intent"):
         loop_state["round_intent"] = str(wave_manifest["round_intent"])
 
-    base_trunk_info = wave_manifest.get("base_trunk") or {}
-    base_commit = str(
-        base_trunk_info.get("commit_sha")
-        or (loop_state.get("working_trunk") or {}).get("commit")
-        or (loop_state.get("best_champion") or {}).get("commit")
-        or (spec.get("target") or {}).get("base_commit")
-        or ""
-    )
+    resolved_engine_repo = _resolve_engine_repo(spec, resolved_case_dir, hooks)
+    base_commit = _resolve_base_commit(wave_manifest, loop_state, spec)
 
     # Step 2.3: Drive wave_scheduler across sub-waves until all runnable pending tasks finish.
     recon = _read_json(resolved_case_dir / "cluster_model_recon.json")
@@ -2061,8 +2483,10 @@ async def run_s2_wave(
             quarantined_nodes=quarantined_set,
             heartbeat_timeout_s=hooks.heartbeat_timeout_s if hooks else None,
             cluster_exec_fn=hooks.cluster_exec_fn if hooks else None,
-            engine_repo=hooks.engine_repo if hooks else None,
-            base_commit=base_commit or None,
+            engine_repo=resolved_engine_repo,
+            base_commit=base_commit,
+            spec=spec,
+            loop_state=loop_state,
             repo_root=resolved_repo,
         )
         all_succeeded.extend(report.succeeded)
@@ -2133,25 +2557,80 @@ async def run_s2_wave(
         repo_root=resolved_repo,
         hooks=hooks,
     )
+    if arch_rev_res.status != "COMPLETED" or arch_rev_res.exit_code != 0:
+        raise RuntimeError(
+            f"S2 architect_review failed (status={arch_rev_res.status}, "
+            f"exit_code={arch_rev_res.exit_code}, error={arch_rev_res.error})"
+        )
     loop_state["active_agent_sessions"]["architect_session_id"] = arch_rev_res.session_id
 
     final_manifest = _read_json(wave_manifest_path, {}) or {}
     final_tasks = list(final_manifest.get("tasks") or [])
-    approved_ids = [
-        str(t["task_id"])
-        for t in final_tasks
-        if str(t.get("status", "")).upper() == "APPROVED_FOR_S3"
-    ]
-    if not approved_ids:
-        approved_ids = [
-            str(t["task_id"]) for t in final_tasks if str(t.get("status", "")).upper() == "PASSED"
-        ]
-    if not approved_ids:
-        approved_ids = list(all_succeeded)
-
     shelved_doc = _read_json(resolved_case_dir / "shelved_hypotheses.json", {}) or {}
     shelved_list = shelved_doc.get("hypotheses") if isinstance(shelved_doc, dict) else []
     shelved_count = len(shelved_list) if isinstance(shelved_list, list) else 0
+
+    shelved_ids: set[str] = {
+        str(t["task_id"])
+        for t in final_tasks
+        if isinstance(t, dict)
+        and str(t.get("status", "")).strip().upper() in {"SHELVED", "DROPPED", "REJECTED", "FAILED"}
+    }
+    for key in ("drop_and_shelve_task_ids", "dropped_branches"):
+        raw_dropped = final_manifest.get(key)
+        if isinstance(raw_dropped, list):
+            for item in raw_dropped:
+                if isinstance(item, str) and item.strip():
+                    shelved_ids.add(item.strip())
+                elif isinstance(item, dict):
+                    tid = str(item.get("task_id") or item.get("branch_id") or "").strip()
+                    if tid:
+                        shelved_ids.add(tid)
+    if isinstance(shelved_list, list):
+        for hyp in shelved_list:
+            if not isinstance(hyp, dict):
+                continue
+            hyp_round = hyp.get("round")
+            if hyp_round is not None:
+                try:
+                    if int(hyp_round) != round_id:
+                        continue
+                except (TypeError, ValueError):
+                    pass
+            tid = str(hyp.get("task_id") or "").strip()
+            if tid:
+                shelved_ids.add(tid)
+
+    eligible_ids = [tid for tid in all_succeeded if tid not in shelved_ids]
+    eligible_set = set(eligible_ids)
+
+    explicit_approved = [
+        str(t["task_id"])
+        for t in final_tasks
+        if isinstance(t, dict)
+        and str(t.get("status", "")).strip().upper() == "APPROVED_FOR_S3"
+        and str(t.get("task_id", "")) in eligible_set
+    ]
+    if not explicit_approved:
+        explicit_approved = [
+            str(t["task_id"])
+            for t in final_tasks
+            if isinstance(t, dict)
+            and str(t.get("status", "")).strip().upper() in {"PASSED", "PASS"}
+            and str(t.get("task_id", "")) in eligible_set
+        ]
+    approved_ids = explicit_approved if explicit_approved else list(eligible_ids)
+
+    if not approved_ids:
+        loop_state["stage"] = S2_OPTIMIZE
+        loop_state["current_round"] = round_id
+        loop_state["current_attempt"] = attempt_id + 1
+        _save_loop_state_and_seal(resolved_case_dir, loop_state, seal_root=resolved_seal_root)
+        return S2Outcome(
+            wave_manifest_path=wave_manifest_path,
+            approved_task_ids=[],
+            shelved_count=shelved_count,
+        )
 
     loop_state["stage"] = S3_INTEGRATE
     _save_loop_state_and_seal(resolved_case_dir, loop_state, seal_root=resolved_seal_root)
@@ -2376,11 +2855,13 @@ async def run_s3_integrate_and_select(
 
     abba_verdict = _read_json(abba_verdict_path, {}) or {}
     sla_tiers = (spec.get("benchmark") or {}).get("sla_tiers") or spec.get("sla_tiers") or []
+    y0_status_cur = str(loop_state.get("y0_status") or "")
     reconciliation = reconcile_sizing_in_s3(
         sizing_rec,
         abba_verdict,
         abba_verdict.get("narrow_sweep_results"),
         sla_tiers=sla_tiers if isinstance(sla_tiers, list) else [],
+        y0_status=y0_status_cur,
     )
 
     # Exception 9: If C* missed SLA or prediction was miscalibrated and sweep points not yet probed,
@@ -2418,6 +2899,7 @@ async def run_s3_integrate_and_select(
             abba_verdict,
             abba_verdict.get("narrow_sweep_results"),
             sla_tiers=sla_tiers if isinstance(sla_tiers, list) else [],
+            y0_status=y0_status_cur,
         )
 
     if reconciliation["sweep_triggered"]:
@@ -2445,10 +2927,11 @@ async def run_s3_integrate_and_select(
         )
         return S3Outcome(ok=False, failure_receipt_path=receipt_path)
 
-    # Persist locked operating point into handoff_manifest.json & abba_verdict.json if needed.
+    # Persist locked operating point into handoff_manifest.json & abba_verdict.json.
     manifest = _read_json(s3_bundle_dir / "handoff_manifest.json", {}) or {}
     locked_op = dict(manifest.get("locked_operating_point") or {})
     locked_op["candidate_concurrency"] = reconciliation["selected_concurrency"]
+    locked_op["concurrency"] = reconciliation["selected_concurrency"]
     locked_op["selection_method"] = reconciliation["selection_method"]
     if "pool_config" not in locked_op:
         locked_op["pool_config"] = (sizing_rec.get("recommended_operating_point") or {}).get(
@@ -2461,6 +2944,10 @@ async def run_s3_integrate_and_select(
     abba_verdict["sweep_triggered"] = reconciliation["sweep_triggered"]
     abba_verdict["selected_concurrency"] = reconciliation["selected_concurrency"]
     abba_verdict["sizing_error_pct"] = reconciliation["sizing_error_pct"]
+    abba_verdict["accuracy_score"] = float(acc_res.cand_acc)
+    if y0_status_cur == Y0_NOT_RUNNABLE:
+        for rel_key in ("gain_pct", "relative_gain_pct", "baseline_tok_s_per_unit"):
+            abba_verdict.pop(rel_key, None)
     abba_verdict["passed"] = True
     state_store.atomic_write_json(abba_verdict_path, abba_verdict)
 
@@ -2547,73 +3034,130 @@ async def run_formal_bench(
     run_id = f"{resolved_case_dir.name}_r{round_id}_a{attempt_id}_s4"
     run_tag = run_id
 
-    try:
-        commit_c, manifest, v_res = await _execute_six_step_formal_run(
-            resolved_case_dir,
+    # Idempotent two-phase recovery: if Step 1-6 already finished with a compliant s4_run
+    # awaiting post-run audit (not yet committed to e2e_ledger.jsonl), reuse it directly and
+    # skip re-running the formal benchmark!
+    in_flight = loop_state.get("formal_run_in_flight")
+    is_awaiting_audit = (
+        isinstance(in_flight, dict)
+        and str(in_flight.get("phase") or "").upper() == "AWAITING_AUDIT"
+        and int(in_flight.get("round", -1) or -1) == round_id
+        and int(in_flight.get("attempt", -1) or -1) == attempt_id
+    )
+    reused_existing = False
+    commit_c = ""
+    manifest: dict[str, Any] = {}
+    v_res: BundleVerificationResult | None = None
+
+    if not _ledger_has_final_run_id(resolved_case_dir, run_id) and (
+        is_awaiting_audit or (s4_run_dir / "client_raw").is_dir()
+    ):
+        cand_v_res = _call_verify_bundle(
+            s4_run_dir,
             spec,
             loop_state,
-            bundle_dir=resolved_bundle_dir,
-            run_dir=s4_run_dir,
-            run_id=run_id,
-            run_tag=run_tag,
-            round_id=round_id,
-            attempt_id=attempt_id,
-            seal_root=resolved_seal_root,
-            repo_root=resolved_repo,
-            hooks=hooks,
+            mode="formal_e2e",
+            case_dir=resolved_case_dir,
         )
-    except GateError as exc:
-        loop_state["formal_run_in_flight"] = None
-        _save_loop_state_and_seal(resolved_case_dir, loop_state, seal_root=resolved_seal_root)
-        await route_failure_to_debug_fix(
-            resolved_case_dir,
-            round_id,
-            attempt_id,
-            failed_stage=S4_FORMAL,
-            gate_code=exc.gate_code,
-            raw_log_dir=s4_log_dir,
-            error_summary=exc.detail,
-            failure_category="FORMAL_CONTRACT_FAIL",
-            repo_root=resolved_repo,
-            seal_root=resolved_seal_root,
-            hooks=hooks,
-        )
-        return FormalOutcome(audit_verdict="CRASHED")
-    except Exception as exc:  # noqa: BLE001
-        loop_state["formal_run_in_flight"] = None
-        _save_loop_state_and_seal(resolved_case_dir, loop_state, seal_root=resolved_seal_root)
-        await route_failure_to_debug_fix(
-            resolved_case_dir,
-            round_id,
-            attempt_id,
-            failed_stage=S4_FORMAL,
-            gate_code=G15_FORMAL_CONTRACT_VIOLATION,
-            raw_log_dir=s4_log_dir,
-            error_summary=f"S4 formal benchmark crashed: {exc}",
-            failure_category="RUNTIME_CRASH",
-            repo_root=resolved_repo,
-            seal_root=resolved_seal_root,
-            hooks=hooks,
-        )
-        return FormalOutcome(audit_verdict="CRASHED")
+        if cand_v_res.passed:
+            manifest = _read_json(resolved_bundle_dir / "handoff_manifest.json", {}) or {}
+            commit_c = cand_v_res.commit_c or str(
+                manifest.get("commit_sha")
+                or (in_flight.get("commit_c") if isinstance(in_flight, dict) else "")
+                or ""
+            )
+            v_res = cand_v_res
+            reused_existing = True
 
-    if not v_res.passed:
-        loop_state["formal_run_in_flight"] = None
-        _save_loop_state_and_seal(resolved_case_dir, loop_state, seal_root=resolved_seal_root)
-        await route_failure_to_debug_fix(
-            resolved_case_dir,
-            round_id,
-            attempt_id,
-            failed_stage=S4_FORMAL,
-            gate_code=v_res.gate_code or G15_FORMAL_CONTRACT_VIOLATION,
-            raw_log_dir=s4_log_dir,
-            error_summary="; ".join(v_res.violations) or "formal_e2e contract check failed",
-            failure_category="FORMAL_CONTRACT_FAIL",
-            repo_root=resolved_repo,
-            seal_root=resolved_seal_root,
-            hooks=hooks,
-        )
-        return FormalOutcome(audit_verdict="CRASHED")
+    if not reused_existing:
+        try:
+            commit_c, manifest, v_res = await _execute_six_step_formal_run(
+                resolved_case_dir,
+                spec,
+                loop_state,
+                bundle_dir=resolved_bundle_dir,
+                run_dir=s4_run_dir,
+                run_id=run_id,
+                run_tag=run_tag,
+                round_id=round_id,
+                attempt_id=attempt_id,
+                seal_root=resolved_seal_root,
+                repo_root=resolved_repo,
+                hooks=hooks,
+            )
+        except GateError as exc:
+            loop_state["formal_run_in_flight"] = None
+            _save_loop_state_and_seal(resolved_case_dir, loop_state, seal_root=resolved_seal_root)
+            await route_failure_to_debug_fix(
+                resolved_case_dir,
+                round_id,
+                attempt_id,
+                failed_stage=S4_FORMAL,
+                gate_code=exc.gate_code,
+                raw_log_dir=s4_log_dir,
+                error_summary=exc.detail,
+                failure_category="FORMAL_CONTRACT_FAIL",
+                repo_root=resolved_repo,
+                seal_root=resolved_seal_root,
+                hooks=hooks,
+            )
+            return FormalOutcome(audit_verdict="CRASHED")
+        except Exception as exc:  # noqa: BLE001
+            loop_state["formal_run_in_flight"] = None
+            _save_loop_state_and_seal(resolved_case_dir, loop_state, seal_root=resolved_seal_root)
+            await route_failure_to_debug_fix(
+                resolved_case_dir,
+                round_id,
+                attempt_id,
+                failed_stage=S4_FORMAL,
+                gate_code=G15_FORMAL_CONTRACT_VIOLATION,
+                raw_log_dir=s4_log_dir,
+                error_summary=f"S4 formal benchmark crashed: {exc}",
+                failure_category="RUNTIME_CRASH",
+                repo_root=resolved_repo,
+                seal_root=resolved_seal_root,
+                hooks=hooks,
+            )
+            return FormalOutcome(audit_verdict="CRASHED")
+
+        if not v_res.passed:
+            loop_state["formal_run_in_flight"] = None
+            _save_loop_state_and_seal(resolved_case_dir, loop_state, seal_root=resolved_seal_root)
+            await route_failure_to_debug_fix(
+                resolved_case_dir,
+                round_id,
+                attempt_id,
+                failed_stage=S4_FORMAL,
+                gate_code=v_res.gate_code or G15_FORMAL_CONTRACT_VIOLATION,
+                raw_log_dir=s4_log_dir,
+                error_summary="; ".join(v_res.violations) or "formal_e2e contract check failed",
+                failure_category="FORMAL_CONTRACT_FAIL",
+                repo_root=resolved_repo,
+                seal_root=resolved_seal_root,
+                hooks=hooks,
+            )
+            return FormalOutcome(audit_verdict="CRASHED")
+
+    assert v_res is not None
+
+    # Persist AWAITING_AUDIT before invoking zero-memory auditor (NEVER append S4_FORMAL_PASS before audit!).
+    in_flight_doc = dict(loop_state.get("formal_run_in_flight") or {})
+    in_flight_doc.update(
+        {
+            "run_id": run_id,
+            "run_tag": run_tag,
+            "round": round_id,
+            "attempt": attempt_id,
+            "run_dir": str(s4_run_dir.relative_to(resolved_case_dir)),
+            "bundle_dir": str(resolved_bundle_dir.relative_to(resolved_case_dir)),
+            "commit_c": commit_c,
+            "phase": "AWAITING_AUDIT",
+            "measurement_completed_at": in_flight_doc.get("measurement_completed_at")
+            or _utc_now_iso(),
+        }
+    )
+    loop_state["formal_run_in_flight"] = in_flight_doc
+    _save_loop_state_and_seal(resolved_case_dir, loop_state, seal_root=resolved_seal_root)
 
     # Post-run Step 7: Issue one-time audit token and invoke PERMANENT ZERO-MEMORY auditor.
     audit_token = state_store.issue_or_consume_audit_token(
@@ -2667,10 +3211,23 @@ async def run_formal_bench(
     final_verdict: Literal["PASS", "REJECT"] = "PASS" if audit_passed else "REJECT"
     receipt_sha256 = _sha256_file(audit_receipt_path) if audit_receipt_path.exists() else None
 
-    # Compute metrics, SLA, and champion comparison (each at its own optimal operating point).
+    # Compute metrics, single-source SLA, verified actual concurrency, and verified accuracy score.
     tok_s_per_unit = float(v_res.metrics.get("tok_s_per_unit", 0.0))
-    sla_satisfied = _evaluate_sla_satisfied(spec, v_res.metrics)
-    locked_op = manifest.get("locked_operating_point") or {}
+    sla_satisfied = _call_evaluate_sla_tiers(v_res.metrics, spec)
+    locked_op = dict(manifest.get("locked_operating_point") or {})
+    verified_concurrency = _extract_verified_concurrency(v_res.metrics)
+    if verified_concurrency is not None:
+        locked_op["concurrency"] = verified_concurrency
+        locked_op["candidate_concurrency"] = verified_concurrency
+
+    acc_gate = _call_verify_accuracy_gates(
+        resolved_bundle_dir,
+        spec,
+        loop_state,
+        mode="s3_gate",
+        case_dir=resolved_case_dir,
+    )
+    verified_accuracy_score = float(acc_gate.cand_acc) if acc_gate.passed else 0.0
 
     prev_champ = loop_state.get("best_champion")
     is_new_champion = False
@@ -2688,9 +3245,11 @@ async def run_formal_bench(
             )
             is_new_champion = bool(cmp_res["candidate_beats_baseline"])
 
-    # Unconditional 100% honest ledger append for EVERY contract-valid completed formal run!
+    # Unconditional 100% honest ledger append ONCE after post-run audit verdict is known.
     wave_manifest = _read_json(round_dir / "wave_manifest.json", {}) or {}
-    base_trunk_sha = (wave_manifest.get("base_trunk") or {}).get("commit_sha")
+    base_trunk_sha = (wave_manifest.get("base_trunk") or {}).get("commit_sha") or (
+        wave_manifest.get("base_trunk") or {}
+    ).get("commit")
     ledger_entry: dict[str, Any] = {
         "schema_version": "rsi.e2e_ledger_entry.v1",
         "run_id": run_id,
@@ -2705,23 +3264,21 @@ async def run_formal_bench(
         "physical_device_count": v_res.physical_device_count,
         "sla_satisfied": sla_satisfied,
         "formal_metrics": v_res.metrics,
-        "accuracy_score": float(
-            (_read_json(resolved_bundle_dir / "abba_verdict.json", {}) or {}).get(
-                "accuracy_score", 0.0
-            )
-            or 0.0
-        ),
+        "accuracy_score": verified_accuracy_score,
         "audit_verdict": final_verdict,
         "audit_receipt_sha256": receipt_sha256,
         "run_dir": str(s4_run_dir.relative_to(resolved_case_dir)),
         "recorded_at": _utc_now_iso(),
     }
-    ledger_sha = state_store.append_ledger_entry(
-        resolved_case_dir,
-        resolved_seal_root,
-        case_instance_id,
-        ledger_entry,
-    )
+    if _ledger_has_final_run_id(resolved_case_dir, run_id):
+        ledger_sha = ""
+    else:
+        ledger_sha = state_store.append_ledger_entry(
+            resolved_case_dir,
+            resolved_seal_root,
+            case_instance_id,
+            ledger_entry,
+        )
     loop_state["formal_run_in_flight"] = None
 
     if not audit_passed:
@@ -2828,11 +3385,15 @@ async def _default_remote_probe(
     nodes: list[str],
     run_tag: str,
     repo_root: Path,
+    spec: dict[str, Any] | None = None,
+    case_dir: Path | None = None,
+    engine_log_dir: Path | None = None,
 ) -> dict[str, Any]:
     tool_path = repo_root / "tools" / "managed_cluster_exec.py"
     if not tool_path.exists() or not nodes:
         return {"alive": False, "healthy": False}
-    proc = await asyncio.create_subprocess_exec(
+
+    argv: list[str] = [
         sys.executable,
         str(tool_path),
         "--probe-only",
@@ -2840,6 +3401,26 @@ async def _default_remote_probe(
         ",".join(nodes),
         "--run-tag",
         run_tag,
+    ]
+    if hasattr(wave_scheduler, "_resolve_cluster_exec_options"):
+        cfg_path, jump_tpl, probe_cmd, cleanup_tpl, _ = (
+            wave_scheduler._resolve_cluster_exec_options(
+                spec=spec,
+                case_dir=case_dir,
+                engine_log_dir=engine_log_dir,
+            )
+        )
+        if cfg_path is not None:
+            argv.extend(["--config", str(cfg_path)])
+        if jump_tpl:
+            argv.extend(["--jump-cmd-template", jump_tpl])
+        if probe_cmd:
+            argv.extend(["--idle-probe-cmd", probe_cmd])
+        if cleanup_tpl:
+            argv.extend(["--cleanup-cmd-template", cleanup_tpl])
+
+    proc = await asyncio.create_subprocess_exec(
+        *argv,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
@@ -2884,6 +3465,37 @@ async def _reconcile_interrupted_formal_run_async(
     round_id = int(in_flight.get("round", loop_state.get("current_round", 1)) or 1)
     attempt_id = int(in_flight.get("attempt", loop_state.get("current_attempt", 1)) or 1)
     commit_c = in_flight.get("commit_c")
+    phase = str(in_flight.get("phase") or "").upper()
+    is_s4_run = (
+        round_id >= 1 or str(loop_state.get("stage") or "") == S4_FORMAL or run_dir.name == "s4_run"
+    )
+
+    # Idempotency guard: if a final ledger entry for this run_id already exists, just clear flag.
+    if run_id and _ledger_has_final_run_id(resolved_case_dir, run_id):
+        loop_state["formal_run_in_flight"] = None
+        _save_loop_state_and_seal(resolved_case_dir, loop_state, seal_root=resolved_seal_root)
+        return "NOOP"
+
+    # Two-phase post-measurement / pre-audit recovery:
+    # NEVER fabricate an un-audited S4_FORMAL_PASS ledger entry and NEVER re-run the formal bench!
+    if phase == "AWAITING_AUDIT":
+        v_check = _call_verify_bundle(
+            run_dir,
+            spec,
+            loop_state,
+            mode="formal_e2e",
+            case_dir=resolved_case_dir,
+        )
+        if v_check.passed:
+            if is_s4_run:
+                loop_state["stage"] = S4_FORMAL
+            in_flight_keep = dict(in_flight)
+            in_flight_keep["phase"] = "AWAITING_AUDIT"
+            if v_check.commit_c:
+                in_flight_keep["commit_c"] = v_check.commit_c
+            loop_state["formal_run_in_flight"] = in_flight_keep
+            _save_loop_state_and_seal(resolved_case_dir, loop_state, seal_root=resolved_seal_root)
+            return "RECOVERED_FROM_RAW"
 
     bounded_timeout = min(max(float(probe_timeout_s), 0.1), 30.0)
     try:
@@ -2902,7 +3514,14 @@ async def _reconcile_interrupted_formal_run_async(
             )
         else:
             probe_res = await asyncio.wait_for(
-                _default_remote_probe(nodes=nodes, run_tag=run_tag, repo_root=resolved_repo),
+                _default_remote_probe(
+                    nodes=nodes,
+                    run_tag=run_tag,
+                    repo_root=resolved_repo,
+                    spec=spec,
+                    case_dir=resolved_case_dir,
+                    engine_log_dir=run_dir / "engine_logs",
+                ),
                 timeout=bounded_timeout,
             )
     except TimeoutError:
@@ -2919,9 +3538,33 @@ async def _reconcile_interrupted_formal_run_async(
             await _maybe_await(wait_fn())
         return "REATTACHED"
 
-    # Case B1 (Exception 3): Remote exited, check if complete raw export can be recovered to ledger.
+    # Case B1 (Exception 3): Remote exited, check if complete raw export can be recovered.
     recovered_entry = _call_recover_uncommitted_export(run_dir, resolved_case_dir, spec, loop_state)
     if recovered_entry is not None:
+        if is_s4_run:
+            # S4 formal runs MUST still pass independent zero-memory auditor before S4_FORMAL_PASS!
+            # Transition in-flight marker to AWAITING_AUDIT so run_formal_bench resumes directly
+            # at auditor without launching the formal benchmark a second time.
+            upgraded = dict(in_flight)
+            upgraded.update(
+                {
+                    "run_id": run_id,
+                    "run_tag": run_tag,
+                    "round": round_id,
+                    "attempt": attempt_id,
+                    "run_dir": run_dir_rel,
+                    "commit_c": recovered_entry.get("commit_sha") or commit_c,
+                    "phase": "AWAITING_AUDIT",
+                    "measurement_completed_at": upgraded.get("measurement_completed_at")
+                    or _utc_now_iso(),
+                }
+            )
+            loop_state["stage"] = S4_FORMAL
+            loop_state["formal_run_in_flight"] = upgraded
+            _save_loop_state_and_seal(resolved_case_dir, loop_state, seal_root=resolved_seal_root)
+            return "RECOVERED_FROM_RAW"
+
+        # Exempt Y0 baseline recovery (no S4 auditor required unless boot_fix applied).
         recovered_entry["recovered_from_raw"] = True
         state_store.append_ledger_entry(
             resolved_case_dir,
@@ -2945,6 +3588,8 @@ async def _reconcile_interrupted_formal_run_async(
         engine_log_dir=engine_log_dir,
         quarantined_nodes=quarantined,
         cluster_exec_fn=hooks.cluster_exec_fn if hooks else None,
+        spec=spec,
+        case_dir=resolved_case_dir,
         repo_root=resolved_repo,
     )
     if cleanup_receipt.newly_quarantined:

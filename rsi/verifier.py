@@ -7,6 +7,7 @@ import json
 import math
 import re
 import zlib
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -716,10 +717,12 @@ def _extract_subset_metadata(
     long_ctx_ids: set[str] = set()
     long_threshold = int(subset_lock.get("long_context_threshold", 0) or 0)
 
-    raw_gold = subset_lock.get("gold_labels")
-    if isinstance(raw_gold, dict):
-        for k, v in raw_gold.items():
-            gold_labels[str(k)] = v
+    for gold_key in ("gold_labels", "gold_answers", "expected_answers", "answers"):
+        raw_gold = subset_lock.get(gold_key)
+        if isinstance(raw_gold, dict):
+            for k, v in raw_gold.items():
+                if v is not None:
+                    gold_labels.setdefault(str(k), v)
 
     raw_questions = subset_lock.get("questions")
     if isinstance(raw_questions, list):
@@ -773,16 +776,58 @@ def _normalize_answer(val: Any) -> str:
 
 
 def _evaluate_gold_correct(record: dict[str, Any], gold_answer: Any) -> bool:
+    if gold_answer is None:
+        return False
+    g_norm = _normalize_answer(gold_answer)
     for pred_key in ("predicted_answer", "answer", "prediction"):
         if pred_key in record and record[pred_key] is not None:
-            return _normalize_answer(record[pred_key]) == _normalize_answer(gold_answer)
-    if isinstance(record.get("correct"), bool):
-        return record["correct"]
+            return _normalize_answer(record[pred_key]) == g_norm
     resp = record.get("response_text")
-    if isinstance(resp, str) and gold_answer is not None:
-        g_norm = _normalize_answer(gold_answer)
+    if isinstance(resp, str):
         r_norm = _normalize_answer(resp)
-        return r_norm == g_norm or (bool(g_norm) and g_norm in r_norm)
+        if r_norm == g_norm:
+            return True
+        if g_norm:
+            left_b = r"(?<!\w)" if g_norm[0].isalnum() else ""
+            right_b = r"(?!\w)" if g_norm[-1].isalnum() else ""
+            return re.search(f"{left_b}{re.escape(g_norm)}{right_b}", r_norm) is not None
+    return False
+
+
+def _resolve_record_correct(
+    record: dict[str, Any],
+    qid: str,
+    gold_labels: dict[str, Any],
+    violations: list[str],
+    *,
+    role_label: str,
+) -> bool:
+    claimed_correct: bool | None = None
+    has_correct_key = "correct" in record
+    if has_correct_key:
+        raw_correct = record["correct"]
+        if isinstance(raw_correct, bool):
+            claimed_correct = raw_correct
+        else:
+            violations.append(
+                f"{role_label} record {qid} has non-boolean 'correct' field: "
+                f"{raw_correct!r} (type={type(raw_correct).__name__})"
+            )
+
+    if qid in gold_labels and gold_labels[qid] is not None:
+        recomputed = _evaluate_gold_correct(record, gold_labels[qid])
+        if claimed_correct is not None and claimed_correct != recomputed:
+            violations.append(
+                f"{role_label} record {qid} contradictory 'correct' claim vs gold answer: "
+                f"claimed={claimed_correct}, recomputed={recomputed}"
+            )
+        return recomputed
+
+    if claimed_correct is not None:
+        return claimed_correct
+
+    if not has_correct_key:
+        violations.append(f"missing gold label and boolean 'correct' for {role_label} {qid}")
     return False
 
 
@@ -939,14 +984,10 @@ def verify_paired_accuracy(
         else:
             correct_cnt = 0
             for qid, rec in cand_by_id.items():
-                if qid in gold_labels:
-                    if _evaluate_gold_correct(rec, gold_labels[qid]):
-                        correct_cnt += 1
-                elif isinstance(rec.get("correct"), bool):
-                    if rec["correct"]:
-                        correct_cnt += 1
-                else:
-                    violations.append(f"missing gold label and boolean 'correct' for {qid}")
+                if _resolve_record_correct(
+                    rec, qid, gold_labels, violations, role_label="candidate"
+                ):
+                    correct_cnt += 1
             cand_acc = correct_cnt / total_cand
 
         min_gold_acc = (
@@ -1027,8 +1068,20 @@ def verify_paired_accuracy(
                 f"{missing_vs_base[:5]}"
             )
 
-    base_correct_cnt = sum(1 for qid in paired_ids if bool(base_by_id[qid].get("correct")))
-    cand_correct_cnt = sum(1 for qid in paired_ids if bool(cand_by_id[qid].get("correct")))
+    base_ok_map: dict[str, bool] = {
+        qid: _resolve_record_correct(
+            base_by_id[qid], qid, gold_labels, violations, role_label="baseline"
+        )
+        for qid in paired_ids
+    }
+    cand_ok_map: dict[str, bool] = {
+        qid: _resolve_record_correct(
+            cand_by_id[qid], qid, gold_labels, violations, role_label="candidate"
+        )
+        for qid in paired_ids
+    }
+    base_correct_cnt = sum(1 for qid in paired_ids if base_ok_map[qid])
+    cand_correct_cnt = sum(1 for qid in paired_ids if cand_ok_map[qid])
     base_acc = base_correct_cnt / len(paired_ids)
     cand_acc = cand_correct_cnt / len(paired_ids)
 
@@ -1046,16 +1099,8 @@ def verify_paired_accuracy(
 
     # Long-context subset net loss: <= max(2, 3%).
     paired_long = [qid for qid in paired_ids if qid in long_ctx_ids]
-    long_regressions = sum(
-        1
-        for qid in paired_long
-        if bool(base_by_id[qid].get("correct")) and not bool(cand_by_id[qid].get("correct"))
-    )
-    long_improvements = sum(
-        1
-        for qid in paired_long
-        if not bool(base_by_id[qid].get("correct")) and bool(cand_by_id[qid].get("correct"))
-    )
+    long_regressions = sum(1 for qid in paired_long if base_ok_map[qid] and not cand_ok_map[qid])
+    long_improvements = sum(1 for qid in paired_long if not base_ok_map[qid] and cand_ok_map[qid])
     long_ctx_net_loss = long_regressions - long_improvements
     if paired_long:
         max_long_abs = float(
@@ -1205,12 +1250,98 @@ def _check_mismatched_concurrency(comparison: dict[str, Any] | None) -> list[str
     return violations
 
 
+def _extract_positive_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value > 0:
+        return value
+    if isinstance(value, float) and math.isfinite(value) and value > 0 and value.is_integer():
+        return int(value)
+    return None
+
+
+def _extract_locked_concurrency(
+    run_invocation: dict[str, Any] | None,
+    meta_data: dict[str, Any] | None,
+) -> int | None:
+    for src in (run_invocation, meta_data):
+        if not isinstance(src, dict):
+            continue
+        for op_key in ("locked_operating_point", "operating_point"):
+            op = src.get(op_key)
+            if isinstance(op, dict):
+                for ck in (
+                    "candidate_concurrency",
+                    "concurrency",
+                    "concurrency_c_star",
+                    "selected_concurrency",
+                ):
+                    c = _extract_positive_int(op.get(ck))
+                    if c is not None:
+                        return c
+        for direct_k in (
+            "locked_concurrency",
+            "expected_concurrency",
+            "candidate_concurrency",
+            "selected_concurrency",
+        ):
+            c = _extract_positive_int(src.get(direct_k))
+            if c is not None:
+                return c
+    return None
+
+
+def _extract_export_request_count(export: NormalizedBenchExport) -> int | None:
+    raw_cnt = getattr(export, "request_count", None)
+    if isinstance(raw_cnt, int) and not isinstance(raw_cnt, bool) and raw_cnt >= 0:
+        return raw_cnt
+    exp_metrics = getattr(export, "metrics", None)
+    if isinstance(exp_metrics, Mapping):
+        for k in ("request_count", "completed_request_count"):
+            v = exp_metrics.get(k)
+            if _is_number(v) and float(v) >= 0:
+                return round(float(v))
+    return None
+
+
+def _parse_window_threshold(raw: Any) -> tuple[str, float] | None:
+    """Parse `duration_or_request_count` into `('duration'|'requests'|'either', float)`."""
+    if _is_number(raw) and float(raw) > 0:
+        return ("either", float(raw))
+    if isinstance(raw, str):
+        s = raw.strip().lower()
+        if not s:
+            return None
+        m_dur = re.match(
+            r"^(\d+(?:\.\d+)?)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hour|hours)$",
+            s,
+        )
+        if m_dur:
+            val = float(m_dur.group(1))
+            u = m_dur.group(2)
+            mult = 1.0 if u.startswith("s") else (60.0 if u.startswith("m") else 3600.0)
+            if val > 0:
+                return ("duration", val * mult)
+        m_req = re.match(r"^(\d+(?:\.\d+)?)\s*(req|reqs|request|requests|prompts?)$", s)
+        if m_req:
+            val = float(m_req.group(1))
+            if val > 0:
+                return ("requests", val)
+        m_num = re.match(r"^(\d+(?:\.\d+)?)$", s)
+        if m_num:
+            val = float(m_num.group(1))
+            if val > 0:
+                return ("either", val)
+    return None
+
+
 def verify_formal_contract(
     export: NormalizedBenchExport,
     pre_score_cache_zero: dict[str, Any] | None,
     spec: dict[str, Any],
     *,
     run_invocation: dict[str, Any] | None = None,
+    meta_data: dict[str, Any] | None = None,
     user_confirmed_short_drill: bool = False,
     reported_device_count: int | None = None,
     baseline_comparison: dict[str, Any] | None = None,
@@ -1261,18 +1392,70 @@ def verify_formal_contract(
         or window_cfg.get("user_confirmed_short_drill")
         or window_cfg.get("allow_short_window_drill")
     )
+    obs_req_count = _extract_export_request_count(export)
     if not allow_short:
         if export.submission_valid is not True:
             violations.append(
                 "formal window rejected: submission_valid is False without user-confirmed short "
                 "drill override"
             )
-        min_dur = window_cfg.get("min_duration_s") or window_cfg.get("duration_s")
-        if _is_number(min_dur) and float(min_dur) > 0 and export.duration_s < float(min_dur) * 0.95:
+        explicit_dur_candidates = (
+            window_cfg.get("min_duration_s"),
+            window_cfg.get("duration_s"),
+            window_cfg.get("duration_sec"),
+            window_cfg.get("formal_duration_sec"),
+            bench_cfg.get("duration_sec"),
+            bench_cfg.get("formal_duration_sec"),
+        )
+        min_dur = next(
+            (float(v) for v in explicit_dur_candidates if _is_number(v) and float(v) > 0),
+            None,
+        )
+        if min_dur is not None and export.duration_s < min_dur * 0.95:
             violations.append(
                 f"formal window duration too short: observed {export.duration_s:.2f}s < "
-                f"required {float(min_dur):.2f}s"
+                f"required {min_dur:.2f}s"
             )
+
+        explicit_req_candidates = (
+            window_cfg.get("min_request_count"),
+            window_cfg.get("request_count"),
+            bench_cfg.get("min_request_count"),
+        )
+        min_req = next(
+            (float(v) for v in explicit_req_candidates if _is_number(v) and float(v) > 0),
+            None,
+        )
+        if min_req is not None and (obs_req_count is None or obs_req_count < min_req * 0.95):
+            violations.append(
+                f"formal window request_count too small: observed {obs_req_count} < "
+                f"required {min_req:.0f}"
+            )
+
+        raw_dur_or_req = window_cfg.get("duration_or_request_count")
+        if raw_dur_or_req is None:
+            raw_dur_or_req = bench_cfg.get("duration_or_request_count")
+        parsed_dor = _parse_window_threshold(raw_dur_or_req)
+        if parsed_dor is not None:
+            dor_kind, dor_val = parsed_dor
+            dur_ok = export.duration_s >= dor_val * 0.95
+            req_ok = obs_req_count is not None and obs_req_count >= dor_val * 0.95
+            if dor_kind == "duration" and not dur_ok:
+                violations.append(
+                    f"formal window duration_or_request_count unmet: observed duration "
+                    f"{export.duration_s:.2f}s < required {dor_val:.2f}s"
+                )
+            elif dor_kind == "requests" and not req_ok:
+                violations.append(
+                    f"formal window duration_or_request_count unmet: observed request_count "
+                    f"{obs_req_count} < required {dor_val:.0f}"
+                )
+            elif dor_kind == "either" and not (dur_ok or req_ok):
+                violations.append(
+                    f"formal window duration_or_request_count unmet: observed duration="
+                    f"{export.duration_s:.2f}s, request_count={obs_req_count} < required "
+                    f"{dor_val:.2f}"
+                )
 
     # 3. Zero-cache start verification (default True for formal runs unless explicitly disabled).
     zc_flags = [
@@ -1327,6 +1510,19 @@ def verify_formal_contract(
                 f"(contract_devices={expected_devices})"
             )
 
+    # 4.5 Locked operating-point concurrency consistency check.
+    locked_c = _extract_locked_concurrency(run_invocation, meta_data)
+    if locked_c is not None:
+        if export.concurrency <= 0:
+            violations.append(
+                f"formal concurrency missing from export (expected locked concurrency={locked_c})"
+            )
+        elif export.concurrency != locked_c:
+            violations.append(
+                f"formal concurrency mismatch vs locked operating point: "
+                f"observed={export.concurrency} != locked={locked_c}"
+            )
+
     # 5. Anti-cheat mismatched concurrency comparison check.
     violations.extend(_check_mismatched_concurrency(baseline_comparison))
     if isinstance(run_invocation, dict) and isinstance(
@@ -1334,17 +1530,27 @@ def verify_formal_contract(
     ):
         violations.extend(_check_mismatched_concurrency(run_invocation["baseline_comparison"]))
 
-    metrics = {
-        "total_tok_s": export.total_tok_s,
-        "tok_s_per_unit": export.tok_s_per_unit,
-        "ttft_ms": export.ttft_ms,
-        "tpot_ms": export.tpot_ms,
-        "itl_ms": export.itl_ms,
-        "duration_s": export.duration_s,
-        "concurrency": float(export.concurrency),
-        "error_rate": export.error_rate,
-        "warmup_request_count": float(export.warmup_request_count),
-    }
+    metrics: dict[str, float] = {}
+    exp_metrics = getattr(export, "metrics", None)
+    if isinstance(exp_metrics, Mapping):
+        for mk, mv in exp_metrics.items():
+            if _is_number(mv):
+                metrics[str(mk)] = float(mv)
+    metrics.update(
+        {
+            "total_tok_s": export.total_tok_s,
+            "tok_s_per_unit": export.tok_s_per_unit,
+            "ttft_ms": export.ttft_ms,
+            "tpot_ms": export.tpot_ms,
+            "itl_ms": export.itl_ms,
+            "duration_s": export.duration_s,
+            "concurrency": float(export.concurrency),
+            "error_rate": export.error_rate,
+            "warmup_request_count": float(export.warmup_request_count),
+        }
+    )
+    if obs_req_count is not None:
+        metrics["request_count"] = float(obs_req_count)
 
     passed = len(violations) == 0
     return BundleVerificationResult(
@@ -1681,30 +1887,67 @@ def _collect_s3_activation_proofs(
     s3_dir: Path,
     hm_data: dict[str, Any],
     abba_data: dict[str, Any],
+    *,
+    wave_manifest: dict[str, Any] | None = None,
 ) -> list[tuple[Path, dict[str, Any]]]:
+    """Collect all activation proofs for S3 and ALWAYS bind verification strictly to `s3_dir`."""
     proofs: list[tuple[Path, dict[str, Any]]] = []
+    seen_keys: set[str] = set()
+
+    def _add_proof(ps: dict[str, Any]) -> None:
+        try:
+            dedup_key = json.dumps(ps, sort_keys=True, ensure_ascii=False)
+        except TypeError:
+            dedup_key = repr(ps)
+        if dedup_key not in seen_keys:
+            seen_keys.add(dedup_key)
+            proofs.append((s3_dir, ps))
 
     for src in (hm_data, abba_data):
         if isinstance(src.get("activation_proof"), dict):
-            proofs.append((s3_dir, src["activation_proof"]))
+            _add_proof(src["activation_proof"])
         if isinstance(src.get("activation_proofs"), list):
             for item in src["activation_proofs"]:
                 if isinstance(item, dict):
-                    proofs.append((s3_dir, item))
+                    _add_proof(item)
 
-    if not proofs:
-        merged_ids = hm_data.get("merged_task_ids")
-        attempt_dir = s3_dir.parent
-        if isinstance(merged_ids, list):
-            for tid in merged_ids:
-                task_dir = attempt_dir / "module_runs" / str(tid)
-                wr_data, wr_err = _load_json_safe(task_dir / "worker_result.json")
-                if wr_err is None and isinstance(wr_data, dict):
-                    ps = wr_data.get("activation_proof")
-                    if isinstance(ps, dict):
-                        # Verify against s3_dir if s3 has engine_logs, else fall back to task_dir.
-                        target_dir = s3_dir if (s3_dir / "engine_logs").is_dir() else task_dir
-                        proofs.append((target_dir, ps))
+    merged_raw = (
+        hm_data.get("merged_task_ids")
+        if "merged_task_ids" in hm_data
+        else hm_data.get("merged_tasks")
+    )
+    attempt_dir = s3_dir.parent
+    wm_tasks_by_id: dict[str, dict[str, Any]] = {}
+    wm_obj = wave_manifest
+    if wm_obj is None:
+        loaded_wm, wm_err = _load_json_safe(attempt_dir / "wave_manifest.json")
+        if wm_err is None and isinstance(loaded_wm, dict):
+            wm_obj = loaded_wm
+    if isinstance(wm_obj, dict) and isinstance(wm_obj.get("tasks"), list):
+        for t in wm_obj["tasks"]:
+            if isinstance(t, dict):
+                tid_str = str(t.get("task_id") or "").strip()
+                if tid_str:
+                    wm_tasks_by_id[tid_str] = t
+
+    if isinstance(merged_raw, list):
+        for raw_tid in merged_raw:
+            tid = str(raw_tid).strip()
+            if not tid:
+                continue
+            task_dir = attempt_dir / "module_runs" / tid
+            wr_data, wr_err = _load_json_safe(task_dir / "worker_result.json")
+            if wr_err is None and isinstance(wr_data, dict):
+                if isinstance(wr_data.get("activation_proof"), dict):
+                    _add_proof(wr_data["activation_proof"])
+                if isinstance(wr_data.get("activation_proofs"), list):
+                    for item in wr_data["activation_proofs"]:
+                        if isinstance(item, dict):
+                            _add_proof(item)
+            wm_task = wm_tasks_by_id.get(tid)
+            if isinstance(wm_task, dict) and isinstance(wm_task.get("activation_proof"), dict):
+                _add_proof(wm_task["activation_proof"])
+
     return proofs
 
 
@@ -1763,11 +2006,151 @@ def _verify_s3_gate(
 
         op = hm_data.get("locked_operating_point")
         if not isinstance(op, dict) or not (
-            isinstance(op.get("candidate_concurrency"), int) and op["candidate_concurrency"] > 0
+            isinstance(op.get("candidate_concurrency"), int)
+            and not isinstance(op.get("candidate_concurrency"), bool)
+            and op["candidate_concurrency"] > 0
         ):
             violations.append(
                 "handoff_manifest.locked_operating_point missing positive candidate_concurrency"
             )
+
+    # Cross-check merged_task_ids against sibling wave_manifest.json and module_runs/<tid>.
+    wm_data: dict[str, Any] | None = None
+    wm_path = run_path.parent / "wave_manifest.json"
+    if wm_path.is_file():
+        loaded_wm, wm_err = _load_json_safe(wm_path)
+        if wm_err is not None or not isinstance(loaded_wm, dict):
+            violations.append(f"invalid wave_manifest.json: {wm_err}")
+        else:
+            wm_data = loaded_wm
+            raw_merged = (
+                hm_data.get("merged_task_ids")
+                if "merged_task_ids" in hm_data
+                else hm_data.get("merged_tasks")
+            )
+            merged_ids: list[str] = []
+            if not isinstance(raw_merged, list) or any(
+                not isinstance(x, str) or not x.strip() for x in raw_merged
+            ):
+                violations.append(
+                    "handoff_manifest.merged_task_ids must be a list of non-empty task_id strings"
+                )
+            else:
+                merged_ids = [x.strip() for x in raw_merged]
+                if len(set(merged_ids)) != len(merged_ids):
+                    violations.append(
+                        "handoff_manifest.merged_task_ids contains duplicate task_ids"
+                    )
+
+            wm_tasks_by_id: dict[str, dict[str, Any]] = {}
+            raw_tasks = wm_data.get("tasks")
+            if isinstance(raw_tasks, list):
+                for t in raw_tasks:
+                    if isinstance(t, dict):
+                        tid_str = str(t.get("task_id") or "").strip()
+                        if tid_str:
+                            wm_tasks_by_id[tid_str] = t
+
+            dropped_set: set[str] = set()
+            for drop_src in (
+                wm_data,
+                wm_data.get("review"),
+                wm_data.get("architect_review"),
+            ):
+                if isinstance(drop_src, dict):
+                    for dk in ("drop_and_shelve_task_ids", "shelved_task_ids"):
+                        d_list = drop_src.get(dk)
+                        if isinstance(d_list, list):
+                            dropped_set.update(
+                                x.strip() for x in d_list if isinstance(x, str) and x.strip()
+                            )
+            for tid_str, t_obj in wm_tasks_by_id.items():
+                if str(t_obj.get("status") or "").strip().upper() == "SHELVED":
+                    dropped_set.add(tid_str)
+
+            explicit_approved = {
+                tid_str
+                for tid_str, t_obj in wm_tasks_by_id.items()
+                if str(t_obj.get("status") or "").strip().upper() == "APPROVED_FOR_S3"
+                and tid_str not in dropped_set
+            }
+            top_approved_raw = wm_data.get("approved_task_ids")
+            top_approved = (
+                {x.strip() for x in top_approved_raw if isinstance(x, str) and x.strip()}
+                - dropped_set
+                if isinstance(top_approved_raw, list)
+                else set()
+            )
+            explicit_passed = {
+                tid_str
+                for tid_str, t_obj in wm_tasks_by_id.items()
+                if str(t_obj.get("status") or "").strip().upper() == "PASSED"
+                and tid_str not in dropped_set
+            }
+            if explicit_approved:
+                expected_approved = explicit_approved
+            elif top_approved:
+                expected_approved = top_approved
+            elif explicit_passed:
+                expected_approved = explicit_passed
+            else:
+                expected_approved = set()
+
+            round_intent = (
+                str(wm_data.get("round_intent") or loop_state.get("round_intent") or "")
+                .strip()
+                .lower()
+            )
+            if not merged_ids and (
+                wm_tasks_by_id
+                or expected_approved
+                or round_intent in {"perf_optimization", "architecture_bringup", ""}
+            ):
+                violations.append(
+                    "handoff_manifest.merged_task_ids must be non-empty for S3 integration"
+                )
+
+            if expected_approved and set(merged_ids) != expected_approved:
+                missing_app = sorted(expected_approved - set(merged_ids))
+                unexp_app = sorted(set(merged_ids) - expected_approved)
+                violations.append(
+                    f"handoff_manifest.merged_task_ids mismatch vs wave_manifest approved set: "
+                    f"missing={missing_app}, unexpected={unexp_app}"
+                )
+
+            for tid in merged_ids:
+                if wm_tasks_by_id and tid not in wm_tasks_by_id:
+                    violations.append(f"merged task {tid!r} is not declared in wave_manifest.json")
+                    continue
+                if tid in dropped_set:
+                    violations.append(
+                        f"merged task {tid!r} is shelved/dropped in wave_manifest.json"
+                    )
+                    continue
+                if tid in wm_tasks_by_id:
+                    t_status = str(wm_tasks_by_id[tid].get("status") or "").strip().upper()
+                    if t_status in {"SHELVED", "FAILED", "REJECTED", "DROPPED", "TIMED_OUT"}:
+                        violations.append(
+                            f"merged task {tid!r} has non-approvable status {t_status!r} "
+                            "in wave_manifest.json"
+                        )
+                        continue
+                mod_dir = run_path.parent / "module_runs" / tid
+                if not mod_dir.is_dir():
+                    violations.append(f"merged task {tid!r} missing module_runs/{tid}")
+                else:
+                    mod_res = _verify_module_bench(mod_dir, spec, loop_state, case_path)
+                    if not mod_res.passed:
+                        violations.append(
+                            f"merged task {tid!r} failed module_bench verification: "
+                            f"{'; '.join(mod_res.violations)}"
+                        )
+                        if not mod_res.activation_ok:
+                            activation_ok = False
+                            primary_gate = primary_gate or G13_ACTIVATION_PROOF_UNMET
+                        elif not mod_res.accuracy_ok:
+                            accuracy_ok = False
+                            primary_gate = primary_gate or G14_ACCURACY_OR_TAU_FAILED
 
     abba_data, abba_err = _load_json_safe(run_path / "abba_verdict.json")
     if abba_err is not None or not isinstance(abba_data, dict):
@@ -1794,7 +2177,8 @@ def _verify_s3_gate(
                 metrics[k] = float(abba_data[k])
 
     # Activation proof verification across all merged tasks / bundle proofs (G13).
-    proof_items = _collect_s3_activation_proofs(run_path, hm_data, abba_data)
+    # Always verified strictly against S3 integrated artifacts (`run_path`).
+    proof_items = _collect_s3_activation_proofs(run_path, hm_data, abba_data, wave_manifest=wm_data)
     for p_dir, p_spec in proof_items:
         act_res = verify_activation_proof(p_dir, p_spec)
         if not act_res.activated:
@@ -1896,6 +2280,7 @@ def _verify_formal_e2e(
         cache_zero,
         spec,
         run_invocation=run_invocation,
+        meta_data=meta_data if isinstance(meta_data, dict) else None,
         reported_device_count=reported_devices,
     )
     violations.extend(formal_res.violations)
@@ -1948,51 +2333,273 @@ def verify_bundle(
     raise ValueError(f"Unsupported verify_bundle mode: {mode!r}")
 
 
-def _evaluate_sla_tiers(metrics: dict[str, float], spec: dict[str, Any]) -> bool:
-    bench = spec.get("benchmark") if isinstance(spec.get("benchmark"), dict) else {}
-    sla_tiers = bench.get("sla_tiers")
-    if not isinstance(sla_tiers, list):
+_SLA_TIME_TO_MS: dict[str, float] = {
+    "ns": 1e-6,
+    "nsec": 1e-6,
+    "nanosecond": 1e-6,
+    "nanoseconds": 1e-6,
+    "us": 1e-3,
+    "usec": 1e-3,
+    "µs": 1e-3,
+    "μs": 1e-3,
+    "microsecond": 1e-3,
+    "microseconds": 1e-3,
+    "ms": 1.0,
+    "msec": 1.0,
+    "millisecond": 1.0,
+    "milliseconds": 1.0,
+    "s": 1000.0,
+    "sec": 1000.0,
+    "secs": 1000.0,
+    "second": 1000.0,
+    "seconds": 1000.0,
+    "min": 60_000.0,
+    "mins": 60_000.0,
+    "minute": 60_000.0,
+    "minutes": 60_000.0,
+}
+
+_SLA_RATIO_TO_FRAC: dict[str, float] = {
+    "%": 0.01,
+    "pct": 0.01,
+    "percent": 0.01,
+    "percentage": 0.01,
+    "ratio": 1.0,
+    "fraction": 1.0,
+}
+
+_SLA_LATENCY_PREFIXES: dict[str, str] = {
+    "time_to_first_token": "ttft",
+    "time_to_first_output_token": "ttft",
+    "ttft": "ttft",
+    "time_per_output_token": "tpot",
+    "tpot": "tpot",
+    "inter_token_latency": "itl",
+    "inter_chunk_latency": "itl",
+    "itl": "itl",
+    "request_latency": "request_latency",
+    "e2e_latency": "request_latency",
+    "http_req_duration": "request_latency",
+}
+
+_SLA_LATENCY_LONG_ALIASES: dict[str, tuple[str, ...]] = {
+    "ttft": ("ttft", "time_to_first_token", "time_to_first_output_token"),
+    "tpot": ("tpot", "time_per_output_token"),
+    "itl": ("itl", "inter_token_latency", "inter_chunk_latency"),
+    "request_latency": ("request_latency", "e2e_latency", "http_req_duration"),
+}
+
+_SLA_UNIT_SUFFIXES: tuple[tuple[str, str], ...] = (
+    ("_msec", "ms"),
+    ("_usec", "us"),
+    ("_nsec", "ns"),
+    ("_sec", "s"),
+    ("_ms", "ms"),
+    ("_us", "us"),
+    ("_ns", "ns"),
+    ("_s", "s"),
+    ("_percent", "%"),
+    ("_pct", "%"),
+)
+
+
+def _strip_sla_unit_suffix(name: str) -> tuple[str, str]:
+    for suffix, unit in _SLA_UNIT_SUFFIXES:
+        if name.endswith(suffix) and len(name) > len(suffix):
+            return name[: -len(suffix)], unit
+    return name, ""
+
+
+def _parse_sla_metric_identity(raw_metric: str, explicit_unit: str) -> tuple[str, str, str, str]:
+    """Return `(kind, canonical_stem, percentile_or_empty, effective_unit)`.
+
+    `kind` is one of `"latency"`, `"ratio"`, or `"other"`.
+    """
+    m = raw_metric.strip().lower()
+    stem, suffix_unit = _strip_sla_unit_suffix(m)
+    eff_unit = explicit_unit.strip().lower() or suffix_unit
+
+    if stem in {"error_rate", "request_error_rate"} or stem.endswith("_error_rate"):
+        return ("ratio", "error_rate", "", eff_unit or "ratio")
+
+    # Match `<latency_base>` or `<latency_base>_<pXX|min|max|avg|mean>`.
+    pct = ""
+    base = stem
+    m_pct = re.match(r"^(.+?)_(p\d+|min|max|avg|mean|median)$", stem)
+    if m_pct:
+        cand_base, cand_stat = m_pct.group(1), m_pct.group(2)
+        if cand_base in _SLA_LATENCY_PREFIXES or "latency" in cand_base:
+            base = cand_base
+            pct = (
+                ""
+                if cand_stat in {"avg", "mean"}
+                else ("p50" if cand_stat == "median" else cand_stat)
+            )
+
+    if base in _SLA_LATENCY_PREFIXES:
+        fam = _SLA_LATENCY_PREFIXES[base]
+        return ("latency", fam, pct, eff_unit or "ms")
+    if "latency" in base or (eff_unit in _SLA_TIME_TO_MS):
+        return ("latency", base, pct, eff_unit or "ms")
+    if eff_unit in _SLA_RATIO_TO_FRAC:
+        return ("ratio", stem, "", eff_unit)
+    return ("other", stem, "", eff_unit)
+
+
+def _lookup_sla_observed(
+    metrics: Mapping[str, Any],
+    kind: str,
+    stem: str,
+    pct: str,
+    raw_metric: str,
+) -> float | None:
+    if kind == "latency":
+        bases = _SLA_LATENCY_LONG_ALIASES.get(stem, (stem,))
+        candidates: list[tuple[str, float]] = []
+        for b in bases:
+            full = f"{b}_{pct}" if pct else b
+            candidates.append((f"{full}_ms", 1.0))
+            candidates.append((f"{full}_msec", 1.0))
+            candidates.append((f"{full}_s", 1000.0))
+            candidates.append((f"{full}_sec", 1000.0))
+            candidates.append((f"{full}_us", 1e-3))
+            candidates.append((f"{full}_usec", 1e-3))
+            candidates.append((f"{full}_ns", 1e-6))
+            candidates.append((f"{full}_nsec", 1e-6))
+            # Adapter-normalized long keys like `time_to_first_token_p99` are already in ms.
+            candidates.append((full, 1.0))
+        if raw_metric:
+            raw_stem, raw_u = _strip_sla_unit_suffix(raw_metric.strip().lower())
+            if raw_u in _SLA_TIME_TO_MS:
+                candidates.append((raw_metric.strip().lower(), _SLA_TIME_TO_MS[raw_u]))
+            elif raw_stem:
+                candidates.append((raw_metric.strip().lower(), 1.0))
+        for k, scale in candidates:
+            if k in metrics:
+                val = metrics[k]
+                return float(val) * scale if _is_number(val) else None
+        return None
+
+    if kind == "ratio":
+        ratio_keys = (
+            ("error_rate", "request_error_rate", raw_metric.strip().lower())
+            if stem == "error_rate"
+            else (stem, raw_metric.strip().lower())
+        )
+        for k in ratio_keys:
+            if k in metrics:
+                val = metrics[k]
+                if not _is_number(val):
+                    return None
+                _, ku = _strip_sla_unit_suffix(k)
+                scale = _SLA_RATIO_TO_FRAC.get(ku, 1.0)
+                return float(val) * scale
+        return None
+
+    for k in (raw_metric.strip().lower(), stem):
+        if k in metrics:
+            val = metrics[k]
+            return float(val) if _is_number(val) else None
+    return None
+
+
+def _compare_sla(obs: float, op: str, thr: float) -> bool:
+    close = math.isclose(obs, thr, rel_tol=1e-9, abs_tol=1e-9)
+    if op in {"lt", "<"}:
+        return obs < thr and not close
+    if op in {"lte", "le", "<="}:
+        return obs <= thr or close
+    if op in {"gt", ">"}:
+        return obs > thr and not close
+    if op in {"gte", "ge", ">="}:
+        return obs >= thr or close
+    if op in {"eq", "=="}:
+        return close
+    return False
+
+
+def _iter_sla_rules(sla_tiers: Any) -> list[tuple[str, str, Any, str]]:
+    """Normalize array-form and dict-form `sla_tiers` into `(metric, op, threshold, unit)` tuples."""
+    rules: list[tuple[str, str, Any, str]] = []
+    if isinstance(sla_tiers, list):
+        for tier in sla_tiers:
+            if not isinstance(tier, Mapping):
+                rules.append(("", "", None, ""))
+                continue
+            raw_metric = str(tier.get("metric") or "").strip().lower()
+            op = str(tier.get("op") or "lte").strip().lower()
+            threshold = tier.get("threshold")
+            unit = str(tier.get("unit") or "").strip().lower()
+            rules.append((raw_metric, op, threshold, unit))
+    elif isinstance(sla_tiers, Mapping):
+        for k, v in sla_tiers.items():
+            if isinstance(v, Mapping):
+                # Nested tier dict like `{"primary": {"ttft_p99_s": 0.5, "max_error_rate": 0.01}}`
+                # or descriptor dict `{"metric": ..., "op": ..., "threshold": ..., "unit": ...}`.
+                if "threshold" in v:
+                    raw_metric = str(v.get("metric") or k).strip().lower()
+                    op = str(v.get("op") or "lte").strip().lower()
+                    unit = str(v.get("unit") or "").strip().lower()
+                    rules.append((raw_metric, op, v.get("threshold"), unit))
+                else:
+                    rules.extend(_iter_sla_rules(v))
+            else:
+                mk = str(k).strip().lower()
+                op = "lte"
+                if mk.startswith("max_"):
+                    mk = mk[4:]
+                    op = "lte"
+                elif mk.startswith("min_"):
+                    mk = mk[4:]
+                    op = "gte"
+                rules.append((mk, op, v, ""))
+    return rules
+
+
+def evaluate_sla_tiers(metrics: Mapping[str, Any], spec: Mapping[str, Any]) -> bool:
+    """Single-source SLA evaluator with canonical unit conversion and fail-closed missing metrics.
+
+    Supports both array-form (`[{"metric", "op", "threshold", "unit"}]`) and dict-form
+    (`{"primary": {"ttft_p99_s": 0.5, "tpot_p50_ms": 15.0, "max_error_rate": 0.01}}`) SLA specs.
+    Any missing or non-finite required SLA metric returns `False`.
+    """
+    bench = spec.get("benchmark") if isinstance(spec.get("benchmark"), Mapping) else {}
+    sla_tiers = bench.get("sla_tiers") if "sla_tiers" in bench else spec.get("sla_tiers")
+    if sla_tiers is None:
+        return True
+    if not isinstance(sla_tiers, (list, Mapping)):
+        return False
+
+    rules = _iter_sla_rules(sla_tiers)
+    if not rules:
         return True
 
-    time_to_ms = {"ns": 1e-6, "us": 1e-3, "ms": 1.0, "s": 1000.0, "sec": 1000.0}
-    metric_aliases = {
-        "ttft": "ttft_ms",
-        "time_to_first_token": "ttft_ms",
-        "tpot": "tpot_ms",
-        "time_per_output_token": "tpot_ms",
-        "itl": "itl_ms",
-        "inter_token_latency": "itl_ms",
-    }
-
-    for tier in sla_tiers:
-        if not isinstance(tier, dict):
-            continue
-        raw_metric = str(tier.get("metric") or "").strip().lower()
-        op = str(tier.get("op") or "").strip().lower()
-        threshold = tier.get("threshold")
-        unit = str(tier.get("unit") or "").strip().lower()
+    for raw_metric, op, threshold, explicit_unit in rules:
         if not raw_metric or not _is_number(threshold):
-            continue
+            return False
 
-        key = metric_aliases.get(raw_metric, raw_metric)
-        if key not in metrics:
-            continue
-        obs = float(metrics[key])
+        kind, stem, pct, eff_unit = _parse_sla_metric_identity(raw_metric, explicit_unit)
         thr = float(threshold)
-        if key.endswith("_ms") and unit in time_to_ms:
-            thr *= time_to_ms[unit]
-        elif key == "error_rate" and unit in {"%", "pct", "percent"}:
-            thr *= 0.01
+        if kind == "latency":
+            if eff_unit not in _SLA_TIME_TO_MS:
+                return False
+            thr *= _SLA_TIME_TO_MS[eff_unit]
+        elif kind == "ratio":
+            if eff_unit not in _SLA_RATIO_TO_FRAC:
+                return False
+            thr *= _SLA_RATIO_TO_FRAC[eff_unit]
 
-        if op == "lt" and not (obs < thr):
+        obs = _lookup_sla_observed(metrics, kind, stem, pct, raw_metric)
+        if obs is None or not _is_number(obs):
             return False
-        if op == "lte" and not (obs <= thr):
-            return False
-        if op == "gt" and not (obs > thr):
-            return False
-        if op == "gte" and not (obs >= thr):
+
+        if not _compare_sla(obs, op, thr):
             return False
     return True
+
+
+def _evaluate_sla_tiers(metrics: Mapping[str, Any], spec: Mapping[str, Any]) -> bool:
+    return evaluate_sla_tiers(metrics, spec)
 
 
 def recover_uncommitted_export(
@@ -2017,8 +2624,30 @@ def recover_uncommitted_export(
     round_num = int(run_inv.get("round", 0 if is_y0 else loop_state.get("current_round", 0)))
     attempt_num = int(run_inv.get("attempt", 0 if is_y0 else loop_state.get("current_attempt", 0)))
 
-    sla_ok = _evaluate_sla_tiers(res.metrics, spec)
+    sla_ok = evaluate_sla_tiers(res.metrics, spec)
     tok_s_per_unit = float(res.metrics.get("tok_s_per_unit", 0.0))
+
+    audit_receipt_path = run_path / "audit_receipt.json"
+    audit_receipt_sha256: str | None = None
+    if is_y0:
+        audit_verdict = "Y0_EXEMPT"
+        entry_type = "Y0_BASELINE"
+    elif audit_receipt_path.is_file():
+        audit_receipt_sha256 = _sha256_file(audit_receipt_path)
+        ar_data, _ = _load_json_safe(audit_receipt_path)
+        if isinstance(ar_data, dict) and isinstance(ar_data.get("verdict"), str):
+            audit_verdict = ar_data["verdict"].strip().upper()
+        else:
+            audit_verdict = "PENDING_AUDIT"
+        if audit_verdict == "PASS":
+            entry_type = "S4_FORMAL_PASS"
+        elif audit_verdict == "REJECT":
+            entry_type = "S4_FORMAL_REJECTED"
+        else:
+            entry_type = "S4_FORMAL_PENDING_AUDIT"
+    else:
+        audit_verdict = "PENDING_AUDIT"
+        entry_type = "S4_FORMAL_PENDING_AUDIT"
 
     best_champ = loop_state.get("best_champion")
     prev_best = (
@@ -2026,16 +2655,10 @@ def recover_uncommitted_export(
         if isinstance(best_champ, dict) and _is_number(best_champ.get("tok_s_per_unit"))
         else None
     )
-    is_new_champion = sla_ok and (prev_best is None or tok_s_per_unit > prev_best)
-
-    audit_receipt_path = run_path / "audit_receipt.json"
-    audit_verdict = "Y0_EXEMPT" if is_y0 else "PASS"
-    audit_receipt_sha256: str | None = None
-    if audit_receipt_path.is_file():
-        audit_receipt_sha256 = _sha256_file(audit_receipt_path)
-        ar_data, _ = _load_json_safe(audit_receipt_path)
-        if isinstance(ar_data, dict) and isinstance(ar_data.get("verdict"), str):
-            audit_verdict = ar_data["verdict"].upper()
+    audit_allows_champion = is_y0 or (audit_receipt_path.is_file() and audit_verdict == "PASS")
+    is_new_champion = (
+        audit_allows_champion and sla_ok and (prev_best is None or tok_s_per_unit > prev_best)
+    )
 
     base_trunk_sha: str | None = None
     wt = loop_state.get("working_trunk")
@@ -2051,7 +2674,7 @@ def recover_uncommitted_export(
         "schema_version": "rsi.e2e_ledger_entry.v1",
         "run_id": run_id,
         "case_id": case_id,
-        "entry_type": "Y0_BASELINE" if is_y0 else "S4_FORMAL_PASS",
+        "entry_type": entry_type,
         "round": round_num,
         "attempt": attempt_num,
         "commit_sha": res.commit_c or None,

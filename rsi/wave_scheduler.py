@@ -16,6 +16,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+from rsi import verifier
 from rsi.contracts import (
     COUNTER_EVIDENCE_ROLES,
     G12_POSTRUN_DEVICE_NOT_IDLE,
@@ -33,6 +34,7 @@ ClusterExecFn = Callable[
 ]
 
 _SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_WORKER_PASS_STATUSES: frozenset[str] = frozenset({"PASS", "PASSED", "SUCCEEDED", "COMPLETED"})
 
 
 def _repo_root_default() -> Path:
@@ -373,6 +375,103 @@ def _evaluate_cleanup_payload(
     )
 
 
+def _load_json_dict(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _find_case_spec(
+    spec: dict[str, Any] | None,
+    case_dir: Path | None,
+    engine_log_dir: Path,
+) -> tuple[dict[str, Any] | None, Path | None]:
+    if isinstance(spec, dict):
+        return spec, case_dir
+    if case_dir is not None:
+        loaded = _load_json_dict(Path(case_dir) / "case_spec.json")
+        if loaded is not None:
+            return loaded, Path(case_dir)
+    cur = engine_log_dir
+    for _ in range(7):
+        loaded = _load_json_dict(cur / "case_spec.json")
+        if loaded is not None:
+            return loaded, cur
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return None, case_dir
+
+
+def _resolve_cluster_exec_options(
+    *,
+    spec: dict[str, Any] | None,
+    case_dir: Path | None,
+    engine_log_dir: Path,
+    exec_config_path: Path | None,
+    jump_cmd_template: str | None,
+    idle_probe_cmd: str | None,
+    cleanup_cmd_template: str | None,
+) -> tuple[Path | None, str | None, str | None, str | None, bool]:
+    resolved_spec, resolved_case = _find_case_spec(spec, case_dir, engine_log_dir)
+    cluster_cfg = (
+        resolved_spec.get("cluster")
+        if isinstance(resolved_spec, dict) and isinstance(resolved_spec.get("cluster"), dict)
+        else {}
+    )
+    target_cfg = (
+        resolved_spec.get("target")
+        if isinstance(resolved_spec, dict) and isinstance(resolved_spec.get("target"), dict)
+        else {}
+    )
+
+    cfg_path = exec_config_path
+    if cfg_path is None:
+        raw_cfg = cluster_cfg.get("exec_config_path") or cluster_cfg.get("config_path")
+        if isinstance(raw_cfg, str) and raw_cfg.strip():
+            cand = Path(raw_cfg.strip()).expanduser()
+            if not cand.is_absolute() and resolved_case is not None:
+                cand = (resolved_case / cand).resolve()
+            cfg_path = cand
+
+    jump_tpl = jump_cmd_template or (
+        str(
+            cluster_cfg.get("jump_cmd_template") or target_cfg.get("jump_cmd_template") or ""
+        ).strip()
+        or None
+    )
+    probe_cmd = idle_probe_cmd or (
+        str(
+            cluster_cfg.get("device_idle_probe_cmd")
+            or cluster_cfg.get("idle_probe_cmd")
+            or cluster_cfg.get("device_probe_cmd")
+            or ""
+        ).strip()
+        or None
+    )
+    cleanup_tpl = cleanup_cmd_template or (
+        str(cluster_cfg.get("cleanup_cmd_template") or "").strip() or None
+    )
+
+    has_probe = bool(probe_cmd)
+    if not has_probe and cfg_path is not None:
+        cfg_doc = _load_json_dict(cfg_path)
+        if cfg_doc is not None:
+            has_probe = bool(
+                str(
+                    cfg_doc.get("device_idle_probe_cmd")
+                    or cfg_doc.get("idle_probe_cmd")
+                    or cfg_doc.get("device_probe_cmd")
+                    or ""
+                ).strip()
+            )
+    return cfg_path, jump_tpl, probe_cmd, cleanup_tpl, has_probe
+
+
 async def verify_node_clean_or_quarantine(
     nodes: list[str],
     *,
@@ -383,6 +482,10 @@ async def verify_node_clean_or_quarantine(
     cluster_exec_fn: ClusterExecFn | None = None,
     exec_config_path: Path | None = None,
     jump_cmd_template: str | None = None,
+    idle_probe_cmd: str | None = None,
+    cleanup_cmd_template: str | None = None,
+    spec: dict[str, Any] | None = None,
+    case_dir: Path | None = None,
     repo_root: Path | None = None,
 ) -> CleanupReceipt:
     """Pull logs first, run `--run-tag`-scoped cleanup, verify zero device usage, or quarantine.
@@ -416,6 +519,15 @@ async def verify_node_clean_or_quarantine(
     resolved_repo = (repo_root or _repo_root_default()).resolve()
     tool_path = resolved_repo / "tools" / "managed_cluster_exec.py"
     receipt_path = resolved_log_dir / "exec_receipt.json"
+    cfg_path, jump_tpl, probe_cmd, cleanup_tpl, has_idle_probe = _resolve_cluster_exec_options(
+        spec=spec,
+        case_dir=case_dir,
+        engine_log_dir=resolved_log_dir,
+        exec_config_path=exec_config_path,
+        jump_cmd_template=jump_cmd_template,
+        idle_probe_cmd=idle_probe_cmd,
+        cleanup_cmd_template=cleanup_cmd_template,
+    )
 
     argv: list[str] = [
         sys.executable,
@@ -430,10 +542,14 @@ async def verify_node_clean_or_quarantine(
         "--out-json",
         str(receipt_path),
     ]
-    if exec_config_path is not None:
-        argv.extend(["--config", str(exec_config_path)])
-    if jump_cmd_template:
-        argv.extend(["--jump-cmd-template", jump_cmd_template])
+    if cfg_path is not None:
+        argv.extend(["--config", str(cfg_path)])
+    if jump_tpl:
+        argv.extend(["--jump-cmd-template", jump_tpl])
+    if probe_cmd:
+        argv.extend(["--idle-probe-cmd", probe_cmd])
+    if cleanup_tpl:
+        argv.extend(["--cleanup-cmd-template", cleanup_tpl])
 
     proc_env = os.environ.copy()
     proc_env["RSI_CASE_ID"] = case_id
@@ -456,13 +572,17 @@ async def verify_node_clean_or_quarantine(
             quarantined_nodes,
         )
 
-    if receipt_path.exists():
-        try:
-            payload = json.loads(receipt_path.read_text(encoding="utf-8"))
-            if isinstance(payload, dict):
-                return _evaluate_cleanup_payload(nodes, payload, quarantined_nodes)
-        except (OSError, json.JSONDecodeError):
-            pass
+    payload = _load_json_dict(receipt_path)
+    if not has_idle_probe:
+        # Without a configured device idle probe, never fabricate clean devices.
+        return _evaluate_cleanup_payload(
+            nodes,
+            {"logs_pulled": bool((payload or {}).get("logs_pulled", False)), "postrun_devices": []},
+            quarantined_nodes,
+        )
+
+    if payload is not None:
+        return _evaluate_cleanup_payload(nodes, payload, quarantined_nodes)
 
     return _evaluate_cleanup_payload(
         nodes,
@@ -479,6 +599,8 @@ async def cleanup_wave_nodes(
     engine_log_dir: Path,
     quarantined_nodes: set[str],
     cluster_exec_fn: ClusterExecFn | None = None,
+    spec: dict[str, Any] | None = None,
+    case_dir: Path | None = None,
     repo_root: Path | None = None,
 ) -> CleanupReceipt:
     """Convenience wrapper cleaning a batch of wave nodes and isolating any dirty ones."""
@@ -489,6 +611,8 @@ async def cleanup_wave_nodes(
         engine_log_dir=engine_log_dir,
         quarantined_nodes=quarantined_nodes,
         cluster_exec_fn=cluster_exec_fn,
+        spec=spec,
+        case_dir=case_dir,
         repo_root=repo_root,
     )
 
@@ -553,6 +677,8 @@ async def execute_wave(
     worktree_map: dict[str, Path] | None = None,
     engine_repo: Path | None = None,
     base_commit: str | None = None,
+    spec: dict[str, Any] | None = None,
+    loop_state: dict[str, Any] | None = None,
     repo_root: Path | None = None,
 ) -> WaveReport:
     """Concurrently execute scheduled tasks with exclusive node leases and guaranteed cleanup.
@@ -565,6 +691,16 @@ async def execute_wave(
     resolved_round_dir = Path(round_dir).resolve()
     case_id = resolved_case_dir.name
     quarantined_set = quarantined_nodes if quarantined_nodes is not None else set()
+    eff_spec = (
+        spec
+        if isinstance(spec, dict)
+        else (_load_json_dict(resolved_case_dir / "case_spec.json") or {})
+    )
+    eff_loop_state = (
+        loop_state
+        if isinstance(loop_state, dict)
+        else (_load_json_dict(resolved_case_dir / "loop_state.json") or {})
+    )
 
     pool_by_task: dict[str, NodePool] = {pool.task_id: pool for pool in node_pools}
     scheduled: list[tuple[dict[str, Any], NodePool]] = [
@@ -672,6 +808,8 @@ async def execute_wave(
                     engine_log_dir=engine_log_dir,
                     quarantined_nodes=quarantined_set,
                     cluster_exec_fn=cluster_exec_fn,
+                    spec=eff_spec,
+                    case_dir=resolved_case_dir,
                     repo_root=repo_root,
                 )
             )
@@ -707,9 +845,31 @@ async def execute_wave(
         session_ok = session_result is None or (
             session_result.status == "COMPLETED" and session_result.exit_code == 0
         )
+        if role == ROLE_WORKER:
+            worker_status = (
+                str(worker_data.get("status", "")).strip().upper()
+                if worker_data is not None
+                else ""
+            )
+            bundle_ok = False
+            if session_ok and worker_data is not None and worker_status in _WORKER_PASS_STATUSES:
+                bundle_res = verifier.verify_bundle(
+                    task_run_dir,
+                    eff_spec,
+                    eff_loop_state,
+                    mode="module_bench",
+                    case_dir=resolved_case_dir,
+                )
+                bundle_ok = bundle_res.passed
+            if bundle_ok:
+                report.succeeded.append(task_id)
+            else:
+                report.failed.append(task_id)
+            return
+
         worker_ok = True
         if worker_data is not None:
-            worker_ok = str(worker_data.get("status", "PASS")).upper() == "PASS"
+            worker_ok = str(worker_data.get("status", "")).strip().upper() in _WORKER_PASS_STATUSES
 
         if session_ok and worker_ok:
             report.succeeded.append(task_id)

@@ -568,6 +568,17 @@ def rw_arch_note(
     return content
 
 
+def _normalize_run_dir(raw_run_dir: str) -> str:
+    """Canonicalize absolute run_dir paths (resolving OS symlinks like /var -> /private/var)."""
+    stripped = raw_run_dir.strip()
+    if not stripped:
+        return ""
+    candidate = Path(stripped).expanduser()
+    if candidate.is_absolute():
+        return str(candidate.resolve(strict=False))
+    return os.path.normpath(stripped)
+
+
 def issue_or_consume_audit_token(
     seal_root: Path,
     case_instance_id: str,
@@ -589,7 +600,7 @@ def issue_or_consume_audit_token(
         raise GateError(G16_AUDITOR_REJECTED, "run_dir must be a non-empty string")
 
     commit_norm = commit_c.lower()
-    run_dir_norm = os.path.normpath(run_dir.strip())
+    run_dir_norm = _normalize_run_dir(run_dir)
 
     seal_dir = get_seal_dir(seal_root, case_instance_id, create=(action == "issue"))
     if action == "consume" and not seal_dir.exists():
@@ -673,7 +684,7 @@ def issue_or_consume_audit_token(
                     G16_AUDITOR_REJECTED,
                     f"Audit token commit_c mismatch: expected {expected_commit}, got {commit_norm}",
                 )
-            expected_run_dir = os.path.normpath(str(matched_record.get("run_dir") or ""))
+            expected_run_dir = _normalize_run_dir(str(matched_record.get("run_dir") or ""))
             if expected_run_dir != run_dir_norm:
                 raise GateError(
                     G16_AUDITOR_REJECTED,

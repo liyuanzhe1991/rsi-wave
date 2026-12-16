@@ -238,23 +238,27 @@ def _probe_devices(
     env: dict[str, str],
 ) -> tuple[list[dict[str, Any]], bool]:
     devices: list[dict[str, Any]] = []
-    if not probe_cmd:
+    if not nodes:
+        return devices, True
+
+    effective_probe = probe_cmd.strip() if isinstance(probe_cmd, str) else ""
+    if not effective_probe:
         for node in nodes:
             devices.append(
                 {
                     "node_id": node,
                     "device_index": 0,
-                    "mem_used_mib": 0,
+                    "mem_used_mib": -1,
                     "active_pids": [],
-                    "health_ok": True,
-                    "clean_verified": True,
+                    "health_ok": False,
+                    "clean_verified": False,
                 }
             )
-        return devices, True
+        return devices, False
 
     all_clean = True
     for node in nodes:
-        cmd = probe_cmd.replace("{node}", shlex.quote(node))
+        cmd = effective_probe.replace("{node}", shlex.quote(node))
         argv = _format_jump_cmd(jump_cmd_template, node, cmd)
         res = subprocess.run(argv, env=env, capture_output=True, text=True, check=False)
         if res.returncode != 0:
@@ -270,8 +274,24 @@ def _probe_devices(
                 }
             )
             continue
+
+        stdout_stripped = res.stdout.strip()
+        if not stdout_stripped:
+            # Explicit status-code probe succeeded with rc == 0 and empty stdout.
+            devices.append(
+                {
+                    "node_id": node,
+                    "device_index": 0,
+                    "mem_used_mib": 0,
+                    "active_pids": [],
+                    "health_ok": True,
+                    "clean_verified": True,
+                }
+            )
+            continue
+
         try:
-            parsed = json.loads(res.stdout.strip() or "[]")
+            parsed = json.loads(stdout_stripped)
         except json.JSONDecodeError:
             all_clean = False
             devices.append(
@@ -286,7 +306,17 @@ def _probe_devices(
             )
             continue
 
-        raw_list = parsed.get("devices", parsed) if isinstance(parsed, dict) else parsed
+        raw_list: Any
+        if isinstance(parsed, dict):
+            if "devices" in parsed:
+                raw_list = parsed.get("devices")
+            elif parsed:
+                raw_list = [parsed]
+            else:
+                raw_list = []
+        else:
+            raw_list = parsed
+
         if not isinstance(raw_list, list) or not raw_list:
             all_clean = False
             devices.append(
@@ -301,17 +331,32 @@ def _probe_devices(
             )
             continue
 
+        valid_entries = 0
         for idx, item in enumerate(raw_list):
             if not isinstance(item, dict):
+                all_clean = False
                 continue
-            mem = float(item.get("mem_used_mib", 0) or 0)
-            pids = item.get("active_pids") or []
-            health_ok = item.get("health_ok", True) is not False
+            valid_entries += 1
+            raw_mem = item.get("mem_used_mib")
+            if isinstance(raw_mem, (int, float)) and not isinstance(raw_mem, bool):
+                mem = float(raw_mem)
+                mem_ok = mem == 0.0
+            else:
+                mem = -1.0
+                mem_ok = False
+            raw_pids = item.get("active_pids")
+            if raw_pids is None:
+                pids: list[Any] = []
+                pids_ok = True
+            elif isinstance(raw_pids, list):
+                pids = list(raw_pids)
+                pids_ok = len(pids) == 0
+            else:
+                pids = [raw_pids]
+                pids_ok = False
+            health_ok = item.get("health_ok", True) is True
             clean_flag = (
-                mem == 0
-                and len(pids) == 0
-                and health_ok
-                and (item.get("clean_verified", True) is not False)
+                mem_ok and pids_ok and health_ok and (item.get("clean_verified", True) is True)
             )
             if not clean_flag:
                 all_clean = False
@@ -320,9 +365,21 @@ def _probe_devices(
                     "node_id": str(item.get("node_id") or node),
                     "device_index": int(item.get("device_index", idx)),
                     "mem_used_mib": mem,
-                    "active_pids": list(pids),
+                    "active_pids": pids,
                     "health_ok": health_ok,
                     "clean_verified": clean_flag,
+                }
+            )
+        if valid_entries == 0:
+            all_clean = False
+            devices.append(
+                {
+                    "node_id": node,
+                    "device_index": 0,
+                    "mem_used_mib": -1,
+                    "active_pids": [],
+                    "health_ok": False,
+                    "clean_verified": False,
                 }
             )
     return devices, all_clean
@@ -456,7 +513,15 @@ def main(argv: list[str] | None = None) -> int:
     out_json = (args.out_json or (log_dir / "exec_receipt.json")).resolve()
 
     jump_template = args.jump_cmd_template or cfg.get("jump_cmd_template")
-    probe_cmd = args.idle_probe_cmd or cfg.get("device_probe_cmd")
+    raw_probe_cmd = (
+        args.idle_probe_cmd
+        or cfg.get("device_probe_cmd")
+        or cfg.get("device_idle_probe_cmd")
+        or cfg.get("idle_probe_cmd")
+    )
+    probe_cmd = (
+        raw_probe_cmd.strip() if isinstance(raw_probe_cmd, str) and raw_probe_cmd.strip() else None
+    )
     cleanup_template = args.cleanup_cmd_template or cfg.get("cleanup_cmd_template")
     remote_log_glob = cfg.get("remote_log_glob")
     log_pull_template = cfg.get("log_pull_cmd_template")

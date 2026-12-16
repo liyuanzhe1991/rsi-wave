@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import re
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -14,6 +15,30 @@ from rsi.contracts import (
     SCHEMA_UNIT_MISSING,
     AdapterSchemaError,
     NormalizedBenchExport,
+)
+
+
+@dataclass(slots=True)
+class RichNormalizedBenchExport(NormalizedBenchExport):
+    """`NormalizedBenchExport` enriched with normalized percentile metrics & request count."""
+
+    metrics: dict[str, float] = field(default_factory=dict)
+    request_count: int | None = None
+
+
+_PERCENTILE_KEYS: tuple[str, ...] = (
+    "p1",
+    "p5",
+    "p10",
+    "p25",
+    "p50",
+    "p75",
+    "p90",
+    "p95",
+    "p99",
+    "p999",
+    "min",
+    "max",
 )
 
 # Non-metric metadata sections commonly present at the top level of raw exports.
@@ -497,7 +522,10 @@ def normalize_metrics_units(
 
         if isinstance(entry, dict):
             primary_val = _extract_primary_number(entry)
-            if primary_val is None:
+            pct_vals = [
+                (pk, float(entry[pk])) for pk in _PERCENTILE_KEYS if _is_number(entry.get(pk))
+            ]
+            if primary_val is None and not pct_vals:
                 continue
             raw_unit = entry.get("unit")
             if not (isinstance(raw_unit, str) and raw_unit.strip()):
@@ -509,7 +537,10 @@ def normalize_metrics_units(
                     "forbidden",
                 )
             unit_str = raw_unit.strip()
-            normalized[key] = _convert_value(key, primary_val, unit_str)
+            if primary_val is not None:
+                normalized[key] = _convert_value(key, primary_val, unit_str)
+            for pk, pv in pct_vals:
+                normalized[f"{key}_{pk}"] = _convert_value(key, pv, unit_str)
             unit_map[key] = unit_str
         elif _is_number(entry):
             raw_unit = units_meta.get(key)
@@ -830,6 +861,37 @@ def _extract_duration_s(raw_payload: dict[str, Any], norm_vals: dict[str, float]
     return 0.0
 
 
+def _extract_request_count(
+    raw_payload: dict[str, Any],
+    norm_vals: dict[str, float],
+    log_info: dict[str, Any],
+) -> int | None:
+    metadata = raw_payload.get("metadata") if isinstance(raw_payload.get("metadata"), dict) else {}
+    for source in (raw_payload, metadata):
+        for key in ("completed_request_count", "request_count"):
+            val = _extract_int_field(source.get(key))
+            if val is not None and val >= 0:
+                return val
+    for key in ("completed_request_count", "request_count"):
+        if key in norm_vals and _is_number(norm_vals[key]) and norm_vals[key] >= 0:
+            return round(float(norm_vals[key]))
+    log_comp = log_info.get("profiling_completed")
+    if isinstance(log_comp, int) and log_comp >= 0:
+        return log_comp
+    for m_key in (
+        "request_latency",
+        "time_to_first_token",
+        "inter_token_latency",
+        "time_per_output_token",
+    ):
+        entry = raw_payload.get(m_key)
+        if isinstance(entry, dict) and _is_number(entry.get("count")):
+            cnt = round(float(entry["count"]))
+            if cnt >= 0:
+                return cnt
+    return None
+
+
 def _extract_error_rate(
     raw_payload: dict[str, Any],
     norm_vals: dict[str, float],
@@ -1034,9 +1096,11 @@ def parse_aiperf_export(
             break
 
     tpot_ms = 0.0
+    tpot_explicit = False
     for key in ("time_per_output_token", "tpot", "tpot_ms"):
         if key in norm_vals:
             tpot_ms = float(norm_vals[key])
+            tpot_explicit = True
             break
     else:
         if itl_ms > 0.0:
@@ -1046,9 +1110,57 @@ def parse_aiperf_export(
             if otps_user > 0.0:
                 tpot_ms = 1000.0 / otps_user
 
+    request_count = _extract_request_count(raw_payload, norm_vals, log_info)
     client_bottleneck_suspected = _detect_client_bottleneck(raw_payload, norm_vals)
 
-    return NormalizedBenchExport(
+    export_metrics: dict[str, float] = {
+        "total_tok_s": total_tok_s,
+        "tok_s_per_unit": tok_s_per_unit,
+        "ttft_ms": ttft_ms,
+        "tpot_ms": tpot_ms,
+        "itl_ms": itl_ms,
+        "duration_s": duration_s,
+        "concurrency": float(concurrency),
+        "error_rate": error_rate,
+        "warmup_request_count": float(warmup_request_count),
+    }
+    if request_count is not None:
+        export_metrics["request_count"] = float(request_count)
+
+    # Populate canonical normalized latency percentiles (in ms) for SLA evaluation.
+    _latency_families: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("ttft", ("time_to_first_token", "ttft", "ttft_ms", "time_to_first_output_token")),
+        ("itl", ("inter_token_latency", "itl", "itl_ms", "inter_chunk_latency")),
+        ("tpot", ("time_per_output_token", "tpot", "tpot_ms")),
+        ("request_latency", ("request_latency", "http_req_duration")),
+    )
+    for fam_name, src_keys in _latency_families:
+        if fam_name == "request_latency":
+            for sk in src_keys:
+                if sk in norm_vals:
+                    export_metrics["request_latency_ms"] = float(norm_vals[sk])
+                    break
+        for pk in _PERCENTILE_KEYS:
+            for sk in src_keys:
+                cand_k = f"{sk}_{pk}"
+                if cand_k in norm_vals:
+                    export_metrics[f"{fam_name}_{pk}_ms"] = float(norm_vals[cand_k])
+                    break
+
+    # If TPOT itself fell back to ITL, propagate ITL percentiles to TPOT as well.
+    if not tpot_explicit and itl_ms > 0.0:
+        for pk in _PERCENTILE_KEYS:
+            itl_pk = f"itl_{pk}_ms"
+            tpot_pk = f"tpot_{pk}_ms"
+            if itl_pk in export_metrics and tpot_pk not in export_metrics:
+                export_metrics[tpot_pk] = export_metrics[itl_pk]
+
+    # Propagate any remaining normalized latency / throughput / ratio entries.
+    for nk, nv in norm_vals.items():
+        if nk not in export_metrics and _is_number(nv):
+            export_metrics[nk] = float(nv)
+
+    return RichNormalizedBenchExport(
         tool_version=tool_version,
         raw_sha256=raw_sha256,
         duration_s=duration_s,
@@ -1067,4 +1179,6 @@ def parse_aiperf_export(
         error_rate=error_rate,
         client_bottleneck_suspected=client_bottleneck_suspected,
         unit_map=unit_map,
+        metrics=export_metrics,
+        request_count=request_count,
     )

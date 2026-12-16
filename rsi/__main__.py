@@ -48,7 +48,14 @@ def _utc_now_iso() -> str:
 
 
 def _repo_root() -> Path:
-    return Path(__file__).resolve().parent.parent
+    override = os.environ.get("RSI_REPO_ROOT", "").strip()
+    if override:
+        return Path(override).expanduser().resolve(strict=False)
+    pkg_root = Path(__file__).resolve().parent.parent
+    cwd = Path.cwd().resolve(strict=False)
+    if (cwd / "cases").is_dir() and not (pkg_root / "cases").is_dir():
+        return cwd
+    return pkg_root
 
 
 def _seal_root() -> Path:
@@ -704,20 +711,42 @@ def _cmd_audit_sign(args: argparse.Namespace) -> int:
         )
 
     meta_path = resolved_run_dir / "meta_and_git.json"
-    if not meta_path.exists() or not meta_path.is_file():
-        raise GateError(G16_AUDITOR_REJECTED, f"Missing meta_and_git.json in {resolved_run_dir}")
-    try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise GateError(G16_AUDITOR_REJECTED, f"Invalid meta_and_git.json: {exc}") from exc
+    manifest_path = resolved_run_dir / "handoff_manifest.json"
+    if meta_path.exists() and meta_path.is_file():
+        source_name = "meta_and_git.json"
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise GateError(G16_AUDITOR_REJECTED, f"Invalid meta_and_git.json: {exc}") from exc
+        commit_c = str(
+            (meta.get("commit_sha") or meta.get("commit_c") or "") if isinstance(meta, dict) else ""
+        ).strip()
+    elif manifest_path.exists() and manifest_path.is_file():
+        source_name = "handoff_manifest.json"
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise GateError(G16_AUDITOR_REJECTED, f"Invalid handoff_manifest.json: {exc}") from exc
+        commit_c = str(
+            (
+                manifest.get("commit_sha")
+                or manifest.get("commit_c")
+                or manifest.get("base_commit")
+                or ""
+            )
+            if isinstance(manifest, dict)
+            else ""
+        ).strip()
+    else:
+        raise GateError(
+            G16_AUDITOR_REJECTED,
+            f"Missing meta_and_git.json and handoff_manifest.json in {resolved_run_dir}",
+        )
 
-    commit_c = str(
-        (meta.get("commit_sha") or meta.get("commit_c") or "") if isinstance(meta, dict) else ""
-    ).strip()
     if not _COMMIT_SHA_RE.fullmatch(commit_c):
         raise GateError(
             G16_AUDITOR_REJECTED,
-            f"Missing or invalid 40-char commit_c in meta_and_git.json: {commit_c!r}",
+            f"Missing or invalid 40-char commit_c in {source_name}: {commit_c!r}",
         )
 
     token_hash = issue_or_consume_audit_token(
@@ -733,7 +762,14 @@ def _cmd_audit_sign(args: argparse.Namespace) -> int:
     notes_sha256 = hashlib.sha256(notes_text.encode("utf-8")).hexdigest()
 
     artifact_digests: dict[str, str] = {}
-    for fname in ("meta_and_git.json", "run_invocation.json", "pre_score_cache_zero.json"):
+    for fname in (
+        "meta_and_git.json",
+        "run_invocation.json",
+        "pre_score_cache_zero.json",
+        "handoff_manifest.json",
+        "engine_launch.sh",
+        "client_bench.sh",
+    ):
         fpath = resolved_run_dir / fname
         if fpath.exists() and fpath.is_file():
             artifact_digests[fname] = hashlib.sha256(fpath.read_bytes()).hexdigest()

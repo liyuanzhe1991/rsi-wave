@@ -15,6 +15,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
+from rsi import hooks_guard
 from rsi.contracts import (
     ALL_ENV_VARS,
     ENV_ALLOWED_NODES,
@@ -373,30 +374,83 @@ def _coerce_session_result(
     raise TypeError(f"Unsupported backend_runner return type: {type(raw).__name__}")
 
 
-def _outputs_exist_on_disk(output_paths: Sequence[str], case_dir: Path) -> bool:
+def _infer_repo_root(case_dir: Path, repo_root: Path | None = None) -> Path:
+    if repo_root is not None:
+        return Path(repo_root).expanduser().resolve()
+    resolved_case = Path(case_dir).expanduser().resolve()
+    if resolved_case.parent.name == "cases":
+        return resolved_case.parent.parent
+    return _repo_root_default().resolve()
+
+
+def _resolve_agent_cli(cli: str | None = None) -> str:
+    """Resolve the agent CLI from RSI_AGENT_CLI / PATH / known Devin install paths."""
+    raw = (cli if cli is not None else os.environ.get("RSI_AGENT_CLI", "devin")).strip() or "devin"
+    found = shutil.which(raw)
+    if found:
+        return found
+    raw_path = Path(raw).expanduser()
+    if raw_path.is_file() and os.access(raw_path, os.X_OK):
+        return str(raw_path)
+    if raw == "devin":
+        candidates = (
+            Path(
+                "/Applications/Devin.app/Contents/Resources/app/extensions/windsurf/devin/bin/devin"
+            ),
+            Path.home() / ".local" / "bin" / "devin",
+        )
+        for candidate in candidates:
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+    return raw
+
+
+def _outputs_exist_on_disk(
+    output_paths: Sequence[str],
+    case_dir: Path,
+    exec_cwd: Path | None = None,
+    repo_root: Path | None = None,
+) -> bool:
     if not output_paths:
         return False
     for raw in output_paths:
         p = Path(raw)
-        if not p.is_absolute():
-            p = case_dir / p
-        if not p.exists():
-            return False
+        if p.is_absolute():
+            if not p.exists():
+                return False
+        else:
+            candidates = [case_dir / p]
+            if exec_cwd is not None:
+                candidates.append(exec_cwd / p)
+            if repo_root is not None:
+                candidates.append(repo_root / p)
+            if not any(c.exists() for c in candidates):
+                return False
     return True
 
 
 async def _default_devin_backend(request: dict[str, Any]) -> SessionResult:
     """Production backend invoking the `devin` CLI subprocess."""
-    cli = os.environ.get("RSI_AGENT_CLI", "devin")
-    resolved_cli = shutil.which(cli) or cli
+    resolved_cli = _resolve_agent_cli()
     resume_id: str | None = request.get("resume_id")
     followup_prompt: str | None = request.get("followup_prompt")
     envelope_path = Path(request["envelope_path"])
     tier = str(request["tier"])
     role = str(request["role"])
     task_id = str(request["task_id"])
-    case_dir = Path(request["case_dir"])
+    case_dir = Path(request["case_dir"]).expanduser().resolve()
+    repo_root = _infer_repo_root(case_dir, request.get("repo_root"))
     output_paths: Sequence[str] = request.get("output_paths") or ()
+
+    raw_wt = request.get("worktree") or (request.get("env") or {}).get(ENV_WORKTREE) or ""
+    if raw_wt and role != ROLE_IO_SCRIBE:
+        exec_cwd = Path(raw_wt).expanduser().resolve()
+    else:
+        exec_cwd = case_dir
+    exec_cwd.mkdir(parents=True, exist_ok=True)
+
+    # Wire PreToolUse guard directly into the managed subagent working directory.
+    hooks_guard.install_pretooluse_hook_config(exec_cwd, repo_root)
 
     argv: list[str] = [resolved_cli]
     if resume_id:
@@ -411,6 +465,15 @@ async def _default_devin_backend(request: dict[str, Any]) -> SessionResult:
 
     proc_env = os.environ.copy()
     proc_env.update(request["env"])
+    pkg_root = _repo_root_default().resolve()
+    py_entries = [p for p in proc_env.get("PYTHONPATH", "").split(os.pathsep) if p]
+    for candidate_root in (pkg_root, repo_root):
+        if (candidate_root / "rsi").is_dir():
+            s = str(candidate_root)
+            if s not in py_entries:
+                py_entries.insert(0, s)
+    if py_entries:
+        proc_env["PYTHONPATH"] = os.pathsep.join(py_entries)
 
     started = time.monotonic()
     fallback_sid = resume_id or f"{role}-{task_id}-{uuid.uuid4().hex[:8]}"
@@ -420,6 +483,7 @@ async def _default_devin_backend(request: dict[str, Any]) -> SessionResult:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=proc_env,
+            cwd=str(exec_cwd),
         )
         stdout_bytes, stderr_bytes = await proc.communicate()
     except FileNotFoundError as exc:
@@ -460,16 +524,28 @@ async def _default_devin_backend(request: dict[str, Any]) -> SessionResult:
                 continue
 
     session_id = str(parsed.get("session_id") or fallback_sid)
+    disk_ready = _outputs_exist_on_disk(
+        output_paths,
+        case_dir,
+        exec_cwd=exec_cwd,
+        repo_root=repo_root,
+    )
+    if "artifacts_ready" in parsed:
+        artifacts_ready = bool(parsed["artifacts_ready"])
+    elif output_paths:
+        artifacts_ready = disk_ready
+    else:
+        artifacts_ready = exit_code == 0 and bool(stdout_text)
+
     if "tool_calls_count" in parsed:
         tool_calls_count = int(parsed["tool_calls_count"])
     elif isinstance(parsed.get("tool_calls"), list):
         tool_calls_count = len(parsed["tool_calls"])
+    elif exit_code == 0 and artifacts_ready:
+        tool_calls_count = 1
     else:
         tool_calls_count = 0
 
-    artifacts_ready = bool(
-        parsed.get("artifacts_ready", _outputs_exist_on_disk(output_paths, case_dir))
-    )
     status: Literal["COMPLETED", "FAILED"] = "COMPLETED" if exit_code == 0 else "FAILED"
     error = parsed.get("error") or (stderr_text if exit_code != 0 else None)
 
@@ -518,6 +594,8 @@ async def handle_empty_tool_exit(
         req = {
             "case_id": session_ctx.get("case_id", ""),
             "case_dir": session_ctx.get("case_dir"),
+            "repo_root": session_ctx.get("repo_root"),
+            "worktree": session_ctx.get("worktree"),
             "role": session_ctx.get("role", ""),
             "tier": session_ctx.get("tier", ""),
             "task_id": session_ctx.get("task_id", ""),
@@ -609,6 +687,7 @@ async def invoke_agent(
     output_paths: Sequence[str] = (),
     verify_cmd: str | None = None,
     resume_scope_matches: bool = True,
+    repo_root: Path | None = None,
 ) -> SessionResult:
     """Invoke a specialized RSI agent with strict memory isolation and 10 RSI_* env vars."""
     _validate_role_and_tier(role, tier)
@@ -628,13 +707,19 @@ async def invoke_agent(
 
     # 2. Exact 10 RSI_* environment variables
     resolved_case_dir = Path(case_dir).resolve()
+    resolved_repo_root = _infer_repo_root(resolved_case_dir, repo_root)
+    resolved_worktree = (
+        Path(worktree).expanduser().resolve()
+        if worktree is not None and role != ROLE_IO_SCRIBE
+        else None
+    )
     case_id = resolved_case_dir.name
     rsi_env = build_agent_env(
         case_id=case_id,
         role=role,
         tier=tier,
         task_id=task_id,
-        worktree=worktree,
+        worktree=resolved_worktree,
         allowed_nodes=allowed_nodes,
         run_id=run_id,
         engine_log_dir=engine_log_dir,
@@ -652,6 +737,8 @@ async def invoke_agent(
     request: dict[str, Any] = {
         "case_id": case_id,
         "case_dir": resolved_case_dir,
+        "repo_root": resolved_repo_root,
+        "worktree": resolved_worktree,
         "role": role,
         "tier": tier,
         "task_id": task_id,
@@ -684,6 +771,8 @@ async def invoke_agent(
             "session_id": result.session_id,
             "case_id": case_id,
             "case_dir": resolved_case_dir,
+            "repo_root": resolved_repo_root,
+            "worktree": resolved_worktree,
             "role": role,
             "tier": tier,
             "task_id": task_id,

@@ -6,12 +6,24 @@ tool arguments, canonicalized paths, and lexical argv tokens.
 
 from __future__ import annotations
 
+import argparse
+import contextlib
+import json
 import os
 import shlex
+import sys
+import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from rsi.contracts import (
+    ENV_ALLOWED_NODES,
+    ENV_CASE_ID,
+    ENV_ROLE,
+    ENV_TASK_ID,
+    ENV_TIER,
+    ENV_WORKTREE,
     G04_PATH_BOUNDS_OR_SYMLINK,
     G05_PROTECTED_FILE_WRITE,
     G06_KERNEL_SOURCE_READ_BLOCKED,
@@ -683,6 +695,16 @@ def _check_path_access(
                     G05_PROTECTED_FILE_WRITE,
                     f"Direct write under rsi/ is forbidden: {resolved}",
                 )
+        for root_base in (case_dir, repo_root):
+            if root_base is not None:
+                base_real = root_base.expanduser().resolve(strict=False)
+                if resolved.is_relative_to(base_real) and any(
+                    part.casefold() == ".devin" for part in resolved.relative_to(base_real).parts
+                ):
+                    return _deny(
+                        G05_PROTECTED_FILE_WRITE,
+                        f"Direct write under .devin/ hook config is forbidden: {resolved}",
+                    )
         if (role == ROLE_IO_SCRIBE or tier == TIER_LIGHT) and _is_code_path(
             resolved, case_dir, repo_root
         ):
@@ -870,3 +892,278 @@ def check_pre_tool_use(event: dict[str, Any]) -> GuardDecision:
                 return scope_dec
 
     return _allow()
+
+
+def install_pretooluse_hook_config(target_dir: Path, repo_root: Path) -> Path:
+    """Install (idempotently) the RSI PreToolUse hook into ``<target_dir>/.devin/config.json``."""
+    target_real = Path(target_dir).expanduser().resolve(strict=False)
+    repo_real = Path(repo_root).expanduser().resolve(strict=False)
+    pkg_root = Path(__file__).resolve().parent.parent
+
+    config_dir = target_real / ".devin"
+    config_path = config_dir / "config.json"
+    if config_dir.is_symlink() or config_path.is_symlink():
+        raise GateError(
+            G04_PATH_BOUNDS_OR_SYMLINK,
+            f"Refusing to write PreToolUse hook config through symlink: {config_path}",
+        )
+    config_dir.mkdir(parents=True, exist_ok=True)
+
+    pythonpath_parts: list[str] = []
+    if (repo_real / "rsi").is_dir():
+        pythonpath_parts.append(str(repo_real))
+    if str(pkg_root) not in pythonpath_parts:
+        pythonpath_parts.append(str(pkg_root))
+    pythonpath_val = os.pathsep.join(pythonpath_parts)
+
+    hook_command = (
+        f"PYTHONPATH={shlex.quote(pythonpath_val)} "
+        f"{shlex.quote(sys.executable)} -m rsi.hooks_guard "
+        f"--repo-root {shlex.quote(str(repo_real))}"
+    )
+
+    existing: dict[str, Any] = {}
+    if config_path.exists() and config_path.is_file():
+        with contextlib.suppress(OSError, json.JSONDecodeError):
+            loaded = json.loads(config_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+
+    hooks_section = existing.get("hooks")
+    if not isinstance(hooks_section, dict):
+        hooks_section = {}
+    pre_entries = hooks_section.get("PreToolUse")
+    if not isinstance(pre_entries, list):
+        pre_entries = []
+
+    rsi_entry: dict[str, Any] = {
+        "matcher": ".*",
+        "hooks": [
+            {
+                "type": "command",
+                "command": hook_command,
+            }
+        ],
+    }
+
+    filtered_entries: list[Any] = []
+    for item in pre_entries:
+        if (
+            isinstance(item, dict)
+            and isinstance(item.get("hooks"), list)
+            and any(
+                isinstance(h, dict) and "rsi.hooks_guard" in str(h.get("command", ""))
+                for h in item["hooks"]
+            )
+        ):
+            continue
+        filtered_entries.append(item)
+    filtered_entries.append(rsi_entry)
+
+    hooks_section["PreToolUse"] = filtered_entries
+    existing.setdefault("version", 1)
+    existing["hooks"] = hooks_section
+
+    rendered = json.dumps(existing, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".config.json.", suffix=".tmp", dir=config_dir)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(rendered)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, config_path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return config_path
+
+
+def _parse_event_payload(raw_event_arg: str | None) -> tuple[dict[str, Any] | None, str | None]:
+    if raw_event_arg is not None:
+        raw_text = raw_event_arg.strip()
+        if not raw_text:
+            return None, "Empty --event-json payload"
+        try:
+            parsed = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            cand_file = Path(raw_text).expanduser()
+            if cand_file.is_file():
+                try:
+                    parsed = json.loads(cand_file.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError) as file_exc:
+                    return None, f"Failed to parse event JSON file {cand_file}: {file_exc}"
+            else:
+                return None, f"Invalid --event-json payload: {exc}"
+    else:
+        raw_text = sys.stdin.read().strip()
+        if not raw_text:
+            return None, "Empty PreToolUse event JSON on stdin"
+        try:
+            parsed = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            return None, f"Invalid PreToolUse event JSON on stdin: {exc}"
+
+    if not isinstance(parsed, dict):
+        return None, "PreToolUse event payload must be a JSON object"
+    return parsed, None
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for Devin/agent PreToolUse hooks (exit 0=allow, exit 2=block)."""
+    parser = argparse.ArgumentParser(
+        prog="python3 -m rsi.hooks_guard",
+        description="RSI v3 PreToolUse security guard CLI.",
+    )
+    parser.add_argument(
+        "--event-json",
+        default=None,
+        help="Inline PreToolUse event JSON string (or JSON file path); reads stdin when omitted.",
+    )
+    parser.add_argument(
+        "--repo-root",
+        default=None,
+        help="Optional explicit repository root path.",
+    )
+    parser.add_argument(
+        "--case-dir",
+        default=None,
+        help="Optional explicit case directory path.",
+    )
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    payload, parse_err = _parse_event_payload(args.event_json)
+    if parse_err is not None or payload is None:
+        sys.stderr.write(f"[{G04_PATH_BOUNDS_OR_SYMLINK}] {parse_err}\n")
+        sys.stderr.flush()
+        return 2
+
+    tool_name = str(payload.get("tool_name") or payload.get("tool") or "").strip()
+    raw_tool_args = payload.get("tool_args")
+    if raw_tool_args is None:
+        raw_tool_args = payload.get("tool_input")
+    if isinstance(raw_tool_args, str):
+        try:
+            raw_tool_args = json.loads(raw_tool_args)
+        except json.JSONDecodeError as exc:
+            sys.stderr.write(
+                f"[{G04_PATH_BOUNDS_OR_SYMLINK}] Invalid tool_input/tool_args JSON: {exc}\n"
+            )
+            sys.stderr.flush()
+            return 2
+    if raw_tool_args is not None and not isinstance(raw_tool_args, dict):
+        sys.stderr.write(
+            f"[{G04_PATH_BOUNDS_OR_SYMLINK}] tool_input/tool_args must be a JSON object\n"
+        )
+        sys.stderr.flush()
+        return 2
+    tool_args: dict[str, Any] = raw_tool_args if isinstance(raw_tool_args, dict) else {}
+
+    role = os.environ.get(ENV_ROLE, "").strip() or str(payload.get("role") or "").strip()
+    tier = (
+        os.environ.get(ENV_TIER, "").strip()
+        or str(payload.get("tier") or "").strip()
+        or ROLE_TIERS.get(role, "")
+    )
+    task_id = (
+        os.environ.get(ENV_TASK_ID, "").strip() or str(payload.get("task_id") or "").strip() or None
+    )
+    case_id = os.environ.get(ENV_CASE_ID, "").strip() or str(payload.get("case_id") or "").strip()
+    raw_worktree = (
+        os.environ.get(ENV_WORKTREE, "").strip() or str(payload.get("worktree") or "").strip()
+    )
+    worktree = Path(raw_worktree).expanduser() if raw_worktree else None
+
+    if ENV_ALLOWED_NODES in os.environ:
+        allowed_nodes = _parse_allowed_nodes(os.environ.get(ENV_ALLOWED_NODES, ""))
+    else:
+        allowed_nodes = _parse_allowed_nodes(payload.get("allowed_nodes"))
+
+    raw_seal_root = (
+        os.environ.get("RSI_SEAL_ROOT", "").strip() or str(payload.get("seal_root") or "").strip()
+    )
+    seal_root = Path(raw_seal_root).expanduser() if raw_seal_root else DEFAULT_SEAL_ROOT
+
+    raw_case_dir = (
+        (args.case_dir or "").strip()
+        or os.environ.get("RSI_CASE_DIR", "").strip()
+        or str(payload.get("case_dir") or "").strip()
+    )
+    raw_repo_root = (
+        (args.repo_root or "").strip()
+        or os.environ.get("RSI_REPO_ROOT", "").strip()
+        or str(payload.get("repo_root") or "").strip()
+    )
+
+    if raw_repo_root:
+        repo_root = Path(raw_repo_root).expanduser().resolve(strict=False)
+    elif (
+        raw_case_dir
+        and Path(raw_case_dir).expanduser().resolve(strict=False).parent.name == "cases"
+    ):
+        repo_root = Path(raw_case_dir).expanduser().resolve(strict=False).parent.parent
+    elif (
+        worktree is not None
+        and worktree.expanduser().resolve(strict=False).parent.parent.name == "cases"
+    ):
+        repo_root = worktree.expanduser().resolve(strict=False).parent.parent.parent
+    else:
+        repo_root = Path(__file__).resolve().parent.parent
+
+    if raw_case_dir:
+        case_dir: Path | None = Path(raw_case_dir).expanduser().resolve(strict=False)
+    elif (
+        worktree is not None
+        and worktree.name.startswith("wt_")
+        and (not case_id or worktree.expanduser().resolve(strict=False).parent.name == case_id)
+    ):
+        case_dir = worktree.expanduser().resolve(strict=False).parent
+    elif case_id:
+        cand = repo_root / "cases" / case_id
+        cwd_real = Path.cwd().resolve(strict=False)
+        if cand.is_dir():
+            case_dir = cand
+        elif cwd_real.name == case_id:
+            case_dir = cwd_real
+        else:
+            case_dir = cand
+    else:
+        case_dir = None
+
+    stage = os.environ.get("RSI_STAGE", "").strip() or str(payload.get("stage") or "").strip()
+    if not stage and case_dir is not None:
+        loop_state_path = case_dir / "loop_state.json"
+        if loop_state_path.is_file():
+            with contextlib.suppress(OSError, json.JSONDecodeError):
+                ls = json.loads(loop_state_path.read_text(encoding="utf-8"))
+                if isinstance(ls, dict) and isinstance(ls.get("stage"), str):
+                    stage = ls["stage"].strip()
+
+    event: dict[str, Any] = {
+        "role": role,
+        "tier": tier,
+        "stage": stage,
+        "task_id": task_id,
+        "tool_name": tool_name,
+        "tool_args": tool_args,
+        "case_dir": str(case_dir) if case_dir is not None else None,
+        "repo_root": str(repo_root) if repo_root is not None else None,
+        "seal_root": str(seal_root),
+        "worktree": str(worktree) if worktree is not None else None,
+        "allowed_nodes": allowed_nodes,
+    }
+    decision = check_pre_tool_use(event)
+    if decision.allowed:
+        sys.stdout.write(json.dumps(decision.to_dict(), ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+        return 0
+
+    gate_code = decision.gate_code or G04_PATH_BOUNDS_OR_SYMLINK
+    sys.stderr.write(f"[{gate_code}] {decision.message}\n")
+    sys.stderr.flush()
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
