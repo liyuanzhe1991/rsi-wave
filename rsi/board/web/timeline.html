@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>RSI Session Timeline (8795)</title>
+  <link rel="stylesheet" href="/project.css">
+</head>
+<body>
+  <div class="wrap" id="rsi-timeline-root">
+    <header class="top">
+      <div class="brand">
+        <span>RSI / 三档会话时间轴</span>
+        <span class="tag accent" id="tl-case">—</span>
+        <span class="tag" id="tl-stage">—</span>
+      </div>
+      <div class="ctrl">
+        <span id="tl-source" class="tag ok">实时 · 2秒</span>
+        <span id="tl-elapsed" class="tag ok" hidden></span>
+        <span id="tl-as-of">数据时间 —</span>
+        <button id="tl-pause" type="button" aria-pressed="false">暂停刷新</button>
+        <a id="open-project" class="nav-btn" href="http://127.0.0.1:8796/" target="_blank" rel="noopener">打开 8796 项目总览 ↗</a>
+      </div>
+    </header>
+
+    <section class="card tl-summary" id="tl-kpis" aria-label="时间轴摘要"></section>
+    <main class="tl-lanes" id="lanes" aria-label="三档泳道"></main>
+  </div>
+  <script src="/timeline.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  test-and-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test & lint dependencies
+        run: python -m pip install --upgrade pip pytest ruff
+      - name: Check formatting and lint
+        run: |
+          ruff format --check rsi tools tests
+          ruff check rsi tools tests
+      - name: Verify KB lint
+        run: python -m rsi kb lint
+      - name: Run full L1-L4 test suite (TC-01..TC-42)
+        run: pytest -v tests/
