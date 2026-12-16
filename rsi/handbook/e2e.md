@@ -33,9 +33,9 @@
    - 编写幂等读取 10 个规范 `RSI_*` 环境变量的 `y0_bundle/engine_launch.sh` 与 `y0_bundle/client_bench.sh`：
      - **`RSI_HEALTH_ENDPOINTS_FILE` 强制交付契约**：`engine_launch.sh` 拉起全部服务端实例并轮询健康就绪后，必须将所有实例的基础 HTTP URL 列表以 JSON 数组格式（例如 `["http://127.0.0.1:30000", ...]`）写入环境变量 `"$RSI_HEALTH_ENDPOINTS_FILE"` 指向的文件路径，且各实例需暴露缓存清零接口（`/reset_cache` 或 `/flush_cache`）与指标接口（`/metrics`，返回包含 `cached_tokens` 等缓存计数指标），供 `daemon` 在启动 `client_bench.sh` 之前执行实测清零与零缓存核验（严禁提前伪造 `pre_score_cache_zero.json`）。
      - **`RSI_DISABLE_CLIENT_WARMUP` 响应契约**：`client_bench.sh` 必须严格响应 `RSI_DISABLE_CLIENT_WARMUP=1` 关闭客户端内置预热，并将完整原始导出写入 `RSI_CLIENT_RAW_DIR`。
-2. **题库锁定、清单封装与设备归零**：
-   - 锁定 `cases/<case_id>/accuracy_subset_lock.json` 与（可运行时）`cases/<case_id>/accuracy/frozen_base.jsonl`；
-   - 写入 `y0_bundle/handoff_manifest.json`（含脚本 SHA-256、基线 `commit_sha` 与锁定运行点），通过 `tools/managed_cluster_exec.py` 回收全部日志并校验设备归零（无 `G12`）。
+2. **题库锁定、单次冷启动 `Y0` 闭合与设备归零**：
+   - 锁定 `cases/<case_id>/accuracy_subset_lock.json`；
+   - **单次冷启动高效闭合规程（免除大模型二次重启）**：当原装零改码可运行时（无需 `boot_fix`），可在**同一次服务驻留周期**内依次完成：① 采集 `cases/<case_id>/accuracy/frozen_base.jsonl` → ② 调用服务端清缓存接口（`/flush_cache` 或 `/reset_cache`）并实测 `/metrics` 确认缓存严格归 `0`，如实写入 `cases/<case_id>/y0_run/pre_score_cache_zero.json` → ③ 以 `RSI_DISABLE_CLIENT_WARMUP=1`（`--warmup-request-count 0`）在同一服务实例上完成正式窗口 `Y0` 测量，落盘合规的 `y0_run/{meta_and_git.json, run_invocation.json, client_raw/}` 及可复现的 `y0_bundle/{handoff_manifest.json, engine_launch.sh, client_bench.sh}` → ④ 通过 `tools/managed_cluster_exec.py` 回收日志并清场验设备 `0 MiB`（`daemon` 验真 `y0_run/` 合规后将直接采信入账，不再二次冷启动大模型；若实施了 `boot_fix`，则只交付 `y0_bundle/` 与 `frozen_base.jsonl`，待零记忆 `auditor` 签章后再执行正式 `Y0`）。
 
 ### 3.2 `S3_INTEGRATE` 标准五步作业流
 1. **合流与标准化脚本组装**：

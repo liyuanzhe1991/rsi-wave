@@ -1067,6 +1067,7 @@ def verify_effective_pool_config(
 
     craw = rp / "client_raw"
     if craw.is_dir():
+        aud_files = _audited_client_raw_files(rp)
         meta_ks = (
             "metadata",
             "config",
@@ -1078,6 +1079,8 @@ def verify_effective_pool_config(
         )
         for jf in sorted(craw.rglob("*.json")):
             if not jf.is_file() or jf.name.lower() in _FORBIDDEN_EV:
+                continue
+            if aud_files is not None and jf.relative_to(craw).as_posix() not in aud_files:
                 continue
             jd, jerr = _load_obj(jf)
             if jerr is not None or jd is None:
@@ -1411,7 +1414,7 @@ def verify_accuracy_gates(
                 "accuracy/frozen_base.jsonl is required when y0_status is not NOT_RUNNABLE"
             ],
         )
-    fbase = fp if y0_s != C.Y0_NOT_RUNNABLE else None
+    fbase = fp if fp.is_file() else None
     emode = "gold_labels_not_runnable" if fbase is None else "paired_vs_frozen_base"
     req_tau = bool(requires_natural_tau) or _is_speculative_change_type(change_type)
 

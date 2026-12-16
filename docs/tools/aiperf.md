@@ -56,10 +56,10 @@
 1. **报错机理**：
    - 当设置 `HF_DATASETS_OFFLINE=1` 时，数据集加载器不仅检查目标数据集子目录本身，还会扫描 `HF_DATASETS_CACHE` 指向的缓存父目录。
    - 若同级目录中存在历史遗留的 **`*.incomplete`** 残缺目录、未清理的下载锁文件（`.lock`）或半成品临时目录，即使目标数据集快照本身完全健康完整，离线校验逻辑仍可能触发异常报错并中止压测。
-2. **干净软链投影目录规避法**：
+2. **干净软链投影目录与本地分词器离线环境变量规避法**：
    - 严禁将 `HF_DATASETS_CACHE` 直接指向多人/多任务共享的脏缓存根目录。
-   - 每次运行应在按 `--run-tag` 隔离的独立临时工作区中创建一个干净的投影目录（例如 `<isolated_work_dir>/hf_cache_<run_tag>/`）。
-   - 仅对经校验确认完整的只读数据集快照目录建立符号链接（`ln -s <verified_readonly_dataset_dir> <isolated_cache_dir>/...`），并将 `HF_DATASETS_CACHE` 指向该干净投影目录，确保同级目录零 `*.incomplete` 与零锁文件干扰。
+   - 每次运行应在按 `--run-tag` 隔离的独立临时工作区中创建一个干净的投影目录（例如 `<isolated_work_dir>/hf_cache_<run_tag>/`），仅对经校验确认完整的只读数据集快照目录建立符号链接，并将 `HF_DATASETS_CACHE` 指向该干净投影目录，确保同级目录零 `*.incomplete` 与零锁文件干扰。
+   - **本地路径 `--tokenizer` 离线注意事项**：向 `aiperf` 传入本地绝对目录路径作为 `--model` / `--tokenizer` 时，仅设置 `HF_DATASETS_OFFLINE=1` 即可限制数据集离线加载；**切勿**同时设置 `HF_HUB_OFFLINE=1` 或 `TRANSFORMERS_OFFLINE=1`（部分 `aiperf` 版本在检测到这两个变量时会把本地目录路径误作为 Hub Repo ID 传入 `snapshot_download()` 触发 `HFValidationError`）。同时建议传入 `--benchmark-grace-period inf` 确保窗口结束时在途请求 100% 自然排空（`in_flight_at_exit == 0`）。
 
 ---
 

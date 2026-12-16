@@ -601,6 +601,13 @@ async def _default_devin_backend(request: dict[str, Any]) -> C.SessionResult:
     return C.SessionResult(sid, st, ec, tc, ready, str(err) if err else None, dt)
 
 
+def _is_incomplete_turn_exit(res: C.SessionResult) -> bool:
+    return (not res.artifacts_ready) and (
+        (res.exit_code == 0 and res.tool_calls_count == 0)
+        or "ended its turn without a response" in (res.error or "").lower()
+    )
+
+
 async def handle_empty_tool_exit(
     session_ctx: dict[str, Any],
     response: dict[str, Any] | C.SessionResult,
@@ -609,7 +616,7 @@ async def handle_empty_tool_exit(
     backend_runner: BackendRunner | None = None,
     is_done_fn: Callable[[], Awaitable[bool] | bool] | None = None,
 ) -> C.SessionResult:
-    """Auto-resume (`-r`) or re-dispatch with merged envelope on empty-tool exit 0."""
+    """Auto-resume (`-r`) or re-dispatch with merged envelope on incomplete/empty-tool exits."""
     runner = backend_runner or session_ctx.get("backend_runner") or _default_devin_backend
     done_ck = is_done_fn or session_ctx.get("is_done_fn")
     is_zero_memory = session_ctx.get("role") in C.ZERO_MEMORY_ROLES
@@ -630,8 +637,8 @@ async def handle_empty_tool_exit(
         miss = ", ".join(outs) if outs else "<required deliverables>"
         hint = f" Then run: `{vcmd}`." if vcmd else ""
         pr = (
-            f"Your previous turn exited with zero tool calls before producing required outputs "
-            f"({miss}). Use tools now to create and verify the required artifacts.{hint}"
+            f"Your previous turn ended before producing required outputs ({miss}). "
+            f"Continue now and use tools to create and verify the required artifacts.{hint}"
         )
         next_resume_id = None if is_zero_memory else (sid or None)
         prompt_text = (
@@ -655,22 +662,24 @@ async def handle_empty_tool_exit(
         )
         sid = "" if is_zero_memory else res.session_id
         dur += res.duration_s
-        ready = (
+        res.artifacts_ready = (
             bool(await _maybe_await(done_ck()))
             if done_ck is not None
             else bool(res.artifacts_ready)
         )
+        if _is_incomplete_turn_exit(res):
+            continue
         if res.exit_code != 0:
             msg = res.error or f"Follow-up attempt {att} exited with {res.exit_code}"
             return C.SessionResult(
-                sid, "FAILED", res.exit_code, res.tool_calls_count, ready, msg, dur
+                sid, "FAILED", res.exit_code, res.tool_calls_count, res.artifacts_ready, msg, dur
             )
-        if ready:
+        if res.artifacts_ready:
             return C.SessionResult(sid, "COMPLETED", 0, res.tool_calls_count, True, None, dur)
         if res.tool_calls_count > 0:
             msg = "Agent invoked tools on follow-up but required artifacts remain missing"
             return C.SessionResult(sid, "FAILED", 0, res.tool_calls_count, False, msg, dur)
-    msg = f"Agent exited with zero tool calls across {max_followups} follow-up attempts"
+    msg = f"Agent exited without completing required outputs across {max_followups} follow-up attempts"
     return C.SessionResult(sid, "EMPTY_EXIT_EXHAUSTED", 0, 0, False, msg, dur)
 
 
@@ -756,7 +765,7 @@ async def invoke_agent(
         if is_done_fn is not None
         else bool(res.artifacts_ready)
     )
-    if res.exit_code == 0 and res.tool_calls_count == 0 and not res.artifacts_ready:
+    if _is_incomplete_turn_exit(res):
         ctx = req | {
             "session_id": res.session_id,
             "verify_cmd": verify_cmd,

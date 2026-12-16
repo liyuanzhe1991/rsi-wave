@@ -1,4 +1,4 @@
-"""AIPerf raw export adapter with two-stage unit normalization and four-way drain parsing."""
+"""AIPerf raw export adapter: two-stage unit normalization and four-way drain parsing."""
 
 from __future__ import annotations
 
@@ -43,328 +43,247 @@ def is_number(value: Any) -> bool:
 
 
 def _scale_map(spec: str) -> dict[str, float]:
-    out: dict[str, float] = {}
-    for clause in spec.split(";"):
-        names, factor = clause.split("=")
-        scale = float(factor)
-        for token in names.split():
-            out[token] = scale
-    return out
+    return {t: float(f) for c in spec.split(";") for n, f in (c.split("="),) for t in n.split()}
 
 
-_PERCENTILES = toks("p1 p5 p10 p25 p50 p75 p90 p95 p99 p999 min max")
-_PRIMARY_KEYS = toks("avg value mean p50 median val")
-_CONTAINER_KEYS = ("metrics", "summary", "records")
-_RECORD_SKIP_KEYS = words(
+_PCTS = toks("p1 p5 p10 p25 p50 p75 p90 p95 p99 p999 min max")
+_PRI_KEYS = toks("avg value mean p50 median val")
+_CONTAINERS = ("metrics", "summary", "records")
+_REC_SKIP = words(
     "request_id session_id id error error_message error_code status status_code http_status "
     "metric name unit finish_reason prompt response text model phase benchmark_phase is_error"
 )
-_NON_METRIC_KEYS = words(
-    "schema_version aiperf_version tool_version version benchmark_id telemetry_data input_config "
-    "run_info was_cancelled is_complete error_summary start_time end_time started_at ended_at "
-    "completed_at created_at request_start_time request_end_time branch_stats warmup_metrics "
-    "metadata units unit_map submission_valid submission_invalid_reasons cancelled_request_count "
-    "in_flight in_flight_at_exit concurrency warmup_request_count physical_device_count "
-    "device_count tok_s_per_unit client_bottleneck_suspected client_health client_metrics "
-    "phase_runner status records metrics summary target_duration expected_duration "
-    "planned_duration configured_duration target_duration_s expected_duration_s "
-    "planned_duration_s configured_duration_s"
-)
-
-_MEASURED_DURATION_KEYS = toks(
-    "benchmark_duration profiling_duration window_duration measured_duration "
-    "actual_duration elapsed_duration duration duration_s elapsed elapsed_s"
-)
-_MEASURED_DURATION_SET = frozenset(_MEASURED_DURATION_KEYS)
-_TARGET_DURATION_KEYS = toks(
+_TARGET_DUR = toks(
     "target_duration expected_duration planned_duration configured_duration "
     "target_duration_s expected_duration_s planned_duration_s configured_duration_s"
 )
-_LATENCY_SET = words(
-    "time_to_first_token ttft ttft_ms time_to_second_token time_to_first_output_token "
-    "time_per_output_token tpot tpot_ms itl itl_ms decode_duration http_req_duration "
-    "http_req_waiting http_req_sending http_req_receiving http_req_connecting http_req_total "
-    "http_req_blocked http_req_dns_lookup http_req_connection_overhead"
-)
-_THROUGHPUT_SET = words("output_tok_s decode_tok_s generation_tok_s tok_s total_tok_s req_s qps")
-_RATIO_SET = words(
-    "error_rate request_error_rate http_req_connection_reused theoretical_prefix_cache_hit"
-)
+_TS_BARE = {
+    "start": toks("start_time started_at created_at request_start_time start_timestamp"),
+    "end": toks("end_time ended_at completed_at request_end_time end_timestamp"),
+}
+_TS_SCALES = {"ns": 1e-9, "us": 1e-6, "ms": 1e-3, "s": 1.0, "sec": 1.0}
+_RE_TS_KEY = re.compile(r"^(?:request_)?(start|end)(?:_time|_timestamp)?_(ns|us|ms|s|sec)$")
+_NON_METRIC = words(
+    "schema_version aiperf_version tool_version version benchmark_id telemetry_data input_config "
+    "run_info was_cancelled is_complete error_summary branch_stats warmup_metrics metadata units "
+    "unit_map submission_valid submission_invalid_reasons cancelled_request_count "
+    "cancelled_requests in_flight in_flight_at_exit concurrency warmup_request_count "
+    "warmup_requests physical_device_count device_count tok_s_per_unit client_bottleneck_suspected "
+    "client_health client_metrics phase_runner status records metrics summary"
+) | frozenset((*_TARGET_DUR, *_TS_BARE["start"], *_TS_BARE["end"]))
 
-# Canonical single-source unit multipliers (TIME_TO_MS and RATIO_TO_FRAC are shared with verifier).
+# Canonical single-source unit multipliers (TIME_TO_MS & RATIO_TO_FRAC are shared with verifier).
 TIME_TO_MS: dict[str, float] = _scale_map(
     "ns nsec nanosecond nanoseconds=1e-6; us usec µs μs microsecond microseconds=1e-3;"
     " ms msec millisecond milliseconds=1; s sec secs second seconds=1000;"
     " min mins minute minutes=60000; h hr hrs hour hours=3600000"
 )
-_TIME_TO_S: dict[str, float] = {unit: factor / 1000.0 for unit, factor in TIME_TO_MS.items()}
-_TOK_TPS_UNITS: dict[str, float] = _scale_map(
-    "tok/s tok/sec token/s token/sec tokens/s tokens/sec tokens/second tokens_per_second"
-    " tok/s/user tok/sec/user token/s/user token/sec/user tokens/s/user tokens/sec/user"
-    " tokens/second/user=1;"
+_TIME_TO_S = {u: f / 1000.0 for u, f in TIME_TO_MS.items()}
+_TOK_TPS = _scale_map(
+    "tok/s tok/sec token/s token/sec tokens/s tokens/sec tokens/second tokens_per_second=1;"
     " tok/ms token/ms tokens/ms ktok/s ktok/sec ktoken/s ktoken/sec ktokens/s ktokens/sec=1000;"
     " mtok/s mtok/sec mtokens/s mtokens/sec=1e6;"
     " tok/min token/min tokens/min tok/minute tokens/minute=0.016666666666666666"
 )
-_REQ_TPS_UNITS: dict[str, float] = _scale_map(
+_REQ_TPS = _scale_map(
     "req/s req/sec request/s request/sec requests/s requests/sec requests/second"
-    " requests_per_second qps=1;"
-    " req/ms request/ms requests/ms kreq/s kreq/sec krequests/s krequests/sec=1000;"
-    " req/min request/min requests/min req/minute requests/minute rpm=0.016666666666666666"
+    " requests_per_second qps=1; req/ms request/ms requests/ms kreq/s kreq/sec krequests/s"
+    " krequests/sec=1000; req/min request/min requests/min req/minute requests/minute"
+    " rpm=0.016666666666666666"
 )
 RATIO_TO_FRAC: dict[str, float] = _scale_map("% pct percent percentage=0.01; ratio fraction=1")
-_TOKEN_COUNT_UNITS: dict[str, float] = _scale_map(
-    "tok token tokens count=1; ktok ktoken ktokens=1000; mtok mtoken mtokens=1e6"
-)
-_REQ_COUNT_UNITS: dict[str, float] = _scale_map("req reqs request requests count 1 unitless=1")
-_UNIT_TABLES: dict[str, tuple[dict[str, float], ...]] = {
+_TOK_CNT = _scale_map("tok token tokens count=1; ktok ktoken ktokens=1000; mtok mtoken mtokens=1e6")
+_REQ_CNT = _scale_map("req reqs request requests count 1 unitless=1")
+_UNIT_TBL = {
     "duration": (_TIME_TO_S,),
     "latency": (TIME_TO_MS,),
     "ratio": (RATIO_TO_FRAC,),
-    "req_throughput": (_REQ_TPS_UNITS,),
-    "token_count": (_TOKEN_COUNT_UNITS,),
-    "req_count": (_REQ_COUNT_UNITS,),
+    "req_throughput": (_REQ_TPS,),
+    "token_count": (_TOK_CNT,),
+    "req_count": (_REQ_CNT,),
 }
 
-# Strict output/decode throughput keys only (combined total_token_throughput / token_throughput excluded).
-_STRICT_OUTPUT_TPS_KEYS = toks(
-    "output_token_throughput decode_token_throughput generation_token_throughput output_tok_s"
-)
-_OUTPUT_TPS_KEYS = (*_STRICT_OUTPUT_TPS_KEYS, "effective_decode_throughput")
-_TOTAL_OUT_TOK_KEYS = toks(
-    "total_output_tokens total_usage_completion_tokens total_completion_tokens"
-)
-_PER_REQ_OUT_TOK_KEYS = toks("output_token_count usage_completion_tokens completion_tokens")
-_PER_REQ_OUT_SUM_KEYS = tuple(f"{k}_sum" for k in _PER_REQ_OUT_TOK_KEYS)
-_TOKEN_COUNT_SET = frozenset(_TOTAL_OUT_TOK_KEYS) | frozenset(_PER_REQ_OUT_TOK_KEYS)
-_COMPLETED_KEYS = toks(
-    "completed_request_count completed_requests successful_requests "
-    "success_requests succeeded_requests completed_count"
-)
-_EXPLICIT_TOTAL_KEYS = toks("total_request_count total_requests")
-_REQUEST_COUNT_KEYS = ("request_count",)
-_ERROR_COUNT_KEYS = toks(
-    "error_request_count failed_requests failed_request_count "
-    "errored_requests errored_request_count error_count num_errors"
-)
-_REQ_COUNT_SET = (
-    frozenset(_COMPLETED_KEYS)
-    | frozenset(_EXPLICIT_TOTAL_KEYS)
-    | frozenset(_REQUEST_COUNT_KEYS)
-    | frozenset(_ERROR_COUNT_KEYS)
-)
-_ADDITIVE_RECORD_KEYS = (
-    _REQ_COUNT_SET | frozenset(_TOTAL_OUT_TOK_KEYS) | frozenset(_PER_REQ_OUT_SUM_KEYS)
-)
-_FLAT_INDICATOR_SET = _REQ_COUNT_SET | _TOKEN_COUNT_SET | frozenset(_OUTPUT_TPS_KEYS)
-_REQUIRED_UNIT_KINDS = words("duration latency ratio tok_throughput req_throughput")
 
-_LATENCY_FAMILIES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("ttft", toks("time_to_first_token ttft ttft_ms time_to_first_output_token")),
-    ("itl", toks("inter_token_latency itl itl_ms inter_chunk_latency")),
-    ("tpot", toks("time_per_output_token tpot tpot_ms")),
-    ("request_latency", toks("request_latency http_req_duration")),
-)
-_LOGICAL_GROUPS: dict[str, str] = {
-    **dict.fromkeys(_MEASURED_DURATION_KEYS, "duration_s"),
-    **dict.fromkeys(_STRICT_OUTPUT_TPS_KEYS, "output_tok_s"),
-    **dict.fromkeys(toks("time_to_first_token ttft ttft_ms"), "ttft_ms"),
-    **dict.fromkeys(toks("time_per_output_token tpot tpot_ms"), "tpot_ms"),
-    **dict.fromkeys(toks("inter_token_latency itl itl_ms"), "itl_ms"),
-    **dict.fromkeys(("request_error_rate", "error_rate"), "error_rate"),
-    **dict.fromkeys(_COMPLETED_KEYS, "completed_requests"),
-    **dict.fromkeys(_ERROR_COUNT_KEYS, "error_requests"),
-    **dict.fromkeys(_EXPLICIT_TOTAL_KEYS, "total_requests"),
-    **dict.fromkeys(_TOTAL_OUT_TOK_KEYS, "total_output_tokens"),
-}
+def _kv_toks(spec: str) -> dict[str, tuple[str, ...]]:
+    return {k: toks(v) for row in spec.split(";") for k, v in (row.split(":"),)}
 
-_ISO_TS_PAIRS = (
-    ("start_time", "end_time"),
-    ("started_at", "ended_at"),
-    ("started_at", "completed_at"),
-    ("created_at", "completed_at"),
-    ("request_start_time", "request_end_time"),
+
+# Single-source logical metric groups (strict output throughput; excludes total_token_throughput).
+_GROUPS = _kv_toks(
+    "duration_s:benchmark_duration profiling_duration window_duration measured_duration "
+    "actual_duration elapsed_duration duration duration_s elapsed elapsed_s;"
+    "output_tok_s:output_token_throughput decode_token_throughput generation_token_throughput "
+    "output_tok_s;ttft_ms:time_to_first_token ttft ttft_ms;"
+    "tpot_ms:time_per_output_token tpot tpot_ms;itl_ms:inter_token_latency itl itl_ms;"
+    "error_rate:request_error_rate error_rate;"
+    "completed_requests:completed_request_count completed_requests successful_requests "
+    "success_requests succeeded_requests completed_count;"
+    "sent_requests:sent_requests sent_request_count requests_sent total_requests_sent "
+    "final_requests_sent;error_requests:error_requests error_request_count failed_requests "
+    "failed_request_count errored_requests errored_request_count error_count num_errors;"
+    "total_requests:total_request_count total_requests;"
+    "total_output_tokens:total_output_tokens total_usage_completion_tokens total_completion_tokens"
 )
-_TS_SCALES = (("ns", 1e-9), ("us", 1e-6), ("ms", 1e-3), ("s", 1.0), ("sec", 1.0))
-_TS_PAIR_SPECS: tuple[tuple[str, str, float | None], ...] = (
-    *((s_k, e_k, None) for s_k, e_k in _ISO_TS_PAIRS),
-    *(
-        (f"{p0}{sfx}", f"{p1}{sfx}", sc)
-        for sfx, sc in _TS_SCALES
-        for p0, p1 in (("start_time_", "end_time_"), ("start_", "end_"))
-    ),
+_LOGICAL_GROUPS = {k: canon for canon, ks in _GROUPS.items() for k in ks}
+_CANON_OUT = "_canonical_output_tokens"
+_PER_REQ_TOK = toks(
+    "output_tokens output_token_count output_sequence_length "
+    "usage_completion_tokens completion_tokens generated_tokens generation_tokens"
 )
+_PER_REQ_SUM = tuple(f"{k}_sum" for k in _PER_REQ_TOK)
+_TOK_SET = frozenset((*_GROUPS["total_output_tokens"], *_PER_REQ_TOK))
+_REQ_GRPS = toks("completed_requests sent_requests total_requests error_requests")
+_REQ_SET = frozenset(("request_count", *(k for g in _REQ_GRPS for k in _GROUPS[g])))
+_ADDITIVE = _REQ_SET | frozenset((*_GROUPS["total_output_tokens"], *_PER_REQ_SUM, _CANON_OUT))
+_FLAT_SET = (
+    _REQ_SET | _TOK_SET | frozenset((*_GROUPS["output_tok_s"], "effective_decode_throughput"))
+)
+_REQ_UNIT_KINDS = words("duration latency ratio tok_throughput req_throughput")
+_LAT_EXTRA = toks(
+    "time_to_second_token time_to_first_output_token decode_duration http_req_duration"
+)
+_LAT_SET = frozenset((*_GROUPS["ttft_ms"], *_GROUPS["tpot_ms"], *_GROUPS["itl_ms"], *_LAT_EXTRA))
+_TPS_SET = words("output_tok_s decode_tok_s generation_tok_s tok_s total_tok_s req_s qps")
+_RATIO_SET = frozenset((*_GROUPS["error_rate"], "http_req_connection_reused"))
 
 _IC = re.IGNORECASE
-_RE_WARMUP_DONE = re.compile(r"Phase\s+\S+\s+\(warmup\)\s+complete\s*\|\s*completed=(\d+)", _IC)
-_RE_PROF_START = re.compile(r"Phase\s+\S+\s+\(profiling\)\s+started", _IC)
-_RE_PROF_DONE = re.compile(
-    r"Phase\s+\S+\s+\(profiling\)\s+complete\s*\|\s*completed=(\d+),\s*cancelled=(\d+),\s*errors=(\d+)",
-    _IC,
+_RE_W_START = re.compile(r"Phase\s+\S+\s+\(warmup\)\s+started", _IC)
+_RE_W_DONE = re.compile(r"Phase\s+\S+\s+\(warmup\)\s+complete\s*\|\s*completed=(\d+)", _IC)
+_RE_P_START = re.compile(r"Phase\s+\S+\s+\(profiling\)\s+started", _IC)
+_LOG_PATS = tuple(
+    (re.compile(rf"\b(?:{'|'.join(alts)})=(\d+)\b"), key)
+    for key, alts in _kv_toks(
+        "profiling_sent:sent sent_requests final_requests_sent;"
+        "profiling_completed:completed completed_requests final_requests_completed;"
+        "profiling_cancelled:cancelled cancelled_requests cancelled_request_count "
+        "final_requests_cancelled;"
+        "profiling_errors:errors error_requests final_request_errors"
+    ).items()
 )
-_RE_PROF_INTS = tuple(
-    (re.compile(rf"\b{field_name}=(\d+)\b"), log_key, take_max)
-    for field_name, log_key, take_max in (
-        ("in_flight", "profiling_in_flight", False),
-        ("final_requests_cancelled", "profiling_cancelled", True),
-        ("final_request_errors", "profiling_errors", False),
-        ("final_requests_completed", "profiling_completed", False),
-    )
-)
-_RE_CANCELLED = re.compile(r"\bcancelled=(\d+)\b")
-_RE_WAS_CANCELLED = re.compile(r"\bwas_cancelled=(True|False)\b")
-_RE_TARGET_CONC = re.compile(r"phase\s+profiling.*target\s+concurrency\s+(\d+)", _IC)
-_RE_CLI_CONC = re.compile(r"--concurrency(?:\s+|=)(\d+)")
+_RE_IN_FLIGHT = re.compile(r"\b(?:in_flight_at_exit|in_flight)=(\d+)\b")
+_RE_WAS_CANC = re.compile(r"\bwas_cancelled=(True|False)\b")
+_RE_SESS = re.compile(r"\bsessions\s*:", _IC)
+_RE_TCONC = re.compile(r"phase\s+profiling.*target\s+concurrency\s+(\d+)", _IC)
+_RE_CCONC = re.compile(r"--concurrency(?:\s+|=)(\d+)")
 
 
-def _primary_value(entry: dict[str, Any]) -> float | None:
-    return next((float(entry[k]) for k in _PRIMARY_KEYS if is_number(entry.get(k))), None)
+# ---------------------------------------------------------------------------
+# Stage 1: Single-leaf unit normalization & logical-key merge
+# ---------------------------------------------------------------------------
+def _pri(entry: dict[str, Any]) -> float | None:
+    return next((float(entry[k]) for k in _PRI_KEYS if is_number(entry.get(k))), None)
 
 
 def _as_int(obj: Any) -> int | None:
     if is_number(obj):
         return round(float(obj))
     if isinstance(obj, dict):
-        primary = _primary_value(obj)
-        if primary is not None:
-            return round(primary)
-        if is_number(obj.get("count")):
-            return round(float(obj["count"]))
+        v = _pri(obj)
+        v = float(obj["count"]) if v is None and is_number(obj.get("count")) else v
+        return round(v) if v is not None else None
     return None
 
 
-def _first_int(
-    sources: tuple[dict[str, Any], ...], keys: tuple[str, ...], minimum: int = 0
-) -> int | None:
-    for src in sources:
-        for key in keys:
-            val = _as_int(src.get(key))
-            if val is not None and val >= minimum:
-                return val
-    return None
+def _first_val(mapping: dict[str, float], *keys: str) -> float | None:
+    return next((float(mapping[k]) for k in keys if k in mapping), None)
 
 
-def _pick_metric(norm_lower: dict[str, float], keys: tuple[str, ...]) -> float | None:
-    return next((float(norm_lower[k]) for k in keys if k in norm_lower), None)
-
-
-def _pick_nonneg_int(norm_lower: dict[str, float], keys: tuple[str, ...]) -> int | None:
-    val = _pick_metric(norm_lower, keys)
-    return round(val) if val is not None and is_number(val) and val >= 0.0 else None
-
-
-def _resolve_bool_flag(layers: tuple[dict[str, Any], ...], key: str, default: bool) -> bool:
-    flags = [src[key] for src in layers if isinstance(src.get(key), bool)]
-    return False if any(f is False for f in flags) else (True if flags else default)
-
-
-def _extract_unit_map(mapping: dict[str, Any]) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for map_key in ("units", "unit_map"):
-        for name, unit in as_dict(mapping.get(map_key)).items():
-            if isinstance(unit, str) and unit.strip():
-                out[str(name)] = unit.strip()
-    return out
+def _hi(a: int | None, b: int | None) -> int | None:
+    return b if a is None else (a if b is None else max(a, b))
 
 
 def _metric_kind(name: str) -> str:
     low = name.strip().lower()
-    planned_pfx = ("target_", "expected_", "planned_", "configured_")
-    if low in _MEASURED_DURATION_SET or (
-        low.endswith("_duration_s") and not low.startswith(planned_pfx)
+    planned = ("target_", "expected_", "planned_", "configured_")
+    if low in _GROUPS["duration_s"] or (
+        low.endswith("_duration_s") and not low.startswith(planned)
     ):
         return "duration"
-    if low in _LATENCY_SET or "latency" in low:
+    if low in _LAT_SET or "latency" in low:
         return "latency"
-    if low in _THROUGHPUT_SET or "throughput" in low or low.endswith("_tok_s"):
-        return (
-            "req_throughput" if ("request" in low or low in {"req_s", "qps"}) else "tok_throughput"
-        )
+    if low in _TPS_SET or "throughput" in low or low.endswith("_tok_s"):
+        return "req_throughput" if "request" in low or low in {"req_s", "qps"} else "tok_throughput"
     if low in _RATIO_SET or low.endswith(("_error_rate", "_error_ratio", "_pct")):
         return "ratio"
-    if low in _TOKEN_COUNT_SET:
-        return "token_count"
-    return "req_count" if low in _REQ_COUNT_SET else "other"
+    return "token_count" if low in _TOK_SET else ("req_count" if low in _REQ_SET else "other")
 
 
 def _convert_unit(name: str, value: float, unit: str) -> float:
-    low, unit_key = name.strip().lower(), unit.strip().lower()
+    low, uk = name.strip().lower(), unit.strip().lower()
     kind = _metric_kind(low)
     if kind == "tok_throughput":
-        has_tok = "token" in low or "tok" in low
-        tables: tuple[dict[str, float], ...] | None = (
-            (_TOK_TPS_UNITS,) if has_tok else (_TOK_TPS_UNITS, _REQ_TPS_UNITS)
-        )
+        uk = uk.removesuffix("/user")
+        tables = (_TOK_TPS,) if "token" in low or "tok" in low else (_TOK_TPS, _REQ_TPS)
     else:
-        tables = _UNIT_TABLES.get(kind)
+        tables = _UNIT_TBL.get(kind)
     if tables is not None:
-        for table in tables:
-            if unit_key in table:
-                return value * table[unit_key]
-        raise C.AdapterSchemaError(
-            SCHEMA_UNKNOWN_UNIT, f"Unknown {kind} unit {unit!r} for {name!r}"
-        )
-    if unit_key in TIME_TO_MS and low.endswith("_time"):
-        return value * TIME_TO_MS[unit_key]
-    return value * RATIO_TO_FRAC[unit_key] if unit_key in RATIO_TO_FRAC else value
+        for tbl in tables:
+            if uk in tbl:
+                return value * tbl[uk]
+        raise C.AdapterSchemaError(SCHEMA_UNKNOWN_UNIT, f"Unknown {kind} unit {unit!r}: {name!r}")
+    if uk in TIME_TO_MS and (low.endswith("_time") or low.startswith("http_req_")):
+        return value * TIME_TO_MS[uk]
+    return value * RATIO_TO_FRAC[uk] if uk in RATIO_TO_FRAC else value
 
 
 def _logical_metric_id(metric_key: str) -> str:
     low = metric_key.strip().lower()
     if low in _LOGICAL_GROUPS:
         return _LOGICAL_GROUPS[low]
-    for pct in _PERCENTILES:
-        suffix = f"_{pct}"
-        if low.endswith(suffix) and (stem := low[: -len(suffix)]) in _LOGICAL_GROUPS:
-            return f"{_LOGICAL_GROUPS[stem]}{suffix}"
+    for pct in _PCTS:
+        sfx = f"_{pct}"
+        if low.endswith(sfx) and (stem := low[: -len(sfx)]) in _LOGICAL_GROUPS:
+            return f"{_LOGICAL_GROUPS[stem]}{sfx}"
     return low
 
 
 def _is_descriptor_row(item: dict[str, Any]) -> bool:
-    raw_name = item.get("metric") if isinstance(item.get("metric"), str) else item.get("name")
-    if not isinstance(raw_name, str) or not raw_name.strip():
-        return False
-    has_pct = any(is_number(item.get(pct)) for pct in _PERCENTILES)
-    return _primary_value(item) is not None or "unit" in item or has_pct
+    name = item.get("metric") if isinstance(item.get("metric"), str) else item.get("name")
+    has_val = _pri(item) is not None or "unit" in item or any(is_number(item.get(p)) for p in _PCTS)
+    return bool(isinstance(name, str) and name.strip() and has_val)
 
 
 def _iter_dict_layers(mapping: dict[str, Any]) -> list[dict[str, Any]]:
     layers = [mapping]
-    for container_key in ("metrics", "summary"):
-        sub = mapping.get(container_key)
-        if isinstance(sub, dict) and sub:
+    for ck in _CONTAINERS:
+        if isinstance(sub := mapping.get(ck), dict) and sub:
             layers.extend(_iter_dict_layers(sub))
     return layers
 
 
-# ---------------------------------------------------------------------------
-# Stage 1: Single-layer leaf immediate normalization & unified layer merging
-# ---------------------------------------------------------------------------
+def _unit_map_of(mapping: dict[str, Any]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for mk in ("units", "unit_map"):
+        for k, u in as_dict(mapping.get(mk)).items():
+            if isinstance(u, str) and u.strip():
+                out[str(k)] = u.strip()
+    return out
+
+
 def _merge_layers(
     *layers: tuple[dict[str, float], dict[str, str]],
 ) -> tuple[dict[str, float], dict[str, str]]:
-    """Merge normalized layers field-by-field; raise on cross-layer logical contradictions."""
+    """Merge normalized layers by logical metric id; raise on cross-layer contradictions."""
     merged_vals: dict[str, float] = {}
     merged_units: dict[str, str] = {}
-    logical_seen: dict[str, tuple[str, float]] = {}
-
+    seen: dict[str, tuple[str, float]] = {}
     for layer_vals, layer_units in layers:
         for key, val in layer_vals.items():
-            logical_id = _logical_metric_id(key)
-            if logical_id in logical_seen:
-                prev_key, prev_val = logical_seen[logical_id]
-                if not math.isclose(prev_val, val, rel_tol=1e-6, abs_tol=1e-9):
-                    msg = f"Conflicting values for {logical_id!r}: {prev_key}={prev_val} vs {key}={val}"
+            lid = _logical_metric_id(key)
+            if lid in seen:
+                pk, pv = seen[lid]
+                if not math.isclose(pv, val, rel_tol=1e-6, abs_tol=1e-9):
+                    msg = f"Conflict {lid!r}: {pk}={pv} vs {key}={val}"
                     raise C.AdapterSchemaError(SCHEMA_CONFLICTING_METRICS, msg)
             else:
-                logical_seen[logical_id] = (key, val)
+                seen[lid] = (key, val)
             merged_vals.setdefault(key, val)
-        for key, unit_str in layer_units.items():
-            if key not in merged_units:
-                merged_units[key] = unit_str
-            elif merged_units[key] != unit_str:
-                parts = {p for p in f"{merged_units[key]},{unit_str}".split(",") if p}
-                merged_units[key] = ",".join(sorted(parts))
+        for key, u in layer_units.items():
+            prev = merged_units.get(key)
+            if not prev or prev == u:
+                merged_units[key] = u
+            else:
+                merged_units[key] = ",".join(sorted({p for p in f"{prev},{u}".split(",") if p}))
     return merged_vals, merged_units
 
 
@@ -372,96 +291,111 @@ def _normalize_layer(
     mapping: dict[str, Any], inherited_units: dict[str, str], *, is_record: bool = False
 ) -> tuple[dict[str, float], dict[str, str]]:
     """Normalize direct metric leaves of one mapping immediately into canonical units."""
-    local_units = {**inherited_units, **_extract_unit_map(mapping)}
-    skip_keys = _NON_METRIC_KEYS | (_RECORD_SKIP_KEYS if is_record else frozenset())
-    entries = [(k, v) for k, v in mapping.items() if k not in skip_keys]
-    if is_record and "completion_tokens" not in mapping:
-        usage_tok = as_dict(mapping.get("usage")).get("completion_tokens")
-        if usage_tok is not None:
-            entries.append(("completion_tokens", usage_tok))
+    local_u = {**inherited_units, **_unit_map_of(mapping)}
+    skip = _NON_METRIC | (_REC_SKIP if is_record else frozenset())
+    entries = [
+        (k, v) for k, v in mapping.items() if k not in skip and not _RE_TS_KEY.match(k.lower())
+    ]
+    if is_record and (usage := as_dict(mapping.get("usage"))):
+        entries.extend(
+            (uk, usage[uk])
+            for uk in ("completion_tokens", "output_tokens")
+            if uk not in mapping and usage.get(uk) is not None
+        )
 
-    leaf_layers: list[tuple[dict[str, float], dict[str, str]]] = []
+    leaves: list[tuple[dict[str, float], dict[str, str]]] = []
     for key, entry in entries:
-        low = key.strip().lower()
-        kind = _metric_kind(low)
-        fallback_unit = local_units.get(key) or local_units.get(low, "")
-        vals: dict[str, float] = {}
-        unit_str = ""
-
+        low, kind = key.strip().lower(), _metric_kind(key)
+        fb_u = local_u.get(key) or local_u.get(low, "")
         if isinstance(entry, dict):
-            primary = _primary_value(entry)
-            pcts = [(pct, float(entry[pct])) for pct in _PERCENTILES if is_number(entry.get(pct))]
-            raw_sum = float(entry["sum"]) if is_number(entry.get("sum")) else None
-            raw_cnt = float(entry["count"]) if is_number(entry.get("count")) else None
-            if primary is None and kind == "req_count" and raw_cnt is not None:
-                primary = raw_cnt
-            if primary is None and kind == "token_count" and raw_sum is not None:
-                primary = raw_sum
-            if primary is None and not pcts:
+            pri = _pri(entry)
+            pcts = [(p, float(entry[p])) for p in _PCTS if is_number(entry.get(p))]
+            r_sum = float(entry["sum"]) if is_number(entry.get("sum")) else None
+            r_cnt = float(entry["count"]) if is_number(entry.get("count")) else None
+            if pri is None:
+                pri = r_cnt if kind == "req_count" else (r_sum if kind == "token_count" else None)
+            if pri is None and not pcts:
                 continue
-            raw_u = entry.get("unit")
-            unit_str = raw_u.strip() if isinstance(raw_u, str) and raw_u.strip() else fallback_unit
-            if not unit_str and kind not in {"token_count", "req_count"}:
-                raise C.AdapterSchemaError(C.SCHEMA_UNIT_MISSING, f"Metric {key!r} missing 'unit'")
-            conv = (lambda v, k=key, u=unit_str: _convert_unit(k, v, u)) if unit_str else float
-            if primary is not None:
-                vals[key] = conv(primary)
-            for pct, pct_val in pcts:
-                vals[f"{key}_{pct}"] = conv(pct_val)
-            if low in _PER_REQ_OUT_TOK_KEYS:
-                if raw_sum is not None:
-                    vals[f"{key}_sum"] = conv(raw_sum)
-                elif primary is not None and raw_cnt is not None and raw_cnt > 0.0:
-                    vals[f"{key}_sum"] = conv(primary) * raw_cnt
-                elif is_record and primary is not None:
-                    vals[f"{key}_sum"] = conv(primary)
+            ru = entry.get("unit")
+            u_str = ru.strip() if isinstance(ru, str) and ru.strip() else fb_u
         elif is_number(entry):
-            unit_str = fallback_unit
-            if kind in _REQUIRED_UNIT_KINDS and not unit_str:
-                raise C.AdapterSchemaError(C.SCHEMA_UNIT_MISSING, f"Metric {key!r} missing 'unit'")
-            if unit_str:
-                vals[key] = _convert_unit(key, float(entry), unit_str)
-            elif kind in {"token_count", "req_count"}:
-                vals[key] = float(entry)
-            if is_record and low in _PER_REQ_OUT_TOK_KEYS and key in vals:
-                vals[f"{key}_sum"] = vals[key]
+            pri, pcts, r_sum, r_cnt, u_str = float(entry), [], None, None, fb_u
+            if not u_str and kind not in _REQ_UNIT_KINDS | {"token_count", "req_count"}:
+                continue
+        else:
+            continue
 
+        if not u_str and kind not in {"token_count", "req_count"}:
+            raise C.AdapterSchemaError(C.SCHEMA_UNIT_MISSING, f"Metric {key!r} missing 'unit'")
+        conv = (lambda v, k=key, u=u_str: _convert_unit(k, v, u)) if u_str else float
+        vals = {f"{key}_{pct}": conv(pv) for pct, pv in pcts}
+        if pri is not None:
+            vals[key] = conv(pri)
+
+        tok_sum: float | None = None
+        if low in _PER_REQ_TOK:
+            if r_sum is not None:
+                tok_sum = conv(r_sum)
+            elif pri is not None and r_cnt is not None and r_cnt >= 0.0:
+                tok_sum = vals[key] * r_cnt
+            elif is_record and pri is not None:
+                tok_sum = vals[key]
+        if tok_sum is not None:
+            vals[f"{key}_sum"] = tok_sum
+            if is_record:
+                vals[_CANON_OUT] = tok_sum
+        elif is_record and low in _GROUPS["total_output_tokens"] and key in vals:
+            vals[_CANON_OUT] = vals[key]
         if vals:
-            leaf_layers.append((vals, {key: unit_str} if unit_str else {}))
-    return _merge_layers(*leaf_layers) if leaf_layers else ({}, {})
+            leaves.append((vals, {key: u_str} if u_str else {}))
+    return _merge_layers(*leaves) if leaves else ({}, {})
 
 
 def _normalize_records(
     items: list[Any], inherited_units: dict[str, str]
 ) -> tuple[dict[str, float], dict[str, str]]:
-    """Normalize each record immediately; merge descriptors and aggregate request rows order-independently."""
-    desc_layers: list[tuple[dict[str, float], dict[str, str]]] = []
-    samples: dict[str, list[float]] = {}
-    units_by_key: dict[str, set[str]] = {}
+    """Normalize each record immediately; merge descriptors and aggregate request rows."""
+    layers: list[tuple[dict[str, float], dict[str, str]]] = []
+    buckets: dict[str, tuple[list[float], set[str], set[str]]] = {}
+    out_sum_keys: set[str] = set()
+    sum_set = frozenset(_PER_REQ_SUM)
 
     for item in items:
         if not isinstance(item, dict):
             continue
         if _is_descriptor_row(item):
-            metric_name = str(item.get("metric") or item.get("name")).strip()
-            row_units = {**inherited_units, **_extract_unit_map(item)}
-            desc_layers.append(_normalize_layer({metric_name: item}, row_units))
+            name = str(item.get("metric") or item.get("name")).strip()
+            layers.append(_normalize_layer({name: item}, {**inherited_units, **_unit_map_of(item)}))
             continue
         rec_vals, rec_units = _collect_layers(item, inherited_units, is_record=True)
+        seen: set[str] = set()
         for key, val in rec_vals.items():
-            samples.setdefault(key, []).append(val)
-        for key, unit_str in rec_units.items():
-            units_by_key.setdefault(key, set()).update(p for p in unit_str.split(",") if p)
+            if key.strip().lower() in sum_set:
+                out_sum_keys.add(key)
+                continue
+            canon = _logical_metric_id(key)
+            vals_l, keys_s, units_s = buckets.setdefault(canon, ([], set(), set()))
+            if key in rec_units:
+                units_s.update(p for p in rec_units[key].split(",") if p)
+            if canon not in seen:
+                seen.add(canon)
+                vals_l.append(val)
+                keys_s.add(key)
 
-    layers = list(desc_layers)
-    if samples:
-        agg_vals: dict[str, float] = {}
-        for key, vals in samples.items():
-            total = math.fsum(sorted(vals))
-            agg_vals[key] = (
-                total if key.strip().lower() in _ADDITIVE_RECORD_KEYS else total / len(vals)
-            )
-        agg_units = {k: ",".join(sorted(u)) for k, u in units_by_key.items() if u}
+    if buckets:
+        agg_vals, agg_units = {}, {}
+        for canon, (vals_l, keys_s, units_s) in buckets.items():
+            tot = math.fsum(sorted(vals_l))
+            agg = tot if canon in _ADDITIVE else tot / len(vals_l)
+            if canon == _CANON_OUT:
+                agg_vals[_CANON_OUT] = agg
+                if len(out_sum_keys) == 1:
+                    agg_vals[next(iter(out_sum_keys))] = agg
+                continue
+            out_key = next(iter(keys_s)) if len(keys_s) == 1 else canon
+            agg_vals[out_key] = agg
+            if units_s:
+                agg_units[out_key] = ",".join(sorted(units_s))
         layers.append((agg_vals, agg_units))
     return _merge_layers(*layers) if layers else ({}, {})
 
@@ -470,14 +404,14 @@ def _collect_layers(
     mapping: dict[str, Any], inherited_units: dict[str, str], *, is_record: bool = False
 ) -> tuple[dict[str, float], dict[str, str]]:
     """Normalize direct leaves and merge nested `metrics`, `summary`, and `records` layers."""
-    local_units = {**inherited_units, **_extract_unit_map(mapping)}
-    layers = [_normalize_layer(mapping, local_units, is_record=is_record)]
-    for container_key in _CONTAINER_KEYS:
-        container = mapping.get(container_key)
-        if isinstance(container, dict) and container:
-            layers.append(_collect_layers(container, local_units, is_record=is_record))
-        elif isinstance(container, list) and container:
-            layers.append(_normalize_records(container, local_units))
+    local_u = {**inherited_units, **_unit_map_of(mapping)}
+    layers = [_normalize_layer(mapping, local_u, is_record=is_record)]
+    for ck in _CONTAINERS:
+        box = mapping.get(ck)
+        if isinstance(box, dict) and box:
+            layers.append(_collect_layers(box, local_u, is_record=is_record))
+        elif isinstance(box, list) and box:
+            layers.append(_normalize_records(box, local_u))
     return _merge_layers(*layers)
 
 
@@ -487,38 +421,32 @@ def detect_envelope_version(
     """Detect benchmark tool version and envelope layout (`flat_summary` or `nested_metrics`)."""
     if not isinstance(raw_payload, dict) or not raw_payload:
         raise C.AdapterSchemaError("SCHEMA_INVALID_PAYLOAD", "Payload must be non-empty JSON")
-    tool_ver = raw_payload.get("aiperf_version") or raw_payload.get("tool_version")
-    schema_ver = raw_payload.get("schema_version")
-    if isinstance(tool_ver, str) and tool_ver.strip():
-        has_schema = isinstance(schema_ver, str) and schema_ver.strip() and schema_ver != tool_ver
-        version = (
-            f"{tool_ver.strip()}+schema{schema_ver.strip()}" if has_schema else tool_ver.strip()
-        )
+    tv = raw_payload.get("aiperf_version") or raw_payload.get("tool_version")
+    sv = raw_payload.get("schema_version")
+    if isinstance(tv, str) and tv.strip():
+        s = sv.strip() if isinstance(sv, str) and sv.strip() and sv != tv else ""
+        ver = f"{tv.strip()}+schema{s}" if s else tv.strip()
     else:
-        raw_vs = (schema_ver, raw_payload.get("version"))
-        version = next(
-            (str(v).strip() for v in raw_vs if isinstance(v, (str, int, float)) and str(v).strip()),
-            "unknown",
-        )
-
-    for key, val in raw_payload.items():
-        if key in _NON_METRIC_KEYS:
+        vs = (sv, raw_payload.get("version"))
+        clean_vs = [
+            str(v).strip() for v in vs if isinstance(v, (str, int, float)) and str(v).strip()
+        ]
+        ver = clean_vs[0] if clean_vs else "unknown"
+    for k, v in raw_payload.items():
+        low = k.strip().lower()
+        if k in _NON_METRIC or _RE_TS_KEY.match(low):
             continue
-        low = key.strip().lower()
-        if low not in _FLAT_INDICATOR_SET and _metric_kind(low) == "other":
+        if low not in _FLAT_SET and _metric_kind(low) == "other":
             continue
-        is_metric_dict = isinstance(val, dict) and (
-            "unit" in val or _primary_value(val) is not None
-        )
-        if is_number(val) or is_metric_dict:
-            return version, "flat_summary"
-
-    for key in _CONTAINER_KEYS:
-        box = raw_payload.get(key)
-        is_rec_list = isinstance(box, list) and bool(box) and all(isinstance(x, dict) for x in box)
-        if (isinstance(box, dict) and box) or is_rec_list:
-            return version, "nested_metrics"
-    raise C.AdapterSchemaError("SCHEMA_UNSUPPORTED_ENVELOPE", f"Bad envelope (ver={version!r})")
+        if is_number(v) or (isinstance(v, dict) and ("unit" in v or _pri(v) is not None)):
+            return ver, "flat_summary"
+    for ck in _CONTAINERS:
+        box = raw_payload.get(ck)
+        if isinstance(box, dict) and box:
+            return ver, "nested_metrics"
+        if isinstance(box, list) and box and all(isinstance(x, dict) for x in box):
+            return ver, "nested_metrics"
+    raise C.AdapterSchemaError("SCHEMA_UNSUPPORTED_ENVELOPE", f"Bad envelope (ver={ver!r})")
 
 
 def normalize_metrics_units(metrics_raw: dict[str, Any]) -> tuple[dict[str, float], dict[str, str]]:
@@ -529,375 +457,278 @@ def normalize_metrics_units(metrics_raw: dict[str, Any]) -> tuple[dict[str, floa
 
 
 # ---------------------------------------------------------------------------
-# Stage 2: Support helpers & single-pass core quantity extraction
+# Stage 2: File resolution, phase-ordered log drain, timestamps & export
 # ---------------------------------------------------------------------------
-def _normalize_allowed_rel_files(
-    allowed_rel_files: Collection[str] | None,
-) -> frozenset[str] | None:
-    if allowed_rel_files is None:
-        return None
-    out: set[str] = set()
-    for item in allowed_rel_files:
-        if not isinstance(item, str) or not (s := item.strip().replace("\\", "/")):
+def _iter_files(
+    base: Path, suffix: str, allowed: frozenset[str] | None, *, include_logs: bool = False
+) -> dict[str, Path]:
+    root = base.resolve()
+    if allowed is not None:
+        raw_cands = [base / rel for rel in sorted(allowed) if rel.lower().endswith(suffix)]
+    else:
+        raw_cands = sorted(base.glob(f"*{suffix}"))
+        logs_dir = base / "logs"
+        if include_logs and logs_dir.is_dir() and not logs_dir.is_symlink():
+            raw_cands.extend(logs_dir.rglob(f"*{suffix}"))
+    found: dict[str, Path] = {}
+    for p in raw_cands:
+        if not p.is_file() or p.is_symlink():
             continue
-        rel_p = Path(s)
-        if rel_p.is_absolute() or ".." in rel_p.parts:
+        try:
+            rel = p.relative_to(base).as_posix()
+            p.resolve(strict=False).relative_to(root)
+        except ValueError:
             continue
-        norm = rel_p.as_posix()
-        if norm and norm != ".":
-            out.add(norm)
-    return frozenset(out)
+        if allowed is None or rel in allowed:
+            found[rel] = p
+    return found
 
 
-def _resolve_export_path(raw_dir: Path, allowed_set: frozenset[str] | None = None) -> Path:
+def _resolve_export_path(raw_dir: Path, allowed: frozenset[str] | None = None) -> Path:
     if raw_dir.is_file():
-        if allowed_set is not None and raw_dir.name not in allowed_set:
-            raise C.AdapterSchemaError(
-                "SCHEMA_EXPORT_NOT_FOUND", f"Export {raw_dir.name!r} not in allowed audited files"
-            )
+        if allowed is not None and raw_dir.name not in allowed:
+            raise C.AdapterSchemaError("SCHEMA_EXPORT_NOT_FOUND", f"Unallowed: {raw_dir.name}")
         return raw_dir
     if not raw_dir.is_dir():
         raise C.AdapterSchemaError("SCHEMA_EXPORT_NOT_FOUND", f"Missing dir: {raw_dir}")
-    preferred = toks("profile_export_aiperf profile_export aiperf_export summary formal_summary")
-    hit = next(
-        (
-            p
-            for n in preferred
-            if (allowed_set is None or f"{n}.json" in allowed_set)
-            and (p := raw_dir / f"{n}.json").is_file()
-        ),
-        None,
-    )
-    if hit is not None:
-        return hit
     skip = ("server_metrics", "telemetry")
-    candidates = [
-        p
-        for p in sorted(raw_dir.glob("*.json"))
-        if not p.name.startswith(skip)
-        and (allowed_set is None or p.relative_to(raw_dir).as_posix() in allowed_set)
-    ]
-    if not candidates and allowed_set is not None:
-        raw_root = raw_dir.resolve()
-        for rel in sorted(allowed_set):
-            if not rel.lower().endswith(".json"):
-                continue
-            cand = raw_dir / rel
-            if cand.name.startswith(skip) or not cand.is_file() or cand.is_symlink():
-                continue
-            try:
-                cand.resolve(strict=False).relative_to(raw_root)
-            except ValueError:
-                continue
-            candidates.append(cand)
-    if not candidates:
+    files = _iter_files(raw_dir, ".json", allowed)
+    by_rel = {rel: p for rel, p in files.items() if not p.name.startswith(skip)}
+    if not by_rel:
         raise C.AdapterSchemaError("SCHEMA_EXPORT_NOT_FOUND", f"No JSON in {raw_dir}")
-    matches = [p for p in candidates if "export" in p.name.lower() or "profile" in p.name.lower()]
-    return matches[0] if matches else candidates[0]
+    for name in toks("profile_export_aiperf profile_export aiperf_export summary formal_summary"):
+        if (hit := by_rel.get(f"{name}.json")) is not None:
+            return hit
+    cands = sorted(by_rel.values())
+    hits = [p for p in cands if "export" in p.name.lower() or "profile" in p.name.lower()]
+    return hits[0] if hits else cands[0]
 
 
-def _parse_aiperf_log(raw_dir: Path, allowed_set: frozenset[str] | None = None) -> dict[str, Any]:
-    log: dict[str, Any] = {}
+def _parse_aiperf_log(raw_dir: Path, allowed: frozenset[str] | None = None) -> dict[str, Any]:
+    """Scan ordered `.log` segments; accumulate monotonic events and keep terminal `in_flight`."""
     base = raw_dir.parent if raw_dir.is_file() else raw_dir
+    if not base.is_dir():
+        return {}
+    found = _iter_files(base, ".log", allowed, include_logs=True)
 
-    def _ok(p: Path) -> bool:
-        if not p.is_file():
-            return False
-        return allowed_set is None or p.relative_to(base).as_posix() in allowed_set
+    def _nat(s: str) -> tuple[tuple[int, int | str], ...]:
+        parts = re.split(r"(\d+)", s)
+        return tuple((0, int(t)) if t.isdigit() else (1, t.lower()) for t in parts if t)
 
-    log_path = next((p for p in (base / "logs/aiperf.log", base / "aiperf.log") if _ok(p)), None)
-    if log_path is None and (logs_dir := base / "logs").is_dir():
-        log_path = next((p for p in sorted(logs_dir.glob("*.log")) if _ok(p)), None)
-    if log_path is None:
-        return log
-
-    in_profiling = False
-    for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        if match := _RE_WARMUP_DONE.search(line):
-            log["warmup_completed"] = int(match.group(1))
-        in_profiling = in_profiling or bool(_RE_PROF_START.search(line))
-        if match := _RE_TARGET_CONC.search(line):
-            log["concurrency"] = int(match.group(1))
-        low = line.lower()
-        if in_profiling or "profiling" in low:
-            prev_canc = log.get("profiling_cancelled", 0)
-            if match := _RE_PROF_DONE.search(line):
-                log["profiling_completed"] = int(match.group(1))
-                log["profiling_errors"] = int(match.group(3))
-                log["profiling_cancelled"] = max(prev_canc, int(match.group(2)))
-            elif "timed out" in low and "stats:" in low and (match := _RE_CANCELLED.search(line)):
-                log["profiling_cancelled"] = max(prev_canc, int(match.group(1)))
-            for pattern, key, take_max in _RE_PROF_INTS:
-                if match := pattern.search(line):
-                    val = int(match.group(1))
-                    log[key] = max(log.get(key, 0), val) if take_max else val
-            if match := _RE_WAS_CANCELLED.search(line):
-                log["was_cancelled"] = match.group(1) == "True"
-        if "_finalize_and_process_results completed" in line or "All credits completed" in line:
-            log["is_complete"] = True
+    log: dict[str, Any] = {}
+    in_warm = in_prof = False
+    for _, path in sorted(found.items(), key=lambda kv: (_nat(kv[1].name), _nat(kv[0]))):
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            low = line.lower()
+            if _RE_W_START.search(line):
+                in_warm = True
+            if m := _RE_W_DONE.search(line):
+                log["warmup_completed"] = log.get("warmup_completed", 0) + int(m.group(1))
+            if _RE_P_START.search(line) or ("(profiling)" in low and "complete" in low):
+                in_warm, in_prof = False, True
+            if m := _RE_TCONC.search(line):
+                log["concurrency"] = int(m.group(1))
+            is_branch = "branchorchestrator" in low or "branch_orchestrator" in low
+            skip = ("warmup" in low and "profiling" not in low) or is_branch
+            if (in_prof or "profiling" in low or not in_warm) and not skip:
+                req = _RE_SESS.split(line, maxsplit=1)[0]
+                for pat, key in _LOG_PATS:
+                    if m := pat.search(req):
+                        log[key] = max(log.get(key, 0), int(m.group(1)))
+                if m := _RE_WAS_CANC.search(line):
+                    log["was_cancelled"] = m.group(1) == "True" or log.get("was_cancelled", False)
+                if m := _RE_IN_FLIGHT.search(req):
+                    log["profiling_in_flight"] = int(m.group(1))
+                else:
+                    sent, comp = log.get("profiling_sent"), log.get("profiling_completed")
+                    canc, errs = log.get("profiling_cancelled", 0), log.get("profiling_errors", 0)
+                    if (
+                        isinstance(sent, int)
+                        and sent > 0
+                        and isinstance(comp, int)
+                        and comp + canc + errs == sent
+                    ):
+                        log["profiling_in_flight"] = 0
+            if "_finalize_and_process_results completed" in line or "All credits completed" in line:
+                log["is_complete"] = True
     return log
 
 
 def _parse_ts_seconds(value: Any, scale: float | None) -> float | None:
+    if isinstance(value, dict) and (p := _pri(value)) is not None:
+        ru = value.get("unit")
+        if isinstance(ru, str) and (uk := ru.strip().lower()) in _TIME_TO_S:
+            return p * _TIME_TO_S[uk]
+        return p * scale if scale is not None else None
     if scale is not None:
         return float(value) * scale if is_number(value) else None
-    if isinstance(value, str) and (text := value.strip()):
+    if isinstance(value, str) and (txt := value.strip()):
         try:
-            iso = f"{text[:-1]}+00:00" if text.endswith("Z") else text
+            iso = f"{txt[:-1]}+00:00" if txt.endswith("Z") else txt
             return datetime.fromisoformat(iso).timestamp()
         except ValueError:
             return None
-    if isinstance(value, dict) and (primary := _primary_value(value)) is not None:
-        raw_unit = value.get("unit")
-        if isinstance(raw_unit, str) and (uk := raw_unit.strip().lower()) in _TIME_TO_S:
-            return primary * _TIME_TO_S[uk]
     return None
 
 
 def _measured_timestamp_span(
     dict_layers: tuple[dict[str, Any], ...], records: list[dict[str, Any]]
 ) -> float:
-    for start_key, end_key, scale in _TS_PAIR_SPECS:
-        for layer in dict_layers:
-            t0 = _parse_ts_seconds(layer.get(start_key), scale)
-            t1 = _parse_ts_seconds(layer.get(end_key), scale)
-            if t0 is not None and t1 is not None and t1 > t0:
-                return t1 - t0
-    for start_key, end_key, scale in _TS_PAIR_SPECS:
-        starts, ends = [], []
-        for rec in records:
-            srcs = (rec, as_dict(rec.get("metrics")), as_dict(rec.get("timing")))
-            t0 = next(
-                (v for s in srcs if (v := _parse_ts_seconds(s.get(start_key), scale)) is not None),
-                None,
-            )
-            t1 = next(
-                (v for s in srcs if (v := _parse_ts_seconds(s.get(end_key), scale)) is not None),
-                None,
-            )
-            if t0 is not None:
-                starts.append(t0)
-            if t1 is not None:
-                ends.append(t1)
-        if starts and ends and max(ends) > min(starts):
-            return max(ends) - min(starts)
-    return 0.0
+    def _first(srcs: tuple[dict[str, Any], ...], side: str) -> float | None:
+        for s in srcs:
+            for k in _TS_BARE[side]:
+                if (v := _parse_ts_seconds(s.get(k), None)) is not None:
+                    return v
+            for k, rv in s.items():
+                if (
+                    (m := _RE_TS_KEY.match(k.lower()))
+                    and m.group(1) == side
+                    and (v := _parse_ts_seconds(rv, _TS_SCALES[m.group(2)])) is not None
+                ):
+                    return v
+        return None
+
+    for srcs in (*((ly,) for ly in dict_layers), dict_layers):
+        t0, t1 = _first(srcs, "start"), _first(srcs, "end")
+        if t0 is not None and t1 is not None and t1 > t0:
+            return t1 - t0
+    starts, ends = [], []
+    for rec in records:
+        srcs = (*_iter_dict_layers(rec), as_dict(rec.get("timing")), as_dict(rec.get("metadata")))
+        if (t0 := _first(srcs, "start")) is not None:
+            starts.append(t0)
+        if (t1 := _first(srcs, "end")) is not None:
+            ends.append(t1)
+    return (max(ends) - min(starts)) if starts and ends and max(ends) > min(starts) else 0.0
+
+
+def _record_outcome_counts(records: list[dict[str, Any]]) -> tuple[int | None, int | None]:
+    ok_s, err_s = words("ok success succeeded completed"), words("error failed errored failure")
+    ok_c = err_c = seen = 0
+    for r in records:
+        if isinstance(r.get("is_error"), bool):
+            seen, err_c, ok_c = seen + 1, err_c + int(r["is_error"]), ok_c + int(not r["is_error"])
+        elif r.get("error") not in (None, "", False):
+            seen, err_c = seen + 1, err_c + 1
+        elif isinstance(st := r.get("status"), str) and (low := st.strip().lower()) in ok_s | err_s:
+            seen, err_c, ok_c = seen + 1, err_c + int(low in err_s), ok_c + int(low in ok_s)
+    if seen == len(records) > 0:
+        return ok_c, err_c
+    return (None, err_c) if err_c > 0 else (None, None)
 
 
 def _extract_target_duration_s(
     raw: dict[str, Any], dict_layers: tuple[dict[str, Any], ...]
 ) -> float | None:
     """Extract planned/configured profiling duration (used ONLY to validate `submission_valid`)."""
-    input_cfg = as_dict(raw.get("input_config"))
-    candidates: list[Any] = [
-        phase.get("duration")
-        for phase in (input_cfg.get("phases") or [])
-        if isinstance(phase, dict)
-        and "warmup" not in (phase.get("kind"), phase.get("name"))
-        and phase.get("type") != "request_count"
-        and not is_number(phase.get("request_count"))
+    ic = as_dict(raw.get("input_config"))
+    cands: list[Any] = [
+        p.get("duration")
+        for p in (ic.get("phases") or ())
+        if isinstance(p, dict)
+        and "warmup" not in (p.get("kind"), p.get("name"))
+        and p.get("type") != "request_count"
+        and not is_number(p.get("request_count"))
     ]
-    cfg_sections = (
-        as_dict(input_cfg.get("loadgen")),
-        as_dict(input_cfg.get("benchmark")),
-        input_cfg,
-    )
-    for section in cfg_sections:
-        candidates.extend(
-            section.get(k) for k in ("benchmark_duration", "duration", *_TARGET_DURATION_KEYS)
-        )
+    for sec in (as_dict(ic.get("loadgen")), as_dict(ic.get("benchmark")), ic):
+        cands.extend(sec.get(k) for k in ("benchmark_duration", "duration", *_TARGET_DUR))
     for src in (*dict_layers, as_dict(raw.get("metadata"))):
-        candidates.extend(src.get(k) for k in _TARGET_DURATION_KEYS)
-
-    for value in candidates:
-        if is_number(value) and float(value) > 0.0:
-            return float(value)
-        if isinstance(value, dict):
-            primary = _primary_value(value)
-            if primary is not None and primary > 0.0:
-                raw_unit = value.get("unit")
-                has_unit = isinstance(raw_unit, str) and raw_unit.strip()
-                return _convert_unit("duration", primary, raw_unit) if has_unit else primary
+        cands.extend(src.get(k) for k in _TARGET_DUR)
+    for val in cands:
+        if is_number(val) and float(val) > 0.0:
+            return float(val)
+        if isinstance(val, dict) and (p := _pri(val)) is not None and p > 0.0:
+            ru = val.get("unit")
+            return _convert_unit("duration", p, ru) if isinstance(ru, str) and ru.strip() else p
     return None
 
 
-def _record_outcome_counts(records: list[dict[str, Any]]) -> tuple[int | None, int | None]:
-    ok_set, err_set = words("ok success succeeded completed"), words("error failed errored failure")
-    ok_count = err_count = classified = 0
-    for rec in records:
-        if isinstance(rec.get("is_error"), bool):
-            classified += 1
-            err_count += int(rec["is_error"])
-            ok_count += int(not rec["is_error"])
-        elif rec.get("error") not in (None, "", False):
-            classified += 1
-            err_count += 1
-        elif isinstance(st := rec.get("status"), str) and (low := st.strip().lower()) in (
-            ok_set | err_set
-        ):
-            classified += 1
-            err_count += int(low in err_set)
-            ok_count += int(low in ok_set)
-    if classified == len(records) > 0:
-        return ok_count, err_count
-    return (None, err_count) if err_count > 0 else (None, None)
-
-
-def _extract_error_summary_count(layers: tuple[dict[str, Any], ...]) -> int | None:
-    best: int | None = None
-    for layer in layers:
-        summary = layer.get("error_summary")
-        if isinstance(summary, list) and summary:
-            count = sum(_as_int(x.get("count")) or 1 if isinstance(x, dict) else 1 for x in summary)
-        elif isinstance(summary, dict) and summary:
-            count = sum(_as_int(v) or 1 for v in summary.values())
-        else:
-            count = 0
-        if count > 0:
-            best = count if best is None else max(best, count)
-    return best
-
-
-def _extract_warmup_metrics_hits(wm: dict[str, Any]) -> list[int]:
-    hits = [
-        c
-        for k in ("completed_request_count", "request_count")
-        if (c := _as_int(wm.get(k))) is not None and c >= 0
-    ]
-    if not hits:
-        for item in wm.values():
-            if isinstance(item, dict) and is_number(item.get("count")):
-                hits = [round(float(item["count"]))]
-                break
-    return hits
-
-
-def _extract_eligibility_signals(
+def _extract_signals(
     flag_layers: tuple[dict[str, Any], ...],
-    raw_record_items: list[dict[str, Any]],
+    raw_records: list[dict[str, Any]],
     input_cfg: dict[str, Any],
     phases: list[dict[str, Any]],
     log: dict[str, Any],
-) -> tuple[int, int, bool, int, bool, bool]:
-    """Extract warmup, cancellation, in-flight, and completeness flags across all layers & records."""
-    warmup_counts: list[int] = []
-    canc_vals: list[int] = []
-    in_flight_vals: list[int] = []
-    was_cancelled = bool(log.get("was_cancelled"))
-    rec_incomplete = False
-    rec_invalid_sub = False
+) -> tuple[int, int, bool, int | None, int | None, int | None, bool, bool]:
+    """Extract warmup, cancellation, phase-ordered in-flight, and completeness flags."""
+    warm = canc = 0
+    exit_if: int | None = None
+    sum_if: int | None = None
+    rec_if: int | None = None
+    was_canc = bool(log.get("was_cancelled"))
+    rec_inc = rec_inv = False
 
-    for layer in flag_layers:
-        if layer.get("was_cancelled") is True:
-            was_cancelled = True
-        if (v := _as_int(layer.get("warmup_request_count"))) is not None and v >= 0:
-            warmup_counts.append(v)
-        if wm := as_dict(layer.get("warmup_metrics")):
-            warmup_counts.extend(_extract_warmup_metrics_hits(wm))
-        if (v := _as_int(layer.get("cancelled_request_count"))) is not None and v >= 0:
-            canc_vals.append(v)
-        for if_k in ("in_flight_at_exit", "in_flight"):
-            if (v := _as_int(layer.get(if_k))) is not None and v >= 0:
-                in_flight_vals.append(v)
+    def _max_k(d: dict[str, Any], keys: tuple[str, ...], cur: int | None) -> int | None:
+        for k in keys:
+            if (v := _as_int(d.get(k))) is not None and v >= 0:
+                cur = _hi(cur, v)
+        return cur
 
-    for cfg_src in (
-        input_cfg,
-        as_dict(input_cfg.get("loadgen")),
-        as_dict(input_cfg.get("benchmark")),
-    ):
-        if (v := _as_int(cfg_src.get("warmup_request_count"))) is not None and v >= 0:
-            warmup_counts.append(v)
-    for phase in phases:
-        pw = _as_int(phase.get("request_count") or phase.get("warmup_request_count"))
-        if "warmup" in (phase.get("kind"), phase.get("name")) and pw is not None and pw >= 0:
-            warmup_counts.append(pw)
-    if isinstance(lw := log.get("warmup_completed"), int) and lw >= 0:
-        warmup_counts.append(lw)
-    if isinstance(lc := log.get("profiling_cancelled"), int) and lc >= 0:
-        canc_vals.append(lc)
-    if isinstance(lif := log.get("profiling_in_flight"), int) and lif >= 0:
-        in_flight_vals.append(lif)
+    def _scan(d: dict[str, Any], *, is_rec: bool = False) -> None:
+        nonlocal warm, canc, exit_if, sum_if, rec_if, was_canc
+        was_canc = was_canc or d.get("was_cancelled") is True
+        warm = _max_k(d, ("warmup_request_count", "warmup_requests"), warm) or 0
+        canc = _max_k(d, ("cancelled_request_count", "cancelled_requests"), canc) or 0
+        exit_if = _max_k(d, ("in_flight_at_exit",), exit_if)
+        if (v := _as_int(d.get("in_flight"))) is not None and v >= 0:
+            if is_rec:
+                rec_if = v
+            else:
+                sum_if = _hi(sum_if, v)
 
-    warmup_rec_rows = 0
-    cancelled_rec_rows = 0
-    for item in raw_record_items:
-        if _is_descriptor_row(item):
-            mname = str(item.get("metric") or item.get("name")).strip().lower()
-            if mname == "warmup_request_count" and (v := _as_int(item)) is not None and v >= 0:
-                warmup_counts.append(v)
-            elif mname == "cancelled_request_count" and (v := _as_int(item)) is not None and v >= 0:
-                canc_vals.append(v)
-            elif (
-                mname in {"in_flight_at_exit", "in_flight"}
-                and (v := _as_int(item)) is not None
-                and v >= 0
-            ):
-                in_flight_vals.append(v)
-            elif mname == "was_cancelled" and (
-                item.get("value") is True or (_primary_value(item) or 0.0) > 0.0
-            ):
-                was_cancelled = True
-            elif mname == "is_complete" and item.get("value") is False:
-                rec_incomplete = True
-            elif mname == "submission_valid" and item.get("value") is False:
-                rec_invalid_sub = True
-            continue
-
-        is_warmup_row = False
-        is_cancelled_row = False
-        for sub in _iter_dict_layers(item):
-            if sub.get("is_complete") is False:
-                rec_incomplete = True
-            if sub.get("submission_valid") is False:
-                rec_invalid_sub = True
-            if (v := _as_int(sub.get("warmup_request_count"))) is not None and v >= 0:
-                warmup_counts.append(v)
-            if wm := as_dict(sub.get("warmup_metrics")):
-                warmup_counts.extend(_extract_warmup_metrics_hits(wm))
-            if sub.get("is_warmup") is True or any(
-                isinstance(ph := sub.get(pk), str) and "warmup" in ph.strip().lower()
-                for pk in ("benchmark_phase", "phase")
-            ):
-                is_warmup_row = True
-            if (v := _as_int(sub.get("cancelled_request_count"))) is not None and v >= 0:
-                canc_vals.append(v)
-            if (
-                sub.get("was_cancelled") is True
-                or sub.get("cancelled") is True
-                or any(
-                    isinstance(st := sub.get(sk), str)
-                    and st.strip().lower() in {"cancelled", "canceled"}
-                    for sk in ("status", "finish_reason")
+    for ly in flag_layers:
+        _scan(ly)
+        if wm := as_dict(ly.get("warmup_metrics")):
+            c = _max_k(wm, ("completed_request_count", "request_count"), None)
+            if c is None:
+                c = next(
+                    (
+                        round(float(x["count"]))
+                        for x in wm.values()
+                        if isinstance(x, dict) and is_number(x.get("count"))
+                    ),
+                    None,
                 )
-            ):
-                was_cancelled = True
-                is_cancelled_row = True
-            for if_k in ("in_flight_at_exit", "in_flight"):
-                if (v := _as_int(sub.get(if_k))) is not None and v >= 0:
-                    in_flight_vals.append(v)
-        if is_warmup_row:
-            warmup_rec_rows += 1
-        if is_cancelled_row:
-            cancelled_rec_rows += 1
+            warm = _hi(warm, c) or 0
+    for cfg in (input_cfg, as_dict(input_cfg.get("loadgen")), as_dict(input_cfg.get("benchmark"))):
+        warm = _max_k(cfg, ("warmup_request_count", "warmup_requests"), warm) or 0
+    for p in phases:
+        if "warmup" in (p.get("kind"), p.get("name")):
+            warm = (
+                _max_k(p, ("request_count", "warmup_request_count", "warmup_requests"), warm) or 0
+            )
+    warm = _max_k(log, ("warmup_completed",), warm) or 0
+    canc = _max_k(log, ("profiling_cancelled",), canc) or 0
 
-    if warmup_rec_rows > 0:
-        warmup_counts.append(warmup_rec_rows)
-    if cancelled_rec_rows > 0:
-        canc_vals.append(cancelled_rec_rows)
+    w_rows = c_rows = 0
+    for item in raw_records:
+        if _is_descriptor_row(item):
+            mn = str(item.get("metric") or item.get("name")).strip().lower()
+            if mn == "was_cancelled" and (item.get("value") is True or (_pri(item) or 0.0) > 0.0):
+                was_canc = True
+            elif mn == "is_complete" and item.get("value") is False:
+                rec_inc = True
+            elif mn == "submission_valid" and item.get("value") is False:
+                rec_inv = True
+            else:
+                _scan({mn: item})
+            continue
+        is_w = is_c = False
+        for sub in _iter_dict_layers(item):
+            rec_inc = rec_inc or sub.get("is_complete") is False
+            rec_inv = rec_inv or sub.get("submission_valid") is False
+            _scan(sub, is_rec=True)
+            ph = f"{sub.get('benchmark_phase', '')} {sub.get('phase', '')}".lower()
+            is_w = is_w or sub.get("is_warmup") is True or "warmup" in ph
+            st = {str(sub.get(k, "")).strip().lower() for k in ("status", "finish_reason")}
+            c_hit = sub.get("was_cancelled") is True or sub.get("cancelled") is True
+            if c_hit or st & {"cancelled", "canceled"}:
+                was_canc = is_c = True
+        w_rows += int(is_w)
+        c_rows += int(is_c)
 
-    warmup_requests = max(warmup_counts, default=0)
-    cancelled_count = max(canc_vals, default=0)
-    in_flight = max(in_flight_vals, default=0)
-    if cancelled_count > 0:
-        was_cancelled = True
-    return (
-        warmup_requests,
-        cancelled_count,
-        was_cancelled,
-        in_flight,
-        rec_incomplete,
-        rec_invalid_sub,
-    )
+    warm, canc = max(warm, w_rows), max(canc, c_rows)
+    return warm, canc, was_canc or canc > 0, exit_if, sum_if, rec_if, rec_inc, rec_inv
 
 
 def parse_aiperf_export(
@@ -912,8 +743,16 @@ def parse_aiperf_export(
         raise ValueError(f"physical_device_count must be positive int, got {pdc!r}")
 
     raw_dir = Path(client_raw_dir)
-    allowed_set = _normalize_allowed_rel_files(allowed_rel_files)
-    export_path = _resolve_export_path(raw_dir, allowed_set)
+    allowed: frozenset[str] | None = None
+    if allowed_rel_files is not None:
+        clean = set()
+        for it in allowed_rel_files:
+            if isinstance(it, str) and (s := it.strip().replace("\\", "/")):
+                rp = Path(s)
+                if not rp.is_absolute() and ".." not in rp.parts and rp.as_posix() != ".":
+                    clean.add(rp.as_posix())
+        allowed = frozenset(clean)
+    export_path = _resolve_export_path(raw_dir, allowed)
     raw_bytes = export_path.read_bytes()
     raw_sha = hashlib.sha256(raw_bytes).hexdigest()
     try:
@@ -921,246 +760,225 @@ def parse_aiperf_export(
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise C.AdapterSchemaError("SCHEMA_INVALID_JSON", f"Bad JSON {export_path}: {exc}") from exc
 
-    # Stage 1: Detect envelope & normalize all metric layers into one canonical dictionary.
+    # Stage 1: Envelope detection & single-leaf canonical normalization across all layers.
     tool_version, _ = detect_envelope_version(raw)
     norm_vals, unit_map = normalize_metrics_units(raw)
-    log = _parse_aiperf_log(raw_dir, allowed_set)
+    log = _parse_aiperf_log(raw_dir, allowed)
 
-    meta, status = as_dict(raw.get("metadata")), as_dict(raw.get("status"))
-    phase_runner, input_cfg = as_dict(raw.get("phase_runner")), as_dict(raw.get("input_config"))
-    phases = [p for p in (input_cfg.get("phases") or []) if isinstance(p, dict)]
-
+    meta, ic = as_dict(raw.get("metadata")), as_dict(raw.get("input_config"))
+    phases = [p for p in (ic.get("phases") or []) if isinstance(p, dict)]
     dict_layers = tuple(_iter_dict_layers(raw))
-    flag_layers = (*dict_layers, *(s for s in (status, meta, phase_runner) if s))
-    raw_record_items = [
-        item
-        for layer in dict_layers
-        if isinstance(rec_list := layer.get("records"), list)
-        for item in rec_list
-        if isinstance(item, dict)
-    ]
-    records = [item for item in raw_record_items if not _is_descriptor_row(item)]
-
+    aux_dicts: list[dict[str, Any]] = []
+    raw_recs: list[dict[str, Any]] = []
+    for ly in dict_layers:
+        for k in ("status", "metadata", "phase_runner"):
+            if isinstance(sub := ly.get(k), dict) and sub:
+                aux_dicts.append(sub)
+        if isinstance(rl := ly.get("records"), list):
+            raw_recs.extend(it for it in rl if isinstance(it, dict))
+    flag_layers = (*dict_layers, *aux_dicts)
+    records = [it for it in raw_recs if not _is_descriptor_row(it)]
     aux_layers = [
-        _normalize_layer({k: v for k, v in src.items() if k.strip().lower() in _REQ_COUNT_SET}, {})
-        for src in (status, meta)
-        if src
+        _normalize_layer({k: v for k, v in s.items() if k.strip().lower() in _REQ_SET}, {})
+        for s in aux_dicts
     ]
     merged_vals = _merge_layers((norm_vals, unit_map), *aux_layers)[0] if aux_layers else norm_vals
-    norm_lower = {key.strip().lower(): val for key, val in merged_vals.items()}
+    canon = {_logical_metric_id(k): v for k, v in merged_vals.items()}
 
-    # Four-way drain, concurrency & warmup (shared across all dict layers & records)
-    (
-        warmup_requests,
-        cancelled_count,
-        was_cancelled,
-        in_flight,
-        rec_incomplete,
-        rec_invalid_sub,
-    ) = _extract_eligibility_signals(flag_layers, raw_record_items, input_cfg, phases, log)
-    is_complete = (
-        False
-        if rec_incomplete
-        else _resolve_bool_flag(flag_layers, "is_complete", bool(log.get("is_complete", False)))
+    # Stage 2.1: Eligibility flags, concurrency, and strictly measured duration_s.
+    warmup, cancelled, was_canc, exit_if, sum_if, rec_if, rec_inc, rec_inv = _extract_signals(
+        flag_layers, raw_recs, ic, phases, log
     )
 
-    prof_phases = [p for p in phases if "profiling" in (p.get("kind"), p.get("name"))]
-    conc_sources = (
-        raw,
-        *prof_phases,
-        *phases,
-        as_dict(input_cfg.get("loadgen")),
-        as_dict(input_cfg.get("benchmark")),
-        input_cfg,
-        *dict_layers[1:],
-        meta,
-    )
-    concurrency = _first_int(conc_sources, ("concurrency",), minimum=1)
+    def _bflag(key: str, default: bool) -> bool:
+        if any(s.get(key) is False for s in flag_layers):
+            return False
+        return True if any(s.get(key) is True for s in flag_layers) else default
+
+    is_complete = False if rec_inc else _bflag("is_complete", bool(log.get("is_complete")))
+    prof_ph = [p for p in phases if "profiling" in (p.get("kind"), p.get("name"))]
+    lg, bm = as_dict(ic.get("loadgen")), as_dict(ic.get("benchmark"))
+    c_srcs = (raw, *prof_ph, *phases, lg, bm, ic, *dict_layers[1:], meta)
+    concurrency = next((v for s in c_srcs if (v := _as_int(s.get("concurrency"))) and v >= 1), None)
+    cli_cmd = as_dict(raw.get("run_info")).get("cli_command")
     if concurrency is None:
-        cli_cmd = as_dict(raw.get("run_info")).get("cli_command")
-        match = _RE_CLI_CONC.search(cli_cmd) if isinstance(cli_cmd, str) else None
-        concurrency = int(match.group(1)) if match else (_as_int(log.get("concurrency")) or 0)
+        m = _RE_CCONC.search(cli_cmd) if isinstance(cli_cmd, str) else None
+        concurrency = int(m.group(1)) if m else (_as_int(log.get("concurrency")) or 0)
+    d_val = canon.get("duration_s", 0.0)
+    duration_s = d_val if d_val > 0.0 else _measured_timestamp_span(dict_layers, records)
 
-    # Stage 2.1: Strictly measured duration_s (never planned/target duration).
-    duration_s = next(
-        (float(norm_lower[k]) for k in _MEASURED_DURATION_KEYS if norm_lower.get(k, 0.0) > 0.0), 0.0
-    )
-    if duration_s == 0.0:
-        duration_s = _measured_timestamp_span(dict_layers, records)
+    # Stage 2.2: Request counts, terminal in-flight drain, and fail-closed error_rate.
+    def _nn(k: str) -> int | None:
+        return round(v) if (v := canon.get(k)) is not None and v >= 0.0 else None
 
-    # Stage 2.2: Error rate & request count (fail-closed NaN when genuinely unobserved).
-    completed_cnt = _pick_nonneg_int(norm_lower, _COMPLETED_KEYS)
-    explicit_total_cnt = _pick_nonneg_int(norm_lower, _EXPLICIT_TOTAL_KEYS)
-    request_cnt_field = _pick_nonneg_int(norm_lower, _REQUEST_COUNT_KEYS)
-    error_cnt = _pick_nonneg_int(norm_lower, _ERROR_COUNT_KEYS)
-    if (es_cnt := _extract_error_summary_count(flag_layers)) is not None:
-        error_cnt = es_cnt if error_cnt is None else max(error_cnt, es_cnt)
-    if isinstance(log_errs := log.get("profiling_errors"), int) and log_errs >= 0:
-        error_cnt = log_errs if error_cnt is None else max(error_cnt, log_errs)
-    if (
-        completed_cnt is None
-        and isinstance(log_comp := log.get("profiling_completed"), int)
-        and log_comp >= 0
-    ):
-        completed_cnt = log_comp
+    completed, sent = _nn("completed_requests"), _nn("sent_requests")
+    exp_tot, req_field, errors = _nn("total_requests"), _nn("request_count"), _nn("error_requests")
+    for ly in flag_layers:
+        es = ly.get("error_summary")
+        ec = (
+            sum(_as_int(x.get("count")) or 1 if isinstance(x, dict) else 1 for x in es)
+            if isinstance(es, list) and es
+            else (sum(_as_int(v) or 1 for v in es.values()) if isinstance(es, dict) and es else 0)
+        )
+        if ec > 0:
+            errors = _hi(errors, ec)
+    if isinstance(le := log.get("profiling_errors"), int) and le >= 0:
+        errors = _hi(errors, le)
+    if completed is None and isinstance(lc := log.get("profiling_completed"), int) and lc >= 0:
+        completed = lc
+    if isinstance(ls := log.get("profiling_sent"), int) and ls >= 0:
+        sent = _hi(sent, ls)
     if records:
         rec_ok, rec_err = _record_outcome_counts(records)
-        if completed_cnt is None and rec_ok is not None:
-            completed_cnt = rec_ok
-        if rec_err is not None:
-            error_cnt = rec_err if error_cnt is None else max(error_cnt, rec_err)
+        if completed is None and rec_ok is not None:
+            completed = rec_ok
+        errors = _hi(errors, rec_err)
 
-    error_rate_obs: float | None = None
-    direct_rate = _pick_metric(norm_lower, ("request_error_rate", "error_rate"))
-    total_cand = explicit_total_cnt if explicit_total_cnt is not None else request_cnt_field
-    if direct_rate is not None:
-        error_rate_obs = max(0.0, direct_rate)
-    elif error_cnt is not None:
-        if completed_cnt is not None:
-            denom = completed_cnt + error_cnt
-            error_rate_obs = error_cnt / denom if denom > 0 else 0.0
-        elif explicit_total_cnt is not None and explicit_total_cnt > 0:
-            error_rate_obs = min(1.0, error_cnt / explicit_total_cnt)
-        elif request_cnt_field is not None:
-            denom = request_cnt_field + error_cnt
-            error_rate_obs = error_cnt / denom if denom > 0 else 0.0
+    if exit_if is not None:
+        in_flight = exit_if
+    elif sum_if is not None:
+        in_flight = sum_if
+    elif sent and completed is not None and completed + cancelled + (errors or 0) == sent:
+        in_flight = 0
+    elif isinstance(lif := log.get("profiling_in_flight"), int) and lif >= 0:
+        in_flight = lif
+    else:
+        in_flight = rec_if or 0
+
+    err_obs = max(0.0, d_err) if (d_err := canon.get("error_rate")) is not None else None
+    if err_obs is None and errors is not None:
+        if completed is not None:
+            denom = completed + errors
+        elif exp_tot is not None and exp_tot > 0:
+            denom = exp_tot
+        elif req_field is not None:
+            denom = req_field + errors
         else:
-            error_rate_obs = 1.0 if error_cnt > 0 else 0.0
-    elif total_cand is not None and completed_cnt is not None and total_cand > 0:
-        if total_cand == completed_cnt and completed_cnt > 0:
-            error_rate_obs = 0.0
-        elif total_cand > completed_cnt:
-            error_rate_obs = max(0, total_cand - completed_cnt - cancelled_count) / total_cand
+            denom = 0
+        err_obs = min(1.0, errors / denom) if denom > 0 else (1.0 if errors > 0 else 0.0)
+    elif err_obs is None and completed is not None:
+        tot = exp_tot if exp_tot is not None else req_field
+        if tot and tot == completed:
+            err_obs = 0.0
+        elif tot and tot > completed:
+            err_obs = max(0, tot - completed - cancelled) / tot
 
-    request_count = next(
-        (c for c in (completed_cnt, request_cnt_field, explicit_total_cnt) if c is not None),
-        None,
-    )
-    if request_count is None:
-        lat_keys = toks(
-            "request_latency time_to_first_token inter_token_latency time_per_output_token"
+    req_cnt = next((c for c in (completed, req_field, exp_tot) if c is not None), None)
+    if req_cnt is None:
+        lks = toks("request_latency time_to_first_token inter_token_latency time_per_output_token")
+        req_cnt = next(
+            (
+                v
+                for ly in dict_layers
+                for k in lks
+                if (v := _as_int(as_dict(ly.get(k)).get("count"))) is not None and v >= 0
+            ),
+            None,
         )
-        lat_dicts = tuple(as_dict(layer.get(k)) for layer in dict_layers for k in lat_keys)
-        request_count = _first_int(lat_dicts, ("count",))
 
-    # Stage 2.3: Strict output/decode throughput (never total_token_throughput / token_throughput).
-    total_output_tok_s = _pick_metric(norm_lower, _OUTPUT_TPS_KEYS)
-    if total_output_tok_s is None:
-        out_tokens = _pick_metric(norm_lower, (*_TOTAL_OUT_TOK_KEYS, *_PER_REQ_OUT_SUM_KEYS))
-        if out_tokens is None and not records:
-            out_tokens = _pick_metric(norm_lower, _PER_REQ_OUT_TOK_KEYS)
-        has_tokens = out_tokens is not None and out_tokens >= 0.0 and duration_s > 0.0
-        total_output_tok_s = out_tokens / duration_s if has_tokens else 0.0
-    tok_s_per_unit = total_output_tok_s / pdc
+    # Stage 2.3: Strict output throughput, client bottleneck check & submission validity.
+    tot_tps = _first_val(canon, "output_tok_s", "effective_decode_throughput")
+    if tot_tps is None:
+        out_t = _first_val(canon, _CANON_OUT, "total_output_tokens", *_PER_REQ_SUM)
+        if out_t is None and not records:
+            out_t = _first_val(canon, *_PER_REQ_TOK)
+        tot_tps = out_t / duration_s if out_t is not None and out_t >= 0 and duration_s > 0 else 0.0
+    tok_per_unit = tot_tps / pdc
 
-    # Client bottleneck self-check & submission validity
-    cb_flags = [
-        s["client_bottleneck_suspected"]
-        for s in flag_layers
-        if isinstance(s.get("client_bottleneck_suspected"), bool)
-    ]
-    client_bottleneck: bool | None = cb_flags[0] if cb_flags else None
-    if client_bottleneck is None:
-        client_bottleneck = (
-            norm_lower.get("credit_to_start_latency", 0.0) > 500.0
-            or norm_lower.get("credit_to_start_latency_p99", 0.0) > 2000.0
+    cb: bool | None = None
+    for s in flag_layers:
+        if isinstance(s.get("client_bottleneck_suspected"), bool):
+            cb = s["client_bottleneck_suspected"]
+            break
+    if cb is None:
+        cb = (
+            canon.get("credit_to_start_latency", 0.0) > 500.0
+            or canon.get("credit_to_start_latency_p99", 0.0) > 2000.0
         )
-        for health in (as_dict(raw.get("client_health")), as_dict(raw.get("client_metrics"))):
-            cpu = health.get("host_cpu_pct") or health.get("cpu_utilization_pct")
-            lag, backlog = health.get("event_loop_lag_ms"), health.get("send_queue_backlog")
-            hi_cpu = is_number(cpu) and float(cpu) >= 90.0
-            hi_lag = (is_number(lag) and float(lag) >= 100.0) or (
-                is_number(backlog) and float(backlog) > 0
-            )
-            client_bottleneck = (
-                client_bottleneck
-                or health.get("client_bottleneck_suspected") is True
-                or hi_cpu
-                or hi_lag
-            )
-
-    cli_cmd = as_dict(raw.get("run_info")).get("cli_command")
-    unsafe_cli = isinstance(cli_cmd, str) and "--unsafe-override" in cli_cmd
-    submission_valid = (
+        for ly in dict_layers:
+            for hk in ("client_health", "client_metrics"):
+                h = as_dict(ly.get(hk))
+                cpu = h.get("host_cpu_pct") or h.get("cpu_utilization_pct")
+                lag, bq = h.get("event_loop_lag_ms"), h.get("send_queue_backlog")
+                if (
+                    h.get("client_bottleneck_suspected") is True
+                    or (is_number(cpu) and float(cpu) >= 90.0)
+                    or (is_number(lag) and float(lag) >= 100.0)
+                    or (is_number(bq) and float(bq) > 0)
+                ):
+                    cb = True
+    cli_unsafe = isinstance(cli_cmd, str) and "--unsafe-override" in cli_cmd
+    sub_valid = (
         False
-        if rec_invalid_sub
-        else _resolve_bool_flag(
-            flag_layers,
-            "submission_valid",
-            not (input_cfg.get("unsafe_override") is True or unsafe_cli),
-        )
+        if rec_inv
+        else _bflag("submission_valid", not (ic.get("unsafe_override") is True or cli_unsafe))
     )
-    target_duration_s = _extract_target_duration_s(raw, dict_layers)
-    if target_duration_s is not None and duration_s < target_duration_s * 0.95:
-        submission_valid = False
+    tgt_s = _extract_target_duration_s(raw, dict_layers)
+    if tgt_s is not None and duration_s < tgt_s * 0.95:
+        sub_valid = False
 
     # Stage 2.4: Latency summaries & percentiles (fail-closed NaN when genuinely unobserved).
-    ttft_obs = _pick_metric(norm_lower, _LATENCY_FAMILIES[0][1])
-    itl_obs = _pick_metric(norm_lower, _LATENCY_FAMILIES[1][1])
-    tpot_raw = _pick_metric(norm_lower, _LATENCY_FAMILIES[2][1])
-    tps_per_user = norm_lower.get("output_token_throughput_per_user")
-    if tpot_raw is not None:
-        tpot_obs: float | None = tpot_raw
-    elif itl_obs is not None:
-        tpot_obs = itl_obs
-    elif tps_per_user is not None and tps_per_user > 0.0:
-        tpot_obs = 1000.0 / tps_per_user
-    else:
-        tpot_obs = None
+    ttft_obs = _first_val(canon, "ttft_ms", "time_to_first_output_token")
+    itl_obs = _first_val(canon, "itl_ms", "inter_chunk_latency")
+    tpot_raw, tps_u = canon.get("tpot_ms"), canon.get("output_token_throughput_per_user")
+    tpot_obs = tpot_raw if tpot_raw is not None else itl_obs
+    if tpot_obs is None and tps_u is not None and tps_u > 0.0:
+        tpot_obs = 1000.0 / tps_u
 
-    metrics_out: dict[str, float] = {k: float(v) for k, v in norm_vals.items() if is_number(v)}
-    for family, family_keys in _LATENCY_FAMILIES:
-        if (
-            family == "request_latency"
-            and (rl_val := _pick_metric(norm_lower, family_keys)) is not None
-        ):
-            metrics_out["request_latency_ms"] = rl_val
-        for pct in _PERCENTILES:
-            pct_val = _pick_metric(norm_lower, tuple(f"{fk}_{pct}" for fk in family_keys))
-            if pct_val is not None:
-                metrics_out[f"{family}_{pct}_ms"] = pct_val
+    m_out = {k: float(v) for k, v in norm_vals.items() if is_number(v) and not k.startswith("_")}
+    for fam, stems in (
+        ("ttft", ("ttft_ms", "time_to_first_output_token")),
+        ("itl", ("itl_ms", "inter_chunk_latency")),
+        ("tpot", ("tpot_ms",)),
+        ("request_latency", ("request_latency", "http_req_duration")),
+    ):
+        if fam == "request_latency" and (rl := _first_val(canon, *stems)) is not None:
+            m_out["request_latency_ms"] = rl
+        for pct in _PCTS:
+            if (pv := _first_val(canon, *(f"{st}_{pct}" for st in stems))) is not None:
+                m_out[f"{fam}_{pct}_ms"] = pv
     if tpot_raw is None and itl_obs is not None and itl_obs > 0.0:
-        for pct in _PERCENTILES:
-            if f"itl_{pct}_ms" in metrics_out:
-                metrics_out.setdefault(f"tpot_{pct}_ms", metrics_out[f"itl_{pct}_ms"])
+        for pct in _PCTS:
+            if f"itl_{pct}_ms" in m_out:
+                m_out.setdefault(f"tpot_{pct}_ms", m_out[f"itl_{pct}_ms"])
 
-    metrics_out.update(
-        total_tok_s=total_output_tok_s,
-        tok_s_per_unit=tok_s_per_unit,
+    m_out.update(
+        total_tok_s=tot_tps,
+        tok_s_per_unit=tok_per_unit,
         duration_s=duration_s,
         concurrency=float(concurrency),
-        warmup_request_count=float(warmup_requests),
+        warmup_request_count=float(warmup),
     )
-    if ttft_obs is not None:
-        metrics_out["ttft_ms"] = ttft_obs
-    if tpot_obs is not None:
-        metrics_out["tpot_ms"] = tpot_obs
-    if itl_obs is not None:
-        metrics_out["itl_ms"] = itl_obs
-    if error_rate_obs is not None:
-        metrics_out["error_rate"] = error_rate_obs
-    if request_count is not None:
-        metrics_out["request_count"] = float(request_count)
+    for mk, mv in (
+        ("ttft_ms", ttft_obs),
+        ("tpot_ms", tpot_obs),
+        ("itl_ms", itl_obs),
+        ("error_rate", err_obs),
+    ):
+        if mv is not None:
+            m_out[mk] = mv
+    if req_cnt is not None:
+        m_out["request_count"] = float(req_cnt)
 
     return RichNormalizedBenchExport(
         tool_version=tool_version,
         raw_sha256=raw_sha,
         duration_s=duration_s,
         concurrency=concurrency,
-        warmup_request_count=warmup_requests,
-        submission_valid=submission_valid,
+        warmup_request_count=warmup,
+        submission_valid=sub_valid,
         is_complete=is_complete,
-        was_cancelled=was_cancelled,
-        cancelled_request_count=cancelled_count,
+        was_cancelled=was_canc,
+        cancelled_request_count=cancelled,
         in_flight_at_exit=in_flight,
-        total_tok_s=total_output_tok_s,
-        tok_s_per_unit=tok_s_per_unit,
+        total_tok_s=tot_tps,
+        tok_s_per_unit=tok_per_unit,
         ttft_ms=ttft_obs if ttft_obs is not None else math.nan,
         tpot_ms=tpot_obs if tpot_obs is not None else math.nan,
         itl_ms=itl_obs if itl_obs is not None else math.nan,
-        error_rate=error_rate_obs if error_rate_obs is not None else math.nan,
-        client_bottleneck_suspected=bool(client_bottleneck),
+        error_rate=err_obs if err_obs is not None else math.nan,
+        client_bottleneck_suspected=bool(cb),
         unit_map=unit_map,
-        metrics=metrics_out,
-        request_count=request_count,
+        metrics=m_out,
+        request_count=req_cnt,
     )

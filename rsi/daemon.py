@@ -29,6 +29,7 @@ from rsi import paths
 from rsi import state_store as SS
 from rsi import verifier as V
 from rsi import wave_scheduler as WS
+from rsi.adapters import aiperf
 from rsi.agent_runner import _maybe_await, _repo_root_default
 from rsi.board import build_board_state
 
@@ -133,12 +134,82 @@ class _Ctx:
         sessions = self.ls.setdefault("active_agent_sessions", {})
         if sk and "resume_id" not in dkw:
             dkw["resume_id"] = sessions.get(sk)
-        ckw = {"role": role, "task_id": tid, "stage": self.stage, "input_paths": inp}
-        ckw |= {"output_paths": out, "repo_root": self.rroot, "hooks": self.hooks}
-        res = await _dispatch_role(self.cdir, **ckw, **dkw)
-        if sk:
-            sessions[sk] = res.session_id
-        return res
+        tier = C.ROLE_TIERS[role]
+        ins, outs = [str(p) for p in inp], [str(p) for p in out]
+        ekw = {k: dkw[k] for k in _ENV_KS if k in dkw} | {"repo_root": self.rroot}
+        bdkw = {k: dkw[k] for k in _DISP_KS if k in dkw}
+        bdkw |= {
+            "kb_nav": dict(bdkw.get("kb_nav") or {}),
+            "tool_docs": list(bdkw.get("tool_docs") or ()),
+        }
+        bkw = {"task_id": tid, "role": role, "tier": tier, "stage": self.stage}
+        ep = AR.build_dispatch_envelope(
+            self.cdir, **bkw, input_paths=ins, output_paths=outs, **bdkw, **ekw
+        )
+        br = self.hooks.backend_runner if self.hooks else None
+        mf = self.hooks.max_followups if self.hooks else 2
+        ikw = {"resume_id": dkw.get("resume_id"), "backend_runner": br, "max_followups": mf}
+        ikw |= {"output_paths": outs, "verify_cmd": dkw.get("verify_cmd")}
+        ikw["resume_scope_matches"] = dkw.get("resume_scope_matches", True)
+        if dkw.get("is_done_fn") is not None:
+            ikw["is_done_fn"] = dkw["is_done_fn"]
+        if dkw.get("allow_same_task_followup"):
+            ikw["allow_same_task_followup"] = True
+        raw_nodes = () if role in C.NO_CLUSTER_ROLES else (dkw.get("allowed_nodes") or ())
+        eff_nodes = list(dict.fromkeys(s for n in raw_nodes if n and (s := str(n).strip())))
+        eff_rid = str(dkw.get("run_id") or f"{self.cdir.name}_{tid}")
+        no_res = role in (C.ROLE_WORKER, C.ROLE_E2E) and not ikw["resume_scope_matches"]
+        eff_res = None if no_res else (dkw.get("resume_id") or None)
+        cur_r, cur_a = self.ls.get("current_round"), self.ls.get("current_attempt")
+        rnd_id = int(cur_r) if cur_r is not None else 0
+        att_id = int(cur_a) if cur_a is not None else 1
+        started_at, t0 = _now(), time.monotonic()
+        running_row: dict[str, Any] = {
+            "session_id": str(eff_res or ""),
+            "role": role,
+            "tier": tier,
+            "task_id": tid,
+            "stage": self.stage,
+            "round_id": rnd_id,
+            "attempt_id": att_id,
+            "status": "RUNNING",
+            "started_at": started_at,
+            "ended_at": None,
+            "duration_s": 0.0,
+            "tool_calls_count": 0,
+            "context_tokens": 0,
+            "nodes": list(eff_nodes),
+            "resumed": bool(eff_res),
+        }
+        _upsert_agent_session(self.cdir, tid, running_row)
+        _set_node_leases(self.cdir, eff_nodes, task_id=tid, run_tag=eff_rid)
+        build_board_state(self.cdir)
+        ckw = {"case_dir": self.cdir, "role": role, "tier": tier, "task_id": tid}
+        res: C.SessionResult | None = None
+        try:
+            res = await AR.invoke_agent(**ckw, envelope_path=ep, **ikw, **ekw)
+            if sk:
+                sessions[sk] = res.session_id
+            return res
+        finally:
+            _set_node_leases(self.cdir, eff_nodes, task_id=tid)
+            ended_at = _now()
+            dur_s = (
+                round(float(res.duration_s), 4)
+                if res is not None
+                else round(max(0.0, time.monotonic() - t0), 4)
+            )
+            final_row = running_row | {
+                "status": res.status if res is not None else "FAILED",
+                "ended_at": ended_at,
+                "updated_at": ended_at,
+                "duration_s": dur_s,
+                "session_id": res.session_id if res is not None else str(eff_res or ""),
+                "tool_calls_count": int(res.tool_calls_count) if res is not None else 0,
+                "context_tokens": _read_trace_context_tokens(self.cdir, tid),
+            }
+            _upsert_agent_session(self.cdir, tid, final_row, match_started_at=started_at)
+            build_board_state(self.cdir)
 
     def save(self, extra: list[str] | None = None, s3_rec: Any = None) -> None:
         _save_seal(self.cdir, self.ls, self.sroot, extra=extra, s3_rec=s3_rec)
@@ -1092,45 +1163,78 @@ def reconcile_sizing_in_s3(
     )
 
 
-async def _dispatch_role(
-    case_dir: Path,
-    *,
-    role: str,
-    task_id: str,
-    stage: str,
-    input_paths: Sequence[str | Path] = (),
-    output_paths: Sequence[str | Path] = (),
-    repo_root: Path | None = None,
-    hooks: DaemonHooks | None = None,
-    **kw: Any,
-) -> C.SessionResult:
-    tier, rroot = C.ROLE_TIERS[role], (repo_root or _repo_root_default()).resolve()
-    ins, outs = [str(p) for p in input_paths], [str(p) for p in output_paths]
-    ekw = {k: kw[k] for k in _ENV_KS if k in kw} | {"repo_root": rroot}
-    dkw = {k: kw[k] for k in _DISP_KS if k in kw}
-    dkw |= {"kb_nav": dict(dkw.get("kb_nav") or {}), "tool_docs": list(dkw.get("tool_docs") or ())}
-    bkw = {"task_id": task_id, "role": role, "tier": tier, "stage": stage}
-    ep = AR.build_dispatch_envelope(
-        case_dir, **bkw, input_paths=ins, output_paths=outs, **dkw, **ekw
+def _read_trace_context_tokens(case_dir: Path, task_id: str) -> int:
+    td = _rjson(case_dir / "dispatches" / f"{task_id}_trace.json")
+    fm = td.get("final_metrics") if isinstance(td, dict) else None
+    raw = fm.get("total_prompt_tokens") if isinstance(fm, dict) else None
+    return (
+        int(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0 else 0
     )
-    br, mf = (hooks.backend_runner if hooks else None), (hooks.max_followups if hooks else 2)
-    ikw = {"resume_id": kw.get("resume_id"), "backend_runner": br, "max_followups": mf}
-    ikw |= {"output_paths": outs, "verify_cmd": kw.get("verify_cmd")}
-    ikw["resume_scope_matches"] = kw.get("resume_scope_matches", True)
-    if kw.get("is_done_fn") is not None:
-        ikw["is_done_fn"] = kw["is_done_fn"]
-    if kw.get("allow_same_task_followup"):
-        ikw["allow_same_task_followup"] = True
-    ckw = {"case_dir": case_dir, "role": role, "tier": tier, "task_id": task_id}
-    res = await AR.invoke_agent(**ckw, envelope_path=ep, **ikw, **ekw)
-    sp = Path(case_dir) / "agent_sessions.json"
+
+
+def _set_node_leases(
+    case_dir: Path,
+    nodes: Sequence[str],
+    *,
+    task_id: str,
+    run_tag: str | None = None,
+) -> None:
+    if not nodes:
+        return
+    lp = case_dir / "node_leases.json"
+    raw = _rjson(lp)
+    leases: dict[str, dict[str, Any]] = {}
+    if isinstance(raw, dict):
+        leases = {str(k): v for k, v in raw.items() if isinstance(v, dict)}
+    elif isinstance(raw, list):
+        for v in raw:
+            if isinstance(v, dict) and (nid := str(v.get("node_id") or "").strip()):
+                leases[nid] = v
+    if run_tag is not None:
+        for n in nodes:
+            leases[n] = {"node_id": n, "status": "LEASED", "task_id": task_id, "run_tag": run_tag}
+    else:
+        for n in nodes:
+            cur = leases.get(n)
+            if isinstance(cur, dict) and cur.get("task_id") == task_id:
+                leases.pop(n, None)
+    _wjson(lp, leases)
+
+
+def _upsert_agent_session(
+    case_dir: Path,
+    task_id: str,
+    row: dict[str, Any],
+    *,
+    match_started_at: str | None = None,
+) -> None:
+    sp = case_dir / "agent_sessions.json"
     rows = r if isinstance(r := _rjson(sp), list) else []
-    row: dict[str, Any] = {"session_id": res.session_id, "role": role, "tier": tier}
-    row |= {"task_id": task_id, "stage": stage, "duration_s": round(float(res.duration_s), 4)}
-    row |= {"status": res.status, "tool_calls_count": int(res.tool_calls_count)}
-    rows.append(row | {"resumed": bool(kw.get("resume_id")), "updated_at": _now()})
+    target_idx: int | None = None
+    for idx in range(len(rows) - 1, -1, -1):
+        cur = rows[idx]
+        if not isinstance(cur, dict) or cur.get("task_id") != task_id:
+            continue
+        if cur.get("status") == "RUNNING" and (
+            match_started_at is None or cur.get("started_at") == match_started_at
+        ):
+            target_idx = idx
+            break
+    if target_idx is None and match_started_at is not None:
+        for idx in range(len(rows) - 1, -1, -1):
+            cur = rows[idx]
+            if (
+                isinstance(cur, dict)
+                and cur.get("task_id") == task_id
+                and cur.get("status") == "RUNNING"
+            ):
+                target_idx = idx
+                break
+    if target_idx is not None:
+        rows[target_idx] = row
+    else:
+        rows.append(row)
     _wjson(sp, rows)
-    return res
 
 
 def _cache_probe_config(
@@ -1736,6 +1840,19 @@ def _tail_elog_stderr(elog: Path, max_bytes: int = 2048) -> str:
     return "\n\n".join(snippets)
 
 
+def _y0_has_completed_inference(craw_dir: Path, spec: dict[str, Any]) -> bool:
+    """Return True if `client_raw` holds a parseable export with completed requests > 0."""
+    if not craw_dir.is_dir() or not any(p.is_file() for p in craw_dir.rglob("*")):
+        return False
+    try:
+        exp = aiperf.parse_aiperf_export(craw_dir, physical_device_count=max(_pdc(spec), 1))
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(
+        exp.completed_requests > 0 or (math.isfinite(exp.total_tok_s) and exp.total_tok_s > 0.0)
+    )
+
+
 async def run_s1_prepare(
     case_dir: Path,
     spec: dict[str, Any],
@@ -1794,44 +1911,40 @@ async def run_s1_prepare(
             y0_st, y0_rec_p, fb_p if (y0_st == C.Y0_READY and _fb_ready()) else None
         )
     else:
-        pdocs = ctx.docs(("cluster_exec.md", "trace_replay.md"))
-        pres = await ctx.run(C.ROLE_PROFILER, "s1_profiler", [sp], [recon_p, replay_p], docs=pdocs)
-        if (
-            pres.status == "COMPLETED"
-            and pres.exit_code == 0
-            and (pmiss := _s1_profiler_missing(recon_p, replay_p))
-        ):
-            p_ic = (
-                "Previous s1_profiler turn completed but missed required core keys: "
-                + "; ".join(pmiss)
-                + ". Deliver cluster_model_recon.json with a non-empty 'nodes' list "
-                "and a non-empty JSON object in workload_replay.json."
-            )
-            p_in = _dedup_paths([sp, *[p for p in (recon_p, replay_p) if p.exists()]])
+        if _s1_profiler_missing(recon_p, replay_p):
+            pdocs = ctx.docs(("cluster_exec.md", "trace_replay.md"))
             pres = await ctx.run(
-                C.ROLE_PROFILER,
-                "s1_profiler",
-                p_in,
-                [recon_p, replay_p],
-                docs=pdocs,
-                ic=p_ic,
-                res=pres.session_id or None,
-                allow_same_task_followup=True,
+                C.ROLE_PROFILER, "s1_profiler", [sp], [recon_p, replay_p], docs=pdocs
             )
-        _ok(pres, recon_p, replay_p, jdict=True, label="S1 profiler")
-        if pmiss := _s1_profiler_missing(recon_p, replay_p):
-            raise RuntimeError(f"S1 profiler missing required core keys: {'; '.join(pmiss)}")
+            if (
+                pres.status == "COMPLETED"
+                and pres.exit_code == 0
+                and (pmiss := _s1_profiler_missing(recon_p, replay_p))
+            ):
+                p_ic = (
+                    "Previous s1_profiler turn completed but missed required core keys: "
+                    + "; ".join(pmiss)
+                    + ". Deliver cluster_model_recon.json with a non-empty 'nodes' list "
+                    "and a non-empty JSON object in workload_replay.json."
+                )
+                p_in = _dedup_paths([sp, *[p for p in (recon_p, replay_p) if p.exists()]])
+                pres = await ctx.run(
+                    C.ROLE_PROFILER,
+                    "s1_profiler",
+                    p_in,
+                    [recon_p, replay_p],
+                    docs=pdocs,
+                    ic=p_ic,
+                    res=pres.session_id or None,
+                    allow_same_task_followup=True,
+                )
+            _ok(pres, recon_p, replay_p, jdict=True, label="S1 profiler")
+            if pmiss := _s1_profiler_missing(recon_p, replay_p):
+                raise RuntimeError(f"S1 profiler missing required core keys: {'; '.join(pmiss)}")
         ctx.nodes = _nodes(spec, _rjson(recon_p))
 
-        kb_s1 = {"principles_path": str(rroot / "kb/data/principles.json")}
-        kb_s1["queries"] = ["python3 -m rsi kb find"]
-        ain, aout = [sp, recon_p, replay_p], [arch_md, cdir / "shelved_hypotheses.json"]
-        ares = await ctx.run(C.ROLE_ARCHITECT, "s1_architect", ain, aout, sess="arch", kb=kb_s1)
-        _ok(ares, arch_md, label="S1 architect")
-
         y0_outs = [y0_b / n for n in _S3_OUTS[:3]] + [lock_p, fb_p]
-        ctx.raw = y0_r / "client_raw"
-        e_in, edocs = [sp, recon_p, arch_md], ctx.docs(_E2E_DOCS)
+        e_in, edocs = [sp, recon_p], ctx.docs(_E2E_DOCS)
 
         def _s1_e2e_done() -> bool:
             l_ok = lock_p.is_file() and lock_p.stat().st_size > 0
@@ -1851,15 +1964,29 @@ async def run_s1_prepare(
                 return l_ok
             return l_ok and all(p.is_file() and p.stat().st_size > 0 for p in y0_outs)
 
-        eres = await ctx.run(
-            C.ROLE_E2E,
-            "s1_e2e_y0",
-            e_in,
-            y0_outs,
-            docs=edocs,
-            ic=_P_S1,
-            is_done_fn=_s1_e2e_done,
-        )
+        async def _run_s1_arch() -> None:
+            if arch_md.is_file() and arch_md.stat().st_size > 0:
+                return
+            kb_s1 = {"principles_path": str(rroot / "kb/data/principles.json")}
+            kb_s1["queries"] = ["python3 -m rsi kb find"]
+            ain, aout = [sp, recon_p, replay_p], [arch_md, cdir / "shelved_hypotheses.json"]
+            ares = await ctx.run(C.ROLE_ARCHITECT, "s1_architect", ain, aout, sess="arch", kb=kb_s1)
+            _ok(ares, arch_md, label="S1 architect")
+
+        async def _run_s1_e2e() -> C.SessionResult:
+            return await ctx.run(
+                C.ROLE_E2E,
+                "s1_e2e_y0",
+                e_in,
+                y0_outs,
+                docs=edocs,
+                ic=_P_S1,
+                raw=y0_r / "client_raw",
+                is_done_fn=_s1_e2e_done,
+            )
+
+        _, eres = await asyncio.gather(_run_s1_arch(), _run_s1_e2e())
+        ctx.raw = y0_r / "client_raw"
         e2e_sid = eres.session_id
         bst = _detect_s1_boot_failure(y0_b, eres, case_dir=cdir)
         if bst["needs_boot_fix"]:
@@ -2012,7 +2139,7 @@ async def run_s1_prepare(
             def _y0_client_invoked() -> bool:
                 craw_dir = y0_r / "client_raw"
                 return (y0_r / "run_invocation.json").is_file() or (
-                    craw_dir.is_dir() and any(craw_dir.iterdir())
+                    craw_dir.is_dir() and any(p.is_file() for p in craw_dir.rglob("*"))
                 )
 
             reused_ok, r_sha, r_man, r_vres = _try_reuse_valid_y0()
@@ -2177,26 +2304,42 @@ async def run_s1_prepare(
                     raise RuntimeError(
                         f"S1 architect Y0 escalation crashed (exit_code=127): {esc_res.error}"
                     )
-                esc_doc = _rjson(esc_p)
+                esc_ok = esc_res.status == "COMPLETED" and esc_res.exit_code == 0
+                esc_doc = _rjson(esc_p) if esc_ok else None
                 esc_st = (
                     str(esc_doc.get("y0_status") or esc_doc.get("decision") or "").strip().upper()
                     if isinstance(esc_doc, dict)
                     else ""
                 )
-                arch_nr = isinstance(esc_doc, dict) and (
-                    esc_st == C.Y0_NOT_RUNNABLE or esc_doc.get("not_runnable") is True
+                arch_nr = (
+                    esc_ok
+                    and isinstance(esc_doc, dict)
+                    and (esc_st == C.Y0_NOT_RUNNABLE or esc_doc.get("not_runnable") is True)
                 )
-                if arch_nr and lock_p.is_file() and lock_p.stat().st_size > 0:
+                y0_completed = _y0_has_completed_inference(y0_r / "client_raw", spec)
+                if arch_nr and not y0_completed and lock_p.is_file() and lock_p.stat().st_size > 0:
                     esc_reason = str(
                         esc_doc.get("reason") or "s1_architect ruled Y0 NOT_RUNNABLE after retry"
                     )
                     outcome = _finalize_y0_not_runnable(reason=esc_reason)
                 else:
-                    fail_msg = (
-                        f"S1 Y0 failed after client invocation and s1_architect escalation: {err2}"
-                        if first_client_invoked
-                        else f"S1 Y0 failed after s1_e2e repair and s1_architect escalation: {err2}"
-                    )
+                    if not esc_ok:
+                        fail_msg = (
+                            f"S1 architect Y0 escalation failed "
+                            f"(status={esc_res.status}, exit_code={esc_res.exit_code}, "
+                            f"error={esc_res.error}); refusing NOT_RUNNABLE decision: {err2}"
+                        )
+                    elif arch_nr and y0_completed:
+                        fail_msg = (
+                            "Refusing Y0 NOT_RUNNABLE downgrade: stock engine already completed "
+                            f"inference requests in {y0_r / 'client_raw'} ({err2})"
+                        )
+                    else:
+                        fail_msg = (
+                            f"S1 Y0 failed after client invocation and s1_architect escalation: {err2}"
+                            if first_client_invoked
+                            else f"S1 Y0 failed after s1_e2e repair and s1_architect escalation: {err2}"
+                        )
                     if isinstance(exc2, C.GateError):
                         raise C.GateError(exc2.gate_code, fail_msg, data=exc2.data) from exc2
                     raise RuntimeError(fail_msg) from exc2
@@ -2941,10 +3084,20 @@ async def run_formal_bench(
     )
     if can_res and (cv := V.verify_formal_measurement_only(s4_r, spec)).passed:
         man = _rjson(bdir / "handoff_manifest.json", {}) or {}
-        man_sha = str(man.get("commit_sha") or "").strip()
+        man_sha = str(man.get("commit_sha") or man.get("commit_c") or "").strip()
         inf_sha = str(inf.get("commit_c") or "").strip() if isinstance(inf, dict) else ""
-        if not (man_sha and cv.commit_c and cv.commit_c.lower() != man_sha.lower()):
-            sha, vres = cv.commit_c or man_sha or inf_sha, cv
+        if man_sha and cv.commit_c and cv.commit_c.lower() != man_sha.lower():
+            raise C.GateError(
+                _G15,
+                "Completed S4 run commit_c conflicts with current s3_bundle "
+                "handoff_manifest commit_sha; preserving existing s4_run artifacts",
+                data={
+                    "s4_commit_c": cv.commit_c,
+                    "manifest_commit_sha": man_sha,
+                    "run_dir": str(s4_r),
+                },
+            )
+        sha, vres = cv.commit_c or man_sha or inf_sha, cv
     if vres is None:
         try:
             sha, man, vres = await ctx.formal(spec, bdir, s4_r, rid, round_id, attempt_id)
@@ -3068,10 +3221,13 @@ async def run_formal_bench(
         return C.FormalOutcome(lsha, "REJECT", False, False)
 
     fb_l, fb_p, fa_p = False, cdir / "accuracy/frozen_base.jsonl", bdir / "full_accuracy.jsonl"
-    if ls.get("y0_status") == C.Y0_NOT_RUNNABLE and not fb_p.exists() and fa_p.exists():
-        fb_p.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(fa_p, fb_p)
-        ls["y0_status"], fb_l = C.Y0_READY, True
+    if ls.get("y0_status") == C.Y0_NOT_RUNNABLE:
+        if not fb_p.exists() and fa_p.exists():
+            fb_p.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(fa_p, fb_p)
+            fb_l = True
+        if fb_p.is_file():
+            ls["y0_status"] = C.Y0_READY
     ts = _now()
     ls["working_trunk"] = _ptr(sha, brel, lop, tps, ts, source_round=round_id)
     if new_ch:

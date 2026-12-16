@@ -1526,6 +1526,7 @@ def test_r2_03_y0_round0_recovery_never_routes_to_s4(tmp_path: Path) -> None:
         cleanup_cmd_template="true",
         duration_or_request_count=10,
     )
+    spec.setdefault("cluster", {})["active_probe_cmd"] = """printf '{"run_active": false}'"""
     sp = tmp_path / "seed.json"
     sp.write_text(json.dumps(spec), encoding="utf-8")
     daemon.run_s0_freeze(case_dir, sp, seal_root)

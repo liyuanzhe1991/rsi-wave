@@ -4994,6 +4994,7 @@ class TestWaveSchedulerProfilerAnd7767182958Unit:
             _write_json(
                 tdir / "worker_result.json",
                 {
+                    "task_id": tid,
                     "status": "PASS",
                     "performance_summary": {"bw_gb_s": 900.0},
                     "evidence_paths": ev_paths,
@@ -5407,3 +5408,221 @@ class TestRound5And6Regressions:
         exp_no_ttft = aiperf.parse_aiperf_export(no_ttft_dir, physical_device_count=8)
         assert "ttft_ms" not in exp_no_ttft.metrics
         assert V.evaluate_sla_tiers(exp_no_ttft.metrics, spec) is False
+
+    def test_round7_merge_consensus_five_points(self, tmp_path: Path) -> None:
+        from rsi import verifier as V
+        from rsi.adapters import aiperf
+        from tests.conftest import build_case_spec
+        from tests.fake_cluster_harness import FakeClusterHarness
+
+        # 1. AIPerf 0.12.0/0.13.0 log normal drain: mid-run in_flight=8 then completed==sent -> 0!
+        drain_dir = tmp_path / "drain_012"
+        (drain_dir / "logs").mkdir(parents=True)
+        (drain_dir / "summary.json").write_text(
+            json.dumps(
+                {
+                    "benchmark_duration": {"value": 600.0, "unit": "s"},
+                    "output_token_throughput": {"value": 800.0, "unit": "tokens/s"},
+                    "ttft": {"value": 450.0, "unit": "ms"},
+                    "request_count": 50,
+                    "completed_request_count": 50,
+                    "warmup_request_count": 0,
+                    "cancelled_request_count": 0,
+                    "was_cancelled": False,
+                    "is_complete": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (drain_dir / "logs" / "aiperf.log").write_text(
+            "Phase p1 (profiling) started\n"
+            "sending complete | sent=50, completed=42, in_flight=8\n"
+            "Phase p1 (profiling) complete | completed=50, cancelled=0, errors=0 | All credits completed\n",
+            encoding="utf-8",
+        )
+        exp_ok = aiperf.parse_aiperf_export(drain_dir, physical_device_count=8)
+        assert exp_ok.in_flight_at_exit == 0
+
+        # 2. Mixed-node probe: node-A 8/8 clean, node-B 7/8 incomplete -> quarantines ONLY node-B!
+        q_mix: set[str] = set()
+        rcpt_mix = asyncio.run(
+            WS.verify_node_clean_or_quarantine(
+                ["node-A", "node-B"],
+                case_id="mix",
+                run_tag="tag_mix",
+                engine_log_dir=tmp_path / "el",
+                quarantined_nodes=q_mix,
+                cluster_exec_fn=lambda nodes, **kw: {
+                    "ok": False,
+                    "cleanup_succeeded": True,
+                    "probe_succeeded": False,
+                    "node_probe_succeeded": {"node-A": True, "node-B": False},
+                    "postrun_devices": [
+                        {
+                            "node_id": "node-A",
+                            "device_index": i,
+                            "mem_used_mib": 0,
+                            "active_pids": [],
+                            "health_ok": True,
+                            "clean_verified": True,
+                        }
+                        for i in range(8)
+                    ]
+                    + [
+                        {
+                            "node_id": "node-B",
+                            "device_index": i,
+                            "mem_used_mib": 0,
+                            "active_pids": [],
+                            "health_ok": True,
+                            "clean_verified": False,
+                        }
+                        for i in range(7)
+                    ],
+                },
+                spec=build_case_spec(case_id="mix", node_count=2, devices_per_node=8),
+            )
+        )
+        assert rcpt_mix.clean_nodes == ["node-A"]
+        assert q_mix == {"node-B"}
+
+        # 3. Profiler cross-task task_id spoofing rejected:
+        pdir = tmp_path / "rounds" / "r1" / "attempt_1" / "module_runs" / "p_batch8"
+        (pdir / "client_raw").mkdir(parents=True)
+        (pdir / "client_raw" / "raw.json").write_text('{"x": 1}', encoding="utf-8")
+        assert (
+            WS._verify_profiler_deliverable(
+                pdir,
+                {
+                    "task_id": "p_batch4",
+                    "status": "PASS",
+                    "performance_summary": {"bw": 1.0},
+                    "evidence_paths": ["client_raw/raw.json"],
+                },
+                case_dir=tmp_path,
+            )
+            is False
+        )
+
+        # 4. Existing frozen_base.jsonl MUST ALWAYS enforce paired 98% check even if y0_status == NOT_RUNNABLE!
+        acc_cdir = tmp_path / "acc_case"
+        (acc_cdir / "accuracy").mkdir(parents=True)
+        r_acc = acc_cdir / "s3_b"
+        r_acc.mkdir(parents=True)
+        qids = [f"q{i}" for i in range(16)]
+        SS.atomic_write_json(
+            acc_cdir / "accuracy_subset_lock.json",
+            {
+                "full_question_ids": qids,
+                "min_question_ids": qids,
+                "gold_labels": dict.fromkeys(qids, "42"),
+            },
+        )
+        # Base got 16/16 (100%); candidate gets 14/16 (87.5% >= 70% gold, but < 98% paired -> MUST FAIL G14!)
+        (acc_cdir / "accuracy" / "frozen_base.jsonl").write_text(
+            "\n".join(
+                json.dumps(
+                    {
+                        "question_id": q,
+                        "response_text": "The answer is 42.",
+                        "decode_tokens": 5,
+                        "ignore_eos": False,
+                    }
+                )
+                for q in qids
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (r_acc / "full_accuracy.jsonl").write_text(
+            "\n".join(
+                json.dumps(
+                    {
+                        "question_id": q,
+                        "response_text": "The answer is 42." if i < 14 else "Wrong 0.",
+                        "decode_tokens": 5,
+                        "ignore_eos": False,
+                    }
+                )
+                for i, q in enumerate(qids)
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        spec_acc = build_case_spec(case_id="acc_case", node_count=1, devices_per_node=8)
+        ag_res = V.verify_accuracy_gates(
+            r_acc,
+            spec_acc,
+            {"y0_status": C.Y0_NOT_RUNNABLE},
+            mode="s3_gate",
+            case_dir=acc_cdir,
+        )
+        assert ag_res.passed is False
+        assert ag_res.gate_code == C.G14_ACCURACY_OR_TAU_FAILED
+
+        # 5. S1 empty client_raw/logs/ subdir before client ran -> repairs & runs client ONCE;
+        #    already-invoked client -> NEVER runs 2nd client benchmark!
+        h_emp = FakeClusterHarness(tmp_path / "s1_emp", case_id="s1_emp")
+        init_e = daemon.run_s0_freeze(h_emp.case_dir, h_emp.build_seed_spec_file(), h_emp.seal_root)
+        hk_e = h_emp.make_daemon_hooks()
+        orig_f = hk_e.formal_exec_fn
+        assert orig_f is not None
+        client_runs = 0
+
+        def _pre_client_empty_logs(**kw: Any) -> dict[str, Any]:
+            nonlocal client_runs
+            rdir: Path = kw["run_dir"]
+            if not (h_emp.case_dir / "y0_bundle" / ".fixed_flag").exists():
+                (rdir / "client_raw" / "logs").mkdir(parents=True, exist_ok=True)
+                raise RuntimeError("engine_launch failed before client")
+            client_runs += 1
+            return orig_f(**kw)
+
+        hk_e.formal_exec_fn = _pre_client_empty_logs
+        h_emp.set_task_handler(
+            "s1_e2e_y0_fix",
+            lambda _req: (
+                (h_emp.case_dir / "y0_bundle" / ".fixed_flag").write_text("1", "utf-8"),
+                {"tool_calls_count": 1, "artifacts_ready": True},
+            )[1],
+        )
+        out_e = asyncio.run(
+            daemon.run_s1_prepare(
+                h_emp.case_dir,
+                init_e["case_spec"],
+                init_e["loop_state"],
+                repo_root=h_emp.repo_root,
+                seal_root=h_emp.seal_root,
+                hooks=hk_e,
+            )
+        )
+        assert out_e.y0_status == C.Y0_READY
+        assert client_runs == 1
+
+        # Subcheck 5b: when client ALREADY invoked in attempt 1, refuses 2nd client run (client_runs == 1)!
+        h_inv = FakeClusterHarness(tmp_path / "s1_inv", case_id="s1_inv")
+        init_i = daemon.run_s0_freeze(h_inv.case_dir, h_inv.build_seed_spec_file(), h_inv.seal_root)
+        hk_i = h_inv.make_daemon_hooks()
+        inv_client_runs = 0
+
+        def _invoked_incomplete(**kw: Any) -> dict[str, Any]:
+            nonlocal inv_client_runs
+            inv_client_runs += 1
+            rdir: Path = kw["run_dir"]
+            (rdir / "client_raw").mkdir(parents=True, exist_ok=True)
+            (rdir / "client_raw" / "partial_req.jsonl").write_text('{"req": 1}\n', "utf-8")
+            raise RuntimeError("client exited mid-stream")
+
+        hk_i.formal_exec_fn = _invoked_incomplete
+        with pytest.raises(RuntimeError):
+            asyncio.run(
+                daemon.run_s1_prepare(
+                    h_inv.case_dir,
+                    init_i["case_spec"],
+                    init_i["loop_state"],
+                    repo_root=h_inv.repo_root,
+                    seal_root=h_inv.seal_root,
+                    hooks=hk_i,
+                )
+            )
+        assert inv_client_runs == 1

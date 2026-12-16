@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>RSI Project Board (8796)</title>
+  <link rel="stylesheet" href="/project.css">
+</head>
+<body>
+  <div class="wrap" id="rsi-project-root">
+    <header class="top">
+      <div class="brand">
+        <span>RSI / 项目总览</span>
+        <span class="tag accent" id="case">—</span>
+        <span class="tag" id="mode-badge" hidden></span>
+        <span class="tag" id="intent-badge" hidden></span>
+      </div>
+      <div class="ctrl">
+        <span id="source" class="tag ok">实时 · 2秒</span>
+        <span id="elapsed" class="tag ok" hidden></span>
+        <span id="as-of">数据时间 —</span>
+        <button id="pause" type="button" aria-pressed="false">暂停刷新</button>
+        <a id="open-timeline" class="nav-btn" href="http://127.0.0.1:8795/" target="_blank" rel="noopener">打开 8795 时间轴 ↗</a>
+      </div>
+    </header>
+
+    <section id="alerts" role="status" aria-live="polite"></section>
+
+    <section class="card hero">
+      <div class="hero-head">
+        <h1 id="project">RSI Project Board</h1>
+        <div class="hero-badges">
+          <span class="tag mono" id="commit-pill" hidden></span>
+          <span class="cur-pill" id="current">等待状态…</span>
+        </div>
+      </div>
+      <div id="facts" class="spec6" aria-label="任务规格"></div>
+      <div id="summary" class="prog3" aria-label="当前阶段进展"></div>
+      <div id="stage" class="stage-bar"></div>
+      <div id="pointers" class="ptr2" aria-label="双指针状态"></div>
+      <details class="constraints" id="contract-details">
+        <summary>任务信息与完整考核契约</summary>
+        <div id="contract" class="con-body"></div>
+      </details>
+    </section>
+
+    <section class="dual-cards" aria-label="S1 架构与 S3 对账">
+      <section class="card" id="s1-arch-card"></section>
+      <section class="card s3-card" id="s3-recon-card"></section>
+    </section>
+
+    <section class="card" id="agent-panel" aria-label="Agent 舰队实时状态"></section>
+
+    <main class="grid">
+      <div class="col">
+        <section class="card" aria-label="历轮吞吐演进阶梯">
+          <div class="replay-bar" id="replay" hidden>
+            <span id="selection"></span>
+            <button id="back" type="button">返回当前轮</button>
+          </div>
+          <div id="history-panel"></div>
+        </section>
+        <section class="card" id="task-panel" aria-label="波次任务列表"></section>
+      </div>
+      <aside class="col">
+        <section class="card" id="node-panel" aria-label="集群节点与设备池"></section>
+        <section class="card" id="track-panel" aria-label="搁置假设与物理反证"></section>
+      </aside>
+    </main>
+
+    <details class="card" id="detail-panel">
+      <summary>查看完整记录 · e2e_ledger 正式账本与 Sizing 校准残差</summary>
+      <div id="records"></div>
+    </details>
+  </div>
+  <script src="/app.js" defer></script>
+</body>
+</html>

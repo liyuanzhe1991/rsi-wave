@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import inspect
 import json
+import math
 import os
 import re
 import shutil
@@ -212,10 +213,14 @@ def _eval_cleanup(
         gc = C.G12_POSTRUN_DEVICE_NOT_IDLE if payload.newly_quarantined else payload.gate_code
         cn, nq = list(payload.clean_nodes), list(payload.newly_quarantined)
         return C.CleanupReceipt(payload.logs_pulled, cn, nq, gc)
-    if not isinstance(payload, dict) or (
-        payload.get("probe_succeeded") is False
+    has_per_node = isinstance(payload, dict) and any(
+        isinstance(payload.get(k), (list, dict)) and payload.get(k)
+        for k in ("postrun_devices", "node_probe_succeeded", "node_status")
+    )
+    if (
+        not isinstance(payload, dict)
         or payload.get("cleanup_succeeded") is False
-        or payload.get("ok") is False
+        or (payload.get("ok") is False and not has_per_node)
     ):
         dirty = list(nodes)
         q.update(dirty)
@@ -223,14 +228,27 @@ def _eval_cleanup(
         lp = bool(payload.get("logs_pulled", False)) if isinstance(payload, dict) else False
         return C.CleanupReceipt(lp, [], dirty, gc)
     req_dpn = expected_devices_per_node if (expected_devices_per_node or 0) > 0 else 1
+    top_probe_failed = payload.get("probe_succeeded") is False
+    raw_nps = payload.get("node_probe_succeeded")
+    nps: dict[str, Any] | None = raw_nps if isinstance(raw_nps, dict) else None
+    if top_probe_failed and nps is not None and nodes and all(nps.get(n) is True for n in nodes):
+        dirty = list(nodes)
+        q.update(dirty)
+        gc = C.G12_POSTRUN_DEVICE_NOT_IDLE if dirty else None
+        return C.CleanupReceipt(bool(payload.get("logs_pulled", False)), [], dirty, gc)
 
-    def _ok(d: dict[str, Any]) -> bool:
-        m0 = float(d.get("mem_used_mib", 0) or 0) <= 0 and not (d.get("active_pids") or [])
-        return (
-            m0
-            and d.get("health_ok", True) is not False
-            and d.get("clean_verified", True) is not False
-        )
+    def _ok(d: dict[str, Any], *, require_explicit_clean: bool = False) -> bool:
+        raw_mem = d.get("mem_used_mib", 0)
+        if isinstance(raw_mem, bool):
+            return False
+        try:
+            mem_val = 0.0 if raw_mem is None else float(raw_mem)
+        except (TypeError, ValueError):
+            return False
+        m0 = math.isfinite(mem_val) and mem_val == 0.0 and not (d.get("active_pids") or [])
+        cv = d.get("clean_verified")
+        cv_ok = (cv is True) if require_explicit_clean else (cv is not False)
+        return m0 and d.get("health_ok", True) is not False and cv_ok
 
     def _distinct_devs(items: list[dict[str, Any]]) -> int:
         seen_idx: set[str] = set()
@@ -257,19 +275,33 @@ def _eval_cleanup(
             if isinstance(d, dict) and (nid := str(d.get("node_id") or "")) in by_n:
                 by_n[nid].append(d)
         for nid in nodes:
+            if nps is not None and nps.get(nid) is not True:
+                dirty.append(nid)
+                continue
+            need_explicit = top_probe_failed and nps is None
             rows = by_n[nid]
-            node_ok = bool(rows) and all(_ok(d) for d in rows) and _distinct_devs(rows) >= req_dpn
+            node_ok = (
+                bool(rows)
+                and all(_ok(d, require_explicit_clean=need_explicit) for d in rows)
+                and _distinct_devs(rows) >= req_dpn
+            )
             (clean if node_ok else dirty).append(nid)
     elif isinstance(nmap := payload.get("node_status"), dict):
         for nid in nodes:
+            if nps is not None and nps.get(nid) is not True:
+                dirty.append(nid)
+                continue
+            need_explicit = top_probe_failed and nps is None
             st = nmap.get(nid)
-            if not isinstance(st, dict):
+            if not isinstance(st, dict) or st.get("probe_succeeded") is False:
                 dirty.append(nid)
                 continue
             if isinstance(nd := st.get("devices"), list):
                 rows = [d for d in nd if isinstance(d, dict)]
                 node_ok = (
-                    bool(rows) and all(_ok(d) for d in rows) and _distinct_devs(rows) >= req_dpn
+                    bool(rows)
+                    and all(_ok(d, require_explicit_clean=need_explicit) for d in rows)
+                    and _distinct_devs(rows) >= req_dpn
                 )
             else:
                 cnt = next(
@@ -280,9 +312,16 @@ def _eval_cleanup(
                     ),
                     None,
                 )
-                node_ok = _ok(st) and (cnt >= req_dpn if cnt is not None else req_dpn <= 1)
+                node_ok = _ok(st, require_explicit_clean=need_explicit) and (
+                    cnt >= req_dpn if cnt is not None else req_dpn <= 1
+                )
             (clean if node_ok else dirty).append(nid)
-    elif payload.get("all_devices_clean") is True and req_dpn <= 1:
+    elif (
+        not top_probe_failed
+        and (nps is None or all(nps.get(n) is True for n in nodes))
+        and payload.get("all_devices_clean") is True
+        and req_dpn <= 1
+    ):
         clean.extend(nodes)
     else:
         dirty.extend(nodes)
@@ -450,10 +489,22 @@ async def verify_node_clean_or_quarantine(
         pl = {"logs_pulled": bool((pl or {}).get("logs_pulled", False)), "postrun_devices": []}
     rcpt = _eval_cleanup(nodes, pl or empty, quarantined_nodes, expected_devices_per_node=dpn)
     if proc.returncode != 0:
+        nps = pl.get("node_probe_succeeded") if isinstance(pl, dict) else None
+        clean_probed_ok = isinstance(pl, dict) and (
+            pl.get("probe_succeeded") is True
+            or (
+                bool(rcpt.clean_nodes)
+                and isinstance(nps, dict)
+                and all(nps.get(n) is True for n in rcpt.clean_nodes)
+                and not all(nps.get(n) is True for n in nodes)
+            )
+        )
         partial_dirty_verified = (
             isinstance(pl, dict)
-            and pl.get("probe_succeeded") is True
+            and clean_probed_ok
+            and pl.get("ok") is not False
             and pl.get("cleanup_succeeded") is not False
+            and pl.get("gate_code") in (None, C.G12_POSTRUN_DEVICE_NOT_IDLE)
             and bool(rcpt.newly_quarantined)
         )
         all_green_verified = (
@@ -570,6 +621,28 @@ def _resolve_profiler_ref(
     return None
 
 
+def _is_foreign_module_run_path(
+    resolved: Path,
+    *,
+    t_real: Path,
+    c_real: Path | None,
+    rd_real: Path | None,
+    r_real: Path | None,
+) -> bool:
+    if resolved.is_relative_to(t_real):
+        return False
+    if t_real.parent.name == "module_runs" and resolved.is_relative_to(t_real.parent):
+        return True
+    for rt in (rd_real, c_real, r_real):
+        if (
+            rt is not None
+            and resolved.is_relative_to(rt)
+            and "module_runs" in resolved.relative_to(rt).parts
+        ):
+            return True
+    return False
+
+
 def _verify_profiler_deliverable(
     task_dir: Path,
     worker_data: dict[str, Any] | None,
@@ -580,6 +653,16 @@ def _verify_profiler_deliverable(
 ) -> bool:
     if not isinstance(worker_data, dict) or not worker_data:
         return False
+    t_real = Path(task_dir).resolve(strict=False)
+    expected_tid = t_real.name
+    raw_tid = worker_data.get("task_id")
+    if not isinstance(raw_tid, str) or not expected_tid.strip() or raw_tid != expected_tid:
+        return False
+    c_real = Path(case_dir).resolve(strict=False) if case_dir is not None else None
+    if "case_id" in worker_data and c_real is not None:
+        raw_cid = worker_data["case_id"]
+        if not isinstance(raw_cid, str) or not c_real.name.strip() or raw_cid != c_real.name:
+            return False
     wst = str(worker_data.get("status", "")).strip().upper()
     if wst not in _WORKER_PASS:
         return False
@@ -587,12 +670,13 @@ def _verify_profiler_deliverable(
         isinstance(worker_data.get(k), dict) and bool(worker_data[k]) for k in _PROFILER_METRIC_KEYS
     ):
         return False
-    t_real = task_dir.resolve(strict=False)
     has_raw = _dir_has_nonempty_raw_file(task_dir / "client_raw", t_real) or (
         _dir_has_nonempty_raw_file(task_dir / "engine_logs", t_real)
     )
     if not has_raw:
         return False
+    rd_real = Path(round_dir).resolve(strict=False) if round_dir is not None else None
+    r_real = (repo_root or _repo_root_default()).resolve(strict=False)
     for key in _PROFILER_PATH_KEYS:
         if key not in worker_data or worker_data[key] is None:
             continue
@@ -608,6 +692,10 @@ def _verify_profiler_deliverable(
                 repo_root=repo_root,
             )
             if resolved is None:
+                return False
+            if _is_foreign_module_run_path(
+                resolved, t_real=t_real, c_real=c_real, rd_real=rd_real, r_real=r_real
+            ):
                 return False
             if resolved.is_file():
                 try:

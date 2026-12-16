@@ -10,7 +10,7 @@
 [Output Files & Exact Schema]
   <out-json>: {schema_version, run_tag, nodes, started_at, finished_at, exit_code, timed_out, interrupted,
     logs_pulled, engine_log_dir, pulled_files, cleanup_succeeded, cleanup_error, postrun_devices[{node_id,
-    device_index, mem_used_mib, active_pids, health_ok, clean_verified}], all_devices_clean, probe_succeeded, run_active, healthy, gate_code}
+    device_index, mem_used_mib, active_pids, health_ok, clean_verified}], all_devices_clean, node_probe_succeeded, probe_succeeded, run_active, healthy, gate_code}
 [Timeout/Signal Handling & --run-tag Scoped Cleanup]
   SIGTERM/SIGINT/timeout -> SIGTERM then SIGKILL after grace_s; finally pulls logs, runs scoped cleanup & fail-closed JSON probe.
 """
@@ -34,7 +34,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TypeVar
@@ -95,6 +95,7 @@ class _Ctx:
     aux_timeout_s: float = DEFAULT_AUX_TIMEOUT_S
     log_dir: Path | None = None
     devices_per_node: int = 0
+    last_node_probe_succeeded: dict[str, bool] = field(default_factory=dict, init=False, repr=False)
 
     @property
     def cname(self) -> str:
@@ -244,6 +245,7 @@ class _Ctx:
         eff = probe_cmd.strip() if isinstance(probe_cmd, str) else ""
         expected_dpn = self.devices_per_node if devices_per_node is None else int(devices_per_node)
         if not eff:
+            self.last_node_probe_succeeded = {n: False for n in self.nodes}
             return [_dev(n, 0, -1, [], False, False) for n in self.nodes], False, False, False
 
         def _one(node: str):
@@ -318,6 +320,10 @@ class _Ctx:
             return devs, clean, ok, healthy
 
         rows = _map_nodes(self.nodes, _one)
+        node_probe_ok: dict[str, bool] = {}
+        for n, r in zip(self.nodes, rows, strict=True):
+            node_probe_ok[n] = node_probe_ok.get(n, True) and bool(r[2])
+        self.last_node_probe_succeeded = node_probe_ok
         all_devs = [d for ds, _, _, _ in rows for d in ds]
         return all_devs, all(r[1] for r in rows), all(r[2] for r in rows), all(r[3] for r in rows)
 
@@ -516,8 +522,9 @@ def main(argv: list[str] | None = None) -> int:
                 exit_code = EXIT_G11 if is_g11 else EXIT_G12
 
         devs, all_clean, dev_ok, all_healthy = ctx.probe_devices(probe_cmd)
+        node_probe_ok = dict(ctx.last_node_probe_succeeded)
         run_active, act_ok = ctx.probe_active(active_cmd) if args.probe_only else (False, True)
-        probe_ok = bool(dev_ok and act_ok)
+        probe_ok = bool(node_probe_ok and all(node_probe_ok.values()) and act_ok)
         if args.probe_only:
             if not probe_ok and gate_code is None:
                 gate_code, exit_code = "G12_POSTRUN_DEVICE_NOT_IDLE", EXIT_G12
@@ -540,6 +547,7 @@ def main(argv: list[str] | None = None) -> int:
             "cleanup_error": cleanup_err,
             "postrun_devices": devs,
             "all_devices_clean": all_clean,
+            "node_probe_succeeded": node_probe_ok,
             "probe_succeeded": probe_ok,
             "run_active": run_active,
             "healthy": bool(dev_ok and all_healthy),
