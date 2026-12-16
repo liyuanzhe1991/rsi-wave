@@ -290,6 +290,17 @@ def _extract_nodes(argv: list[str]) -> tuple[bool, list[str]]:
     cmd, args = _unwrap_head(argv)
     if not cmd:
         return False, []
+    if cmd == "ssh":
+        host, rem_cmd = _ssh_host_cmd(args)
+        sub_ns = _extract_nodes(rem_cmd)[1] if rem_cmd else []
+        return True, ([host, *sub_ns] if host else sub_ns)
+    if cmd == "scp":
+        ns = [
+            t.split(":", 1)[0].rsplit("@", 1)[-1].strip()
+            for t in args
+            if not t.startswith("-") and ":" in t and "/" not in t.split(":", 1)[0]
+        ]
+        return True, [x for x in ns if x]
     scripts = {"managed_cluster_exec.py", "engine_launch.sh", "client_bench.sh"}
     nfl_cluster = {"--nodes", "--node", "--hosts", "--nodelist"}
     remote = cmd in _REM_BINS or any(Path(t).name.casefold() in scripts for t in argv)
@@ -307,12 +318,6 @@ def _extract_nodes(argv: list[str]) -> tuple[bool, list[str]]:
             remote, i = True, i + 1
         else:
             i += 1
-    if cmd == "ssh" and (host := _ssh_host_cmd(args)[0]):
-        nodes.append(host)
-    elif cmd == "scp":
-        for t in args:
-            if not t.startswith("-") and ":" in t and "/" not in t.split(":", 1)[0]:
-                nodes.append(t.split(":", 1)[0].rsplit("@", 1)[-1].strip())
     return remote, nodes
 
 

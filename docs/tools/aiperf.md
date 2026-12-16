@@ -78,7 +78,7 @@
 
 ---
 
-## 6. 正式零缓存起跑时配合 `RSI_DISABLE_CLIENT_WARMUP=1` 显式传 `--warmup-request-count 0` 防污染清零证据
+## 6. 正式零缓存起跑时配合 `RSI_DISABLE_CLIENT_WARMUP=1` 关闭客户端内置预热防污染清零证据
 
 在合同要求“零缓存起跑”的正式压测（如 `Y0` 与 `S4_FORMAL`）中，服务端清零与客户端零预热必须严格协同：
 

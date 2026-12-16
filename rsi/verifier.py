@@ -35,7 +35,6 @@ _FORBIDDEN_EV = words(f"{_FEV1} {_FEV2} {_FEV3}")
 _TEXT_EXT = frozenset((".log", ".txt", ".prof", ".trace", ".csv", ".out", ".err", ".jsonl", ""))
 _EXCL_ST = words("SHELVED DROPPED REJECTED FAILED TIMED_OUT")
 _EXPLICIT_APPR_ST = words("APPROVED_FOR_S3 APPROVED")
-_COMPAT_PASS_ST = words("PASSED PASS")
 _AS1 = "concurrency selected_concurrency recommended_concurrency measured_concurrency"
 _AS2 = "observed_concurrency baseline_optimal_concurrency baseline_compared_concurrency"
 _AS3 = "candidate_concurrency sizing_error_pct gain_pct relative_gain_pct sigma"
@@ -1686,21 +1685,11 @@ def resolve_approved_task_ids(
     if isinstance(ap, list):
         cands = _clean_ids(ap)
     else:
-        elig = {k: t for k, t in tm.items() if k not in prof_ids}
-        explicit = [
+        cands = [
             k
-            for k, t in elig.items()
-            if str(t.get("status") or "").strip().upper() in _EXPLICIT_APPR_ST
+            for k, t in tm.items()
+            if k not in prof_ids and str(t.get("status") or "").strip().upper() in _EXPLICIT_APPR_ST
         ]
-        cands = (
-            explicit
-            if explicit
-            else [
-                k
-                for k, t in elig.items()
-                if str(t.get("status") or "").strip().upper() in _COMPAT_PASS_ST
-            ]
-        )
     succ = set(_clean_ids(verified_succeeded_ids)) if verified_succeeded_ids is not None else None
     return [t for t in dict.fromkeys(cands) if t not in excl and (succ is None or t in succ)]
 

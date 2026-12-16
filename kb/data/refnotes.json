@@ -20809,19 +20809,19 @@
  },
  {
   "rn_id": "rn_sd_synthetic_bench_calibrated_acc_len",
-  "ref_id": "ref_semianalysis_inferencex_about",
-  "anchor": "Speculative Acceptance Calibration on Synthetic Token Benchmarks",
-  "summary": "合成/随机提示词压测会因输入失真压低或扭曲草稿自然接受率，标准测法先在 SpeedBench 等真实评测集（ignore_eos=false）无模拟实测自然接受长度 τ_real，再在合成压测中将模拟接受长度锁为固定值 <= τ_real（完整执行全部真实起草与验证算子，精度评测严禁开启模拟）。",
+  "ref_id": "ref_inferencex_golden_al_readme",
+  "anchor": "Fairness Guidelines & SPEED-Bench Acceptance Calibration",
+  "summary": "合成/随机提示词流压测（如 AIPerf 合成场景）会扭曲草稿自然接受率，标准测法在 SPEED-Bench 上（ignore_eos=false、关闭模拟）实测自然接受长度 τ_speedbench，并将其直接作为该标定配置下合成压测的固定目标值（同一标定配置的对照与候选共用该实测值；改动影响自然接受长度时按同条件重新实测，精度评测关闭模拟）。",
   "quotes": [
-   "Synthetic token benchmarks decouple acceptance calibration from load generation: calibrate natural acceptance length on real evaluation prompts (SpeedBench, ignore_eos=false) first, then apply that calibrated fixed acceptance length during synthetic throughput runs while executing full real draft and verification kernels."
+   "SPEED-Bench empirical acceptance length calibration for synthetic token load generation"
   ],
   "numbers": [
-   "tau_sim <= tau_real_measured (ignore_eos=false, 100% draft+verify ops executed; simulation strictly OFF during accuracy evaluation)"
+   "tau_sim == tau_speedbench_measured (re-measured under identical SPEED-Bench conditions when draft/quant/sampling changes; simulation OFF during accuracy evaluation)"
   ],
   "traits": [
    "work:agentic_multiturn"
   ],
-  "versions": "InferenceX / AgentX & SGLang / vLLM / TRT-LLM",
+  "versions": "InferenceX / AIPerf & SGLang / vLLM / TRT-LLM",
   "status": "DOC_CLAIM",
   "topics": [
    "specdec.viability_and_calibration",

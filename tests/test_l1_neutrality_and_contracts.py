@@ -622,8 +622,14 @@ def test_all_roles_kb_and_path_mounting_and_shelved_decoupling(tmp_path: Path) -
         "r1_w1",
         "r1_w2",
     ]
+    # Unreviewed PASSED status without explicit APPROVED_FOR_S3 / approved_task_ids MUST NOT be approved!
+    wm_passed_only = {
+        "round": 1,
+        "tasks": [{"task_id": "r1_w1", "role": "worker", "status": "PASSED"}],
+    }
+    assert verifier.resolve_approved_task_ids(wm_passed_only, shelved, ["r1_w1"], round_id=1) == []
 
-    # Verify hooks_guard `--host 0.0.0.0` local server bind vs unauthorized `--nodes`
+    # Verify hooks_guard `--host 0.0.0.0` (both local and unquoted inside `ssh gpu1 ...`) vs unauthorized target
     ev_local_host = {
         "role": C.ROLE_E2E,
         "stage": C.S1_PREPARE,
@@ -634,6 +640,14 @@ def test_all_roles_kb_and_path_mounting_and_shelved_decoupling(tmp_path: Path) -
         "allowed_nodes": "gpu1",
     }
     assert hooks_guard.check_pre_tool_use(ev_local_host).allowed is True
+    ev_ssh_server = dict(ev_local_host)
+    ev_ssh_server["tool_args"] = {
+        "command": "ssh gpu1 python3 -m sglang.launch_server --host 0.0.0.0 --port 30000"
+    }
+    assert hooks_guard.check_pre_tool_use(ev_ssh_server).allowed is True
+    ev_ssh_hop_bad = dict(ev_local_host)
+    ev_ssh_hop_bad["tool_args"] = {"command": "ssh gpu1 ssh gpu99 hostname"}
+    assert hooks_guard.check_pre_tool_use(ev_ssh_hop_bad).allowed is False
     ev_bad_remote = dict(ev_local_host)
     ev_bad_remote["tool_args"] = {
         "command": "python3 tools/managed_cluster_exec.py --nodes gpu99 --cmd true"
