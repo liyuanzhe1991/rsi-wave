@@ -452,3 +452,190 @@ def test_l1_kb_legacy_alias_resolution(tmp_path: Path) -> None:
 
     with pytest.raises((KeyError, ValueError, LookupError, FileNotFoundError)):
         kb.kb_show(kb_dir, "nonexistent.kb.entry.id")
+
+
+def test_all_roles_kb_and_path_mounting_and_shelved_decoupling(tmp_path: Path) -> None:
+    """Verify across all 7 roles and stages that:
+    1. Every dispatched prompt mounts existing, non-empty, domain-matched KB & tool_docs paths
+       (and never mounts cluster tool_docs on NO_CLUSTER_ROLES or wrong-domain KB files).
+    2. Every input_path exists on disk and every output_path stays strictly inside case_dir.
+    3. `verifier.resolve_approved_task_ids` uses `wave_manifest` as sole source of truth and
+       never lets `shelved_hypotheses.json` override an explicit `APPROVED_FOR_S3` task.
+    4. `hooks_guard` allows local server `--host 0.0.0.0` while blocking unauthorized remote `--nodes`."""
+    import asyncio
+    import re
+
+    from rsi import contracts as C
+    from rsi import daemon, hooks_guard, state_store, verifier
+    from tests.conftest import build_case_spec
+
+    repo_root = Path(__file__).resolve().parent.parent
+    seal_root = tmp_path / "seals"
+    case_dir = tmp_path / "cases" / "mount_chk"
+    seed = build_case_spec(case_id="mount_chk", node_count=2, devices_per_node=8)
+    seed["target"]["allowed_nodes"] = ["gpu1", "gpu2"]
+    seed_p = tmp_path / "seed.json"
+    seed_p.write_text(json.dumps(seed), "utf-8")
+    daemon.run_s0_freeze(case_dir, seed_p, seal_root)
+    ls = json.loads((case_dir / "loop_state.json").read_text("utf-8"))
+
+    # Expected domain substrings per role (strictly verified against real repo kb/data & docs/tools)
+    expected_kb_markers: dict[str, tuple[str, ...]] = {
+        C.ROLE_ARCHITECT: ("principles.json", "index.json"),
+        C.ROLE_SIZING: (
+            "sizing.workload_and_calibration.json",
+            "sizing.capacity_and_pd_planning.json",
+        ),
+        C.ROLE_AUDITOR: (
+            "audit.compliance_and_ceilings.json",
+            "audit.stats_and_accuracy_gates.json",
+        ),
+        C.ROLE_PROFILER: (
+            "tools.health_and_comm_probes.json",
+            "tools.profiling_bench_and_debug.json",
+            "e2e.profiling_and_anatomy.json",
+            "comm.interconnect_runtime.json",
+        ),
+        C.ROLE_E2E: (
+            "e2e.deploy_and_benchmark.json",
+            "e2e.profiling_and_anatomy.json",
+            "kvcache.reuse_and_events.json",
+            "serving.architecture.json",
+            "serving.routing.json",
+            "tools.health_and_comm_probes.json",
+        ),
+        C.ROLE_WORKER: ("principles.json", "index.json"),
+        C.ROLE_IO_SCRIBE: (),
+    }
+    expected_doc_names: dict[str, set[str]] = {
+        C.ROLE_ARCHITECT: set(),
+        C.ROLE_SIZING: set(),
+        C.ROLE_AUDITOR: {"aiperf.md", "accuracy_harness.md"},
+        C.ROLE_PROFILER: {"cluster_exec.md", "trace_replay.md"},
+        C.ROLE_E2E: {"cluster_exec.md", "accuracy_harness.md", "aiperf.md"},
+        C.ROLE_WORKER: {"cluster_exec.md", "accuracy_harness.md", "aiperf.md"},
+        C.ROLE_IO_SCRIBE: set(),
+    }
+
+    captured: list[tuple[str, str, Path]] = []
+
+    def _rec_backend(req: dict[str, Any]) -> C.SessionResult:
+        ep = Path(req["envelope_path"])
+        captured.append((req["role"], req["task_id"], ep))
+        for op in req.get("output_paths", ()):
+            p = Path(op)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            if p.suffix == ".json":
+                state_store.atomic_write_json(p, {"ok": True})
+            else:
+                p.write_text("ok\n", "utf-8")
+        return C.SessionResult(f"sid-{req['task_id']}", "COMPLETED", 0, 1, True)
+
+    hooks = daemon.DaemonHooks(backend_runner=_rec_backend)
+    in_file = case_dir / "case_spec.json"
+    stages_for_role = [
+        (C.ROLE_PROFILER, C.S1_PREPARE, "t_prof_s1"),
+        (C.ROLE_ARCHITECT, C.S1_PREPARE, "t_arch_s1"),
+        (C.ROLE_ARCHITECT, C.S2_OPTIMIZE, "t_arch_s2"),
+        (C.ROLE_SIZING, C.S1_PREPARE, "t_sz_s1"),
+        (C.ROLE_SIZING, C.S2_OPTIMIZE, "t_sz_s2"),
+        (C.ROLE_SIZING, C.S3_INTEGRATE, "t_sz_s3"),
+        (C.ROLE_E2E, C.S1_PREPARE, "t_e2e_boot_fix"),
+        (C.ROLE_E2E, C.S3_INTEGRATE, "t_e2e_abba"),
+        (C.ROLE_WORKER, C.S2_OPTIMIZE, "t_worker_def"),
+        (C.ROLE_AUDITOR, C.S4_FORMAL, "t_aud_s4"),
+        (C.ROLE_IO_SCRIBE, C.S2_OPTIMIZE, "t_scribe"),
+    ]
+    for role, stg, tid in stages_for_role:
+        ctx = daemon._Ctx(case_dir, repo_root, seal_root, hooks, stg, ls, nodes=["gpu1"])
+        out_p = case_dir / "rounds" / f"{tid}_out.json"
+        asyncio.run(ctx.run(role, tid, [in_file], [out_p]))
+
+    assert len(captured) == len(stages_for_role)
+    sec_re = re.compile(r"^###?\s+(.+)$", re.MULTILINE)
+    path_re = re.compile(r"`(/[^`\n]+)`")
+
+    for role, tid, ep in captured:
+        txt = ep.read_text("utf-8")
+        headers = list(sec_re.finditer(txt))
+        sections: dict[str, str] = {}
+        for idx, m in enumerate(headers):
+            end = headers[idx + 1].start() if idx + 1 < len(headers) else len(txt)
+            sections[m.group(1).strip()] = txt[m.end() : end]
+
+        hb_paths = [Path(p) for p in path_re.findall(sections.get("Who You Are (Role & Tier)", ""))]
+        in_paths = [Path(p) for p in path_re.findall(sections.get("Required Input Files", ""))]
+        out_paths = [
+            Path(p)
+            for p in path_re.findall(sections.get("What to Deliver & Exact Output Paths", ""))
+        ]
+        kb_paths = [
+            Path(p) for p in path_re.findall(sections.get("3.2 Knowledge Base Navigation", ""))
+        ]
+        doc_paths = [Path(p) for p in path_re.findall(sections.get("3.3 Tool Documentation", ""))]
+
+        assert len(hb_paths) == 1 and hb_paths[0].is_file() and hb_paths[0].name == f"{role}.md"
+        assert in_paths, f"{tid} missing Required Input Files"
+        for ip in in_paths:
+            assert ip.exists(), f"{tid} input path missing on disk: {ip}"
+        for op in out_paths:
+            assert op.resolve(strict=False).is_relative_to(case_dir.resolve()), (
+                f"{tid} output path escaped case_dir: {op}"
+            )
+        for kp in kb_paths:
+            assert kp.is_file() and kp.stat().st_size > 0, f"{tid} invalid KB path: {kp}"
+            assert kp.resolve().is_relative_to((repo_root / "kb").resolve()), (
+                f"{tid} KB path outside repo kb/: {kp}"
+            )
+        for dp in doc_paths:
+            assert dp.is_file() and dp.stat().st_size > 0, f"{tid} invalid tool doc path: {dp}"
+            assert dp.resolve().is_relative_to((repo_root / "docs" / "tools").resolve()), (
+                f"{tid} tool doc outside docs/tools/: {dp}"
+            )
+
+        kb_names = {p.name for p in kb_paths}
+        for req_m in expected_kb_markers[role]:
+            assert req_m in kb_names, f"{role} ({tid}) missing expected KB {req_m}; got {kb_names}"
+        doc_names = {p.name for p in doc_paths}
+        assert doc_names == expected_doc_names[role], (
+            f"{role} ({tid}) wrong tool_docs: got {doc_names}, expected {expected_doc_names[role]}"
+        )
+        if role in C.NO_CLUSTER_ROLES:
+            assert "cluster_exec.md" not in doc_names
+
+    # Verify shelved_hypotheses.json decoupling: explicit APPROVED_FOR_S3 in wave_manifest is NEVER vetoed
+    wm = {
+        "round": 1,
+        "approved_task_ids": ["r1_w1", "r1_w2"],
+        "tasks": [
+            {"task_id": "r1_w1", "role": "worker", "status": "APPROVED_FOR_S3"},
+            {"task_id": "r1_w2", "role": "worker", "status": "APPROVED_FOR_S3"},
+        ],
+    }
+    shelved = {
+        "hypotheses": [
+            {"hypothesis_id": "hyp_gamma4_oom", "task_id": "r1_w1", "reason": "sub-variant OOM"},
+            {"hypothesis_id": "hyp_ep1_align", "task_id": "r1_w2", "reason": "sub-variant align"},
+        ]
+    }
+    assert verifier.resolve_approved_task_ids(wm, shelved, ["r1_w1", "r1_w2"], round_id=1) == [
+        "r1_w1",
+        "r1_w2",
+    ]
+
+    # Verify hooks_guard `--host 0.0.0.0` local server bind vs unauthorized `--nodes`
+    ev_local_host = {
+        "role": C.ROLE_E2E,
+        "stage": C.S1_PREPARE,
+        "tool_name": "exec",
+        "tool_args": {"command": "python3 -m sglang.launch_server --host 0.0.0.0 --port 30000"},
+        "case_dir": str(case_dir),
+        "repo_root": str(repo_root),
+        "allowed_nodes": "gpu1",
+    }
+    assert hooks_guard.check_pre_tool_use(ev_local_host).allowed is True
+    ev_bad_remote = dict(ev_local_host)
+    ev_bad_remote["tool_args"] = {
+        "command": "python3 tools/managed_cluster_exec.py --nodes gpu99 --cmd true"
+    }
+    assert hooks_guard.check_pre_tool_use(ev_bad_remote).allowed is False

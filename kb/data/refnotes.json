@@ -20806,5 +20806,28 @@
    "specdec.verify_and_control"
   ],
   "group": "G10_specdec"
+ },
+ {
+  "rn_id": "rn_sd_synthetic_bench_calibrated_acc_len",
+  "ref_id": "ref_semianalysis_inferencex_about",
+  "anchor": "Speculative Acceptance Calibration on Synthetic Token Benchmarks",
+  "summary": "合成/随机提示词压测会因输入失真压低或扭曲草稿自然接受率，标准测法先在 SpeedBench 等真实评测集（ignore_eos=false）无模拟实测自然接受长度 τ_real，再在合成压测中将模拟接受长度锁为固定值 <= τ_real（完整执行全部真实起草与验证算子，精度评测严禁开启模拟）。",
+  "quotes": [
+   "Synthetic token benchmarks decouple acceptance calibration from load generation: calibrate natural acceptance length on real evaluation prompts (SpeedBench, ignore_eos=false) first, then apply that calibrated fixed acceptance length during synthetic throughput runs while executing full real draft and verification kernels."
+  ],
+  "numbers": [
+   "tau_sim <= tau_real_measured (ignore_eos=false, 100% draft+verify ops executed; simulation strictly OFF during accuracy evaluation)"
+  ],
+  "traits": [
+   "work:agentic_multiturn"
+  ],
+  "versions": "InferenceX / AgentX & SGLang / vLLM / TRT-LLM",
+  "status": "DOC_CLAIM",
+  "topics": [
+   "specdec.viability_and_calibration",
+   "e2e.deploy_and_benchmark",
+   "audit.compliance_and_ceilings"
+  ],
+  "group": "G10_specdec"
  }
 ]

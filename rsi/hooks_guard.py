@@ -291,15 +291,18 @@ def _extract_nodes(argv: list[str]) -> tuple[bool, list[str]]:
     if not cmd:
         return False, []
     scripts = {"managed_cluster_exec.py", "engine_launch.sh", "client_bench.sh"}
-    nfl = {"--nodes", "--node", "--hosts", "--host", "--nodelist"}
+    nfl_cluster = {"--nodes", "--node", "--hosts", "--nodelist"}
     remote = cmd in _REM_BINS or any(Path(t).name.casefold() in scripts for t in argv)
     nodes, i, n, w_ok = [], 0, len(args), cmd in {"srun", "sbatch", "pdsh", "clush"}
     while i < n:
         t = args[i]
-        if (t in nfl or (w_ok and t == "-w")) and i + 1 < n:
+        is_nf = t in nfl_cluster or (remote and t == "--host") or (w_ok and t == "-w")
+        if is_nf and i + 1 < n:
             nodes.extend(p.strip() for p in args[i + 1].split(",") if p.strip())
             remote, i = True, i + 2
-        elif "=" in t and t.split("=", 1)[0] in nfl:
+        elif "=" in t and (
+            t.split("=", 1)[0] in nfl_cluster or (remote and t.split("=", 1)[0] == "--host")
+        ):
             nodes.extend(p.strip() for p in t.split("=", 1)[1].split(",") if p.strip())
             remote, i = True, i + 1
         else:

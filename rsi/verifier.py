@@ -1648,14 +1648,10 @@ def _verify_module_bench(
     return _bres(v, gate or _G15, commit_c, exp_dev, metrics, act=act_ok, acc=acc_ok)
 
 
-def _collect_excluded(
-    wm: Mapping[str, Any], shelved: Mapping[str, Any] | None = None, round_id: int | None = None
-) -> set[str]:
+def _collect_excluded(wm: Mapping[str, Any]) -> set[str]:
     if not isinstance(wm, Mapping):
         return set()
-    excl, wr = set(), wm.get("round")
-    wr_i = wr if isinstance(wr, int) and not isinstance(wr, bool) else None
-    eff_r = round_id if round_id is not None else wr_i
+    excl: set[str] = set()
     dks = ("drop_and_shelve_task_ids", "dropped_branches", "shelved_task_ids")
     for src in (wm, wm.get("review"), wm.get("architect_review")):
         for dk in dks if isinstance(src, Mapping) else ():
@@ -1668,20 +1664,6 @@ def _collect_excluded(
     for t, d in _task_map(wm).items():
         if str(d.get("status") or "").strip().upper() in _EXCL_ST:
             excl.add(t)
-    hyps = shelved.get("hypotheses") if isinstance(shelved, Mapping) else None
-    for h in hyps if isinstance(hyps, list) else ():
-        if isinstance(h, str) and h.strip():
-            excl.add(h.strip())
-        elif isinstance(h, Mapping):
-            hr = h.get("round")
-            if eff_r is not None and hr is not None:
-                try:
-                    if int(hr) != eff_r:
-                        continue
-                except (TypeError, ValueError):
-                    pass
-            if tid := str(h.get("task_id") or "").strip():
-                excl.add(tid)
     return excl
 
 
@@ -1691,14 +1673,15 @@ def resolve_approved_task_ids(
     verified_succeeded_ids: Iterable[str] | None = None,
     round_id: int | None = None,
 ) -> list[str]:
-    """Single-source resolver for architect-approved task_ids eligible for S3 integration."""
+    """Single-source resolver for architect-approved task_ids from `wave_manifest.json`."""
+    _ = (shelved_doc, round_id)
     if not isinstance(wave_manifest, Mapping):
         return []
     tm = _task_map(wave_manifest)
     prof_ids = {
         k for k, t in tm.items() if str(t.get("role") or "").strip().lower() == C.ROLE_PROFILER
     }
-    excl = _collect_excluded(wave_manifest, shelved_doc, round_id=round_id) | prof_ids
+    excl = _collect_excluded(wave_manifest) | prof_ids
     ap = wave_manifest.get("approved_task_ids")
     if isinstance(ap, list):
         cands = _clean_ids(ap)
@@ -1851,13 +1834,8 @@ def _verify_s3_merged_tasks(
         v.append("handoff_manifest.merged_task_ids must be list[non-empty str]")
     elif len(set(mids)) != len(mids):
         v.append("handoff_manifest.merged_task_ids has duplicate task_ids")
-    wt, sdoc = _task_map(wm), _load_obj(cp / "shelved_hypotheses.json")[0]
-    rcands = (wm.get("round"), loop_state.get("current_round"))
-    wrnd = next((x for x in rcands if isinstance(x, int) and not isinstance(x, bool)), None)
-    dropped, exp_app = (
-        _collect_excluded(wm, sdoc, round_id=wrnd),
-        resolve_approved_task_ids(wm, sdoc, round_id=wrnd),
-    )
+    wt = _task_map(wm)
+    dropped, exp_app = _collect_excluded(wm), resolve_approved_task_ids(wm)
     if not exp_app:
         v.append("wave_manifest.json has no approved task_ids for S3")
     ri_s = str(wm.get("round_intent") or loop_state.get("round_intent") or "").strip().lower()

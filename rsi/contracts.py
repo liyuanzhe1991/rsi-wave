@@ -450,7 +450,7 @@ DELIVERABLE_SCHEMAS: dict[str, dict[str, Any]] = {
         "types": {
             "schema_version": "str ('rsi.shelved_hypotheses.v1')",
             "case_id": "str",
-            "hypotheses": "list[dict] (hypothesis_id/task_id, category, reason, evidence_path, reopen_condition)",
+            "hypotheses": "list[dict] (hypothesis_id, category, reason, evidence_path, reopen_condition)",
         },
     },
     "worker_result.json": {
