@@ -231,13 +231,17 @@ def _eval_cleanup(
     top_probe_failed = payload.get("probe_succeeded") is False
     raw_nps = payload.get("node_probe_succeeded")
     nps: dict[str, Any] | None = raw_nps if isinstance(raw_nps, dict) else None
-    if top_probe_failed and nps is not None and nodes and all(nps.get(n) is True for n in nodes):
+    raw_nra = payload.get("node_run_active")
+    nra: dict[str, Any] = raw_nra if isinstance(raw_nra, dict) else {}
+    if nps is None and (
+        top_probe_failed or (raw_nra is None and payload.get("run_active") is True)
+    ):
         dirty = list(nodes)
         q.update(dirty)
         gc = C.G12_POSTRUN_DEVICE_NOT_IDLE if dirty else None
         return C.CleanupReceipt(bool(payload.get("logs_pulled", False)), [], dirty, gc)
 
-    def _ok(d: dict[str, Any], *, require_explicit_clean: bool = False) -> bool:
+    def _ok(d: dict[str, Any]) -> bool:
         raw_mem = d.get("mem_used_mib", 0)
         if isinstance(raw_mem, bool):
             return False
@@ -246,9 +250,11 @@ def _eval_cleanup(
         except (TypeError, ValueError):
             return False
         m0 = math.isfinite(mem_val) and mem_val == 0.0 and not (d.get("active_pids") or [])
-        cv = d.get("clean_verified")
-        cv_ok = (cv is True) if require_explicit_clean else (cv is not False)
-        return m0 and d.get("health_ok", True) is not False and cv_ok
+        return (
+            m0
+            and d.get("health_ok", True) is not False
+            and d.get("clean_verified", True) is not False
+        )
 
     def _distinct_devs(items: list[dict[str, Any]]) -> int:
         seen_idx: set[str] = set()
@@ -275,33 +281,29 @@ def _eval_cleanup(
             if isinstance(d, dict) and (nid := str(d.get("node_id") or "")) in by_n:
                 by_n[nid].append(d)
         for nid in nodes:
-            if nps is not None and nps.get(nid) is not True:
+            if (nps is not None and nps.get(nid) is not True) or nra.get(nid) is True:
                 dirty.append(nid)
                 continue
-            need_explicit = top_probe_failed and nps is None
             rows = by_n[nid]
-            node_ok = (
-                bool(rows)
-                and all(_ok(d, require_explicit_clean=need_explicit) for d in rows)
-                and _distinct_devs(rows) >= req_dpn
-            )
+            node_ok = bool(rows) and all(_ok(d) for d in rows) and _distinct_devs(rows) >= req_dpn
             (clean if node_ok else dirty).append(nid)
     elif isinstance(nmap := payload.get("node_status"), dict):
         for nid in nodes:
-            if nps is not None and nps.get(nid) is not True:
+            if (nps is not None and nps.get(nid) is not True) or nra.get(nid) is True:
                 dirty.append(nid)
                 continue
-            need_explicit = top_probe_failed and nps is None
             st = nmap.get(nid)
-            if not isinstance(st, dict) or st.get("probe_succeeded") is False:
+            if (
+                not isinstance(st, dict)
+                or st.get("probe_succeeded") is False
+                or st.get("run_active") is True
+            ):
                 dirty.append(nid)
                 continue
             if isinstance(nd := st.get("devices"), list):
                 rows = [d for d in nd if isinstance(d, dict)]
                 node_ok = (
-                    bool(rows)
-                    and all(_ok(d, require_explicit_clean=need_explicit) for d in rows)
-                    and _distinct_devs(rows) >= req_dpn
+                    bool(rows) and all(_ok(d) for d in rows) and _distinct_devs(rows) >= req_dpn
                 )
             else:
                 cnt = next(
@@ -312,13 +314,13 @@ def _eval_cleanup(
                     ),
                     None,
                 )
-                node_ok = _ok(st, require_explicit_clean=need_explicit) and (
-                    cnt >= req_dpn if cnt is not None else req_dpn <= 1
-                )
+                node_ok = _ok(st) and (cnt >= req_dpn if cnt is not None else req_dpn <= 1)
             (clean if node_ok else dirty).append(nid)
     elif (
         not top_probe_failed
         and (nps is None or all(nps.get(n) is True for n in nodes))
+        and not any(nra.get(n) is True for n in nodes)
+        and payload.get("run_active") is not True
         and payload.get("all_devices_clean") is True
         and req_dpn <= 1
     ):

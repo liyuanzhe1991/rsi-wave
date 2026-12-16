@@ -29,7 +29,7 @@
 
 ### 3.1 `S1_PREPARE` 原装基线打包与脚本契约
 1. **探活与原装基线脚本编写（`y0_bundle/`）**：
-   - 基于 `case_spec.json` 与 `cluster_model_recon.json` 验证原装引擎是否可启动（若不可启动则实施最小语义等价 `boot_fix` 并完整登记，或确证 `NOT_RUNNABLE` 报告 `Y0=0`）。
+   - 基于 `case_spec.json` 与 `cluster_model_recon.json` 验证原装引擎是否可启动（若不可启动则实施最小语义等价 `boot_fix` 并完整登记，或确证 `NOT_RUNNABLE` 报告 `Y0=0`）。**注意：`Y0` 原装基线不要求满足目标 SLA 阈值！** 只要原装引擎可正常启动并完成零缓存窗口测量，哪怕 `TPOT/TTFT` 超出严苛 SLA 红线，也必须作为 `RUNNABLE` 如实测出基线成绩（微内核会自动标注 `sla_satisfied: false` 且 `best_champion: null`），严禁仅因原装性能不达 SLA 就将其标为 `NOT_RUNNABLE`；冷启动就绪轮询 `/metrics` 空闲指标时应预留 `>= 45s` 等待首个空闲上报周期。
    - 编写幂等读取 10 个规范 `RSI_*` 环境变量的 `y0_bundle/engine_launch.sh` 与 `y0_bundle/client_bench.sh`：
      - **`RSI_HEALTH_ENDPOINTS_FILE` 强制交付契约**：`engine_launch.sh` 拉起全部服务端实例并轮询健康就绪后，必须将所有实例的基础 HTTP URL 列表以 JSON 数组格式（例如 `["http://127.0.0.1:30000", ...]`）写入环境变量 `"$RSI_HEALTH_ENDPOINTS_FILE"` 指向的文件路径，且各实例需暴露缓存清零接口（`/reset_cache` 或 `/flush_cache`）与指标接口（`/metrics`，返回包含 `cached_tokens` 等缓存计数指标），供 `daemon` 在启动 `client_bench.sh` 之前执行实测清零与零缓存核验（严禁提前伪造 `pre_score_cache_zero.json`）。
      - **`RSI_DISABLE_CLIENT_WARMUP` 响应契约**：`client_bench.sh` 必须严格响应 `RSI_DISABLE_CLIENT_WARMUP=1` 关闭客户端内置预热，并将完整原始导出写入 `RSI_CLIENT_RAW_DIR`。

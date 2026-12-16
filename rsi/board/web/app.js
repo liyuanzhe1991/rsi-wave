@@ -151,7 +151,15 @@
   function buildProgress(d) {
     const ov = d.overview || {};
     const arts = ov.artifacts || {};
-    const ledgerCount = (d.history_points || []).length;
+    const pts = Array.isArray(d.history_points) ? d.history_points : [];
+    const ledgerCount = pts.length;
+    const y0Status = String(ov.y0_status || "").toUpperCase();
+    const y0Settled =
+      ["READY", "NOT_RUNNABLE", "DONE", "PASS"].includes(y0Status) ||
+      pts.some(p => {
+        const et = String(p?.entry_type || "").toUpperCase();
+        return et === "Y0_BASELINE" || et === "Y0_NOT_RUNNABLE";
+      });
     const done = [];
     if (arts.contract) done.push("合同已冻结");
     if (arts.recon) done.push("集群勘察");
@@ -159,7 +167,8 @@
     if (arts.s1_architecture) done.push("S1 架构推导");
     if (arts.subset_lock) done.push("精度子集锁");
     if (arts.frozen_base) done.push("冻结精度基线");
-    if (arts.y0_bundle || ov.y0_status === "DONE" || ov.y0_status === "PASS") done.push("Y0 基线");
+    if (y0Settled) done.push("Y0 基线验证");
+    else if (arts.y0_bundle) done.push("y0_bundle 已封装（待 Y0 正式核验）");
     if (ledgerCount > 0) done.push(`正式压测入账 ${ledgerCount} 条`);
 
     const running = (d.agent_sessions || []).filter(s => isRunningStatus(s.status));
@@ -186,8 +195,10 @@
       if (!arts.recon) miss.push("集群勘察");
       if (!arts.replay) miss.push("轨迹回放");
       if (!arts.s1_architecture) miss.push("S1 架构推导");
-      if (!arts.frozen_base) miss.push("冻结精度基线");
-      if (!arts.y0_bundle && ov.y0_status !== "DONE" && ov.y0_status !== "PASS") miss.push("Y0 正式基线");
+      if (!arts.frozen_base && y0Status !== "NOT_RUNNABLE") miss.push("冻结精度基线");
+      if (!y0Settled) {
+        miss.push(arts.y0_bundle ? "Y0 正式核验（y0_bundle 已封装）" : "Y0 正式基线");
+      }
       left = miss.length ? `S1 待补齐：${miss.join("、")}` : "S1 准备产物已齐全，待推进至 S2";
       next = miss.length ? `完成 ${miss[0]}` : "启动 R1 S2 波次优化";
     } else if (stg === "S2_OPTIMIZE") {

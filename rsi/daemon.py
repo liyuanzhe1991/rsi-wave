@@ -60,7 +60,9 @@ _NO_FAIL |= {"summary": None, "receipt_path": None}
 _P_EP = 'engine_launch.sh MUST write ready instance URL JSON array to "$RSI_HEALTH_ENDPOINTS_FILE".'
 _P_S1 = (
     "Generate y0_bundle, lock accuracy_subset_lock.json, and produce accuracy/frozen_base.jsonl "
-    f"when runnable. {_P_EP}"
+    "when runnable (Y0 does NOT require meeting target SLA thresholds: measure and record stock "
+    "baseline as RUNNABLE even if latency misses SLA; system auto-marks sla_satisfied=false). "
+    f"{_P_EP}"
 )
 _P_BF = "Original engine boot crashed in S1. Apply minimal semantically equivalent `boot_fix` "
 _P_BF += "(`boot_fix_applied.applied=true`), or confirm `y0_status='NOT_RUNNABLE'`."
@@ -1840,6 +1842,17 @@ def _tail_elog_stderr(elog: Path, max_bytes: int = 2048) -> str:
     return "\n\n".join(snippets)
 
 
+def _last_task_session_ok(cdir: Path, task_id: str) -> tuple[bool, str]:
+    rows = _rjson(cdir / "agent_sessions.json")
+    if isinstance(rows, list):
+        for rec in reversed(rows):
+            if isinstance(rec, dict) and rec.get("task_id") == task_id:
+                if str(rec.get("status") or "").strip().upper() == "COMPLETED":
+                    return True, str(rec.get("session_id") or "")
+                return False, ""
+    return True, ""
+
+
 def _y0_has_completed_inference(craw_dir: Path, spec: dict[str, Any]) -> bool:
     """Return True if `client_raw` holds a parseable export with completed requests > 0."""
     if not craw_dir.is_dir() or not any(p.is_file() for p in craw_dir.rglob("*")):
@@ -1848,9 +1861,12 @@ def _y0_has_completed_inference(craw_dir: Path, spec: dict[str, Any]) -> bool:
         exp = aiperf.parse_aiperf_export(craw_dir, physical_device_count=max(_pdc(spec), 1))
     except Exception:  # noqa: BLE001
         return False
-    return bool(
-        exp.completed_requests > 0 or (math.isfinite(exp.total_tok_s) and exp.total_tok_s > 0.0)
-    )
+    metrics = getattr(exp, "metrics", None)
+    comp = metrics.get("completed_requests") if isinstance(metrics, dict) else None
+    if isinstance(comp, (int, float)) and not isinstance(comp, bool) and math.isfinite(comp):
+        return comp > 0
+    all_err = math.isfinite(exp.error_rate) and exp.error_rate >= 1.0
+    return bool(math.isfinite(exp.total_tok_s) and exp.total_tok_s > 0.0 and not all_err)
 
 
 async def run_s1_prepare(
@@ -1897,6 +1913,22 @@ async def run_s1_prepare(
         )
         return C.S1Outcome(C.Y0_NOT_RUNNABLE, y0_rec_p, None)
 
+    sz_p = cdir / "sizing_model_state.json"
+
+    async def _run_s1_sizing() -> None:
+        ok_sz, prev_sz_sid = _last_task_session_ok(cdir, "s1_sizing")
+        if sz_p.is_file() and isinstance(_rjson(sz_p), dict) and bool(_rjson(sz_p)) and ok_sz:
+            if prev_sz_sid and not loop_state.setdefault("active_agent_sessions", {}).get(
+                "sizing_session_id"
+            ):
+                loop_state["active_agent_sessions"]["sizing_session_id"] = prev_sz_sid
+            return
+        sz_in = _dedup_paths([sp, *[p for p in (recon_p, replay_p, y0_rec_p) if p.exists()]])
+        sres = await ctx.run(
+            C.ROLE_SIZING, "s1_sizing", sz_in, [sz_p], sess="sizing", kb=_sizing_kb_nav(rroot, "s1")
+        )
+        _ok(sres, sz_p, jdict=True, label="S1 sizing")
+
     # Idempotently reuse an already-completed Y0 baseline (e.g. recovered after crash) and skip straight to s1_sizing.
     y0_st = str(loop_state.get("y0_status") or "").strip().upper()
     existing_y0 = _rjson(y0_rec_p)
@@ -1911,7 +1943,10 @@ async def run_s1_prepare(
             y0_st, y0_rec_p, fb_p if (y0_st == C.Y0_READY and _fb_ready()) else None
         )
     else:
-        if _s1_profiler_missing(recon_p, replay_p):
+        if (
+            _s1_profiler_missing(recon_p, replay_p)
+            or not _last_task_session_ok(cdir, "s1_profiler")[0]
+        ):
             pdocs = ctx.docs(("cluster_exec.md", "trace_replay.md"))
             pres = await ctx.run(
                 C.ROLE_PROFILER, "s1_profiler", [sp], [recon_p, replay_p], docs=pdocs
@@ -1965,7 +2000,12 @@ async def run_s1_prepare(
             return l_ok and all(p.is_file() and p.stat().st_size > 0 for p in y0_outs)
 
         async def _run_s1_arch() -> None:
-            if arch_md.is_file() and arch_md.stat().st_size > 0:
+            ok_arch, prev_arch_sid = _last_task_session_ok(cdir, "s1_architect")
+            if arch_md.is_file() and arch_md.stat().st_size > 0 and ok_arch:
+                if prev_arch_sid and not loop_state.setdefault("active_agent_sessions", {}).get(
+                    "architect_session_id"
+                ):
+                    loop_state["active_agent_sessions"]["architect_session_id"] = prev_arch_sid
                 return
             kb_s1 = {"principles_path": str(rroot / "kb/data/principles.json")}
             kb_s1["queries"] = ["python3 -m rsi kb find"]
@@ -1974,6 +2014,9 @@ async def run_s1_prepare(
             _ok(ares, arch_md, label="S1 architect")
 
         async def _run_s1_e2e() -> C.SessionResult:
+            ok_e2e, prev_e2e_sid = _last_task_session_ok(cdir, "s1_e2e_y0")
+            if _s1_e2e_done() and ok_e2e:
+                return C.SessionResult(prev_e2e_sid, "COMPLETED", 0, 1, True, None, 0.0)
             return await ctx.run(
                 C.ROLE_E2E,
                 "s1_e2e_y0",
@@ -1985,7 +2028,7 @@ async def run_s1_prepare(
                 is_done_fn=_s1_e2e_done,
             )
 
-        _, eres = await asyncio.gather(_run_s1_arch(), _run_s1_e2e())
+        _, _, eres = await asyncio.gather(_run_s1_arch(), _run_s1_sizing(), _run_s1_e2e())
         ctx.raw = y0_r / "client_raw"
         e2e_sid = eres.session_id
         bst = _detect_s1_boot_failure(y0_b, eres, case_dir=cdir)
@@ -2376,12 +2419,7 @@ async def run_s1_prepare(
                 )
                 outcome = C.S1Outcome(C.Y0_READY, y0_rec_p, fb_p)
 
-    sz_p = cdir / "sizing_model_state.json"
-    sz_in = _dedup_paths([sp, *[p for p in (recon_p, replay_p) if p.exists()], y0_rec_p])
-    sres = await ctx.run(
-        C.ROLE_SIZING, "s1_sizing", sz_in, [sz_p], sess="sizing", kb=_sizing_kb_nav(rroot, "s1")
-    )
-    _ok(sres, sz_p, jdict=True, label="S1 sizing")
+    await _run_s1_sizing()
     loop_state |= {"stage": C.S2_OPTIMIZE, "s2_mode": C.S2_MODE_DEV_OPT}
     loop_state |= {"current_round": 1, "current_attempt": 1}
     ctx.save()

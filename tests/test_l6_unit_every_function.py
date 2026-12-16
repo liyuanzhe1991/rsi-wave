@@ -5626,3 +5626,282 @@ class TestRound5And6Regressions:
                 )
             )
         assert inv_client_runs == 1
+
+    def test_round8_all_four_real_paths_and_live_telemetry(
+        self, tmp_path: Path, repo_root: Path
+    ) -> None:
+        from rsi.adapters import aiperf
+        from tests.conftest import build_case_spec
+        from tests.fake_cluster_harness import FakeClusterHarness
+
+        real_repo = Path(__file__).resolve().parent.parent
+        # 1. Real sample_run_01 fixture into _y0_has_completed_inference (no AttributeError!)
+        real_craw = (
+            real_repo / "tests" / "fixtures" / "real_exports" / "sample_run_01" / "client_raw"
+        )
+        spec8 = build_case_spec(case_id="r8", node_count=1, devices_per_node=8)
+        assert daemon._y0_has_completed_inference(real_craw, spec8) is True
+
+        # 2. Comma-grouped `sent=1,000, completed=992, in_flight=8` -> `completed=1,000` -> 0 in-flight!
+        d_comma = tmp_path / "comma_drain"
+        (d_comma / "logs").mkdir(parents=True)
+        (d_comma / "summary.json").write_text(
+            json.dumps(
+                {
+                    "benchmark_duration": {"value": 600.0, "unit": "s"},
+                    "output_token_throughput": {"value": 800.0, "unit": "tokens/s"},
+                    "ttft": {"value": 400.0, "unit": "ms"},
+                    "request_count": 1000,
+                    "completed_request_count": 1000,
+                    "warmup_request_count": 0,
+                    "cancelled_request_count": 0,
+                    "was_cancelled": False,
+                    "is_complete": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (d_comma / "logs" / "aiperf.log").write_text(
+            "Phase p1 (profiling) started\n"
+            "sending complete | sent=1,000, completed=992, in_flight=8\n"
+            "Phase p1 (profiling) complete | completed=1,000, cancelled=0, errors=0\n",
+            encoding="utf-8",
+        )
+        assert aiperf.parse_aiperf_export(d_comma, physical_device_count=8).in_flight_at_exit == 0
+
+        # 3. Real subprocess `managed_cluster_exec.py --probe-only` -> `verify_node_clean_or_quarantine`
+        #    in BOTH directions (positive: B exit 2 spares A; negative: A exit 2 + B 7/8 isolates BOTH!)
+        jump_sh = tmp_path / "jump_exec.py"
+        jump_sh.write_text(
+            f"#!{sys.executable}\n"
+            "import subprocess, sys\n"
+            "# sys.argv: [jump_exec.py, node, cmd]\n"
+            "node, cmd = sys.argv[1], sys.argv[2]\n"
+            "r = subprocess.run(cmd, shell=True, env={**__import__('os').environ, 'TEST_NODE': node})\n"
+            "sys.exit(r.returncode)\n",
+            encoding="utf-8",
+        )
+        jump_sh.chmod(0o755)
+        all8_idle = (
+            "python3 -c \"import json; print(json.dumps([{'device_index': i, 'mem_used_mib': 0} "
+            'for i in range(8)]))"'
+        )
+        # Direction A: node-A & node-B 8/8 idle, node-A active_probe ok, node-B active_probe exit 2 -> ONLY node-B quarantined!
+        act_b_fail = (
+            'python3 -c "import os, sys; '
+            "sys.exit(2) if os.environ['TEST_NODE']=='node-B' else print('{\\\"run_active\\\": false}')\""
+        )
+        q_pos: set[str] = set()
+        rcpt_pos = asyncio.run(
+            WS.verify_node_clean_or_quarantine(
+                ["node-A", "node-B"],
+                case_id="r8_pos",
+                run_tag="r8_pos",
+                engine_log_dir=tmp_path / "el_pos",
+                quarantined_nodes=q_pos,
+                jump_cmd_template=f"{jump_sh} {{node}} {{cmd}}",
+                idle_probe_cmd=all8_idle,
+                spec={
+                    **build_case_spec(case_id="r8_pos", node_count=2, devices_per_node=8),
+                    "cluster": {"active_probe_cmd": act_b_fail},
+                },
+                repo_root=real_repo,
+                action="probe_only",
+            )
+        )
+        assert rcpt_pos.clean_nodes == ["node-A"]
+        assert q_pos == {"node-B"}
+
+        # Direction B: node-A active_probe exit 2, node-B reports only 7/8 GPUs -> BOTH quarantined!
+        idle_b_7 = (
+            "python3 -c \"import json, os; n = 7 if os.environ['TEST_NODE']=='node-B' else 8; "
+            "print(json.dumps([{'device_index': i, 'mem_used_mib': 0} for i in range(n)]))\""
+        )
+        act_a_fail = (
+            'python3 -c "import os, sys; '
+            "sys.exit(2) if os.environ['TEST_NODE']=='node-A' else print('{\\\"run_active\\\": false}')\""
+        )
+        q_neg: set[str] = set()
+        rcpt_neg = asyncio.run(
+            WS.verify_node_clean_or_quarantine(
+                ["node-A", "node-B"],
+                case_id="r8_neg",
+                run_tag="r8_neg",
+                engine_log_dir=tmp_path / "el_neg",
+                quarantined_nodes=q_neg,
+                jump_cmd_template=f"{jump_sh} {{node}} {{cmd}}",
+                idle_probe_cmd=idle_b_7,
+                spec={
+                    **build_case_spec(case_id="r8_neg", node_count=2, devices_per_node=8),
+                    "cluster": {"active_probe_cmd": act_a_fail},
+                },
+                repo_root=real_repo,
+                action="probe_only",
+            )
+        )
+        assert rcpt_neg.clean_nodes == []
+        assert q_neg == {"node-A", "node-B"}
+
+        # 4. S1 parallel re-entry + live RUNNING/node_leases/trace_tokens/board extras verification!
+        h_p = FakeClusterHarness(tmp_path / "s1_par", case_id="s1_par")
+        init_p = daemon.run_s0_freeze(h_p.case_dir, h_p.build_seed_spec_file(), h_p.seal_root)
+        hk_p = h_p.make_daemon_hooks()
+        in_flight_snapshots: list[dict[str, Any]] = []
+        arch_attempts = 0
+        e2e_attempts = 0
+        orig_runner = hk_p.backend_runner
+        assert orig_runner is not None
+
+        def _custom_arch(req: dict[str, Any]) -> dict[str, Any]:
+            nonlocal arch_attempts
+            arch_attempts += 1
+            if arch_attempts == 1:
+                (h_p.case_dir / "s1_architecture.md").write_text("# Partial draft\n", "utf-8")
+                return {
+                    "status": "FAILED",
+                    "exit_code": 1,
+                    "error": "boom",
+                    "artifacts_ready": False,
+                }
+            (h_p.case_dir / "dispatches" / "s1_architect_trace.json").write_text(
+                json.dumps({"final_metrics": {"total_prompt_tokens": 54321}}), "utf-8"
+            )
+            (h_p.case_dir / "s1_architecture.md").write_text("# Complete final arch\n", "utf-8")
+            return {"tool_calls_count": 2, "artifacts_ready": True}
+
+        async def _spy_runner(req: dict[str, Any]) -> Any:
+            nonlocal e2e_attempts
+            if req.get("task_id") == "s1_e2e_y0":
+                e2e_attempts += 1
+                in_flight_snapshots.append(
+                    {
+                        "sessions": read_json(h_p.case_dir / "agent_sessions.json"),
+                        "leases": read_json(h_p.case_dir / "node_leases.json"),
+                    }
+                )
+            return await AR._maybe_await(orig_runner(req))
+
+        h_p.set_task_handler("s1_architect", _custom_arch)
+        hk_p.backend_runner = _spy_runner
+        with pytest.raises(RuntimeError):
+            asyncio.run(
+                daemon.run_s1_prepare(
+                    h_p.case_dir,
+                    init_p["case_spec"],
+                    init_p["loop_state"],
+                    repo_root=h_p.repo_root,
+                    seal_root=h_p.seal_root,
+                    hooks=hk_p,
+                )
+            )
+        assert arch_attempts == 1 and e2e_attempts == 1
+        assert any(
+            s.get("task_id") == "s1_e2e_y0" and s.get("status") == "RUNNING"
+            for s in in_flight_snapshots[0]["sessions"]
+        )
+        assert in_flight_snapshots[0]["leases"]  # Active node lease recorded while running!
+
+        # Re-enter S1: completed s1_profiler & s1_e2e_y0 MUST BE SKIPPED, failed s1_architect MUST RE-RUN!
+        ls_re = read_json(h_p.case_dir / "loop_state.json")
+        out_re = asyncio.run(
+            daemon.run_s1_prepare(
+                h_p.case_dir,
+                init_p["case_spec"],
+                ls_re,
+                repo_root=h_p.repo_root,
+                seal_root=h_p.seal_root,
+                hooks=hk_p,
+            )
+        )
+        assert out_re.y0_status == C.Y0_READY
+        assert arch_attempts == 2
+        assert e2e_attempts == 1  # NOT re-dispatched!
+        final_sessions = read_json(h_p.case_dir / "agent_sessions.json")
+        arch_s = [s for s in final_sessions if s.get("task_id") == "s1_architect"][-1]
+        assert arch_s["status"] == "COMPLETED" and arch_s["context_tokens"] == 54321
+        assert read_json(h_p.case_dir / "node_leases.json") == {}
+        bd_live = board_srv.compute_board_state(h_p.case_dir)
+        assert bd_live["s1_architecture"]["exists"] is True
+        assert len(bd_live["history_points"]) == 1
+
+        # 5. S4 commit conflict preserves s4_run without re-running formal_exec_fn!
+        s2_out = asyncio.run(
+            daemon.run_s2_wave(
+                h_p.case_dir,
+                1,
+                1,
+                s2_mode=C.S2_MODE_DEV_OPT,
+                repo_root=h_p.repo_root,
+                seal_root=h_p.seal_root,
+                hooks=hk_p,
+            )
+        )
+        s3_out = asyncio.run(
+            daemon.run_s3_integrate_and_select(
+                h_p.case_dir,
+                1,
+                1,
+                s2_out,
+                repo_root=h_p.repo_root,
+                seal_root=h_p.seal_root,
+                hooks=hk_p,
+            )
+        )
+        # First S4 run completes measurement, then auditor fails before signing -> AWAITING_AUDIT
+        s4_runs = 0
+        orig_f_p = hk_p.formal_exec_fn
+        assert orig_f_p is not None
+
+        def _count_s4(**kw: Any) -> dict[str, Any]:
+            nonlocal s4_runs
+            s4_runs += 1
+            return orig_f_p(**kw)
+
+        hk_p.formal_exec_fn = _count_s4
+        h_p.set_task_handler(
+            "r1_a1_auditor",
+            lambda _r: {
+                "status": "FAILED",
+                "exit_code": 1,
+                "error": "net",
+                "artifacts_ready": False,
+            },
+        )
+        with pytest.raises(RuntimeError):
+            asyncio.run(
+                daemon.run_formal_bench(
+                    h_p.case_dir,
+                    1,
+                    1,
+                    s3_out.s3_bundle_dir,
+                    repo_root=h_p.repo_root,
+                    seal_root=h_p.seal_root,
+                    hooks=hk_p,
+                )
+            )
+        assert s4_runs == 1
+        s4_meta_p = h_p.case_dir / "rounds" / "r1" / "attempt_1" / "s4_run" / "meta_and_git.json"
+        orig_commit_c = read_json(s4_meta_p)["commit_c"]
+
+        # Tamper s3_bundle handoff_manifest commit_sha -> MUST raise G15 WITHOUT re-running S4 or overwriting!
+        s3_man_p = (
+            h_p.case_dir / "rounds" / "r1" / "attempt_1" / "s3_bundle" / "handoff_manifest.json"
+        )
+        s3_man = read_json(s3_man_p)
+        s3_man["commit_sha"] = "f" * 40
+        SS.atomic_write_json(s3_man_p, s3_man)
+        with pytest.raises(C.GateError) as exc_info:
+            asyncio.run(
+                daemon.run_formal_bench(
+                    h_p.case_dir,
+                    1,
+                    1,
+                    s3_out.s3_bundle_dir,
+                    repo_root=h_p.repo_root,
+                    seal_root=h_p.seal_root,
+                    hooks=hk_p,
+                )
+            )
+        assert exc_info.value.gate_code == C.G15_FORMAL_CONTRACT_VIOLATION
+        assert s4_runs == 1
+        assert read_json(s4_meta_p)["commit_c"] == orig_commit_c

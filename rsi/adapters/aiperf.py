@@ -147,11 +147,14 @@ _TPS_SET = words("output_tok_s decode_tok_s generation_tok_s tok_s total_tok_s r
 _RATIO_SET = frozenset((*_GROUPS["error_rate"], "http_req_connection_reused"))
 
 _IC = re.IGNORECASE
+_LOG_INT = r"\d(?:[\d,]*\d)?"
 _RE_W_START = re.compile(r"Phase\s+\S+\s+\(warmup\)\s+started", _IC)
-_RE_W_DONE = re.compile(r"Phase\s+\S+\s+\(warmup\)\s+complete\s*\|\s*completed=(\d+)", _IC)
+_RE_W_DONE = re.compile(
+    rf"Phase\s+\S+\s+\(warmup\)\s+complete\s*\|\s*completed=({_LOG_INT})\b", _IC
+)
 _RE_P_START = re.compile(r"Phase\s+\S+\s+\(profiling\)\s+started", _IC)
 _LOG_PATS = tuple(
-    (re.compile(rf"\b(?:{'|'.join(alts)})=(\d+)\b"), key)
+    (re.compile(rf"\b(?:{'|'.join(alts)})=({_LOG_INT})\b"), key)
     for key, alts in _kv_toks(
         "profiling_sent:sent sent_requests final_requests_sent;"
         "profiling_completed:completed completed_requests final_requests_completed;"
@@ -160,11 +163,15 @@ _LOG_PATS = tuple(
         "profiling_errors:errors error_requests final_request_errors"
     ).items()
 )
-_RE_IN_FLIGHT = re.compile(r"\b(?:in_flight_at_exit|in_flight)=(\d+)\b")
+_RE_IN_FLIGHT = re.compile(rf"\b(?:in_flight_at_exit|in_flight)=({_LOG_INT})\b")
 _RE_WAS_CANC = re.compile(r"\bwas_cancelled=(True|False)\b")
 _RE_SESS = re.compile(r"\bsessions\s*:", _IC)
-_RE_TCONC = re.compile(r"phase\s+profiling.*target\s+concurrency\s+(\d+)", _IC)
+_RE_TCONC = re.compile(rf"phase\s+profiling.*target\s+concurrency\s+({_LOG_INT})\b", _IC)
 _RE_CCONC = re.compile(r"--concurrency(?:\s+|=)(\d+)")
+
+
+def _log_int(raw: str) -> int:
+    return int(raw.replace(",", ""))
 
 
 # ---------------------------------------------------------------------------
@@ -523,22 +530,22 @@ def _parse_aiperf_log(raw_dir: Path, allowed: frozenset[str] | None = None) -> d
             if _RE_W_START.search(line):
                 in_warm = True
             if m := _RE_W_DONE.search(line):
-                log["warmup_completed"] = log.get("warmup_completed", 0) + int(m.group(1))
+                log["warmup_completed"] = log.get("warmup_completed", 0) + _log_int(m.group(1))
             if _RE_P_START.search(line) or ("(profiling)" in low and "complete" in low):
                 in_warm, in_prof = False, True
             if m := _RE_TCONC.search(line):
-                log["concurrency"] = int(m.group(1))
+                log["concurrency"] = _log_int(m.group(1))
             is_branch = "branchorchestrator" in low or "branch_orchestrator" in low
             skip = ("warmup" in low and "profiling" not in low) or is_branch
             if (in_prof or "profiling" in low or not in_warm) and not skip:
                 req = _RE_SESS.split(line, maxsplit=1)[0]
                 for pat, key in _LOG_PATS:
                     if m := pat.search(req):
-                        log[key] = max(log.get(key, 0), int(m.group(1)))
+                        log[key] = max(log.get(key, 0), _log_int(m.group(1)))
                 if m := _RE_WAS_CANC.search(line):
                     log["was_cancelled"] = m.group(1) == "True" or log.get("was_cancelled", False)
                 if m := _RE_IN_FLIGHT.search(req):
-                    log["profiling_in_flight"] = int(m.group(1))
+                    log["profiling_in_flight"] = _log_int(m.group(1))
                 else:
                     sent, comp = log.get("profiling_sent"), log.get("profiling_completed")
                     canc, errs = log.get("profiling_cancelled", 0), log.get("profiling_errors", 0)
@@ -957,6 +964,8 @@ def parse_aiperf_export(
     ):
         if mv is not None:
             m_out[mk] = mv
+    if completed is not None:
+        m_out["completed_requests"] = float(completed)
     if req_cnt is not None:
         m_out["request_count"] = float(req_cnt)
 

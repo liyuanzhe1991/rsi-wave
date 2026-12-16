@@ -10,7 +10,7 @@
 [Output Files & Exact Schema]
   <out-json>: {schema_version, run_tag, nodes, started_at, finished_at, exit_code, timed_out, interrupted,
     logs_pulled, engine_log_dir, pulled_files, cleanup_succeeded, cleanup_error, postrun_devices[{node_id,
-    device_index, mem_used_mib, active_pids, health_ok, clean_verified}], all_devices_clean, node_probe_succeeded, probe_succeeded, run_active, healthy, gate_code}
+    device_index, mem_used_mib, active_pids, health_ok, clean_verified}], all_devices_clean, node_probe_succeeded, node_run_active, probe_succeeded, run_active, healthy, gate_code}
 [Timeout/Signal Handling & --run-tag Scoped Cleanup]
   SIGTERM/SIGINT/timeout -> SIGTERM then SIGKILL after grace_s; finally pulls logs, runs scoped cleanup & fail-closed JSON probe.
 """
@@ -96,6 +96,9 @@ class _Ctx:
     log_dir: Path | None = None
     devices_per_node: int = 0
     last_node_probe_succeeded: dict[str, bool] = field(default_factory=dict, init=False, repr=False)
+    last_node_active_state: dict[str, tuple[bool, bool]] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     @property
     def cname(self) -> str:
@@ -357,6 +360,11 @@ class _Ctx:
                 return not bool(re.search(r"\b(?:docker|podman|nerdctl|ctr)\b", cmd)), True
 
             rows = _map_nodes(self.nodes, _custom)
+            state: dict[str, tuple[bool, bool]] = {}
+            for n, (a, ok) in zip(self.nodes, rows, strict=True):
+                pa, pok = state.get(n, (False, True))
+                state[n] = (pa or bool(a), pok and bool(ok))
+            self.last_node_active_state = state
             return any(a for a, _ in rows), all(ok for _, ok in rows)
 
         awk_ps = (
@@ -377,7 +385,20 @@ class _Ctx:
             ok = r is not None and r.returncode == 0
             return ("ACTIVE" in r.stdout.splitlines(), True) if ok else (False, False)
 
-        rows = _map_nodes(self.nodes if self.jump else [self.nodes[0]], _def)
+        if not self.nodes:
+            self.last_node_active_state = {}
+            return False, True
+        targets = self.nodes if self.jump else [self.nodes[0]]
+        rows = _map_nodes(targets, _def)
+        if self.jump:
+            state = {}
+            for n, (a, ok) in zip(targets, rows, strict=True):
+                pa, pok = state.get(n, (False, True))
+                state[n] = (pa or bool(a), pok and bool(ok))
+            self.last_node_active_state = state
+        else:
+            a0, ok0 = bool(rows[0][0]), bool(rows[0][1])
+            self.last_node_active_state = {n: (a0, ok0) for n in self.nodes}
         return any(a for a, _ in rows), all(ok for _, ok in rows)
 
 
@@ -522,9 +543,32 @@ def main(argv: list[str] | None = None) -> int:
                 exit_code = EXIT_G11 if is_g11 else EXIT_G12
 
         devs, all_clean, dev_ok, all_healthy = ctx.probe_devices(probe_cmd)
-        node_probe_ok = dict(ctx.last_node_probe_succeeded)
+        dev_probe_ok = dict(ctx.last_node_probe_succeeded)
         run_active, act_ok = ctx.probe_active(active_cmd) if args.probe_only else (False, True)
-        probe_ok = bool(node_probe_ok and all(node_probe_ok.values()) and act_ok)
+        act_state = dict(ctx.last_node_active_state)
+        if act_state:
+            node_run_active: dict[str, bool] = {}
+            node_probe_ok: dict[str, bool] = {}
+            for n in nodes:
+                act_active_n, act_ok_n = act_state.get(n, (False, False))
+                node_run_active[n] = bool(act_active_n)
+                node_probe_ok[n] = bool(
+                    dev_probe_ok.get(n, False) and act_ok_n and not act_active_n
+                )
+            unclean_nodes = {
+                n
+                for n in nodes
+                if node_run_active.get(n) or not act_state.get(n, (False, False))[1]
+            }
+            if unclean_nodes:
+                for d in devs:
+                    if str(d.get("node_id") or "") in unclean_nodes:
+                        d["clean_verified"] = False
+                all_clean = False
+        else:
+            node_run_active = {n: False for n in nodes}
+            node_probe_ok = dict(dev_probe_ok)
+        probe_ok = bool(dev_probe_ok and all(dev_probe_ok.values()) and act_ok)
         if args.probe_only:
             if not probe_ok and gate_code is None:
                 gate_code, exit_code = "G12_POSTRUN_DEVICE_NOT_IDLE", EXIT_G12
@@ -548,6 +592,7 @@ def main(argv: list[str] | None = None) -> int:
             "postrun_devices": devs,
             "all_devices_clean": all_clean,
             "node_probe_succeeded": node_probe_ok,
+            "node_run_active": node_run_active,
             "probe_succeeded": probe_ok,
             "run_active": run_active,
             "healthy": bool(dev_ok and all_healthy),
