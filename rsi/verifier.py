@@ -799,28 +799,40 @@ def _exp_devs(spec: dict[str, Any]) -> int:
     return (n * p) if (n and p) else 0
 
 
-def _min_pd_gpus(pool: Mapping[str, Any] | None) -> int | None:
+def _flat_maps(items: Sequence[Any]) -> list[Mapping[str, Any]]:
+    out: list[Mapping[str, Any]] = []
+    sub_ks = (
+        "locked_operating_point",
+        "operating_point",
+        "selected_operating_point",
+        "recommended_operating_point",
+        "performance_summary",
+    )
+    for s in items:
+        if isinstance(s, Mapping):
+            out.append(s)
+            for k in sub_ks:
+                if isinstance(sub := s.get(k), Mapping):
+                    out.append(sub)
+    return out
+
+
+def _pool_gpu_bounds(pool: Mapping[str, Any] | None) -> tuple[int | None, int | None]:
     if not isinstance(pool, Mapping) or not pool:
-        return None
+        return None, None
     pg = _pos_int(pool.get("p_gpus") or pool.get("prefill_gpus"))
     dg = _pos_int(pool.get("d_gpus") or pool.get("decode_gpus"))
-    if pg is None and dg is None:
-        return None
-    tot = (pg or 0) + (dg or 0)
-    return tot if tot > 0 else None
-
-
-def _min_inst_gpus(pool: Mapping[str, Any] | None) -> int | None:
-    if not isinstance(pool, Mapping) or not pool:
-        return None
-    if (pd := _min_pd_gpus(pool)) is not None:
-        return pd
+    if pg is not None or dg is not None:
+        full_pd = (pg + dg) if (pg is not None and dg is not None) else None
+        min_pd = (pg or 0) + (dg or 0)
+        return full_pd, (min_pd if min_pd > 0 else None)
     norm = _norm_pool_map(pool)
     tp, ep = _pos_int(norm.get("tp")), _pos_int(norm.get("ep"))
     if tp is None and ep is None:
-        return None
+        return None, None
     pp = _pos_int(norm.get("pp")) or 1
-    return max(tp or 1, ep or 1) * pp
+    rep = _pos_int(pool.get("replica_count") or pool.get("replicas") or norm.get("replicas")) or 1
+    return None, max(tp or 1, ep or 1) * pp * rep
 
 
 def _extract_nodes_list(*sources: Any) -> list[str]:
@@ -839,43 +851,6 @@ def _extract_nodes_list(*sources: Any) -> list[str]:
     return []
 
 
-def _runtime_deployed_facts(
-    runtime_sources: Sequence[Any],
-) -> tuple[list[str], int | None, int | None]:
-    rt_dicts = [s for s in runtime_sources if isinstance(s, Mapping)]
-    rt_nodes = _extract_nodes_list(*rt_dicts)
-    rt_exp_f = _fpos(rt_dicts, "used_gpus deployed_gpus physical_device_count")
-    rt_exp = int(rt_exp_f) if rt_exp_f is not None else None
-    rt_pool = _resolve_locked_pool(*rt_dicts)
-    rt_pd = _min_pd_gpus(rt_pool)
-    rt_min = _min_inst_gpus(rt_pool)
-    for src in runtime_sources:
-        eps = (
-            src
-            if isinstance(src, list)
-            else (
-                src.get("endpoints") or src.get("instances") if isinstance(src, Mapping) else None
-            )
-        )
-        if isinstance(eps, list) and eps:
-            ep_mins = [
-                m
-                for it in eps
-                if isinstance(it, Mapping)
-                and (
-                    m := _min_inst_gpus(
-                        it.get("pool_config") if isinstance(it.get("pool_config"), Mapping) else it
-                    )
-                )
-                is not None
-            ]
-            if ep_mins:
-                rt_min = max(rt_min or 0, sum(ep_mins))
-    eff_rt = rt_exp if rt_exp is not None else rt_pd
-    min_rt = max((x for x in (rt_exp, rt_pd, rt_min) if x is not None), default=None)
-    return rt_nodes, eff_rt, min_rt
-
-
 def resolve_used_device_count(
     spec: Mapping[str, Any],
     *sources: Any,
@@ -884,7 +859,7 @@ def resolve_used_device_count(
     runtime_sources: Sequence[Any] = (),
     violations: list[str] | None = None,
 ) -> int:
-    """Single-source denominator separating allowed ceiling, runtime deployment, and claims."""
+    """Single-source denominator enforcing `min_topology_gpus <= used_gpus <= allowed_cap_gpus`."""
     spec_d = dict(spec) if isinstance(spec, Mapping) else {}
     pool_max = _exp_devs(spec_d)
     ceil_gpus = max_gpus if (isinstance(max_gpus, int) and max_gpus > 0) else pool_max
@@ -900,50 +875,90 @@ def resolve_used_device_count(
     )
     allowed_pool = [str(n).strip() for n in raw_al if isinstance(n, str) and str(n).strip()]
 
-    dicts = [s for s in sources if isinstance(s, Mapping)]
-    rt_nodes, rt_deployed, rt_min = _runtime_deployed_facts(runtime_sources)
-    decl_nodes = _extract_nodes_list(*dicts)
+    decl_maps, rt_maps = _flat_maps(sources), _flat_maps(runtime_sources)
+    rt_nodes, decl_nodes = _extract_nodes_list(*rt_maps), _extract_nodes_list(*decl_maps)
     used_nodes = rt_nodes or decl_nodes
-
     if allowed_pool:
         allowed_set = set(allowed_pool)
         for label, nlist in (("runtime", rt_nodes), ("declared", decl_nodes)):
-            bad_n = [n for n in nlist if n not in allowed_set]
-            if bad_n and violations is not None:
+            if (bad_n := [n for n in nlist if n not in allowed_set]) and violations is not None:
                 violations.append(f"{label} used nodes outside allowed ceiling: {bad_n}")
                 break
 
-    req_nc = _fpos(dicts, "used_node_count node_count_requested")
+    req_nc = _fpos(decl_maps, "used_node_count node_count_requested")
     node_cap = (
         len(used_nodes) * dpn
         if used_nodes
         else (int(req_nc) * dpn if req_nc is not None else ceil_gpus)
     )
-    pool_cand = _resolve_locked_pool(*dicts) or next(
-        (dict(pc) for s in dicts if isinstance(pc := s.get("pool_config"), Mapping) and pc), None
+    cap = min((x for x in (node_cap, ceil_gpus) if x > 0), default=0)
+
+    pools = [
+        pc
+        for m in (*rt_maps, *decl_maps)
+        for pc in (m.get("pool_config"), m.get("locked_pool_config"))
+        if isinstance(pc, Mapping) and pc
+    ]
+    if (env_pc := _resolve_locked_pool(*decl_maps)) is not None:
+        pools.append(env_pc)
+    bounds = [_pool_gpu_bounds(pc) for pc in pools]
+    min_cands = [b for _, b in bounds if b is not None]
+    for src in runtime_sources:
+        eps = (
+            src
+            if isinstance(src, list)
+            else (
+                src.get("endpoints") or src.get("instances") if isinstance(src, Mapping) else None
+            )
+        )
+        if isinstance(eps, list):
+            ep_mins = [
+                b
+                for it in eps
+                if isinstance(it, Mapping)
+                and (
+                    b := _pool_gpu_bounds(
+                        it.get("pool_config") if isinstance(it.get("pool_config"), Mapping) else it
+                    )[1]
+                )
+                is not None
+            ]
+            if ep_mins:
+                min_cands.append(sum(ep_mins))
+    min_req = max(min_cands, default=None)
+
+    rt_pd = next(
+        (
+            f
+            for m in rt_maps
+            if isinstance(pc := m.get("pool_config"), Mapping)
+            and (f := _pool_gpu_bounds(pc)[0]) is not None
+        ),
+        None,
     )
-    pd_gpus = _min_pd_gpus(pool_cand)
-    min_req = max(
-        (x for x in (rt_min, pd_gpus, _min_inst_gpus(pool_cand)) if x is not None), default=None
+    decl_pd = next((f for f, _ in bounds if f is not None), None)
+    rt_u = (
+        int(f)
+        if (f := _fpos(rt_maps, "used_gpus deployed_gpus physical_device_count")) is not None
+        else None
     )
-    exp_u = (
-        int(f) if (f := _fpos(dicts, "used_gpus physical_device_count_bench")) is not None else None
+    decl_u = (
+        int(f)
+        if (f := _fpos(decl_maps, "used_gpus deployed_gpus physical_device_count_bench"))
+        is not None
+        else None
     )
 
-    if (
-        exp_u is not None
-        and rt_deployed is not None
-        and exp_u != rt_deployed
-        and violations is not None
-    ):
-        violations.append(f"declared used_gpus={exp_u} != runtime deployed GPUs ({rt_deployed})")
+    if rt_u is not None and decl_u is not None and rt_u != decl_u and violations is not None:
+        violations.append(f"declared used_gpus={decl_u} != runtime deployed GPUs ({rt_u})")
     eff = next(
         (
             x
             for x in (
-                rt_deployed,
-                exp_u,
-                pd_gpus,
+                rt_u,
+                decl_u,
+                rt_pd,
+                decl_pd,
                 node_cap if (used_nodes or req_nc is not None) else None,
                 ceil_gpus,
             )
@@ -951,13 +966,11 @@ def resolve_used_device_count(
         ),
         ceil_gpus,
     )
-    chk_low = exp_u if exp_u is not None else eff
-    if min_req is not None and chk_low < min_req and violations is not None:
-        violations.append(f"used GPUs ({chk_low}) < deployed topology GPUs ({min_req})")
-    cap = min(x for x in (node_cap, ceil_gpus) if x > 0) if (node_cap > 0 or ceil_gpus > 0) else 0
-    chk_high = max(eff, exp_u or 0)
-    if cap > 0 and chk_high > cap and violations is not None:
-        violations.append(f"used GPUs ({chk_high}) exceeds allowed capacity ({cap})")
+    checked = [x for x in (eff, rt_u, decl_u) if x is not None]
+    if min_req is not None and (low_v := min(checked)) < min_req and violations is not None:
+        violations.append(f"used GPUs ({low_v}) < deployed topology GPUs ({min_req})")
+    if cap > 0 and (high_v := max(checked)) > cap and violations is not None:
+        violations.append(f"used GPUs ({high_v}) exceeds allowed capacity ({cap})")
     return eff
 
 

@@ -2531,8 +2531,17 @@ async def run_s2_wave(
     cdir, rroot = Path(case_dir).resolve(), (repo_root or _repo_root_default()).resolve()
     sroot = seal_root or paths.DEFAULT_SEAL_ROOT
     spec, ls = SS.load_case_spec(cdir), _load_ls(cdir)
+    dpn_s = (
+        _pos_int((spec.get("target") or {}).get("devices_per_node"))
+        or _pos_int((spec.get("cluster") or {}).get("devices_per_node"))
+        or 1
+    )
     r_raw = _rjson(cdir / "cluster_model_recon.json")
-    recon = r_raw if isinstance(r_raw, dict) else {"nodes": _nodes(spec), "devices_per_node": 1}
+    recon = (
+        ({**r_raw, "devices_per_node": r_raw.get("devices_per_node") or dpn_s})
+        if isinstance(r_raw, dict)
+        else {"nodes": _nodes(spec), "devices_per_node": dpn_s}
+    )
     pfx = f"r{round_id}_a{attempt_id}"
     rdir = cdir / "rounds" / f"r{round_id}" / f"attempt_{attempt_id}"
     rdir.mkdir(parents=True, exist_ok=True)

@@ -2192,6 +2192,121 @@ def test_pr3_e2e_default_launcher_to_audit_champion_and_s2_sizing(tmp_path: Path
         ls_after = json.loads((case_dir / "loop_state.json").read_text("utf-8"))
         assert ls_after["best_champion"]["tok_s_per_unit"] == pytest.approx(120.0)
 
+        # 1b. 3-node 1P2D omitting p_gpus (only d_gpus=16, 2160 tok/s -> 90/GPU over 24 GPUs, NOT 135): champion stays 120!
+        s3_b2 = case_dir / "rounds" / "r1" / "attempt_2" / "s3_bundle"
+        s3_b2.mkdir(parents=True)
+        (s3_b2 / "full_accuracy.jsonl").write_text(
+            "\n".join(json.dumps(r) for r in acc_rows) + "\n", "utf-8"
+        )
+        raw_2160 = tmp_path / "raw_2160"
+        write_aiperf_export(
+            raw_2160,
+            tok_s_per_unit=90.0,
+            physical_device_count=24,
+            concurrency=16,
+            duration_s=610.0,
+        )
+        lsh2, bsh2 = s3_b2 / "engine_launch.sh", s3_b2 / "client_bench.sh"
+        lsh2.write_text(
+            "#!/usr/bin/env bash\nset -e\n"
+            f'echo \'["http://127.0.0.1:{port}"]\' > "$RSI_HEALTH_ENDPOINTS_FILE"\n'
+            'echo \'{"nodes":["node-0","node-1","node-2"],"pool_config":{"d_gpus":16},"concurrency":16}\' > "$RSI_EFFECTIVE_CONFIG_FILE"\n',
+            "utf-8",
+        )
+        bsh2.write_text(
+            f'#!/usr/bin/env bash\nset -e\ncp -R "{raw_2160}"/* "$RSI_CLIENT_RAW_DIR/"\n', "utf-8"
+        )
+        lsh2.chmod(0o755)
+        bsh2.chmod(0o755)
+        state_store.atomic_write_json(
+            s3_b2 / "handoff_manifest.json",
+            {
+                "commit_sha": base_sha,
+                "nodes": ["node-0", "node-1", "node-2"],
+                "locked_operating_point": {
+                    "candidate_concurrency": 16,
+                    "pool_config": {"d_gpus": 16},
+                },
+                "sha256_checksums": {
+                    "engine_launch.sh": daemon._sha256_file(lsh2),
+                    "client_bench.sh": daemon._sha256_file(bsh2),
+                },
+            },
+        )
+
+        def _auditor_a2(req: dict[str, Any]) -> SessionResult:
+            env_txt = Path(req["envelope_path"]).read_text("utf-8")
+            tok = re.search(r"--audit-token\s+([0-9a-zA-Z_-]+)", env_txt)
+            assert tok is not None
+            np2 = (case_dir / "rounds" / "r1" / "attempt_2" / "audit_notes.md").resolve()
+            np2.write_text("24 GPUs.\n", "utf-8")
+            rc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "rsi",
+                    "audit-sign",
+                    "--case",
+                    cid,
+                    "--run-dir",
+                    str((case_dir / "rounds" / "r1" / "attempt_2" / "s4_run").resolve()),
+                    "--verdict",
+                    "PASS",
+                    "--audit-token",
+                    tok.group(1),
+                    "--notes",
+                    str(np2),
+                ],
+                cwd=str(tmp_repo),
+                env={**os.environ, **req["env"], "RSI_SEAL_ROOT": str(seal_root)},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert rc.returncode == 0, rc.stderr + rc.stdout
+            return SessionResult("aud-2", "COMPLETED", 0, 1, True)
+
+        fout2 = asyncio.run(
+            daemon.run_formal_bench(
+                case_dir,
+                1,
+                2,
+                s3_b2,
+                repo_root=Path(__file__).resolve().parent.parent,
+                seal_root=seal_root,
+                hooks=daemon.DaemonHooks(backend_runner=_auditor_a2),
+            )
+        )
+        assert fout2.audit_verdict == "PASS" and fout2.best_champion_updated is False
+        ls_after2 = json.loads((case_dir / "loop_state.json").read_text("utf-8"))
+        assert ls_after2["best_champion"]["tok_s_per_unit"] == pytest.approx(120.0)
+
+        # 2. Pre-bench blocks BOTH single-node TP8 lying 4 AND 2-replica TP8 (replica_count=2) lying 8; nested TP4=4 matches top-level!
+        assert (
+            daemon.V.resolve_used_device_count(
+                spec,
+                {
+                    "nodes": ["node-0"],
+                    "locked_operating_point": {"used_gpus": 4, "pool_config": {"tp": 4}},
+                },
+            )
+            == 4
+        )
+        v_rep2: list[str] = []
+        daemon.V.resolve_used_device_count(
+            spec,
+            {
+                "nodes": ["node-0", "node-1"],
+                "used_gpus": 8,
+                "locked_operating_point": {
+                    "candidate_concurrency": 16,
+                    "pool_config": {"tp": 8, "dp": 1, "replica_count": 2},
+                },
+            },
+            violations=v_rep2,
+        )
+        assert v_rep2 and "< deployed topology GPUs (16)" in v_rep2[0]
+
         # 2. Claiming used_gpus=4 while effective_config deploys TP8 (8 GPUs) aborts BEFORE client_bench!
         bad_b = case_dir / "y0_bundle"
         bad_b.mkdir(exist_ok=True)
@@ -2237,8 +2352,9 @@ def test_pr3_e2e_default_launcher_to_audit_champion_and_s2_sizing(tmp_path: Path
             )
         assert not bad_marker.exists()
 
-        # 3. S2 ticket leased ['node-0'] (8 GPUs, raw=800 -> 100/GPU): dishonest w_lie (50) blocked from Sizing!
+        # 3. S2 isolated single-variable checks + recon omitting devices_per_node (inherits 8 from spec):
         sizing_seen_prompts: list[str] = []
+        tids_s2 = ("w_good", "w_bad_nodes", "w_bad_summary", "w_bad_eff_cfg")
 
         def _s2_backend(req: dict[str, Any]) -> SessionResult:
             tid, role = req["task_id"], req["role"]
@@ -2255,7 +2371,7 @@ def test_pr3_e2e_default_launcher_to_audit_champion_and_s2_sizing(tmp_path: Path
                         "base_trunk": {"commit": base_sha},
                         "tasks": [
                             {
-                                "task_id": "w_good",
+                                "task_id": t_id,
                                 "role": "worker",
                                 "node_count_requested": 1,
                                 "pixelwise_exact": True,
@@ -2265,19 +2381,8 @@ def test_pr3_e2e_default_launcher_to_audit_champion_and_s2_sizing(tmp_path: Path
                                     "expected_predicate": "count > 0",
                                     "forbidden_fallbacks": [],
                                 },
-                            },
-                            {
-                                "task_id": "w_lie",
-                                "role": "worker",
-                                "node_count_requested": 1,
-                                "pixelwise_exact": True,
-                                "activation_proof": {
-                                    "proof_type": "log_marker",
-                                    "locator": "HIT_OK",
-                                    "expected_predicate": "count > 0",
-                                    "forbidden_fallbacks": [],
-                                },
-                            },
+                            }
+                            for t_id in tids_s2
                         ],
                     },
                 )
@@ -2297,19 +2402,28 @@ def test_pr3_e2e_default_launcher_to_audit_champion_and_s2_sizing(tmp_path: Path
                     mr / "launch_delta.json",
                     {"task_id": tid, "env_add_or_override": {}, "cli_args_add": []},
                 )
-                cand_v = 100.0 if tid == "w_good" else 50.0
-                extra_n = ["node-0"] if tid == "w_good" else ["node-0", "node-1"]
-                state_store.atomic_write_json(
-                    mr / "worker_result.json",
-                    {
-                        "task_id": tid,
-                        "status": "PASS",
-                        "result_commit_sha": base_sha,
-                        "pixelwise_exact": True,
-                        "nodes": extra_n,
-                        "performance_summary": {"candidate_tok_s_per_unit": cand_v},
-                    },
-                )
+                leased_one = [x for x in req["env"]["RSI_ALLOWED_NODES"].split(",") if x]
+                wr_doc: dict[str, Any] = {
+                    "task_id": tid,
+                    "status": "PASS",
+                    "result_commit_sha": base_sha,
+                    "pixelwise_exact": True,
+                    "nodes": leased_one,
+                    "performance_summary": {"candidate_tok_s_per_unit": 100.0},
+                }
+                if tid == "w_bad_nodes":
+                    wr_doc["nodes"] = ["node-0", "node-1"]  # ONLY nodes mutated
+                elif tid == "w_bad_summary":
+                    wr_doc["performance_summary"] = {
+                        "candidate_tok_s_per_unit": 50.0
+                    }  # ONLY summary mutated
+                elif tid == "w_bad_eff_cfg":
+                    wr_doc["performance_summary"] = {"candidate_tok_s_per_unit": 200.0}
+                    state_store.atomic_write_json(
+                        mr / "effective_config.json",
+                        {"used_gpus": 4, "pool_config": {"tp": 8}},
+                    )
+                state_store.atomic_write_json(mr / "worker_result.json", wr_doc)
                 return SessionResult(f"w-{tid}", "COMPLETED", 0, 1, True)
             if role == C.ROLE_SIZING:
                 sizing_seen_prompts.append(p_txt)
@@ -2322,7 +2436,8 @@ def test_pr3_e2e_default_launcher_to_audit_champion_and_s2_sizing(tmp_path: Path
                 wm = json.loads(wm_p.read_text("utf-8"))
                 wm["approved_task_ids"] = ["w_good"]
                 wm["tasks"][0]["status"] = "APPROVED_FOR_S3"
-                wm["tasks"][1]["status"] = "SHELVED"
+                for idx in (1, 2, 3):
+                    wm["tasks"][idx]["status"] = "SHELVED"
                 state_store.atomic_write_json(wm_p, wm)
                 state_store.atomic_write_json(
                     case_dir / "shelved_hypotheses.json", {"hypotheses": []}
@@ -2332,7 +2447,7 @@ def test_pr3_e2e_default_launcher_to_audit_champion_and_s2_sizing(tmp_path: Path
 
         state_store.atomic_write_json(
             case_dir / "cluster_model_recon.json",
-            {"devices_per_node": 8, "nodes": [{"node_id": f"node-{i}"} for i in range(4)]},
+            {"nodes": [{"node_id": f"node-{i}"} for i in range(4)]},  # NO devices_per_node!
         )
         asyncio.run(
             daemon.run_s2_wave(
@@ -2350,7 +2465,8 @@ def test_pr3_e2e_default_launcher_to_audit_champion_and_s2_sizing(tmp_path: Path
         )
         assert sizing_seen_prompts
         assert "w_good/worker_result.json" in sizing_seen_prompts[0]
-        assert "w_lie/worker_result.json" not in sizing_seen_prompts[0]
+        for bad_tid in ("w_bad_nodes", "w_bad_summary", "w_bad_eff_cfg"):
+            assert f"{bad_tid}/worker_result.json" not in sizing_seen_prompts[0]
     finally:
         srv.shutdown()
         srv.server_close()
