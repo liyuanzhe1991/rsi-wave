@@ -572,6 +572,8 @@ DELIVERABLE_SCHEMAS: dict[str, dict[str, Any]] = {
         "required": ["commit_sha", "locked_operating_point", "sha256_checksums"],
         "types": {
             "commit_sha": "str (40-hex)",
+            "nodes": "list[str] (optional, deployed subset of allowed_nodes)",
+            "used_gpus": "int (optional >0, required when deployment uses fewer GPUs than full leased nodes; includes P, D, and idle ranks)",
             "merged_task_ids": "list[str] (required in S3)",
             "locked_operating_point": "dict (candidate_concurrency: int, pool_config: dict)",
             "sha256_checksums": "dict (engine_launch.sh, client_bench.sh -> 64-hex)",

@@ -29,7 +29,7 @@
 
 ### 3.1 `S1_PREPARE` 原装基线打包与脚本契约
 1. **探活与原装基线脚本编写（`y0_bundle/`）**：
-   - 基于 `case_spec.json` 与 `cluster_model_recon.json` 验证原装引擎是否可启动（若不可启动则实施最小语义等价 `boot_fix` 并完整登记，或确证 `NOT_RUNNABLE` 报告 `Y0=0`）。**注意：① 统一实际用卡分母规则**：全阶段（`S1 Y0`、`S2`、`S3`、`S4`）`tok_s_per_unit` 的分母严格等于**本次部署实际使用的物理 GPU 数**（在 `handoff_manifest.json` 中如实声明 `nodes` 与 `locked_operating_point.pool_config`；例如 `Y0` 仅需用最小可运行单实例节点如 1 台 8 卡即可测出准确单卡基线，无需盲目拉满全池空闲机器；同时严禁漏报任何实际参战如 Prefill 池的 GPU）；**② `Y0` 原装基线不要求满足目标 SLA 阈值**：哪怕 `TPOT/TTFT` 超出严苛 SLA 红线，也必须作为 `RUNNABLE` 如实测出基线成绩（微内核会自动标注 `sla_satisfied: false` 且 `best_champion: null`）；冷启动就绪轮询 `/metrics` 空闲指标时应预留 `>= 45s`。
+   - 基于 `case_spec.json` 与 `cluster_model_recon.json` 验证原装引擎是否可启动（若不可启动则实施最小语义等价 `boot_fix` 并完整登记，或确证 `NOT_RUNNABLE` 报告 `Y0=0`）。**注意：① 统一实际用卡分母与 `used_gpus` 字段**：全阶段（`S1 Y0`、`S2`、`S3`、`S4`）`tok_s_per_unit` 严格除以本次部署实际占用的物理 GPU 总数（在 `handoff_manifest.json` 顶层填写 `nodes` 与 `locked_operating_point.pool_config`；**当部署未占满所列节点全部物理卡时，必须在 `handoff_manifest.json` 顶层填写正整数 `used_gpus`，表示全部已部署实例实际占用的物理卡总数，包含 P、D 两侧及已部署实例组内的空闲秩**；未部署使用的池内空闲机器不计入分母）；**② `Y0` 原装基线不要求满足目标 SLA 阈值**：哪怕 `TPOT/TTFT` 超出严苛 SLA 红线，也必须作为 `RUNNABLE` 如实测出基线成绩（微内核会自动标注 `sla_satisfied: false` 且 `best_champion: null`）；冷启动就绪轮询 `/metrics` 空闲指标时应预留 `>= 45s`。
    - 编写幂等读取 10 个规范 `RSI_*` 环境变量的 `y0_bundle/engine_launch.sh` 与 `y0_bundle/client_bench.sh`：
      - **`RSI_HEALTH_ENDPOINTS_FILE` 强制交付契约**：`engine_launch.sh` 拉起全部服务端实例并轮询健康就绪后，必须将所有实例的基础 HTTP URL 列表以 JSON 数组格式（例如 `["http://127.0.0.1:30000", ...]`）写入环境变量 `"$RSI_HEALTH_ENDPOINTS_FILE"` 指向的文件路径，且各实例需暴露缓存清零接口（`/reset_cache` 或 `/flush_cache`）与指标接口（`/metrics`，返回包含 `cached_tokens` 等缓存计数指标），供 `daemon` 在启动 `client_bench.sh` 之前执行实测清零与零缓存核验（严禁提前伪造 `pre_score_cache_zero.json`）。
      - **`RSI_DISABLE_CLIENT_WARMUP` 响应契约**：`client_bench.sh` 必须严格响应 `RSI_DISABLE_CLIENT_WARMUP=1` 关闭客户端内置预热，并将完整原始导出写入 `RSI_CLIENT_RAW_DIR`。
@@ -84,6 +84,8 @@
 ```json
 {
   "commit_sha": "<40-hex>",
+  "nodes": ["<node_id>"],
+  "used_gpus": 8,
   "merged_task_ids": ["<task_id>"],
   "locked_operating_point": {
     "candidate_concurrency": 64,
@@ -100,7 +102,7 @@
   }
 }
 ```
-字段约束：`commit_sha` 为 40 位 hex；`merged_task_ids` 必须与 `wave_manifest.json` 获批任务集严格一致；`y0_status` 在 `S1_PREPARE` 时为 `"RUNNABLE" | "NOT_RUNNABLE"`；`boot_fix_applied.applied` 为严格 `bool`。
+字段约束：`commit_sha` 为 40 位 hex；`nodes` 列出本次部署实际使用的节点子集；当部署未占满所列节点全部物理卡时，在顶层填写正整数 `used_gpus`（表示全部已部署实例实际占用的物理卡总数，包含 P、D 两侧和已部署的空闲秩）；`merged_task_ids` 必须与 `wave_manifest.json` 获批任务集严格一致；`y0_status` 在 `S1_PREPARE` 时为 `"RUNNABLE" | "NOT_RUNNABLE"`；`boot_fix_applied.applied` 为严格 `bool`。
 
 2. **`abba_verdict.json`**（`s3_bundle/abba_verdict.json`）：
 ```json
