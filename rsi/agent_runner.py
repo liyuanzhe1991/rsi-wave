@@ -452,18 +452,44 @@ def _merge_followup_prompt(
     return state_store._atomic_write_bytes(target, merged.encode("utf-8"))
 
 
+def _count_current_turn_atif_tools(steps: list[Any]) -> int:
+    """Count ATIF-v1.7 tool calls executed after the last user turn (or all steps if none)."""
+    last_user_idx: int | None = None
+    for idx in range(len(steps) - 1, -1, -1):
+        step = steps[idx]
+        if isinstance(step, dict) and step.get("source") == "user":
+            last_user_idx = idx
+            break
+    turn_steps = steps[last_user_idx + 1 :] if last_user_idx is not None else steps
+    return sum(
+        len(tool_calls)
+        for step in turn_steps
+        if isinstance(step, dict) and isinstance(tool_calls := step.get("tool_calls"), list)
+    )
+
+
 async def _default_devin_backend(request: dict[str, Any]) -> C.SessionResult:
     """Production backend invoking `devin` CLI via `run_managed_proc` with out-of-worktree guard."""
-    cli, rr = _resolve_cli(), request.get("resume_id")
-    res_id = rr.strip() if isinstance(rr, str) and rr.strip() else None
+    cli = _resolve_cli()
     cdir = Path(request["case_dir"]).expanduser().resolve()
     rroot, role = _infer_repo(cdir, request.get("repo_root")), str(request["role"])
+    is_zero_memory = role in C.ZERO_MEMORY_ROLES
+    raw_resume_id = request.get("resume_id")
+    res_id = (
+        None
+        if is_zero_memory
+        else (
+            raw_resume_id.strip()
+            if isinstance(raw_resume_id, str) and raw_resume_id.strip()
+            else None
+        )
+    )
     tid = _validate_task_id(str(request.get("task_id") or "task"))
     rwt = request.get("worktree") or (request.get("env") or {}).get(C.ENV_WORKTREE) or ""
     cwd = Path(rwt).expanduser().resolve() if (rwt and role != C.ROLE_IO_SCRIBE) else cdir
     cwd.mkdir(parents=True, exist_ok=True)
     cfg = _write_hook_cfg(cdir, tid, rroot)
-    pm = os.environ.get("RSI_PERMISSION_MODE", "dangerous").strip() or "dangerous"
+    permission_mode = os.environ.get("RSI_PERMISSION_MODE", "autonomous").strip() or "autonomous"
     trace_path = cdir / "dispatches" / f"{tid}_trace.json"
     trace_path.unlink(missing_ok=True)
     argv = [
@@ -471,12 +497,12 @@ async def _default_devin_backend(request: dict[str, Any]) -> C.SessionResult:
         "--config",
         str(cfg),
         "--permission-mode",
-        pm,
-        "--respect-workspace-trust",
-        "false",
+        permission_mode,
         "--export",
         str(trace_path),
     ]
+    if trust_mode := os.environ.get("RSI_RESPECT_WORKSPACE_TRUST", "").strip():
+        argv.extend(["--respect-workspace-trust", trust_mode])
     if res_id:
         argv.extend(["-r", res_id])
     elif mod := _resolve_model(str(request["tier"])):
@@ -541,7 +567,11 @@ async def _default_devin_backend(request: dict[str, Any]) -> C.SessionResult:
                 atif = td
 
     rsid = parsed.get("session_id") or atif.get("session_id")
-    sid = (rsid.strip() if isinstance(rsid, str) and rsid.strip() else "") or (res_id or "")
+    sid = (
+        ""
+        if is_zero_memory
+        else ((rsid.strip() if isinstance(rsid, str) and rsid.strip() else "") or (res_id or ""))
+    )
 
     if timed_out:
         err = parsed.get("error") or et or f"Agent process timed out after {timeout_s}s"
@@ -563,7 +593,7 @@ async def _default_devin_backend(request: dict[str, Any]) -> C.SessionResult:
     elif isinstance(parsed.get("tool_calls"), list):
         tc = len(parsed["tool_calls"])
     elif isinstance(steps := atif.get("steps"), list):
-        tc = sum(len(s.get("tool_calls") or []) for s in steps if isinstance(s, dict))
+        tc = _count_current_turn_atif_tools(steps)
     else:
         tc = 1 if ec == 0 and ready else 0
     err = parsed.get("error") or (et if ec != 0 else None)
@@ -582,11 +612,15 @@ async def handle_empty_tool_exit(
     """Auto-resume (`-r`) or re-dispatch with merged envelope on empty-tool exit 0."""
     runner = backend_runner or session_ctx.get("backend_runner") or _default_devin_backend
     done_ck = is_done_fn or session_ctx.get("is_done_fn")
+    is_zero_memory = session_ctx.get("role") in C.ZERO_MEMORY_ROLES
     def_sid = "" if runner is _default_devin_backend else f"sess-{uuid.uuid4().hex[:8]}"
     init = _coerce_result(
-        response, default_sid=str(session_ctx.get("session_id") or def_sid), elapsed_s=0.0
+        response,
+        default_sid="" if is_zero_memory else str(session_ctx.get("session_id") or def_sid),
+        elapsed_s=0.0,
     )
-    sid, dur = init.session_id, init.duration_s
+    sid = "" if is_zero_memory else init.session_id
+    dur = init.duration_s
     outs: Sequence[str] = session_ctx.get("output_paths") or ()
     vcmd: str | None = session_ctx.get("verify_cmd")
     base_ks = ("case_dir", "repo_root", "worktree", "envelope_path")
@@ -599,16 +633,17 @@ async def handle_empty_tool_exit(
             f"Your previous turn exited with zero tool calls before producing required outputs "
             f"({miss}). Use tools now to create and verify the required artifacts.{hint}"
         )
+        next_resume_id = None if is_zero_memory else (sid or None)
         prompt_text = (
             pr
-            if sid or not orig_env.strip()
+            if next_resume_id or not orig_env.strip()
             else f"{orig_env.rstrip()}\n\n---\n\n## Follow-Up Retry (Attempt {att})\n\n{pr}\n"
         )
         req: dict[str, Any] = {k: session_ctx.get(k) for k in base_ks}
         req |= {k: session_ctx.get(k, "") for k in ("case_id", "role", "tier", "task_id")}
         req |= {
             "prompt_text": prompt_text,
-            "resume_id": sid or None,
+            "resume_id": next_resume_id,
             "output_paths": list(outs),
             "env": dict(session_ctx.get("env") or {}),
             "followup_prompt": pr,
@@ -618,7 +653,8 @@ async def handle_empty_tool_exit(
         res = _coerce_result(
             await _maybe_await(runner(req)), default_sid=sid, elapsed_s=time.monotonic() - t0
         )
-        sid, dur = res.session_id, dur + res.duration_s
+        sid = "" if is_zero_memory else res.session_id
+        dur += res.duration_s
         ready = (
             bool(await _maybe_await(done_ck()))
             if done_ck is not None

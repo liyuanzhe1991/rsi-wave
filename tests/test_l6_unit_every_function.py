@@ -3900,7 +3900,6 @@ class TestDaemonRemainingUnit:
                 (rdir / "engine_logs" / "engine_launch.stderr.log").write_text(
                     "SyntaxError: bad flag --broken-opt\n", encoding="utf-8"
                 )
-                (rdir / "client_raw" / "stale_attempt1.txt").write_text("stale", encoding="utf-8")
                 raise RuntimeError("engine_launch.sh exited with 1: bad flag --broken-opt")
             return orig_formal1(**kw)
 
@@ -3940,7 +3939,6 @@ class TestDaemonRemainingUnit:
         assert "bad flag --broken-opt" in fix1_seen["prompt_text"]
         assert "SyntaxError: bad flag --broken-opt" in fix1_seen["prompt_text"]
         assert not any(r.task_id == "s1_architect_y0_escalation" for r in h1.invocations)
-        assert (h1.case_dir / "y0_run" / "client_raw.attempt1" / "stale_attempt1.txt").is_file()
 
         ls1 = read_json(h1.case_dir / "loop_state.json")
         assert ls1["stage"] == C.S2_OPTIMIZE
@@ -4243,21 +4241,10 @@ class TestRound4MutationsAndInvariants:
             "client_bench.sh": SS._sha256_file(bsh),
         }
 
-        # Two C12 points: slow/violating row FIRST, fast/compliant TP4/DP8 row SECOND (kills _rank mutation!)
-        probed = [
-            {
-                "concurrency": 12,
-                "pool_config": {"tp": 8, "dp": 4},
-                "tok_s_per_unit": 200.0,
-                "metrics": {"ttft_ms": 2500.0},  # Violates 1000ms SLA!
-            },
-            {
-                "concurrency": 12,
-                "pool_config": {"tp": 4, "dp": 8},
-                "tok_s_per_unit": 165.0,
-                "metrics": {"ttft_ms": 400.0},  # Passes SLA!
-            },
-        ]
+        (s3_dir / "engine_logs" / "abba.log").write_text("NEW_KERNEL_HIT=5\n", encoding="utf-8")
+
+        # Mutation Check 1 (_verify_s3_pool_config): BOTH rows pass SLA (400ms & 450ms <= 1000ms),
+        # abba_verdict selected TP4/DP8, handoff_manifest locks TP8/DP4 -> ONLY _verify_s3_pool_config catches it!
         SS.atomic_write_json(
             s3_dir / "abba_verdict.json",
             {
@@ -4268,12 +4255,22 @@ class TestRound4MutationsAndInvariants:
                 "pool_config": {"tp": 4, "dp": 8},
                 "measured_tok_s_per_unit": 165.0,
                 "metrics": {"ttft_ms": 400.0},
-                "probed_points": probed,
+                "probed_points": [
+                    {
+                        "concurrency": 12,
+                        "pool_config": {"tp": 8, "dp": 4},
+                        "tok_s_per_unit": 155.0,
+                        "metrics": {"ttft_ms": 450.0},
+                    },
+                    {
+                        "concurrency": 12,
+                        "pool_config": {"tp": 4, "dp": 8},
+                        "tok_s_per_unit": 165.0,
+                        "metrics": {"ttft_ms": 400.0},
+                    },
+                ],
             },
         )
-
-        # Mutation Check 1 (_verify_s3_pool_config): mismatched locked pool_config (TP8/DP4 vs TP4/DP8) MUST FAIL!
-        (s3_dir / "engine_logs" / "abba.log").write_text("NEW_KERNEL_HIT=5\n", encoding="utf-8")
         SS.atomic_write_json(
             s3_dir / "handoff_manifest.json",
             {
@@ -4290,7 +4287,34 @@ class TestRound4MutationsAndInvariants:
         assert r_bad_pool.passed is False
         assert r_bad_pool.gate_code == C.G15_FORMAL_CONTRACT_VIOLATION
 
-        # Fix locked pool_config to TP4/DP8 -> now passes (also proving _rank picked the compliant TP4/DP8 row!)
+        # Mutation Check 2 (_rank): SAME concurrency=12 AND SAME pool_config=TP4/DP8,
+        # Row 0 violates SLA (2500ms > 1000ms) FIRST, Row 1 passes SLA (400ms) SECOND -> kills constant _rank!
+        SS.atomic_write_json(
+            s3_dir / "abba_verdict.json",
+            {
+                "passed": True,
+                "abba_verified": True,
+                "selection_method": "narrow_sweep",
+                "selected_concurrency": 12,
+                "pool_config": {"tp": 4, "dp": 8},
+                "measured_tok_s_per_unit": 165.0,
+                "metrics": {"ttft_ms": 400.0},
+                "probed_points": [
+                    {
+                        "concurrency": 12,
+                        "pool_config": {"tp": 4, "dp": 8},
+                        "tok_s_per_unit": 200.0,
+                        "metrics": {"ttft_ms": 2500.0},
+                    },
+                    {
+                        "concurrency": 12,
+                        "pool_config": {"tp": 4, "dp": 8},
+                        "tok_s_per_unit": 165.0,
+                        "metrics": {"ttft_ms": 400.0},
+                    },
+                ],
+            },
+        )
         SS.atomic_write_json(
             s3_dir / "handoff_manifest.json",
             {
@@ -5219,3 +5243,167 @@ class TestWaveSchedulerProfilerAnd7767182958Unit:
         assert len(s2_a2.approved_task_ids) == 2
         assert read_json(h.case_dir / "loop_state.json")["quarantined_nodes"] == ["node-02"]
         assert all(r.allowed_nodes == ["node-01"] for r in w2)
+
+
+class TestRound5And6Regressions:
+    """Explicit regressions for #7768882582 and #7769091948."""
+
+    def test_auditor_zero_memory_followup_never_passes_r_and_two_turn_atif_count(
+        self, tmp_path: Path, repo_root: Path, case_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 1. Multi-turn ATIF export: turn 1 had 3 tools, turn 2 (after last user step) had 0 tools -> 0!
+        steps_2turn = [
+            {"source": "user", "message": "Turn 1"},
+            {
+                "source": "agent",
+                "tool_calls": [{"name": "read"}, {"name": "exec"}, {"name": "write"}],
+            },
+            {"source": "user", "message": "Turn 2 resume"},
+            {"source": "agent", "message": "READY", "tool_calls": []},
+        ]
+        assert AR._count_current_turn_atif_tools(steps_2turn) == 0
+
+        # 2. Auditor empty-tool retry MUST NEVER pass `-r` even if ATIF returned a session_id!
+        rec_f = tmp_path / "aud_calls.jsonl"
+        fake_cli = tmp_path / "fake_aud_cli.py"
+        fake_cli.write_text(
+            f"#!{sys.executable}\n"
+            "import json, pathlib, sys\n"
+            "argv = sys.argv[1:]\n"
+            f"pathlib.Path({str(rec_f)!r}).open('a', encoding='utf-8').write(json.dumps(argv) + '\\n')\n"
+            "if '--export' in argv:\n"
+            "    i = argv.index('--export')\n"
+            "    pathlib.Path(argv[i + 1]).write_text(json.dumps("
+            "{'schema_version': 'ATIF-v1.7', 'session_id': 'aud-sid-99', 'steps': [{'source': 'user'}, {'source': 'agent', 'tool_calls': []}]}), 'utf-8')\n"
+            "print('READY')\n",
+            encoding="utf-8",
+        )
+        fake_cli.chmod(0o755)
+        monkeypatch.setenv("RSI_AGENT_CLI", str(fake_cli))
+        monkeypatch.delenv("RSI_PERMISSION_MODE", raising=False)
+        monkeypatch.delenv("RSI_RESPECT_WORKSPACE_TRUST", raising=False)
+
+        env_p = AR.build_dispatch_envelope(
+            case_dir,
+            task_id="s4_aud",
+            role=C.ROLE_AUDITOR,
+            tier=C.TIER_HEAVY,
+            stage=C.S4_FORMAL,
+            s2_mode=None,
+            round_intent=None,
+            input_paths=[],
+            kb_nav={},
+            tool_docs=[],
+            output_paths=[str(case_dir / "audit_receipt.json")],
+            verify_cmd=None,
+        )
+        res = asyncio.run(
+            AR.invoke_agent(
+                case_dir=case_dir,
+                role=C.ROLE_AUDITOR,
+                tier=C.TIER_HEAVY,
+                task_id="s4_aud",
+                envelope_path=env_p,
+                output_paths=[str(case_dir / "audit_receipt.json")],
+            )
+        )
+        logged_argvs = [json.loads(ln) for ln in rec_f.read_text("utf-8").splitlines()]
+        assert len(logged_argvs) == 3  # Initial + 2 followups
+        for call_argv in logged_argvs:
+            assert "-r" not in call_argv and "--resume" not in call_argv
+            assert "--prompt-file" in call_argv
+            assert "--respect-workspace-trust" not in call_argv
+            pm_i = call_argv.index("--permission-mode")
+            assert call_argv[pm_i + 1] == "autonomous"
+        assert res.session_id == ""
+
+    def test_audited_export_whitelist_and_synonymous_pool_conflict_and_missing_ttft(
+        self, tmp_path: Path
+    ) -> None:
+        from rsi import verifier as V
+        from rsi.adapters import aiperf
+        from tests.conftest import build_case_spec
+        from tests.fake_cluster_harness import write_aiperf_export
+
+        # 1. Late un-audited profile_export_aiperf.json=180 MUST NOT override audited summary.json=80
+        rdir = tmp_path / "s4_run"
+        craw = rdir / "client_raw"
+        craw.mkdir(parents=True)
+        sha = "b" * 40
+        p_init = write_aiperf_export(
+            craw, tok_s_per_unit=80.0, physical_device_count=8, concurrency=16
+        )
+        p_init.rename(craw / "summary.json")
+        SS.atomic_write_json(
+            rdir / "meta_and_git.json", {"commit_c": sha, "physical_device_count": 8}
+        )
+        SS.atomic_write_json(
+            rdir / "run_invocation.json",
+            {
+                "commit_c": sha,
+                "physical_device_count": 8,
+                "env": {"RSI_DISABLE_CLIENT_WARMUP": "1"},
+            },
+        )
+        SS.atomic_write_json(rdir / "pre_score_cache_zero.json", {"cached_tokens": 0})
+        fsha = {
+            "meta_and_git.json": SS._sha256_file(rdir / "meta_and_git.json"),
+            "run_invocation.json": SS._sha256_file(rdir / "run_invocation.json"),
+            "pre_score_cache_zero.json": SS._sha256_file(rdir / "pre_score_cache_zero.json"),
+            "client_raw/summary.json": SS._sha256_file(craw / "summary.json"),
+        }
+        SS.atomic_write_json(
+            rdir / "audit_receipt.json",
+            {"verdict": "PASS", "commit_c": sha, "files_sha256": fsha},
+        )
+        # Drop an un-audited decoy export with higher priority filename & 180 tok/s/gpu!
+        write_aiperf_export(
+            craw,
+            tok_s_per_unit=180.0,
+            physical_device_count=8,
+            concurrency=16,
+        )
+        spec = build_case_spec(
+            case_id="c_aud",
+            node_count=1,
+            devices_per_node=8,
+            sla_tiers=[{"metric": "ttft_ms", "op": "lte", "threshold": 2000.0, "unit": "ms"}],
+        )
+        vres = V.verify_bundle(rdir, spec, {}, mode="formal_e2e", case_dir=tmp_path)
+        assert vres.passed is True
+        assert vres.metrics["tok_s_per_unit"] == pytest.approx(80.0)
+
+        # 2. Synonymous keys {"tensor_parallel_size": 8, "tp": 4} fail in BOTH key orders!
+        for idx, d in enumerate(
+            (
+                {"tensor_parallel_size": 8, "tp": 4, "dp": 8},
+                {"tp": 4, "tensor_parallel_size": 8, "dp": 8},
+            )
+        ):
+            eff_dir = tmp_path / f"eff_{idx}"
+            eff_dir.mkdir(parents=True, exist_ok=True)
+            (eff_dir / "effective_config.json").write_text(json.dumps(d), encoding="utf-8")
+            errs = V.verify_effective_pool_config(eff_dir, locked_pool={"tp": 4, "dp": 8})
+            assert errs, f"Failed to detect synonymous conflict in {d}"
+
+        # 3. Missing required TTFT must NOT default to 0.0 ms and pass SLA!
+        no_ttft_dir = tmp_path / "no_ttft"
+        no_ttft_dir.mkdir()
+        (no_ttft_dir / "summary.json").write_text(
+            json.dumps(
+                {
+                    "benchmark_duration": {"value": 600.0, "unit": "s"},
+                    "output_token_throughput": {"value": 800.0, "unit": "tokens/s"},
+                    "request_count": 100,
+                    "completed_request_count": 100,
+                    "warmup_request_count": 0,
+                    "cancelled_request_count": 0,
+                    "was_cancelled": False,
+                    "is_complete": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+        exp_no_ttft = aiperf.parse_aiperf_export(no_ttft_dir, physical_device_count=8)
+        assert "ttft_ms" not in exp_no_ttft.metrics
+        assert V.evaluate_sla_tiers(exp_no_ttft.metrics, spec) is False

@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import re
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -410,8 +411,10 @@ def _normalize_layer(
             if low in _PER_REQ_OUT_TOK_KEYS:
                 if raw_sum is not None:
                     vals[f"{key}_sum"] = conv(raw_sum)
-                elif primary is not None and raw_cnt is not None:
+                elif primary is not None and raw_cnt is not None and raw_cnt > 0.0:
                     vals[f"{key}_sum"] = conv(primary) * raw_cnt
+                elif is_record and primary is not None:
+                    vals[f"{key}_sum"] = conv(primary)
         elif is_number(entry):
             unit_str = fallback_unit
             if kind in _REQUIRED_UNIT_KINDS and not unit_str:
@@ -420,6 +423,8 @@ def _normalize_layer(
                 vals[key] = _convert_unit(key, float(entry), unit_str)
             elif kind in {"token_count", "req_count"}:
                 vals[key] = float(entry)
+            if is_record and low in _PER_REQ_OUT_TOK_KEYS and key in vals:
+                vals[f"{key}_sum"] = vals[key]
 
         if vals:
             leaf_layers.append((vals, {key: unit_str} if unit_str else {}))
@@ -432,7 +437,6 @@ def _normalize_records(
     """Normalize each record immediately; merge descriptors and aggregate request rows order-independently."""
     desc_layers: list[tuple[dict[str, float], dict[str, str]]] = []
     samples: dict[str, list[float]] = {}
-    token_sums: dict[str, list[float]] = {}
     units_by_key: dict[str, set[str]] = {}
 
     for item in items:
@@ -446,8 +450,6 @@ def _normalize_records(
         rec_vals, rec_units = _collect_layers(item, inherited_units, is_record=True)
         for key, val in rec_vals.items():
             samples.setdefault(key, []).append(val)
-            if key.strip().lower() in _PER_REQ_OUT_TOK_KEYS and f"{key}_sum" not in rec_vals:
-                token_sums.setdefault(f"{key}_sum", []).append(val)
         for key, unit_str in rec_units.items():
             units_by_key.setdefault(key, set()).update(p for p in unit_str.split(",") if p)
 
@@ -459,8 +461,6 @@ def _normalize_records(
             agg_vals[key] = (
                 total if key.strip().lower() in _ADDITIVE_RECORD_KEYS else total / len(vals)
             )
-        for sum_key, vals in token_sums.items():
-            agg_vals.setdefault(sum_key, math.fsum(sorted(vals)))
         agg_units = {k: ",".join(sorted(u)) for k, u in units_by_key.items() if u}
         layers.append((agg_vals, agg_units))
     return _merge_layers(*layers) if layers else ({}, {})
@@ -531,31 +531,83 @@ def normalize_metrics_units(metrics_raw: dict[str, Any]) -> tuple[dict[str, floa
 # ---------------------------------------------------------------------------
 # Stage 2: Support helpers & single-pass core quantity extraction
 # ---------------------------------------------------------------------------
-def _resolve_export_path(raw_dir: Path) -> Path:
+def _normalize_allowed_rel_files(
+    allowed_rel_files: Collection[str] | None,
+) -> frozenset[str] | None:
+    if allowed_rel_files is None:
+        return None
+    out: set[str] = set()
+    for item in allowed_rel_files:
+        if not isinstance(item, str) or not (s := item.strip().replace("\\", "/")):
+            continue
+        rel_p = Path(s)
+        if rel_p.is_absolute() or ".." in rel_p.parts:
+            continue
+        norm = rel_p.as_posix()
+        if norm and norm != ".":
+            out.add(norm)
+    return frozenset(out)
+
+
+def _resolve_export_path(raw_dir: Path, allowed_set: frozenset[str] | None = None) -> Path:
     if raw_dir.is_file():
+        if allowed_set is not None and raw_dir.name not in allowed_set:
+            raise C.AdapterSchemaError(
+                "SCHEMA_EXPORT_NOT_FOUND", f"Export {raw_dir.name!r} not in allowed audited files"
+            )
         return raw_dir
     if not raw_dir.is_dir():
         raise C.AdapterSchemaError("SCHEMA_EXPORT_NOT_FOUND", f"Missing dir: {raw_dir}")
     preferred = toks("profile_export_aiperf profile_export aiperf_export summary formal_summary")
-    hit = next((p for n in preferred if (p := raw_dir / f"{n}.json").is_file()), None)
+    hit = next(
+        (
+            p
+            for n in preferred
+            if (allowed_set is None or f"{n}.json" in allowed_set)
+            and (p := raw_dir / f"{n}.json").is_file()
+        ),
+        None,
+    )
     if hit is not None:
         return hit
     skip = ("server_metrics", "telemetry")
-    candidates = [p for p in sorted(raw_dir.glob("*.json")) if not p.name.startswith(skip)]
+    candidates = [
+        p
+        for p in sorted(raw_dir.glob("*.json"))
+        if not p.name.startswith(skip)
+        and (allowed_set is None or p.relative_to(raw_dir).as_posix() in allowed_set)
+    ]
+    if not candidates and allowed_set is not None:
+        raw_root = raw_dir.resolve()
+        for rel in sorted(allowed_set):
+            if not rel.lower().endswith(".json"):
+                continue
+            cand = raw_dir / rel
+            if cand.name.startswith(skip) or not cand.is_file() or cand.is_symlink():
+                continue
+            try:
+                cand.resolve(strict=False).relative_to(raw_root)
+            except ValueError:
+                continue
+            candidates.append(cand)
     if not candidates:
         raise C.AdapterSchemaError("SCHEMA_EXPORT_NOT_FOUND", f"No JSON in {raw_dir}")
     matches = [p for p in candidates if "export" in p.name.lower() or "profile" in p.name.lower()]
     return matches[0] if matches else candidates[0]
 
 
-def _parse_aiperf_log(raw_dir: Path) -> dict[str, Any]:
+def _parse_aiperf_log(raw_dir: Path, allowed_set: frozenset[str] | None = None) -> dict[str, Any]:
     log: dict[str, Any] = {}
     base = raw_dir.parent if raw_dir.is_file() else raw_dir
-    log_path = next(
-        (p for p in (base / "logs/aiperf.log", base / "aiperf.log") if p.is_file()), None
-    )
+
+    def _ok(p: Path) -> bool:
+        if not p.is_file():
+            return False
+        return allowed_set is None or p.relative_to(base).as_posix() in allowed_set
+
+    log_path = next((p for p in (base / "logs/aiperf.log", base / "aiperf.log") if _ok(p)), None)
     if log_path is None and (logs_dir := base / "logs").is_dir():
-        log_path = next((p for p in sorted(logs_dir.glob("*.log")) if p.is_file()), None)
+        log_path = next((p for p in sorted(logs_dir.glob("*.log")) if _ok(p)), None)
     if log_path is None:
         return log
 
@@ -706,40 +758,153 @@ def _extract_error_summary_count(layers: tuple[dict[str, Any], ...]) -> int | No
     return best
 
 
-def _extract_warmup_requests(
-    raw: dict[str, Any],
+def _extract_warmup_metrics_hits(wm: dict[str, Any]) -> list[int]:
+    hits = [
+        c
+        for k in ("completed_request_count", "request_count")
+        if (c := _as_int(wm.get(k))) is not None and c >= 0
+    ]
+    if not hits:
+        for item in wm.values():
+            if isinstance(item, dict) and is_number(item.get("count")):
+                hits = [round(float(item["count"]))]
+                break
+    return hits
+
+
+def _extract_eligibility_signals(
+    flag_layers: tuple[dict[str, Any], ...],
+    raw_record_items: list[dict[str, Any]],
     input_cfg: dict[str, Any],
     phases: list[dict[str, Any]],
     log: dict[str, Any],
-) -> int:
-    counts = [
-        v
-        for s in (raw, input_cfg)
-        if (v := _as_int(s.get("warmup_request_count"))) is not None and v >= 0
-    ]
-    if wm := as_dict(raw.get("warmup_metrics")):
-        hits = [
-            c
-            for k in ("completed_request_count", "request_count")
-            if (c := _as_int(wm.get(k))) is not None and c >= 0
-        ]
-        if not hits:
-            for item in wm.values():
-                if isinstance(item, dict) and is_number(item.get("count")):
-                    hits = [round(float(item["count"]))]
-                    break
-        counts.extend(hits)
+) -> tuple[int, int, bool, int, bool, bool]:
+    """Extract warmup, cancellation, in-flight, and completeness flags across all layers & records."""
+    warmup_counts: list[int] = []
+    canc_vals: list[int] = []
+    in_flight_vals: list[int] = []
+    was_cancelled = bool(log.get("was_cancelled"))
+    rec_incomplete = False
+    rec_invalid_sub = False
+
+    for layer in flag_layers:
+        if layer.get("was_cancelled") is True:
+            was_cancelled = True
+        if (v := _as_int(layer.get("warmup_request_count"))) is not None and v >= 0:
+            warmup_counts.append(v)
+        if wm := as_dict(layer.get("warmup_metrics")):
+            warmup_counts.extend(_extract_warmup_metrics_hits(wm))
+        if (v := _as_int(layer.get("cancelled_request_count"))) is not None and v >= 0:
+            canc_vals.append(v)
+        for if_k in ("in_flight_at_exit", "in_flight"):
+            if (v := _as_int(layer.get(if_k))) is not None and v >= 0:
+                in_flight_vals.append(v)
+
+    for cfg_src in (
+        input_cfg,
+        as_dict(input_cfg.get("loadgen")),
+        as_dict(input_cfg.get("benchmark")),
+    ):
+        if (v := _as_int(cfg_src.get("warmup_request_count"))) is not None and v >= 0:
+            warmup_counts.append(v)
     for phase in phases:
         pw = _as_int(phase.get("request_count") or phase.get("warmup_request_count"))
         if "warmup" in (phase.get("kind"), phase.get("name")) and pw is not None and pw >= 0:
-            counts.append(pw)
+            warmup_counts.append(pw)
     if isinstance(lw := log.get("warmup_completed"), int) and lw >= 0:
-        counts.append(lw)
-    return max(counts, default=0)
+        warmup_counts.append(lw)
+    if isinstance(lc := log.get("profiling_cancelled"), int) and lc >= 0:
+        canc_vals.append(lc)
+    if isinstance(lif := log.get("profiling_in_flight"), int) and lif >= 0:
+        in_flight_vals.append(lif)
+
+    warmup_rec_rows = 0
+    cancelled_rec_rows = 0
+    for item in raw_record_items:
+        if _is_descriptor_row(item):
+            mname = str(item.get("metric") or item.get("name")).strip().lower()
+            if mname == "warmup_request_count" and (v := _as_int(item)) is not None and v >= 0:
+                warmup_counts.append(v)
+            elif mname == "cancelled_request_count" and (v := _as_int(item)) is not None and v >= 0:
+                canc_vals.append(v)
+            elif (
+                mname in {"in_flight_at_exit", "in_flight"}
+                and (v := _as_int(item)) is not None
+                and v >= 0
+            ):
+                in_flight_vals.append(v)
+            elif mname == "was_cancelled" and (
+                item.get("value") is True or (_primary_value(item) or 0.0) > 0.0
+            ):
+                was_cancelled = True
+            elif mname == "is_complete" and item.get("value") is False:
+                rec_incomplete = True
+            elif mname == "submission_valid" and item.get("value") is False:
+                rec_invalid_sub = True
+            continue
+
+        is_warmup_row = False
+        is_cancelled_row = False
+        for sub in _iter_dict_layers(item):
+            if sub.get("is_complete") is False:
+                rec_incomplete = True
+            if sub.get("submission_valid") is False:
+                rec_invalid_sub = True
+            if (v := _as_int(sub.get("warmup_request_count"))) is not None and v >= 0:
+                warmup_counts.append(v)
+            if wm := as_dict(sub.get("warmup_metrics")):
+                warmup_counts.extend(_extract_warmup_metrics_hits(wm))
+            if sub.get("is_warmup") is True or any(
+                isinstance(ph := sub.get(pk), str) and "warmup" in ph.strip().lower()
+                for pk in ("benchmark_phase", "phase")
+            ):
+                is_warmup_row = True
+            if (v := _as_int(sub.get("cancelled_request_count"))) is not None and v >= 0:
+                canc_vals.append(v)
+            if (
+                sub.get("was_cancelled") is True
+                or sub.get("cancelled") is True
+                or any(
+                    isinstance(st := sub.get(sk), str)
+                    and st.strip().lower() in {"cancelled", "canceled"}
+                    for sk in ("status", "finish_reason")
+                )
+            ):
+                was_cancelled = True
+                is_cancelled_row = True
+            for if_k in ("in_flight_at_exit", "in_flight"):
+                if (v := _as_int(sub.get(if_k))) is not None and v >= 0:
+                    in_flight_vals.append(v)
+        if is_warmup_row:
+            warmup_rec_rows += 1
+        if is_cancelled_row:
+            cancelled_rec_rows += 1
+
+    if warmup_rec_rows > 0:
+        warmup_counts.append(warmup_rec_rows)
+    if cancelled_rec_rows > 0:
+        canc_vals.append(cancelled_rec_rows)
+
+    warmup_requests = max(warmup_counts, default=0)
+    cancelled_count = max(canc_vals, default=0)
+    in_flight = max(in_flight_vals, default=0)
+    if cancelled_count > 0:
+        was_cancelled = True
+    return (
+        warmup_requests,
+        cancelled_count,
+        was_cancelled,
+        in_flight,
+        rec_incomplete,
+        rec_invalid_sub,
+    )
 
 
 def parse_aiperf_export(
-    client_raw_dir: Path, *, physical_device_count: int
+    client_raw_dir: Path,
+    *,
+    physical_device_count: int,
+    allowed_rel_files: Collection[str] | None = None,
 ) -> C.NormalizedBenchExport:
     """Parse an AIPerf export directory into a hardware-neutral `NormalizedBenchExport`."""
     pdc = physical_device_count
@@ -747,7 +912,8 @@ def parse_aiperf_export(
         raise ValueError(f"physical_device_count must be positive int, got {pdc!r}")
 
     raw_dir = Path(client_raw_dir)
-    export_path = _resolve_export_path(raw_dir)
+    allowed_set = _normalize_allowed_rel_files(allowed_rel_files)
+    export_path = _resolve_export_path(raw_dir, allowed_set)
     raw_bytes = export_path.read_bytes()
     raw_sha = hashlib.sha256(raw_bytes).hexdigest()
     try:
@@ -758,21 +924,22 @@ def parse_aiperf_export(
     # Stage 1: Detect envelope & normalize all metric layers into one canonical dictionary.
     tool_version, _ = detect_envelope_version(raw)
     norm_vals, unit_map = normalize_metrics_units(raw)
-    log = _parse_aiperf_log(raw_dir)
+    log = _parse_aiperf_log(raw_dir, allowed_set)
 
     meta, status = as_dict(raw.get("metadata")), as_dict(raw.get("status"))
     phase_runner, input_cfg = as_dict(raw.get("phase_runner")), as_dict(raw.get("input_config"))
     phases = [p for p in (input_cfg.get("phases") or []) if isinstance(p, dict)]
 
     dict_layers = tuple(_iter_dict_layers(raw))
-    flag_layers = (*dict_layers, status, meta)
-    records = [
+    flag_layers = (*dict_layers, *(s for s in (status, meta, phase_runner) if s))
+    raw_record_items = [
         item
         for layer in dict_layers
         if isinstance(rec_list := layer.get("records"), list)
         for item in rec_list
-        if isinstance(item, dict) and not _is_descriptor_row(item)
+        if isinstance(item, dict)
     ]
+    records = [item for item in raw_record_items if not _is_descriptor_row(item)]
 
     aux_layers = [
         _normalize_layer({k: v for k, v in src.items() if k.strip().lower() in _REQ_COUNT_SET}, {})
@@ -782,20 +949,19 @@ def parse_aiperf_export(
     merged_vals = _merge_layers((norm_vals, unit_map), *aux_layers)[0] if aux_layers else norm_vals
     norm_lower = {key.strip().lower(): val for key, val in merged_vals.items()}
 
-    # Four-way drain, concurrency & warmup
-    is_complete = _resolve_bool_flag(
-        flag_layers, "is_complete", bool(log.get("is_complete", False))
-    )
-    was_cancelled = any(s.get("was_cancelled") is True for s in flag_layers) or bool(
-        log.get("was_cancelled")
-    )
-    canc_vals = [_as_int(s.get("cancelled_request_count")) for s in flag_layers]
-    canc_vals.append(log.get("profiling_cancelled"))
-    cancelled_count = max((c for c in canc_vals if isinstance(c, int) and c >= 0), default=0)
-    in_flight_srcs = (raw, phase_runner, status, meta, *dict_layers[1:])
-    in_flight_json = _first_int(in_flight_srcs, ("in_flight_at_exit", "in_flight"))
-    in_flight = (
-        (_as_int(log.get("profiling_in_flight")) or 0) if in_flight_json is None else in_flight_json
+    # Four-way drain, concurrency & warmup (shared across all dict layers & records)
+    (
+        warmup_requests,
+        cancelled_count,
+        was_cancelled,
+        in_flight,
+        rec_incomplete,
+        rec_invalid_sub,
+    ) = _extract_eligibility_signals(flag_layers, raw_record_items, input_cfg, phases, log)
+    is_complete = (
+        False
+        if rec_incomplete
+        else _resolve_bool_flag(flag_layers, "is_complete", bool(log.get("is_complete", False)))
     )
 
     prof_phases = [p for p in phases if "profiling" in (p.get("kind"), p.get("name"))]
@@ -814,7 +980,6 @@ def parse_aiperf_export(
         cli_cmd = as_dict(raw.get("run_info")).get("cli_command")
         match = _RE_CLI_CONC.search(cli_cmd) if isinstance(cli_cmd, str) else None
         concurrency = int(match.group(1)) if match else (_as_int(log.get("concurrency")) or 0)
-    warmup_requests = _extract_warmup_requests(raw, input_cfg, phases, log)
 
     # Stage 2.1: Strictly measured duration_s (never planned/target duration).
     duration_s = next(
@@ -916,22 +1081,32 @@ def parse_aiperf_export(
 
     cli_cmd = as_dict(raw.get("run_info")).get("cli_command")
     unsafe_cli = isinstance(cli_cmd, str) and "--unsafe-override" in cli_cmd
-    submission_valid = _resolve_bool_flag(
-        flag_layers,
-        "submission_valid",
-        not (input_cfg.get("unsafe_override") is True or unsafe_cli),
+    submission_valid = (
+        False
+        if rec_invalid_sub
+        else _resolve_bool_flag(
+            flag_layers,
+            "submission_valid",
+            not (input_cfg.get("unsafe_override") is True or unsafe_cli),
+        )
     )
     target_duration_s = _extract_target_duration_s(raw, dict_layers)
     if target_duration_s is not None and duration_s < target_duration_s * 0.95:
         submission_valid = False
 
-    # Stage 2.4: Latency summaries & percentiles from the single canonical dictionary.
-    ttft_ms = _pick_metric(norm_lower, _LATENCY_FAMILIES[0][1]) or 0.0
-    itl_ms = _pick_metric(norm_lower, _LATENCY_FAMILIES[1][1]) or 0.0
+    # Stage 2.4: Latency summaries & percentiles (fail-closed NaN when genuinely unobserved).
+    ttft_obs = _pick_metric(norm_lower, _LATENCY_FAMILIES[0][1])
+    itl_obs = _pick_metric(norm_lower, _LATENCY_FAMILIES[1][1])
     tpot_raw = _pick_metric(norm_lower, _LATENCY_FAMILIES[2][1])
-    tps_per_user = norm_lower.get("output_token_throughput_per_user", 0.0)
-    fallback_tpot = itl_ms or (1000.0 / tps_per_user if tps_per_user > 0.0 else 0.0)
-    tpot_ms = tpot_raw if tpot_raw is not None else fallback_tpot
+    tps_per_user = norm_lower.get("output_token_throughput_per_user")
+    if tpot_raw is not None:
+        tpot_obs: float | None = tpot_raw
+    elif itl_obs is not None:
+        tpot_obs = itl_obs
+    elif tps_per_user is not None and tps_per_user > 0.0:
+        tpot_obs = 1000.0 / tps_per_user
+    else:
+        tpot_obs = None
 
     metrics_out: dict[str, float] = {k: float(v) for k, v in norm_vals.items() if is_number(v)}
     for family, family_keys in _LATENCY_FAMILIES:
@@ -944,7 +1119,7 @@ def parse_aiperf_export(
             pct_val = _pick_metric(norm_lower, tuple(f"{fk}_{pct}" for fk in family_keys))
             if pct_val is not None:
                 metrics_out[f"{family}_{pct}_ms"] = pct_val
-    if tpot_raw is None and itl_ms > 0.0:
+    if tpot_raw is None and itl_obs is not None and itl_obs > 0.0:
         for pct in _PERCENTILES:
             if f"itl_{pct}_ms" in metrics_out:
                 metrics_out.setdefault(f"tpot_{pct}_ms", metrics_out[f"itl_{pct}_ms"])
@@ -952,13 +1127,16 @@ def parse_aiperf_export(
     metrics_out.update(
         total_tok_s=total_output_tok_s,
         tok_s_per_unit=tok_s_per_unit,
-        ttft_ms=ttft_ms,
-        tpot_ms=tpot_ms,
-        itl_ms=itl_ms,
         duration_s=duration_s,
         concurrency=float(concurrency),
         warmup_request_count=float(warmup_requests),
     )
+    if ttft_obs is not None:
+        metrics_out["ttft_ms"] = ttft_obs
+    if tpot_obs is not None:
+        metrics_out["tpot_ms"] = tpot_obs
+    if itl_obs is not None:
+        metrics_out["itl_ms"] = itl_obs
     if error_rate_obs is not None:
         metrics_out["error_rate"] = error_rate_obs
     if request_count is not None:
@@ -977,9 +1155,9 @@ def parse_aiperf_export(
         in_flight_at_exit=in_flight,
         total_tok_s=total_output_tok_s,
         tok_s_per_unit=tok_s_per_unit,
-        ttft_ms=ttft_ms,
-        tpot_ms=tpot_ms,
-        itl_ms=itl_ms,
+        ttft_ms=ttft_obs if ttft_obs is not None else math.nan,
+        tpot_ms=tpot_obs if tpot_obs is not None else math.nan,
+        itl_ms=itl_obs if itl_obs is not None else math.nan,
         error_rate=error_rate_obs if error_rate_obs is not None else math.nan,
         client_bottleneck_suspected=bool(client_bottleneck),
         unit_map=unit_map,

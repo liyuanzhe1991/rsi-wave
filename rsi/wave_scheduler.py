@@ -212,6 +212,16 @@ def _eval_cleanup(
         gc = C.G12_POSTRUN_DEVICE_NOT_IDLE if payload.newly_quarantined else payload.gate_code
         cn, nq = list(payload.clean_nodes), list(payload.newly_quarantined)
         return C.CleanupReceipt(payload.logs_pulled, cn, nq, gc)
+    if not isinstance(payload, dict) or (
+        payload.get("probe_succeeded") is False
+        or payload.get("cleanup_succeeded") is False
+        or payload.get("ok") is False
+    ):
+        dirty = list(nodes)
+        q.update(dirty)
+        gc = C.G12_POSTRUN_DEVICE_NOT_IDLE if dirty else None
+        lp = bool(payload.get("logs_pulled", False)) if isinstance(payload, dict) else False
+        return C.CleanupReceipt(lp, [], dirty, gc)
     req_dpn = expected_devices_per_node if (expected_devices_per_node or 0) > 0 else 1
 
     def _ok(d: dict[str, Any]) -> bool:
@@ -401,6 +411,15 @@ async def verify_node_clean_or_quarantine(
     argv += ["--engine-log-dir", str(ldir), "--out-json", str(rcpt_p)]
     if dpn is not None and dpn > 0:
         argv.extend(["--devices-per-node", str(dpn)])
+    if action == "probe_only":
+        rs, _ = _resolve_spec_and_case_dir(spec=spec, case_dir=case_dir, engine_log_dir=ldir)
+        cc = (
+            rs.get("cluster")
+            if isinstance(rs, dict) and isinstance(rs.get("cluster"), dict)
+            else {}
+        )
+        if ap := _fstr(cc, ("active_probe_cmd", "run_active_probe_cmd")):
+            argv.extend(["--active-probe-cmd", ap])
     opts = (("--config", str(cfg_p) if cfg_p else None), ("--jump-cmd-template", jt))
     for fl, val in (*opts, ("--idle-probe-cmd", pc), ("--cleanup-cmd-template", ct)):
         if val:
@@ -408,6 +427,9 @@ async def verify_node_clean_or_quarantine(
     env = {**os.environ, "RSI_CASE_ID": case_id, "RSI_ALLOWED_NODES": ",".join(nodes)}
     env |= {"RSI_RUN_ID": run_tag, "RSI_ENGINE_LOG_DIR": str(ldir)}
     empty = {"logs_pulled": False, "postrun_devices": []}
+    if rcpt_p.exists() or rcpt_p.is_symlink():
+        with contextlib.suppress(OSError):
+            os.replace(rcpt_p, ldir / "exec_receipt.json.prev")
     proc: asyncio.subprocess.Process | None = None
     try:
         pipe = asyncio.subprocess.PIPE
@@ -422,11 +444,34 @@ async def verify_node_clean_or_quarantine(
     except (TimeoutError, OSError, ValueError, RuntimeError):
         if proc is not None:
             await _terminate_process_group(proc)
-        return _eval_cleanup(nodes, empty, quarantined_nodes)
+        return _eval_cleanup(nodes, empty, quarantined_nodes, expected_devices_per_node=dpn)
     pl = _rjson_dict(rcpt_p)
     if not has_p:
         pl = {"logs_pulled": bool((pl or {}).get("logs_pulled", False)), "postrun_devices": []}
-    return _eval_cleanup(nodes, pl or empty, quarantined_nodes)
+    rcpt = _eval_cleanup(nodes, pl or empty, quarantined_nodes, expected_devices_per_node=dpn)
+    if proc.returncode != 0:
+        partial_dirty_verified = (
+            isinstance(pl, dict)
+            and pl.get("probe_succeeded") is True
+            and pl.get("cleanup_succeeded") is not False
+            and bool(rcpt.newly_quarantined)
+        )
+        all_green_verified = (
+            isinstance(pl, dict)
+            and pl.get("probe_succeeded") is True
+            and pl.get("cleanup_succeeded") is not False
+            and pl.get("all_devices_clean") is True
+            and not pl.get("gate_code")
+            and not rcpt.newly_quarantined
+            and len(rcpt.clean_nodes) == len(nodes)
+        )
+        if not partial_dirty_verified and not all_green_verified:
+            dirty = list(nodes)
+            quarantined_nodes.update(dirty)
+            gc = C.G12_POSTRUN_DEVICE_NOT_IDLE if dirty else None
+            lp = bool(pl.get("logs_pulled", False)) if isinstance(pl, dict) else False
+            return C.CleanupReceipt(lp, [], dirty, gc)
+    return rcpt
 
 
 async def cleanup_wave_nodes(nodes: list[str], **kwargs: Any) -> C.CleanupReceipt:
@@ -484,14 +529,23 @@ def _resolve_profiler_ref(
     *,
     task_dir: Path,
     case_dir: Path,
-    repo_root: Path | None,
+    round_dir: Path | None = None,
+    repo_root: Path | None = None,
 ) -> Path | None:
     if not raw or "\x00" in raw:
         return None
     t_real = task_dir.resolve(strict=False)
     c_real = case_dir.resolve(strict=False)
     r_real = (repo_root or _repo_root_default()).resolve(strict=False)
-    allowed_roots = (t_real, c_real, r_real)
+    anchors: list[Path] = [t_real]
+    if round_dir is not None:
+        rd_real = round_dir.resolve(strict=False)
+        if rd_real not in anchors:
+            anchors.append(rd_real)
+    for rt in (c_real, r_real):
+        if rt not in anchors:
+            anchors.append(rt)
+    allowed_roots = tuple(anchors)
     cand_p = Path(os.path.expanduser(raw))
     if cand_p.is_absolute():
         if cand_p.is_symlink():
@@ -501,7 +555,7 @@ def _resolve_profiler_ref(
         except OSError:
             return None
         return res if any(res.is_relative_to(rt) for rt in allowed_roots) else None
-    for anchor in (t_real, c_real, r_real):
+    for anchor in anchors:
         joined = anchor / cand_p
         if not joined.exists():
             continue
@@ -521,6 +575,7 @@ def _verify_profiler_deliverable(
     worker_data: dict[str, Any] | None,
     *,
     case_dir: Path,
+    round_dir: Path | None = None,
     repo_root: Path | None = None,
 ) -> bool:
     if not isinstance(worker_data, dict) or not worker_data:
@@ -546,7 +601,11 @@ def _verify_profiler_deliverable(
             return False
         for raw in declared:
             resolved = _resolve_profiler_ref(
-                raw, task_dir=task_dir, case_dir=case_dir, repo_root=repo_root
+                raw,
+                task_dir=task_dir,
+                case_dir=case_dir,
+                round_dir=round_dir,
+                repo_root=repo_root,
             )
             if resolved is None:
                 return False
@@ -683,7 +742,9 @@ async def execute_wave(
             vb = verifier.verify_bundle(tdir, espec, els, mode="module_bench", case_dir=cdir)
             ok = sok and wd is not None and wst in _WORKER_PASS and vb.passed
         elif role == C.ROLE_PROFILER:
-            ok = sok and _verify_profiler_deliverable(tdir, wd, case_dir=cdir, repo_root=repo_root)
+            ok = sok and _verify_profiler_deliverable(
+                tdir, wd, case_dir=cdir, round_dir=rdir, repo_root=repo_root
+            )
         else:
             ok = sok and (wd is None or wst in _WORKER_PASS)
         (rep.succeeded if ok else rep.failed).append(tid)

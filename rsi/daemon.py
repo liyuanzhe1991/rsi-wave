@@ -1502,30 +1502,47 @@ async def _default_formal_script_runner(
 
 
 def _load_endpoints(ep_file: Path, man: dict[str, Any], spec: dict[str, Any] | None) -> list[str]:
-    urls: list[str] = []
+    raw_items: list[Any] = []
     if ep_file.is_file() and (raw := ep_file.read_text("utf-8", errors="replace").strip()):
-        parsed = None
+        parsed: Any = None
+        is_json = False
         with contextlib.suppress(json.JSONDecodeError):
             parsed = json.loads(raw)
-        if isinstance(parsed, list):
-            urls = [str(u).strip() for u in parsed if str(u).strip()]
-        elif isinstance(parsed, dict):
-            if isinstance(rl := (parsed.get("endpoints") or parsed.get("urls")), list):
-                urls = [str(u).strip() for u in rl if str(u).strip()]
+            is_json = True
+        if is_json:
+            if isinstance(parsed, list):
+                raw_items = parsed
+            elif isinstance(parsed, dict):
+                for k in ("endpoints", "urls"):
+                    if k in parsed and parsed[k] is not None:
+                        rl = parsed[k]
+                        if not isinstance(rl, list):
+                            raise C.GateError(_G15, f"Invalid non-list {k!r} in {ep_file}: {rl!r}")
+                        if rl:
+                            raw_items = rl
+                            break
+            else:
+                raise C.GateError(_G15, f"Invalid endpoints JSON payload in {ep_file}: {parsed!r}")
         else:
-            urls = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-    if not urls:
+            raw_items = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    if not raw_items:
         cl = (spec or {}).get("cluster")
         cl_ep = cl.get("health_endpoints") if isinstance(cl, dict) else None
         for src in (man.get("health_endpoints"), man.get("engine_endpoints"), cl_ep):
             if isinstance(src, list) and src:
-                urls = [str(u).strip() for u in src if str(u).strip()]
+                raw_items = src
                 break
     cleaned: list[str] = []
-    for u in urls:
-        if not u.startswith(("http://", "https://")):
-            raise C.GateError(_G15, f"Invalid endpoint URL missing http(s):// scheme: {u!r}")
-        cleaned.append(u.rstrip("/"))
+    for idx, u in enumerate(raw_items):
+        if not isinstance(u, str) or not (s := u.strip()):
+            raise C.GateError(
+                _G15, f"Invalid empty or non-string endpoint URL at index {idx}: {u!r}"
+            )
+        if not s.startswith(("http://", "https://")):
+            raise C.GateError(
+                _G15, f"Invalid endpoint URL missing http(s):// scheme at index {idx}: {s!r}"
+            )
+        cleaned.append(s.rstrip("/"))
     return cleaned
 
 
@@ -1987,49 +2004,63 @@ async def run_s1_prepare(
                 if not ev.passed:
                     return False, "", {}, None
                 man_cur = _rjson(y0_b / "handoff_manifest.json", {}) or {}
-                exp_sha = str(man_cur.get("commit_sha") or "").strip()
+                exp_sha = str(man_cur.get("commit_sha") or man_cur.get("commit_c") or "").strip()
                 if exp_sha and ev.commit_c and ev.commit_c.lower() != exp_sha.lower():
                     return False, "", {}, None
                 return True, ev.commit_c or exp_sha, man_cur, ev
 
-            def _snapshot_y0_bundle() -> dict[str, str | None]:
-                names = ["handoff_manifest.json", "engine_launch.sh", "client_bench.sh"]
-                if isinstance(cur_m := _rjson(y0_b / "handoff_manifest.json"), dict):
-                    sc = cur_m.get("scripts") if isinstance(cur_m.get("scripts"), dict) else {}
-                    for raw in (
-                        cur_m.get("launch_script"),
-                        cur_m.get("bench_script"),
-                        sc.get("engine_launch"),
-                        sc.get("client_bench"),
-                    ):
-                        if isinstance(raw, str) and (s := raw.strip()) and s not in names:
-                            names.append(s)
-                return {
-                    name: _sha256_file(p) if (p := y0_b / name).is_file() else None
-                    for name in names
-                }
-
-            y0_ok, sha, man, vres, err1, exc1 = await _run_y0_once()
-            err2, exc2 = err1, exc1
-            if not y0_ok:
-                reused_ok, r_sha, r_man, r_vres = _try_reuse_valid_y0()
-                if reused_ok:
-                    y0_ok, sha, man, vres = True, r_sha, r_man, r_vres
-                    err1 = err2 = ""
-                    exc1 = exc2 = None
-            if not y0_ok:
+            def _y0_client_invoked() -> bool:
                 craw_dir = y0_r / "client_raw"
-                first_client_invoked = (y0_r / "run_invocation.json").is_file() or (
+                return (y0_r / "run_invocation.json").is_file() or (
                     craw_dir.is_dir() and any(craw_dir.iterdir())
                 )
-                before_snap = _snapshot_y0_bundle()
-                # Level 1 fallback: feed concrete failure/missing-file context & logs back to same s1_e2e session and retry Y0 once.
+
+            reused_ok, r_sha, r_man, r_vres = _try_reuse_valid_y0()
+            first_client_invoked = False
+            if reused_ok:
+                y0_ok, sha, man, vres = True, r_sha, r_man, r_vres
+                err1 = err2 = ""
+                exc1 = exc2 = None
+            elif _y0_client_invoked():
+                y0_ok, sha, man, vres = False, "", {}, None
+                first_client_invoked = True
+                err1 = (
+                    "Existing incomplete Y0 client_raw/run_invocation.json detected in y0_run; "
+                    "refusing automatic second Y0 formal client invocation in S1"
+                )
+                err2, exc1, exc2 = err1, RuntimeError(err1), RuntimeError(err1)
+            else:
+                y0_ok, sha, man, vres, err1, exc1 = await _run_y0_once()
+                err2, exc2 = err1, exc1
+                if not y0_ok:
+                    reused_ok, r_sha, r_man, r_vres = _try_reuse_valid_y0()
+                    if reused_ok:
+                        y0_ok, sha, man, vres = True, r_sha, r_man, r_vres
+                        err1 = err2 = ""
+                        exc1 = exc2 = None
+                if not y0_ok:
+                    first_client_invoked = _y0_client_invoked()
+
+            if not y0_ok and first_client_invoked:
+                if err2 == err1 and not err1.startswith("Existing incomplete Y0 "):
+                    err2 = (
+                        f"Y0 formal client was already invoked in attempt 1 ({err1}); "
+                        "refusing second Y0 formal run in S1 to preserve raw evidence"
+                    )
+                    exc2 = (
+                        exc1
+                        if isinstance(exc1, (C.GateError, FileNotFoundError))
+                        else RuntimeError(err2)
+                    )
+            elif not y0_ok:
+                # Level 1 fallback: client was never invoked in attempt 1 (failed pre-client).
+                # Feed failure context & logs back to same s1_e2e session, then allow the single Y0 run.
                 elog_tail = _tail_elog_stderr(elog)
                 fix_ic = (
-                    f"S1 Y0 baseline failed on attempt 1: {err1}\n"
+                    f"S1 Y0 baseline failed before client launch on attempt 1: {err1}\n"
                     f"Engine logs dir: {elog}\n"
                     f"Fix y0_bundle scripts/handoff_manifest.json and ensure {fb_p} and {lock_p} "
-                    "are valid before the single Y0 formal retry."
+                    "are valid before the single Y0 formal run."
                 )
                 if elog_tail:
                     fix_ic = f"{fix_ic}\n\nRecent engine stderr:\n{elog_tail}"
@@ -2062,34 +2093,34 @@ async def run_s1_prepare(
                 )
                 if fix_res.exit_code == 127:
                     raise RuntimeError(f"S1 e2e Y0 repair crashed (exit_code=127): {fix_res.error}")
-                after_snap = _snapshot_y0_bundle()
                 fix_failed = fix_res.status != "COMPLETED" or fix_res.exit_code != 0
                 if fix_failed:
                     err2 = (
                         f"s1_e2e_y0_fix failed (status={fix_res.status}, "
                         f"exit_code={fix_res.exit_code}, error={fix_res.error}); "
-                        "refusing second Y0 formal run"
-                    )
-                    exc2 = RuntimeError(err2)
-                elif first_client_invoked and after_snap == before_snap:
-                    err2 = (
-                        "s1_e2e_y0_fix did not modify y0_bundle after client was already "
-                        "invoked in attempt 1; refusing duplicate Y0 formal run"
+                        "refusing Y0 formal run"
                     )
                     exc2 = RuntimeError(err2)
                 else:
-                    if (craw := y0_r / "client_raw").is_dir() and any(craw.iterdir()):
-                        arch_raw = y0_r / "client_raw.attempt1"
-                        if arch_raw.exists():
-                            shutil.rmtree(arch_raw)
-                        craw.rename(arch_raw)
                     await _audit_boot_fix_if_needed()
-                    y0_ok, sha, man, vres, err2, exc2 = await _run_y0_once()
-                    if not y0_ok:
-                        reused_ok, r_sha, r_man, r_vres = _try_reuse_valid_y0()
-                        if reused_ok:
-                            y0_ok, sha, man, vres = True, r_sha, r_man, r_vres
-                            err2, exc2 = "", None
+                    reused_ok, r_sha, r_man, r_vres = _try_reuse_valid_y0()
+                    if reused_ok:
+                        y0_ok, sha, man, vres = True, r_sha, r_man, r_vres
+                        err2, exc2 = "", None
+                    elif _y0_client_invoked():
+                        first_client_invoked = True
+                        err2 = (
+                            "Y0 client_raw/run_invocation.json became non-empty without valid export "
+                            "during s1_e2e_y0_fix; refusing duplicate Y0 formal run"
+                        )
+                        exc2 = RuntimeError(err2)
+                    else:
+                        y0_ok, sha, man, vres, err2, exc2 = await _run_y0_once()
+                        if not y0_ok:
+                            reused_ok, r_sha, r_man, r_vres = _try_reuse_valid_y0()
+                            if reused_ok:
+                                y0_ok, sha, man, vres = True, r_sha, r_man, r_vres
+                                err2, exc2 = "", None
 
             if not y0_ok:
                 # Level 2 fallback: escalate persistent Y0 failure to s1_architect (same arch session) unless env crash (exit 127).
@@ -2097,8 +2128,14 @@ async def run_s1_prepare(
                     raise RuntimeError(f"S1 Y0 failed with environment crash: {err2}") from exc2
                 esc_p = cdir / "y0_escalation_decision.json"
                 elog_tail = _tail_elog_stderr(elog)
+                esc_hdr = (
+                    "S1 Y0 baseline failed after formal client invocation in attempt 1 "
+                    "(second formal run refused to preserve raw evidence)."
+                    if first_client_invoked
+                    else "S1 Y0 baseline failed after Level-1 s1_e2e inplace repair."
+                )
                 esc_ic = (
-                    "S1 Y0 baseline failed after Level-1 s1_e2e inplace repair.\n"
+                    f"{esc_hdr}\n"
                     f"- Attempt 1 error: {err1}\n"
                     f"- Attempt 2 error: {err2}\n"
                     f"- Engine logs dir: {elog}\n"
@@ -2120,6 +2157,8 @@ async def run_s1_prepare(
                             for p in (
                                 y0_b / "handoff_manifest.json",
                                 y0_b / "boot_probe_result.json",
+                                y0_r / "run_invocation.json",
+                                y0_r / "client_raw",
                                 elog,
                             )
                             if p.exists()
@@ -2154,7 +2193,9 @@ async def run_s1_prepare(
                     outcome = _finalize_y0_not_runnable(reason=esc_reason)
                 else:
                     fail_msg = (
-                        f"S1 Y0 failed after s1_e2e repair and s1_architect escalation: {err2}"
+                        f"S1 Y0 failed after client invocation and s1_architect escalation: {err2}"
+                        if first_client_invoked
+                        else f"S1 Y0 failed after s1_e2e repair and s1_architect escalation: {err2}"
                     )
                     if isinstance(exc2, C.GateError):
                         raise C.GateError(exc2.gate_code, fail_msg, data=exc2.data) from exc2
@@ -2279,7 +2320,6 @@ async def run_s2_wave(
     eng_repo, base_c = _resolve_engine_repo(spec, cdir, hooks), _base_commit(wm, ls, spec)
     planned_base_trunk = dict(wm["base_trunk"]) if isinstance(wm.get("base_trunk"), dict) else None
     tasks = list(wm.get("tasks") or [])
-    skip_st = {"PASSED", "SHELVED", "APPROVED_FOR_S3"}
     rem: list[dict[str, Any]] = []
     all_ok: list[str] = []
     all_fail: list[str] = []
@@ -2288,37 +2328,53 @@ async def run_s2_wave(
     unsched: list[str] = []
     mr_root = rdir / "module_runs"
 
+    def _task_deliverable_verified(t: dict[str, Any]) -> tuple[bool, dict[str, Any] | None]:
+        tid = str(t.get("task_id") or "").strip()
+        if not tid:
+            return False, None
+        tdir = mr_root / tid
+        wd = _rjson(tdir / "worker_result.json")
+        if not isinstance(wd, dict):
+            return False, None
+        role = str(t.get("role") or C.ROLE_WORKER)
+        wst = str(wd.get("status") or "").strip().upper()
+        if role == C.ROLE_PROFILER:
+            return (
+                WS._verify_profiler_deliverable(
+                    tdir, wd, case_dir=cdir, round_dir=rdir, repo_root=rroot
+                ),
+                wd,
+            )
+        if role == C.ROLE_WORKER:
+            return (
+                wst in WS._WORKER_PASS
+                and V.verify_bundle(tdir, spec, ls, mode="module_bench", case_dir=cdir).passed,
+                wd,
+            )
+        return wst in WS._WORKER_PASS, wd
+
     for t in tasks:
         tid = str(t.get("task_id") or "").strip()
         tst = str(t.get("status", "PENDING")).strip().upper()
-        if tst not in skip_st:
-            rem.append(t)
-            continue
         if tst == "SHELVED" or not tid:
             continue
-        # Preserve already-completed, verified same-wave tasks in the approvable candidate set.
-        tdir = mr_root / tid
-        wp = tdir / "worker_result.json"
-        wd = _rjson(wp)
+        if tst in {"FAILED", "TIMED_OUT"}:
+            rem.append(t)
+            continue
+        ok_prev, wd = _task_deliverable_verified(t)
+        if not ok_prev:
+            rem.append(t)
+            continue
+        # Preserve only tasks that pass real deliverable verification on same-attempt re-entry.
         role = str(t.get("role") or C.ROLE_WORKER)
-        wst = str((wd or {}).get("status") or "").strip().upper()
+        wp = mr_root / tid / "worker_result.json"
         if isinstance(wd, dict):
             ce = wd.get("counter_evidence") if role in C.COUNTER_EVIDENCE_ROLES else None
             if isinstance(ce, dict) and (
                 ce.get("has_regression_or_anomaly") or ce.get("observations")
             ):
                 all_ce.append({"task_id": tid, "role": role, "result_path": str(wp), **ce})
-            if role == C.ROLE_WORKER:
-                ok_prev = (
-                    wst in WS._WORKER_PASS
-                    and V.verify_bundle(tdir, spec, ls, mode="module_bench", case_dir=cdir).passed
-                )
-            elif role == C.ROLE_PROFILER:
-                ok_prev = wst not in WS._PROFILER_FAIL
-            else:
-                ok_prev = wst in WS._WORKER_PASS
-            if ok_prev:
-                all_ok.append(tid)
+        all_ok.append(tid)
 
     edocs = ctx.docs(_E2E_DOCS)
     pdocs = ctx.docs(("cluster_exec.md", "trace_replay.md"))
@@ -2374,14 +2430,26 @@ async def run_s2_wave(
         rem = [t for t in rem if str(t["task_id"]) not in disp]
 
     all_ok = list(dict.fromkeys(all_ok))
-    mres = [p for t in tasks if (p := mr_root / str(t["task_id"]) / "worker_result.json").exists()]
+    ok_set = set(all_ok)
+    sz_mres = [
+        p
+        for t in tasks
+        if (tid := str(t.get("task_id") or "").strip()) in ok_set
+        and (p := mr_root / tid / "worker_result.json").exists()
+    ]
+    mres = [
+        p
+        for t in tasks
+        if (tid := str(t.get("task_id") or "").strip())
+        and (p := mr_root / tid / "worker_result.json").exists()
+    ]
     sz_p = cdir / "sizing_model_state.json"
     sz_extra = [
         p
         for p in (cdir / "e2e_ledger.jsonl", *_prev_sizing_inputs(cdir, round_id, attempt_id))
         if p.exists()
     ]
-    sz_in = _dedup_paths([cdir / "case_spec.json", sz_p, *sz_extra, *mres])
+    sz_in = _dedup_paths([cdir / "case_spec.json", sz_p, *sz_extra, *sz_mres])
     sres = await ctx.run(
         C.ROLE_SIZING,
         f"{pfx}_sizing_online",
@@ -2868,11 +2936,15 @@ async def run_formal_bench(
     is_aw = isinstance(inf, dict) and str(inf.get("phase") or "").upper() == "AWAITING_AUDIT"
     await_ok = is_aw and inf.get("round") == round_id and inf.get("attempt") == attempt_id
     sha, man, vres = "", {}, None
-    can_res = not _ledger_has_final(cdir, rid) and (await_ok or (s4_r / "client_raw").is_dir())
+    can_res = not _ledger_has_final(cdir, rid) and (
+        await_ok or (s4_r / "client_raw").is_dir() or (s4_r / "audit_receipt.json").is_file()
+    )
     if can_res and (cv := V.verify_formal_measurement_only(s4_r, spec)).passed:
         man = _rjson(bdir / "handoff_manifest.json", {}) or {}
-        inf_sha = inf.get("commit_c") if isinstance(inf, dict) else ""
-        sha, vres = cv.commit_c or str(man.get("commit_sha") or inf_sha or ""), cv
+        man_sha = str(man.get("commit_sha") or "").strip()
+        inf_sha = str(inf.get("commit_c") or "").strip() if isinstance(inf, dict) else ""
+        if not (man_sha and cv.commit_c and cv.commit_c.lower() != man_sha.lower()):
+            sha, vres = cv.commit_c or man_sha or inf_sha, cv
     if vres is None:
         try:
             sha, man, vres = await ctx.formal(spec, bdir, s4_r, rid, round_id, attempt_id)
@@ -2935,6 +3007,15 @@ async def run_formal_bench(
     files_ok = ares.passed if rver == "PASS" else (len(non_verdict_v) == 0)
     files_reason = "; ".join(ares.violations if rver == "PASS" else non_verdict_v)
     aok = rver == "PASS" and bound and ares.passed
+    if aok:
+        cv_post = V.verify_formal_measurement_only(s4_r, spec)
+        if cv_post.passed:
+            vres = cv_post
+        else:
+            aok = False
+            files_ok = False
+            post_reason = "; ".join(cv_post.violations) or "audited formal measurement check failed"
+            files_reason = f"{files_reason}; {post_reason}" if files_reason else post_reason
     notes = ""
     for nk in ("notes_excerpt", "notes", "rejection_reason", "reason"):
         if isinstance(nv := ar.get(nk), str) and nv.strip():

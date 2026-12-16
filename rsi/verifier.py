@@ -833,7 +833,15 @@ _POOL_KEY_ALIAS = {
 }
 
 
-def _norm_pool_val(val: Any) -> Any:
+def _pool_vals_equal(a: Any, b: Any) -> bool:
+    if isinstance(a, bool) is not isinstance(b, bool):
+        return False
+    if isinstance(a, Mapping) and isinstance(b, Mapping):
+        return set(a.keys()) == set(b.keys()) and all(_pool_vals_equal(a[k], b[k]) for k in a)
+    return a == b
+
+
+def _norm_pool_val(val: Any, *, conflicts: list[str] | None = None, prefix: str = "") -> Any:
     if isinstance(val, bool):
         return val
     if _num(val):
@@ -845,44 +853,117 @@ def _norm_pool_val(val: Any) -> Any:
             return int(s)
         return s.lower()
     if isinstance(val, Mapping):
-        return _norm_pool_map(val)
+        return _norm_pool_map(val, conflicts=conflicts, prefix=prefix)
     return val
 
 
-def _norm_pool_map(raw: Mapping[str, Any]) -> dict[str, Any]:
+def _norm_pool_map(
+    raw: Mapping[str, Any],
+    *,
+    conflicts: list[str] | None = None,
+    prefix: str = "",
+) -> dict[str, Any]:
     out: dict[str, Any] = {}
+    seen_raw_key: dict[str, str] = {}
     for k, val in raw.items():
         if val is None:
             continue
-        lk = str(k).strip().lower().replace("-", "_")
+        raw_k = str(k)
+        lk = raw_k.strip().lower().replace("-", "_")
         nk = _POOL_KEY_ALIAS.get(lk, lk)
-        out[nk] = _norm_pool_val(val)
+        sub_pfx = f"{prefix}.{nk}" if prefix else nk
+        nv = _norm_pool_val(val, conflicts=conflicts, prefix=sub_pfx)
+        if nk in out:
+            if not _pool_vals_equal(out[nk], nv) and conflicts is not None:
+                prev_k = seen_raw_key[nk]
+                conflicts.append(
+                    f"conflicting synonym keys for {sub_pfx!r}: "
+                    f"{prev_k!r}={out[nk]!r} vs {raw_k!r}={nv!r}"
+                )
+            continue
+        out[nk] = nv
+        seen_raw_key[nk] = raw_k
     return out
 
 
-def _extract_pool_from_dict(
+def _extract_all_pool_candidates(
     data: Mapping[str, Any], extra_keys: Iterable[str] = ()
-) -> tuple[dict[str, Any], bool]:
-    """Extract normalized pool_config from a dict; returns `(norm_map, is_explicit_pool_obj)`."""
-    for sub in (
-        data.get("pool_config"),
-        data.get("effective_pool_config"),
-        data.get("observed_pool_config"),
-        as_dict(data.get("operating_point")).get("pool_config"),
-    ):
+) -> tuple[list[tuple[str, dict[str, Any], bool]], list[str]]:
+    """Inspect all explicit pool sub-dicts and flat synonym keys without early exit."""
+    candidates: list[tuple[str, dict[str, Any], bool]] = []
+    conflicts: list[str] = []
+    op = as_dict(data.get("operating_point"))
+    sub_sources: tuple[tuple[str, Any], ...] = (
+        ("pool_config", data.get("pool_config")),
+        ("effective_pool_config", data.get("effective_pool_config")),
+        ("observed_pool_config", data.get("observed_pool_config")),
+        ("operating_point.pool_config", op.get("pool_config")),
+        ("operating_point.effective_pool_config", op.get("effective_pool_config")),
+        ("operating_point.observed_pool_config", op.get("observed_pool_config")),
+    )
+    for label, sub in sub_sources:
         if isinstance(sub, Mapping) and sub:
-            return _norm_pool_map(sub), True
+            sub_c: list[str] = []
+            nm = _norm_pool_map(sub, conflicts=sub_c)
+            conflicts.extend(f"{label}: {c}" for c in sub_c)
+            if nm:
+                candidates.append((label, nm, True))
+
     allowed = set(_POOL_KEY_ALIAS) | {
         str(k).strip().lower().replace("-", "_") for k in extra_keys if str(k).strip()
     }
-    found: dict[str, Any] = {}
-    for k, val in data.items():
-        if val is None:
+    for flat_label, src_map in (("top-level", data), ("operating_point", op)):
+        if not src_map:
             continue
-        lk = str(k).strip().lower().replace("-", "_")
-        if lk in allowed:
-            found[_POOL_KEY_ALIAS.get(lk, lk)] = _norm_pool_val(val)
-    return found, False
+        flat_raw = {
+            k: val
+            for k, val in src_map.items()
+            if val is not None and str(k).strip().lower().replace("-", "_") in allowed
+        }
+        if flat_raw:
+            flat_c: list[str] = []
+            flat_nm = _norm_pool_map(flat_raw, conflicts=flat_c)
+            conflicts.extend(f"{flat_label}: {c}" for c in flat_c)
+            if flat_nm:
+                candidates.append((flat_label, flat_nm, False))
+
+    seen_keys: dict[str, tuple[str, Any]] = {}
+    first_explicit: tuple[str, dict[str, Any]] | None = None
+    for label, cmap, explicit in candidates:
+        for k, val in cmap.items():
+            if k in seen_keys:
+                prev_lbl, prev_val = seen_keys[k]
+                if not _pool_vals_equal(prev_val, val):
+                    conflicts.append(
+                        f"conflicting pool_config key {k!r}: "
+                        f"{prev_lbl}={prev_val!r} vs {label}={val!r}"
+                    )
+            else:
+                seen_keys[k] = (label, val)
+        if explicit:
+            if first_explicit is None:
+                first_explicit = (label, cmap)
+            elif not _pool_vals_equal(first_explicit[1], cmap):
+                conflicts.append(
+                    f"conflicting explicit pool_config objects: "
+                    f"{first_explicit[0]}={first_explicit[1]!r} vs {label}={cmap!r}"
+                )
+    return candidates, conflicts
+
+
+def _extract_pool_from_dict(
+    data: Mapping[str, Any],
+    extra_keys: Iterable[str] = (),
+    *,
+    conflicts: list[str] | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Extract normalized pool_config from a dict while checking all sibling & synonym candidates."""
+    candidates, found_conflicts = _extract_all_pool_candidates(data, extra_keys)
+    if conflicts is not None:
+        conflicts.extend(found_conflicts)
+    if candidates:
+        return candidates[0][1], candidates[0][2]
+    return {}, False
 
 
 def _pool_mismatch(
@@ -891,9 +972,31 @@ def _pool_mismatch(
     if not locked_norm or not obs_norm:
         return False
     for k, lv in locked_norm.items():
-        if k in obs_norm and obs_norm[k] != lv:
+        if k in obs_norm and not _pool_vals_equal(obs_norm[k], lv):
             return True
-    return explicit and obs_norm != locked_norm
+    return explicit and not _pool_vals_equal(obs_norm, locked_norm)
+
+
+def _check_pool_dict(
+    src: str,
+    data: Mapping[str, Any],
+    locked_norm: dict[str, Any],
+    extra_keys: Iterable[str],
+    v: list[str],
+    *,
+    force_explicit: bool = False,
+) -> bool:
+    before = len(v)
+    candidates, conflicts = _extract_all_pool_candidates(data, extra_keys)
+    for c in conflicts:
+        v.append(f"effective pool_config conflict in {src}: {c}")
+    for lbl, obs, explicit in candidates:
+        if locked_norm and _pool_mismatch(locked_norm, obs, explicit=explicit or force_explicit):
+            v.append(
+                f"effective pool_config mismatch in {src} ({lbl}): "
+                f"observed={obs!r} != locked={locked_norm!r}"
+            )
+    return len(v) > before
 
 
 def verify_effective_pool_config(
@@ -909,16 +1012,21 @@ def verify_effective_pool_config(
     raw_lp = (
         locked_pool if isinstance(locked_pool, Mapping) and locked_pool else lop.get("pool_config")
     )
-    locked_norm = _norm_pool_map(raw_lp) if isinstance(raw_lp, Mapping) and raw_lp else {}
+    locked_conflicts: list[str] = []
+    locked_norm = (
+        _norm_pool_map(raw_lp, conflicts=locked_conflicts)
+        if isinstance(raw_lp, Mapping) and raw_lp
+        else {}
+    )
     lc = (
         locked_concurrency
         if locked_concurrency is not None
         else _fpos((lop,), "candidate_concurrency concurrency concurrency_c_star")
     )
-    if not locked_norm and lc is None:
+    if not locked_norm and not locked_conflicts and lc is None:
         return []
     extra_keys = tuple(locked_norm.keys())
-    v: list[str] = []
+    v: list[str] = [f"locked pool_config conflict: {c}" for c in locked_conflicts]
 
     def _chk_obs(src: str, obs: dict[str, Any], explicit: bool) -> None:
         if locked_norm and _pool_mismatch(locked_norm, obs, explicit=explicit):
@@ -932,8 +1040,7 @@ def verify_effective_pool_config(
         if eerr is not None or ed is None:
             v.append(f"invalid effective_config.json: {eerr}")
         else:
-            pm, exp = _extract_pool_from_dict(ed, extra_keys)
-            _chk_obs("effective_config.json", pm, exp)
+            _check_pool_dict("effective_config.json", ed, locked_norm, extra_keys, v)
             ec = _fpos(
                 (ed, as_dict(ed.get("operating_point"))), "concurrency candidate_concurrency"
             )
@@ -956,8 +1063,7 @@ def verify_effective_pool_config(
             elif isinstance(ep_raw, list):
                 ep_objs.extend(x for x in ep_raw if isinstance(x, Mapping))
             for eo in ep_objs:
-                pm, exp = _extract_pool_from_dict(eo, extra_keys)
-                _chk_obs("health_endpoints.json", pm, exp)
+                _check_pool_dict("health_endpoints.json", eo, locked_norm, extra_keys, v)
 
     craw = rp / "client_raw"
     if craw.is_dir():
@@ -977,13 +1083,17 @@ def verify_effective_pool_config(
             if jerr is not None or jd is None:
                 continue
             rel = jf.relative_to(rp).as_posix()
-            for pc in _find_rec(jd, "pool_config"):
-                if isinstance(pc, Mapping) and pc:
-                    _chk_obs(rel, _norm_pool_map(pc), True)
+            for pk in ("pool_config", "effective_pool_config", "observed_pool_config"):
+                for pc in _find_rec(jd, pk):
+                    if isinstance(pc, Mapping) and pc:
+                        pc_c: list[str] = []
+                        pm = _norm_pool_map(pc, conflicts=pc_c)
+                        for c in pc_c:
+                            v.append(f"effective pool_config conflict in {rel} ({pk}): {c}")
+                        _chk_obs(rel, pm, True)
             for sub in (jd, *(as_dict(jd.get(mk)) for mk in meta_ks)):
                 if sub:
-                    pm, exp = _extract_pool_from_dict(sub, extra_keys)
-                    _chk_obs(rel, pm, exp)
+                    _check_pool_dict(rel, sub, locked_norm, extra_keys, v)
 
     elog = rp / "engine_logs"
     if elog.is_dir():
@@ -997,11 +1107,10 @@ def verify_effective_pool_config(
                 s = line.strip()
                 if (b0 := s.find("{")) >= 0 and (b1 := s.rfind("}")) > b0:
                     with contextlib.suppress(json.JSONDecodeError):
-                        if isinstance(parsed := json.loads(s[b0 : b1 + 1]), dict):
-                            pm, exp = _extract_pool_from_dict(parsed, extra_keys)
-                            if _pool_mismatch(locked_norm, pm, explicit=exp):
-                                _chk_obs(rel, pm, exp)
-                                break
+                        if isinstance(
+                            parsed := json.loads(s[b0 : b1 + 1]), dict
+                        ) and _check_pool_dict(rel, parsed, locked_norm, extra_keys, v):
+                            break
 
     return v
 
@@ -1134,24 +1243,36 @@ def verify_formal_contract(
             )
         )
     elif locked_pool is not None:
-        locked_norm = _norm_pool_map(locked_pool)
+        lp_c: list[str] = []
+        locked_norm = _norm_pool_map(locked_pool, conflicts=lp_c)
+        v.extend(f"locked pool_config conflict: {c}" for c in lp_c)
         for src in (run_invocation, meta_data):
             if not isinstance(src, dict):
                 continue
-            for key in ("effective_config", "observed_pool_config", "effective_pool_config"):
+            if isinstance(obs_cfg := src.get("effective_config"), Mapping) and obs_cfg:
+                _check_pool_dict("effective_config", obs_cfg, locked_norm, locked_norm.keys(), v)
+            for key in ("observed_pool_config", "effective_pool_config"):
                 if isinstance(obs_d := src.get(key), Mapping) and obs_d:
-                    pm, exp = _extract_pool_from_dict(obs_d, locked_norm.keys())
-                    if _pool_mismatch(locked_norm, pm, explicit=exp or key != "effective_config"):
+                    obs_c: list[str] = []
+                    obs_nm = _norm_pool_map(obs_d, conflicts=obs_c)
+                    for c in obs_c:
+                        v.append(f"effective pool_config conflict in {key}: {c}")
+                    if locked_norm and _pool_mismatch(locked_norm, obs_nm, explicit=True):
                         v.append(
                             f"effective pool_config mismatch in {key}: "
-                            f"observed={pm!r} != locked={locked_norm!r}"
+                            f"observed={obs_nm!r} != locked={locked_norm!r}"
                         )
     v.extend(_chk_mismatch_conc(baseline_comparison))
     if isinstance(run_invocation, dict):
         v.extend(_chk_mismatch_conc(run_invocation.get("baseline_comparison")))
     ems = em.items() if isinstance(em, Mapping) else ()
     metrics = {str(k): float(x) for k, x in ems if _num(x)}
-    metrics.update({k: float(getattr(export, k)) for k in _EXPORT_SCALARS})
+    for k in _EXPORT_SCALARS:
+        val = getattr(export, k, None)
+        if _num(val):
+            metrics[k] = float(val)
+        else:
+            metrics.pop(k, None)
     metrics["concurrency"] = float(export.concurrency)
     metrics["warmup_request_count"] = float(export.warmup_request_count)
     if obs_rc is not None:
@@ -1515,7 +1636,9 @@ def _verify_module_bench(
     if craw.is_dir() and any(craw.glob("*.json")) and exp_dev > 0:
         try:
             e = parse_aiperf_export(craw, physical_device_count=exp_dev)
-            metrics.update({k: float(getattr(e, k)) for k in _EXPORT_SCALARS})
+            metrics.update(
+                {k: float(val) for k in _EXPORT_SCALARS if _num(val := getattr(e, k, None))}
+            )
         except C.AdapterSchemaError as exc:
             v.append(f"client_raw error ({exc.code}): {exc.detail}")
             gate = gate or _G15
@@ -2114,11 +2237,34 @@ def _verify_s3_gate(
     return _bres(v, gate or _G15, commit_c, exp_dev, metrics, act=act_ok, acc=acc_ok)
 
 
+def _audited_client_raw_files(rp: Path) -> set[str] | None:
+    """When `audit_receipt.json` has a non-empty `files_sha256`, scope `client_raw/` scoring inputs."""
+    ap = rp / "audit_receipt.json"
+    if not ap.is_file():
+        return None
+    rdata, rerr = _load_obj(ap)
+    if rerr is not None or rdata is None:
+        return None
+    fsha = rdata.get("files_sha256")
+    if not isinstance(fsha, dict) or not fsha:
+        return None
+    out: set[str] = set()
+    for k in fsha:
+        if not isinstance(k, str) or not (s := k.strip().replace("\\", "/")):
+            continue
+        norm = Path(s).as_posix()
+        if norm.startswith("client_raw/"):
+            rel = norm[len("client_raw/") :]
+            if rel and rel != ".":
+                out.add(rel)
+    return out
+
+
 def verify_formal_measurement_only(
     run_dir: Path,
     spec: dict[str, Any],
 ) -> C.BundleVerificationResult:
-    """Verify formal benchmark raw measurement & contract without inspecting `audit_receipt.json`."""
+    """Verify formal benchmark raw measurement & contract (scoping `client_raw/` to audited files if present)."""
     rp = Path(run_dir)
     v, exp_dev, commit_c = [], _exp_devs(spec), ""
     meta, merr = _load_obj(rp / "meta_and_git.json")
@@ -2131,8 +2277,13 @@ def verify_formal_measurement_only(
     if exp_dev <= 0:
         return _bres(v + ["physical_device_count must be > 0"], _G15, commit_c)
     craw = rp / "client_raw" if (rp / "client_raw").is_dir() else rp
+    allowed_rel_files = _audited_client_raw_files(rp)
     try:
-        export = parse_aiperf_export(craw, physical_device_count=exp_dev)
+        export = parse_aiperf_export(
+            craw,
+            physical_device_count=exp_dev,
+            allowed_rel_files=allowed_rel_files,
+        )
     except C.AdapterSchemaError as exc:
         return _bres(v + [f"adapter error ({exc.code}): {exc.detail}"], _G15, commit_c, exp_dev)
     rep_dev = _fpos((run_inv, meta), "physical_device_count")
