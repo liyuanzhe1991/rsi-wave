@@ -1341,7 +1341,7 @@ def test_unified_used_gpu_denominator_across_all_stages(tmp_path: Path) -> None:
         },
         violations=v_cheat,
     )
-    assert v_cheat and "declared used_gpus=16 < deployed topology GPUs (24)" in v_cheat[0]
+    assert v_cheat and "< deployed topology GPUs (24)" in v_cheat[0]
 
     # 4. Sub-node 4-GPU TP4 run on 1 8-GPU node (explicit used_gpus=4) -> divides by 4!
     v_sub: list[str] = []

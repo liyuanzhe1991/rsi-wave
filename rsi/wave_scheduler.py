@@ -19,7 +19,6 @@ from pathlib import Path
 from typing import Any
 
 from rsi import contracts as C
-from rsi import state_store as SS
 from rsi import verifier
 from rsi.agent_runner import _maybe_await, _repo_root_default, _validate_task_id
 
@@ -830,11 +829,9 @@ async def execute_wave(
         sok = sess is None or (sess.status == "COMPLETED" and sess.exit_code == 0)
         wst = str(wd.get("status", "")).strip().upper() if wd is not None else ""
         if role == C.ROLE_WORKER:
-            SS.atomic_write_json(
-                tdir / "lease_scope.json",
-                {"leased_nodes": list(pool.nodes), "devices_per_node": pool.devices_per_node},
+            vb = verifier.verify_bundle(
+                tdir, espec, els, mode="module_bench", case_dir=cdir, leased_nodes=pool.nodes
             )
-            vb = verifier.verify_bundle(tdir, espec, els, mode="module_bench", case_dir=cdir)
             ok = sok and wd is not None and wst in _WORKER_PASS and vb.passed
         elif role == C.ROLE_PROFILER:
             ok = sok and _verify_profiler_deliverable(

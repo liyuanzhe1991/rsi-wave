@@ -914,61 +914,51 @@ def resolve_used_device_count(
                 break
 
     req_nc = _fpos(dicts, "used_node_count node_count_requested")
-    if used_nodes:
-        node_cap = len(used_nodes) * dpn
-    elif req_nc is not None:
-        node_cap = int(req_nc) * dpn
-    else:
-        node_cap = ceil_gpus
-
-    pool_cand = _resolve_locked_pool(*dicts)
-    if pool_cand is None:
-        for s in dicts:
-            if isinstance(pc := s.get("pool_config"), Mapping) and pc:
-                pool_cand = dict(pc)
-                break
+    node_cap = (
+        len(used_nodes) * dpn
+        if used_nodes
+        else (int(req_nc) * dpn if req_nc is not None else ceil_gpus)
+    )
+    pool_cand = _resolve_locked_pool(*dicts) or next(
+        (dict(pc) for s in dicts if isinstance(pc := s.get("pool_config"), Mapping) and pc), None
+    )
     pd_gpus = _min_pd_gpus(pool_cand)
-    min_req_gpus = max(
+    min_req = max(
         (x for x in (rt_min, pd_gpus, _min_inst_gpus(pool_cand)) if x is not None), default=None
     )
+    exp_u = (
+        int(f) if (f := _fpos(dicts, "used_gpus physical_device_count_bench")) is not None else None
+    )
 
-    exp_used_f = _fpos(dicts, "used_gpus deployed_gpus physical_device_count_bench")
-    exp_used = int(exp_used_f) if exp_used_f is not None else None
-    if exp_used is not None:
-        if rt_deployed is not None and exp_used != rt_deployed and violations is not None:
-            violations.append(
-                f"declared used_gpus={exp_used} != runtime deployed GPUs ({rt_deployed})"
+    if (
+        exp_u is not None
+        and rt_deployed is not None
+        and exp_u != rt_deployed
+        and violations is not None
+    ):
+        violations.append(f"declared used_gpus={exp_u} != runtime deployed GPUs ({rt_deployed})")
+    eff = next(
+        (
+            x
+            for x in (
+                rt_deployed,
+                exp_u,
+                pd_gpus,
+                node_cap if (used_nodes or req_nc is not None) else None,
+                ceil_gpus,
             )
-        elif min_req_gpus is not None and exp_used < min_req_gpus and violations is not None:
-            violations.append(
-                f"declared used_gpus={exp_used} < deployed topology GPUs ({min_req_gpus})"
-            )
-        if node_cap > 0 and exp_used > node_cap and violations is not None:
-            violations.append(f"declared used_gpus={exp_used} > leased node capacity ({node_cap})")
-        eff = rt_deployed if rt_deployed is not None else exp_used
-    elif rt_deployed is not None:
-        if node_cap > 0 and rt_deployed > node_cap and violations is not None:
-            violations.append(f"runtime deployed GPUs ({rt_deployed}) > node capacity ({node_cap})")
-        eff = rt_deployed
-    elif pd_gpus is not None:
-        if min_req_gpus is not None and pd_gpus < min_req_gpus and violations is not None:
-            violations.append(f"declared P+D GPUs ({pd_gpus}) < runtime GPUs ({min_req_gpus})")
-        if node_cap > 0 and pd_gpus > node_cap and violations is not None:
-            violations.append(f"deployed P+D GPUs ({pd_gpus}) > leased node capacity ({node_cap})")
-        eff = pd_gpus
-    elif used_nodes or req_nc is not None:
-        if min_req_gpus is not None and node_cap < min_req_gpus and violations is not None:
-            violations.append(f"leased node capacity ({node_cap}) < runtime GPUs ({min_req_gpus})")
-        eff = node_cap
-    elif rt_min is not None and rt_min > ceil_gpus and violations is not None:
-        violations.append(f"runtime GPUs ({rt_min}) > ceiling ({ceil_gpus})")
-        eff = rt_min
-    else:
-        eff = ceil_gpus
-
-    if ceil_gpus > 0 and eff > ceil_gpus and violations is not None:
-        violations.append(f"used GPU count ({eff}) exceeds allowed ceiling ({ceil_gpus})")
-    return eff if eff > 0 else ceil_gpus
+            if x is not None and x > 0
+        ),
+        ceil_gpus,
+    )
+    chk_low = exp_u if exp_u is not None else eff
+    if min_req is not None and chk_low < min_req and violations is not None:
+        violations.append(f"used GPUs ({chk_low}) < deployed topology GPUs ({min_req})")
+    cap = min(x for x in (node_cap, ceil_gpus) if x > 0) if (node_cap > 0 or ceil_gpus > 0) else 0
+    chk_high = max(eff, exp_u or 0)
+    if cap > 0 and chk_high > cap and violations is not None:
+        violations.append(f"used GPUs ({chk_high}) exceeds allowed capacity ({cap})")
+    return eff
 
 
 def _chk_mismatch_conc(comp: dict[str, Any] | None) -> list[str]:
@@ -1788,7 +1778,11 @@ def recompute_from_export_dir(
 
 
 def _verify_module_bench(
-    rp: Path, spec: dict[str, Any], loop_state: dict[str, Any], cp: Path
+    rp: Path,
+    spec: dict[str, Any],
+    loop_state: dict[str, Any],
+    cp: Path,
+    leased_nodes: Sequence[str] | None = None,
 ) -> C.BundleVerificationResult:
     v, commit_c, metrics = [], "", {}
     act_ok, acc_ok, gate = True, True, None
@@ -1809,18 +1803,10 @@ def _verify_module_bench(
     if ld[1] is not None:
         v.append("launch_delta.json invalid/missing")
     wm_t = _load_wave_task(rp, wr)
-    lscope = _load_obj(rp / "lease_scope.json")[0]
-    leased_ns = (
-        [str(x).strip() for x in lscope["leased_nodes"] if str(x).strip()]
-        if isinstance(lscope, dict) and isinstance(lscope.get("leased_nodes"), list)
-        else None
-    )
+    leased_ns = [str(x).strip() for x in leased_nodes if str(x).strip()] if leased_nodes else None
     t_spec, cl_spec = as_dict(spec.get("target")), as_dict(spec.get("cluster"))
     dpn_m = (
-        _pos_int((lscope or {}).get("devices_per_node"))
-        or _pos_int(t_spec.get("devices_per_node"))
-        or _pos_int(cl_spec.get("devices_per_node"))
-        or 1
+        _pos_int(t_spec.get("devices_per_node")) or _pos_int(cl_spec.get("devices_per_node")) or 1
     )
     req_m = (
         _pos_int((wm_t or {}).get("node_count_requested")) if isinstance(wm_t, Mapping) else None
@@ -2543,11 +2529,12 @@ def verify_bundle(
     *,
     mode: Literal["module_bench", "s3_gate", "formal_e2e"],
     case_dir: Path,
+    leased_nodes: Sequence[str] | None = None,
 ) -> C.BundleVerificationResult:
     """Verify a run directory under `module_bench`, `s3_gate`, or `formal_e2e` mode."""
     rp, cp = Path(run_dir), Path(case_dir)
     if mode == "module_bench":
-        return _verify_module_bench(rp, spec, loop_state, cp)
+        return _verify_module_bench(rp, spec, loop_state, cp, leased_nodes=leased_nodes)
     if mode == "s3_gate":
         return _verify_s3_gate(rp, spec, loop_state, cp)
     if mode != "formal_e2e":
