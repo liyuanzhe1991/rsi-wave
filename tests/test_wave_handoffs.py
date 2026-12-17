@@ -466,14 +466,17 @@ def test_s2_invalid_accuracy_exemption_is_not_dispatched(tmp_path: Path, flag: s
     assert not (h.case_dir / "rounds/r1/attempt_1/wave_manifest.planned.json").exists()
 
 
-def test_s2_reused_task_id_keeps_historical_capacity_and_reviewed_delivery(tmp_path: Path) -> None:
+def _setup_reused_task(
+    tmp_path: Path, first_round_nodes: int
+) -> tuple[FakeClusterHarness, _Spy, Callable[[int], str]]:
     async def agent(req, orig):
         res = await orig(req)
         if req["task_id"].endswith("_architect_plan"):
             path = Path(req["output_paths"][0])
             plan = read_json(path)
             plan["tasks"][0].update(
-                task_id="decode", node_count_requested=2 if plan["round"] == 1 else 1
+                task_id="decode",
+                node_count_requested=first_round_nodes if plan["round"] == 1 else 1,
             )
             write_json(path, plan)
         return res
@@ -485,6 +488,31 @@ def test_s2_reused_task_id_keeps_historical_capacity_and_reviewed_delivery(tmp_p
             daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=n)
         ).final_stage
 
+    return h, spy, advance
+
+
+def test_s2_reused_task_id_does_not_inherit_previous_attempt_quarantine(tmp_path: Path) -> None:
+    h, _, advance = _setup_reused_task(tmp_path, first_round_nodes=1)
+    assert advance(1) == C.S2_OPTIMIZE
+    h.shelve_task_ids.add("decode")
+    h.nodes["node-01"].health_ok = False
+    assert advance(1) == C.S2_OPTIMIZE
+    feedback = read_json(h.case_dir / "rounds/r1/attempt_1/s2_wave_feedback.json")
+    assert feedback["succeeded"] == ["decode"]
+    isolated = WS.node_leases(h.case_dir)
+    assert isolated["node-01"]["status"] == "QUARANTINED"
+
+    h.shelve_task_ids.clear()
+    assert advance(1) == C.S3_INTEGRATE
+    assert [i.allowed_nodes for i in h.invocations if i.task_id == "decode"] == [
+        ["node-01"],
+        ["node-02"],
+    ]
+    assert WS.node_leases(h.case_dir) == isolated
+
+
+def test_s2_reused_task_id_keeps_historical_capacity_and_reviewed_delivery(tmp_path: Path) -> None:
+    h, spy, advance = _setup_reused_task(tmp_path, first_round_nodes=2)
     assert advance(5) == C.S3_INTEGRATE
     reports = [
         h.case_dir / f"rounds/r{r}/attempt_1/module_runs/decode/worker_result.json" for r in (1, 2)
@@ -588,6 +616,12 @@ while not Path(__file__).with_name('release').exists():
                 break
         assert time.monotonic() < deadline
         time.sleep(0.02)
+    # The lock is free, but this same execution still needs a successful cleanup.
+    h.nodes[_NODES[0]].health_ok = False
+    with pytest.raises(C.GateError) as error:
+        resume()
+    assert error.value.gate_code == _G08 and marker.exists() and old not in spy.dispatched
+    h.set_node_clean(_NODES[0])
     assert resume().final_stage == C.S3_INTEGRATE
     assert spy.dispatched.count(old) == spy.dispatched.count(other) == 1
     assert [tag for tag, _, _ in spy.clean].count(lease["run_tag"]) == 2

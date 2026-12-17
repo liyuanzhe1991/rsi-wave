@@ -2655,20 +2655,21 @@ async def run_s2_wave(
             ctx.save()
 
         with WS.lock_wave_tasks(cdir, rem) as locks:
-            # A surviving CLI still owns its files and nodes. Reap only this attempt's exited owners.
+            # Worktree locks span attempts, but a lease belongs to one execution.
+            locked_runs = {(tid, WS.wave_run_tag(cdir, rdir, tid)) for tid in locks}
             held = WS.node_leases(cdir)
-            owners = {
+            leased = {
                 (e["task_id"], e["run_tag"]) for e in held.values() if e["status"] == "LEASED"
             }
-            for tid, tag in owners:
-                if tid in locks and tag == WS.wave_run_tag(cdir, rdir, tid):
-                    logs = mr_root / tid / "engine_logs"
-                    if logs.is_symlink() or logs.parent.is_symlink():
-                        raise C.GateError(_G15, f"Invalid module path: {logs}")
-                    await ctx.finish_lease(tid, tag, logs)
+            for tid, tag in locked_runs & leased:
+                logs = mr_root / tid / "engine_logs"
+                if logs.is_symlink() or logs.parent.is_symlink():
+                    raise C.GateError(_G15, f"Invalid module path: {logs}")
+                await ctx.finish_lease(tid, tag, logs)
             q_set.update(ls.get("quarantined_nodes") or ())
             held = WS.node_leases(cdir)
-            eligible = locks.keys() - {e["task_id"] for e in held.values()}
+            held_runs = {(e["task_id"], e["run_tag"]) for e in held.values()}
+            eligible = {tid for tid, _ in locked_runs - held_runs}
             blocked = {t["task_id"] for t in rem} - eligible
             rem = [t for t in rem if t["task_id"] in eligible]
             while rem:
