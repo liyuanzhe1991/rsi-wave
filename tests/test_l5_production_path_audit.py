@@ -832,12 +832,13 @@ def test_rev03_default_executor_live_cache_zero_and_no_fabricated_clean(tmp_path
         bench_b = bundle_b / "client_bench.sh"
         launch_b.write_text(
             "#!/usr/bin/env bash\n"
-            f'echo \'["http://127.0.0.1:{port}"]\' > "$RSI_HEALTH_ENDPOINTS_FILE"\n',
+            f'echo \'["http://127.0.0.1:{port}"]\' > "$RSI_HEALTH_ENDPOINTS_FILE"\n'
+            'echo \'{"used_gpus":8}\' > "$RSI_EFFECTIVE_CONFIG_FILE"\n',
             encoding="utf-8",
         )
         raw_b = tmp_path / "synth_raw_b"
         write_aiperf_export(
-            raw_b, tok_s_per_unit=60.0, physical_device_count=16, concurrency=8, duration_s=12.0
+            raw_b, tok_s_per_unit=60.0, physical_device_count=8, concurrency=8, duration_s=12.0
         )
         bench_b.write_text(
             f'#!/usr/bin/env bash\ncp -R {raw_b}/* "$RSI_CLIENT_RAW_DIR/"\n',
@@ -875,6 +876,7 @@ def test_rev03_default_executor_live_cache_zero_and_no_fabricated_clean(tmp_path
         )
         assert flushed["called"] is True
         assert v_res_b.passed is True, v_res_b.violations
+        assert v_res_b.physical_device_count == 8 and v_res_b.metrics["tok_s_per_unit"] == 60
         assert not ls_b.get("quarantined_nodes")
     finally:
         srv.shutdown()
@@ -1292,6 +1294,7 @@ def test_rev06_pre_audit_interrupt_resumes_audit_without_double_bench(tmp_path: 
             physical_device_count=16,
             concurrency=16,
             duration_s=12.0,
+            scenario=spec["benchmark"]["scenario"],
         )
         state_store.atomic_write_json(
             rdir / "meta_and_git.json",
@@ -2995,6 +2998,7 @@ def test_pr3_e2e_default_launcher_to_audit_champion_and_s2_sizing(tmp_path: Path
         raw_24 = tmp_path / "raw_24"
         write_aiperf_export(
             raw_24,
+            scenario=spec["benchmark"]["scenario"],
             tok_s_per_unit=120.0,
             physical_device_count=24,
             concurrency=16,
@@ -3094,6 +3098,7 @@ def test_pr3_e2e_default_launcher_to_audit_champion_and_s2_sizing(tmp_path: Path
         raw_2160 = tmp_path / "raw_2160"
         write_aiperf_export(
             raw_2160,
+            scenario=spec["benchmark"]["scenario"],
             tok_s_per_unit=90.0,
             physical_device_count=24,
             concurrency=16,
@@ -3264,6 +3269,40 @@ def test_pr3_e2e_default_launcher_to_audit_champion_and_s2_sizing(tmp_path: Path
                 )
             )
         assert not bad_marker.exists()
+
+        # Even when the topology matches, the runtime cannot shrink the selected deployment.
+        s4 = case_dir / "rounds/r1/attempt_3/s4_run"
+        (s4 / "engine_logs").mkdir(parents=True)
+        bl.write_text(
+            "#!/usr/bin/env bash\nset -e\n"
+            f'echo \'["http://127.0.0.1:{port}"]\' > "$RSI_HEALTH_ENDPOINTS_FILE"\n'
+            'echo \'{"pool_config":{"tp":8},"used_gpus":8}\' > "$RSI_EFFECTIVE_CONFIG_FILE"\n',
+            "utf-8",
+        )
+        with pytest.raises(C.GateError, match="device count"):
+            asyncio.run(
+                daemon._default_formal_script_runner(
+                    case_dir=case_dir,
+                    bundle_dir=bad_b,
+                    run_dir=s4,
+                    launch_script=bl,
+                    bench_script=bb,
+                    manifest={
+                        "nodes": ["node-0", "node-1"],
+                        "locked_operating_point": {
+                            "pool_config": {"tp": 8},
+                            "candidate_concurrency": 16,
+                        },
+                    },
+                    spec=spec,
+                    commit_c=base_sha,
+                    run_id="changed_deployment",
+                    nodes=["node-0", "node-1"],
+                    physical_device_count=16,
+                    fenv={},
+                )
+            )
+        assert not (s4 / "run_invocation.json").exists() and not bad_marker.exists()
 
         # 3. S2 isolated single-variable checks + recon omitting devices_per_node (inherits 8 from spec),
         #    plus parallel RoundSizing start and next-round S2 calibration seeing ONLY verified `w_good`:

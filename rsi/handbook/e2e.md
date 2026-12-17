@@ -92,5 +92,5 @@
 字段定义见当前派单。表中的脚本名为默认值；若清单指定其他路径，统一使用包内实际路径并为两份脚本提供 `sha256_checksums`，不要另造默认副本。核对时注意各阶段的数据来源：
 
 - `handoff_manifest.json`：`commit_sha` 和脚本摘要来自本次构建，`nodes` 与 `used_gpus` 来自实际部署。S1 可运行时提供原装运行点；S3 的 `merged_task_ids` 与获批任务集一致，`locked_operating_point` 由 Python 在实测选点后写入。
-- `abba_verdict.json`：每次试次按实际执行顺序记录，`physical_device_count` 取该臂实际部署的物理设备数，`raw_sha256` 和 `workload_sha256` 分别来自独立原始导出和实际生效的负载。恢复时只追加派单指定的缺失点。
+- `abba_verdict.json`：每次试次按实际执行顺序记录，`physical_device_count` 取该臂实际部署的物理设备数，`raw_sha256` 取独立原始导出的文件摘要。同次部署的 `effective_config.json` 和 `health_endpoints.json`（如有）放进该试次的原件目录。`workload_sha256` 由 Python 从各试次一致的实际负载生成，不手填。恢复时只追加派单指定的缺失点。
 - `failure_receipt.json`：按派单中的失败事实提交可复核的日志或原始导出路径和观测，不推测失败码。

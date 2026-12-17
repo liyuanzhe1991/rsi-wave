@@ -1027,15 +1027,10 @@ def _extract_phases(
             for fkey, cval in cli_p.items():
                 if cval is None:
                     continue
-                if fkey == "grace_period" and cval == "inf" and fkey not in pp:
-                    pp[fkey] = "inf"
-                    continue
-                if fkey not in pp or not C.json_equal(pp[fkey], cval):
-                    raise C.AdapterSchemaError(
-                        SCHEMA_CONFLICTING_WORKLOAD,
-                        f"Conflicting workload 'phases[{pi}].{fkey}': "
-                        f"input_config={pp.get(fkey)!r} vs cli={cval!r}",
-                    )
+                _merge_val(
+                    f"phases[{pi}].{fkey}",
+                    [("input_config", pp.setdefault(fkey, cval)), ("cli", cval)],
+                )
             norm_phases[pi] = {k: pp[k] for k in sorted(pp)}
         return [p for p in norm_phases if p]
 
@@ -1182,19 +1177,14 @@ def _extract_workload(
             SCHEMA_INVALID_WORKLOAD,
             f"Invalid input_config.endpoint.extra type: {type(raw_extra).__name__}",
         )
-    if isinstance(raw_extra, dict):
-        canon_extra = _canon_val(raw_extra, "input_config.endpoint.extra", drop_none=False)
-        for ek, ev in cli_extra.items():
-            if ek not in canon_extra or not C.json_equal(canon_extra[ek], ev):
-                raise C.AdapterSchemaError(
-                    SCHEMA_CONFLICTING_WORKLOAD,
-                    f"Conflicting workload 'extra_inputs[{ek!r}]': "
-                    f"input_config.endpoint.extra={canon_extra.get(ek)!r} vs cli={ev!r}",
-                )
-        if canon_extra:
-            out["extra_inputs"] = canon_extra
-    elif cli_extra:
-        out["extra_inputs"] = {k: cli_extra[k] for k in sorted(cli_extra)}
+    extra = _canon_val(raw_extra or {}, "input_config.endpoint.extra", drop_none=False)
+    for key, value in cli_extra.items():
+        _merge_val(
+            f"extra_inputs[{key!r}]",
+            [("input_config.endpoint.extra", extra.setdefault(key, value)), ("cli", value)],
+        )
+    if extra:
+        out["extra_inputs"] = extra
 
     # 4. phases (declared duration/request_count/grace_period/etc., excluding concurrency & run info)
     if norm_phases := _extract_phases(ic, lg, bm, cli_src):

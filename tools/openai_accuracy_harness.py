@@ -36,9 +36,11 @@ from rsi.verifier import (
     DEFAULT_ZLIB_RATIO_THRESHOLD,
     compute_zlib_ratio,
     evaluate_gold_correct,
+    index_question_rows,
+    resolve_locked_question_set,
 )
+from rsi.verifier import question_gold as _gold
 
-_GOLD_KEYS = ("gold_answer", "expected_answer", "gold_label", "answer")
 EXIT_G14 = 13
 
 
@@ -51,47 +53,44 @@ def _parse_bool(val: str | bool) -> bool:
     raise argparse.ArgumentTypeError(f"Invalid boolean value: {val!r}")
 
 
-def _gold(q: dict[str, Any]) -> Any:
-    return next((q[k] for k in _GOLD_KEYS if q.get(k) is not None), None)
-
-
 def _load_jsonl(path: Path) -> list[dict[str, Any]]:
     with path.open("r", encoding="utf-8") as fh:
         return [json.loads(ln) for ln in fh if ln.strip()]
 
 
-def _load_dataset(dataset: Path | None, subset_lock: Path | None) -> list[dict[str, Any]]:
+def _load_dataset(
+    dataset: Path | None, subset_lock: Path | None, mode: str, errors: list[str]
+) -> tuple[list[dict[str, Any]], int]:
+    lock = {}
     if subset_lock is not None:
-        if subset_lock.suffix == ".jsonl":
-            return _load_jsonl(subset_lock)
-        doc = json.loads(subset_lock.read_text(encoding="utf-8"))
-        if isinstance(doc, list):
-            return doc
-        if isinstance(doc, dict):
-            g_keys = ("gold_labels", "gold_answers", "expected_answers", "answers")
-            golds = {
-                str(k): v
-                for gk in g_keys
-                if isinstance(doc.get(gk), dict)
-                for k, v in doc[gk].items()
-                if v is not None
-            }
-            qs = doc["questions"] if isinstance(doc.get("questions"), list) else None
-            if qs is None and doc.get("dataset_path"):
-                qs = _load_jsonl(Path(doc["dataset_path"]))
-            if qs is not None:
-                if not golds:
-                    return qs
-                out = []
-                for q in (dict(x) for x in qs if isinstance(x, dict)):
-                    qid = str(q.get("question_id") or q.get("qid") or q.get("id") or "").strip()
-                    if qid and _gold(q) is None and qid in golds:
-                        q["gold_answer"] = golds[qid]
-                    out.append(q)
-                return out
+        doc = (
+            _load_jsonl(subset_lock)
+            if subset_lock.suffix == ".jsonl"
+            else json.loads(subset_lock.read_text(encoding="utf-8"))
+        )
+        lock = {"questions": doc} if isinstance(doc, list) else doc
     if dataset is not None:
-        return _load_jsonl(dataset)
-    raise ValueError("Either --subset-lock or --dataset must be provided.")
+        rows = _load_jsonl(dataset)
+    elif isinstance(lock.get("questions"), list):
+        rows = lock["questions"]
+    elif lock.get("dataset_path"):
+        rows = _load_jsonl(Path(lock["dataset_path"]))
+    else:
+        raise ValueError("Either --subset-lock or --dataset must be provided.")
+
+    by_id = index_question_rows(rows, "dataset", errors)
+    ids, gold = resolve_locked_question_set(lock, is_full=mode != "min")
+    ids = ids or list(by_id)
+    questions = []
+    for qid in ids:
+        if qid not in by_id:
+            errors.append(f"dataset missing locked question {qid}")
+            continue
+        question = by_id[qid] | {"question_id": qid}
+        if qid in gold and _gold(question) is None:
+            question["gold_answer"] = gold[qid]
+        questions.append(question)
+    return questions, len(ids)
 
 
 def _query_http(
@@ -224,23 +223,27 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"error": err}), file=sys.stderr)
         return 2
 
-    questions = _load_dataset(args.dataset, args.subset_lock)
+    results, viols = [], []
+    questions, total = _load_dataset(args.dataset, args.subset_lock, args.mode, viols)
+    if not total:
+        viols.append("empty question dataset")
     base_rows = _load_jsonl(args.baseline_jsonl) if args.baseline_jsonl else ()
     cand_rows = _load_jsonl(args.candidates_jsonl) if args.candidates_jsonl else ()
-    base_map = {str(r["question_id"]): r for r in base_rows}
-    cand_map = {str(r["question_id"]): r for r in cand_rows}
+    base_map = index_question_rows(base_rows, "baseline", viols)
+    cand_map = index_question_rows(cand_rows, "candidate", viols)
     cancelled = [False]
     prev_term = signal.signal(signal.SIGTERM, lambda _s, _f: cancelled.__setitem__(0, True))
     prev_int = signal.signal(signal.SIGINT, lambda _s, _f: cancelled.__setitem__(0, True))
-    results, viols = [], []
     try:
         if args.candidates_jsonl is not None:
             for q in questions:
                 if cancelled[0]:
                     break
                 qid = str(q["question_id"])
-                cand = cand_map.get(qid, {"question_id": qid, "error": "missing_candidate"})
-                results.append(_eval_one(q, cand, args, viols))
+                if qid not in cand_map:
+                    viols.append(f"candidate missing question {qid}")
+                    continue
+                results.append(_eval_one(q, cand_map[qid], args, viols))
         else:
             max_workers = max(1, args.concurrency)
 
@@ -299,7 +302,8 @@ def main(argv: list[str] | None = None) -> int:
     paired = base_ok = cand_ok = long_tot = long_loss = z_new = z_tot = px_err = 0
     min_dec: int | None = None
     tau_samples: list[float] = []
-    for rec in results:
+    answered = index_question_rows(results, "candidate", viols)
+    for rec in answered.values():
         qid, c_ok, d_tok = rec["question_id"], rec["correct"] is True, int(rec["decode_tokens"])
         q = q_map.get(qid, {})
         cand_ok, z_tot = cand_ok + int(c_ok), z_tot + int(rec["is_repetition"] is True)
@@ -333,7 +337,9 @@ def main(argv: list[str] | None = None) -> int:
             ):
                 px_err += 1
 
-    n_res = len(results)
+    n_res = len(answered)
+    if not cancelled[0] and args.baseline_jsonl and paired != n_res:
+        viols.append(f"baseline missing {n_res - paired} candidate answer(s)")
     fallback_rel = 1.0 if cand_ok == 0 and paired == 0 else float(cand_ok)
     rel = (cand_ok / base_ok) if base_ok > 0 else fallback_rel
     tau_mean = round(sum(tau_samples) / len(tau_samples), 6) if tau_samples else None
@@ -342,7 +348,7 @@ def main(argv: list[str] | None = None) -> int:
         "run_tag": run_tag,
         "mode": args.mode,
         "ignore_eos": args.ignore_eos,
-        "total_questions": len(questions),
+        "total_questions": total,
         "evaluated_questions": n_res,
         "paired_questions": paired,
         "base_correct": base_ok,
@@ -358,7 +364,7 @@ def main(argv: list[str] | None = None) -> int:
         "natural_tau_mean": tau_mean,
         "natural_tau": tau_mean,
         "pixelwise_mismatches": px_err,
-        "is_complete": not cancelled[0] and n_res == len(questions),
+        "is_complete": not cancelled[0] and not viols and n_res == total,
         "was_cancelled": cancelled[0],
         "gate_code": "G14_ACCURACY_OR_TAU_FAILED" if viols else None,
         "violations": viols,

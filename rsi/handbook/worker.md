@@ -73,6 +73,6 @@
   - `accuracy_min.jsonl`（正向交付且 `pixelwise_exact: false` 时必填）。
 - **完成判据与资格分离**：正向合流候选须满足 `python3 -m rsi verify-bundle --case <case_id> --mode module_bench --dir <task_run_dir>` 退出码为 `0`（`G13` 与 `G14` 均通过）且节点设备归零；`status: "FAIL"` 的完整负向报告同样可作为完整交付交 `architect` 评审，但绝不具备 `S3` 合流资格（`worker` 自评不授予合流权，最终合流由 `architect` 在 `wave_manifest.json` 逐任务给出 `APPROVED_FOR_S3` / `SHELVED` 裁决）。
 
-`worker_result.json` 使用派单中的字段定义。任务身份来自当前工单；并发和吞吐来自本次实测，不能用目标值代填。
+`worker_result.json` 使用派单中的字段定义。任务身份来自当前工单；并发和吞吐来自本次实测，不能用目标值代填。无可比基准时只报候选绝对吞吐；引用历史基准时注明来源，不把参考增幅当作同条件实测收益。
 
 字段约束：正向性能交付中 `base_commit_sha` 与 `result_commit_sha` 为 40 位 hex、`performance_summary` 须有 `client_raw/` 原件支撑；`status` 仅限 `"PASS" | "FAIL"`（负向报告提交 `status: "FAIL"`、事实原因与 `counter_evidence` 即可，不编造 `performance_summary` 或虚假提交）；`pixelwise_exact` 为严格 `bool`，必须与 `wave_manifest.json` 任务卡声明一致，严禁篡改自证；`activation_verified` 为严格 `bool`；`activation_proof` 保持四字段结构，且真实证据必须落在 `engine_logs/` 或服务端导出中，微内核绝不采信 `worker_result.json` 自填计数器；无反证时 `counter_evidence` 置为 `null` 或省略，有反证时如实填报观测路径、源码行号与复现依据。

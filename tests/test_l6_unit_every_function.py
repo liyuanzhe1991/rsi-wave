@@ -2204,6 +2204,29 @@ class TestManagedClusterExecUnit:
         assert was_to_int is False
         assert rc_int != 0
 
+    @pytest.mark.parametrize("via_jump", [False, True])
+    def test_ssh_delivers_entire_command_to_node(self, tmp_path: Path, via_jump: bool) -> None:
+        # Like ssh, rejoin argv after the destination, then run it under that host's shell.
+        ssh = tmp_path / "ssh"
+        ssh.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = -F ]; then shift 2; fi\n'
+            'export SITE="$1"; shift\n'
+            'exec /bin/sh -c "$*"\n'
+        )
+        ssh.chmod(0o700)
+        ps = tmp_path / "ps"
+        ps.write_text('#!/bin/sh\n[ "$SITE" = target ] || exit 1\necho "99 1 bench $TEST_TAG"\n')
+        ps.chmod(0o700)
+        template = (f"{ssh} relay " if via_jump else "") + f"{ssh} -F config {{node}} {{cmd}}"
+        env = dict(os.environ, PATH=f"{tmp_path}:/usr/bin:/bin", TEST_TAG="live-instance")
+        ctx = mce._Ctx(["target"], template, env, "live-instance", "case")
+        result = ctx.run("target", 'echo "$SITE"; printf \'%s\' "$SITE"')
+        assert result.returncode == 0 and result.stdout == "target\ntarget"
+        assert ctx.probe_active(None) == (True, True)
+        ctx.run_tag = "other-instance"
+        assert ctx.probe_active(None) == (False, True)
+
     def test_pull_logs_cleanup_probe_devices_and_probe_active(self, tmp_path: Path) -> None:
         # 1) Remote jump without pull_tpl -> logs_pulled=False
         remote_ctx = mce._Ctx(["n0"], "bash -c {cmd}", dict(os.environ), "rt_rem", "c1")
@@ -2479,6 +2502,79 @@ class TestManagedClusterExecUnit:
 
 
 class TestOpenaiAccuracyHarnessUnit:
+    @pytest.mark.parametrize(
+        ("mode", "source", "missing"),
+        [
+            ("min", "questions", None),
+            ("min", "dataset_path", None),
+            ("min", "dataset", None),
+            ("full", "questions", None),
+            ("min", "dataset", "question"),
+            ("min", "questions", "candidate"),
+            ("min", "questions", "baseline"),
+            ("full", "questions", "candidate"),
+        ],
+    )
+    def test_locked_questions_and_actual_pairs(self, tmp_path, mode, source, missing):
+        ids = ["q1", "q2", "q3", "q4"]
+        lock = {
+            "full_subset_ids": ids,
+            "min_subset_ids": ids[1::2],
+            "gold_labels": dict.fromkeys(ids, "42"),
+        }
+        expected = lock[f"{mode}_subset_ids"]
+        rows = [
+            {"question_id": qid, "response_text": "Answer: 42", "decode_tokens": 3} for qid in ids
+        ]
+        dataset = rows[:-1] if missing == "question" else rows
+        args = []
+        if source == "questions":
+            lock["questions"] = dataset
+        else:
+            path = str(write_jsonl(tmp_path / "dataset.jsonl", dataset))
+            if source == "dataset":
+                args.extend(["--dataset", path])
+            else:
+                lock[source] = path
+        candidates = [r for r in rows if r["question_id"] in expected]
+        base = write_jsonl(tmp_path / "base.jsonl", rows[:-1] if missing == "baseline" else rows)
+        cand = write_jsonl(
+            tmp_path / "cand.jsonl", candidates[:-1] if missing == "candidate" else candidates
+        )
+        out, summary = tmp_path / "out.jsonl", tmp_path / "summary.json"
+        rc = oah.main(
+            [
+                *args,
+                "--mode",
+                mode,
+                "--subset-lock",
+                str(_write_json(tmp_path / "lock.json", lock)),
+                "--baseline-jsonl",
+                str(base),
+                "--candidates-jsonl",
+                str(cand),
+                "--out-jsonl",
+                str(out),
+                "--out-summary",
+                str(summary),
+            ]
+        )
+        result = read_json(summary)
+        answered = expected[:-1] if missing in ("candidate", "question") else expected
+        assert [r["question_id"] for r in read_jsonl(out)] == answered
+        assert result["total_questions"] == len(expected)
+        assert result["evaluated_questions"] == result["candidate_correct"] == len(answered)
+        assert result["paired_questions"] == len(expected) - int(missing is not None)
+        assert result["is_complete"] is (missing is None)
+        assert rc == (oah.EXIT_G14 if missing else 0)
+        gate = V.verify_paired_accuracy(out, base, lock, {}, is_full=mode == "full")
+        assert gate.passed is (missing is None)
+        assert (
+            result["gate_code"]
+            == gate.gate_code
+            == (C.G14_ACCURACY_OR_TAU_FAILED if missing else None)
+        )
+
     def test_parse_bool_gold_load_dataset_and_grade(self, tmp_path: Path) -> None:
         # _parse_bool
         for truthy in (True, "1", "true", "YES", "y"):
@@ -2494,14 +2590,20 @@ class TestOpenaiAccuracyHarnessUnit:
         assert oah._gold({}) is None
 
         # _load_dataset: jsonl lock, list lock, dict lock with gold_labels, dataset_path, --dataset, neither
+        def load(dataset, lock):
+            errors = []
+            questions, count = oah._load_dataset(dataset, lock, "sampled_eval", errors)
+            assert not errors and len(questions) == count
+            return questions
+
         jl = write_jsonl(
             tmp_path / "q.jsonl", [{"question_id": "q1", "prompt": "hi", "answer": "42"}]
         )
-        assert oah._load_dataset(None, jl)[0]["question_id"] == "q1"
-        assert oah._load_dataset(jl, None)[0]["question_id"] == "q1"
+        assert load(None, jl)[0]["question_id"] == "q1"
+        assert load(jl, None)[0]["question_id"] == "q1"
 
         list_lock = _write_json(tmp_path / "list_lock.json", [{"question_id": "q2", "prompt": "p"}])
-        assert oah._load_dataset(None, list_lock)[0]["question_id"] == "q2"
+        assert load(None, list_lock)[0]["question_id"] == "q2"
 
         dict_lock = _write_json(
             tmp_path / "dict_lock.json",
@@ -2513,16 +2615,16 @@ class TestOpenaiAccuracyHarnessUnit:
                 ],
             },
         )
-        loaded = oah._load_dataset(None, dict_lock)
+        loaded = load(None, dict_lock)
         assert loaded[0]["gold_answer"] == "42"
         assert loaded[1]["expected_answer"] == "keep_existing"
         assert "gold_answer" not in loaded[1]
 
         path_lock = _write_json(tmp_path / "path_lock.json", {"dataset_path": str(jl)})
-        assert oah._load_dataset(None, path_lock)[0]["question_id"] == "q1"
+        assert load(None, path_lock)[0]["question_id"] == "q1"
 
         with pytest.raises(ValueError, match="Either --subset-lock or --dataset"):
-            oah._load_dataset(None, None)
+            load(None, None)
 
         # _grade: matches, contradicts gold, non-bool correct, no gold fallback
         viols: list[str] = []

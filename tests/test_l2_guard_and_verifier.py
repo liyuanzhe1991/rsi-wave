@@ -1654,6 +1654,14 @@ def _assert_s1_parity(
         ),
         ("handoff_old_holder", _L_E2E, ROLE_PROFILER, "s1_profiler", _CLI_G1, False),
         (
+            "quarantined_original_owner",
+            {"gpu1": _lease("gpu1", "s1_profiler", status="QUARANTINED")},
+            ROLE_PROFILER,
+            "s1_profiler",
+            _CLI_G1,
+            False,
+        ),
+        (
             "no_run_id_compat",
             {"gpu1": _lease("gpu1", "s1_e2e_y0", run_tag="s1_y0_formal")},
             ROLE_E2E,

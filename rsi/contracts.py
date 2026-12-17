@@ -303,6 +303,7 @@ class BundleVerificationResult(SerializableMixin):
     activation_ok: bool = True
     accuracy_ok: bool = True
     violations: list[str] = field(default_factory=list)
+    workload: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -611,6 +612,7 @@ DELIVERABLE_SCHEMAS: dict[str, dict[str, Any]] = {
         "derived_fields": [
             "passed",
             "abba_verified",
+            "workload_sha256",
             "selection_method",
             "concurrency",
             "selected_concurrency",
@@ -627,9 +629,10 @@ DELIVERABLE_SCHEMAS: dict[str, dict[str, Any]] = {
                 "list[dict] (ordered E2E-submitted trials; each requires arm ['A'|'B'|'sweep'], "
                 "unique run_id, commit_sha [40-hex], concurrency [int >0], pool_config [dict], "
                 "physical_device_count [int >0], client_raw_dir [rel path under client_raw/], "
-                "raw_sha256 [64-hex], workload_sha256 [64-hex]; E2E must NOT fill selection "
+                "raw_sha256 [64-hex]; E2E must NOT fill workload_sha256, selection "
                 "or approval derived fields)"
             ),
+            "workload_sha256": "64-hex (Python-derived from the common normalized export workload)",
             "passed": "bool (Python-derived selection validity)",
             "abba_verified": "bool (Python-derived: True iff valid two-arm A/B/B/A comparison ran)",
             "selection_method": "str ('abba_direct'|'narrow_sweep', Python-derived)",

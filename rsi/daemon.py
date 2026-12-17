@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 import json
 import math
 import os
@@ -311,11 +310,23 @@ class _Ctx:
         await self.run(C.ROLE_AUDITOR, tid, inp, [ar_p], ic=ic, vcmd=vcmd)
         return ar_p, d if isinstance(d := _rjson(ar_p), dict) else None
 
-    async def formal(self, spec, bdir: Path, rdir: Path, rid: str, rnd: int, att: int):
+    async def formal(
+        self,
+        spec,
+        bdir: Path,
+        rdir: Path,
+        rid: str,
+        rnd: int,
+        att: int,
+        *,
+        selection: C.BundleVerificationResult | None = None,
+    ):
         fkw = {"bundle_dir": bdir, "run_dir": rdir, "run_id": rid, "run_tag": rid}
         fkw |= {"round_id": rnd, "attempt_id": att, "seal_root": self.sroot}
         fkw |= {"repo_root": self.rroot, "hooks": self.hooks}
-        return await _execute_six_step_formal_run(self.cdir, spec, self.ls, **fkw)
+        return await _execute_six_step_formal_run(
+            self.cdir, spec, self.ls, selection=selection, **fkw
+        )
 
 
 def _now() -> str:
@@ -431,13 +442,20 @@ def _ok(res: C.SessionResult, *req: Path, jdict: bool = False, label: str = "") 
     return ok
 
 
-async def _clean_nodes(cdir, spec, ls, nodes, rtag, elog, rroot, hooks) -> None:
-    q_set = set(ls.get("quarantined_nodes") or [])
-    ckw = {"case_id": cdir.name, "run_tag": rtag, "engine_log_dir": elog}
-    ckw |= {"quarantined_nodes": q_set, "cluster_exec_fn": hooks.cluster_exec_fn if hooks else None}
-    ckw |= {"spec": spec, "case_dir": cdir, "repo_root": rroot}
-    if (await WS.verify_node_clean_or_quarantine(nodes, **ckw)).newly_quarantined:
-        ls["quarantined_nodes"] = sorted(q_set)
+def _formal_task_id(run_id: str, round_id: int) -> str:
+    return "s1_e2e_y0" if round_id == 0 else run_id
+
+
+def _formal_client_invoked(run_dir: Path) -> bool:
+    """A pre-created directory tree alone is not evidence of a client invocation."""
+    invocation, raw = run_dir / "run_invocation.json", run_dir / "client_raw"
+    return (
+        invocation.exists()
+        or invocation.is_symlink()
+        or raw.is_symlink()
+        or (raw.exists() and not raw.is_dir())
+        or any(p.is_symlink() or not p.is_dir() for p in raw.rglob("*"))
+    )
 
 
 async def _reprobe_quarantined_nodes(
@@ -450,32 +468,31 @@ async def _reprobe_quarantined_nodes(
     sroot: Path | None = None,
 ) -> set[str]:
     """Re-probe quarantined nodes via the shared cleanup/probe evaluator; release verified clean ones."""
-    q_set = {str(n).strip() for n in (ls.get("quarantined_nodes") or []) if str(n).strip()}
+    leases = WS.node_leases(cdir)
+    isolated = {n: rec for n, rec in leases.items() if rec["status"] == "QUARANTINED"}
+    q_set = set(ls.get("quarantined_nodes") or ()) | isolated.keys()
     if not q_set:
         return q_set
-    has_exec = bool(hooks and hooks.cluster_exec_fn)
-    if not has_exec:
-        _, has_p = WS._resolve_cluster_exec_options(
-            spec=spec, case_dir=cdir, engine_log_dir=log_dir, action="probe_only"
-        )
-        if not has_p:
-            return q_set
     probe_q: set[str] = set()
-    rcpt = await WS.verify_node_clean_or_quarantine(
-        sorted(q_set),
-        case_id=cdir.name,
-        run_tag=f"{cdir.name}_reprobe",
-        engine_log_dir=log_dir,
-        quarantined_nodes=probe_q,
-        cluster_exec_fn=hooks.cluster_exec_fn if hooks else None,
-        spec=spec,
-        case_dir=cdir,
-        repo_root=rroot,
-        action="probe_only",
-    )
-    recovered = set(rcpt.clean_nodes) - set(rcpt.newly_quarantined)
-    if recovered:
-        q_set -= recovered
+    opts = {
+        "engine_log_dir": log_dir,
+        "quarantined_nodes": probe_q,
+        "cluster_exec_fn": hooks.cluster_exec_fn if hooks else None,
+        "spec": spec,
+        "repo_root": rroot,
+        "action": "probe_only",
+    }
+    for tid, tag in sorted({(rec["task_id"], rec["run_tag"]) for rec in isolated.values()}):
+        receipt = await WS.finish_node_lease(cdir, tid, tag, **opts)
+        q_set.difference_update(receipt.clean_nodes)
+    # Nodes quarantined without a lease have no narrower identity than the case.
+    if unowned := sorted(q_set - leases.keys()):
+        receipt = await WS.verify_node_clean_or_quarantine(
+            unowned, case_id=cdir.name, case_dir=cdir, run_tag=cdir.name, **opts
+        )
+        q_set.difference_update(receipt.clean_nodes)
+    q_set.update(probe_q)
+    if q_set != set(ls.get("quarantined_nodes") or ()):
         ls["quarantined_nodes"] = sorted(q_set)
         _save_seal(cdir, ls, sroot)
     return q_set
@@ -949,11 +966,6 @@ _REVIEW_MUTABLE_TASK_KEYS = frozenset(
 )
 
 
-def _canon_digest(obj: Any) -> str:
-    raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()
-
-
 def _wave_definition_fingerprint(wm: dict[str, Any]) -> str:
     """Bind the dispatch order and task definitions, excluding review decisions."""
     tasks = V.resolve_wave_tasks(wm)
@@ -965,7 +977,7 @@ def _wave_definition_fingerprint(wm: dict[str, Any]) -> str:
         {k: v for k, v in task.items() if k not in _REVIEW_MUTABLE_TASK_KEYS}
         for task in tasks.values()
     ]
-    return _canon_digest(definition)
+    return SS.canonical_digest(definition)
 
 
 def _update_frozen_attempt(
@@ -1271,7 +1283,7 @@ async def _default_formal_script_runner(
     commit_c: str,
     run_id: str,
     nodes: list[str],
-    physical_device_count: int,
+    physical_device_count: int | None,
     fenv: dict[str, str],
 ) -> None:
     """Default 6-step formal script runner: archive stale cache/endpoint files, run via disk logs."""
@@ -1293,32 +1305,13 @@ async def _default_formal_script_runner(
     eff_fenv.setdefault("RSI_EFFECTIVE_CONFIG_FILE", str(eff_f))
     penv = {**os.environ, **eff_fenv}
     timeout_s = _formal_script_timeout_s(spec)
-    raw_un = (
-        manifest.get("used_nodes")
-        if isinstance(manifest.get("used_nodes"), list)
-        else manifest.get("nodes")
-    )
-    decl_un = (
-        list(dict.fromkeys(str(x).strip() for x in raw_un if isinstance(x, str) and str(x).strip()))
-        if isinstance(raw_un, list)
-        else []
-    )
-    raw_ug = manifest.get("used_gpus", lop_d.get("used_gpus"))
-    decl_ug = (
-        int(raw_ug)
-        if isinstance(raw_ug, int) and not isinstance(raw_ug, bool) and raw_ug > 0
-        else None
-    )
+    decl_un = V.deployment_nodes(manifest)
     meta: dict[str, Any] = {"run_id": run_id, "case_id": case_dir.name, "commit_c": commit_c}
-    meta |= {
-        "commit_sha": commit_c,
-        "leased_nodes": nodes,
-        "physical_device_count": physical_device_count,
-    }
+    meta |= {"commit_sha": commit_c, "leased_nodes": nodes}
+    if physical_device_count is not None:
+        meta["physical_device_count"] = physical_device_count
     if decl_un:
         meta["used_nodes"] = decl_un
-    if decl_ug is not None:
-        meta["used_gpus"] = decl_ug
     meta |= {"bundle_dir": brel, "locked_operating_point": lop, "started_at": _now()}
     _wjson(run_dir / "meta_and_git.json", meta)
     check_stop_state(case_dir)
@@ -1326,35 +1319,28 @@ async def _default_formal_script_runner(
         launch_script, "engine_launch", elog, penv, timeout_s, case_dir=case_dir
     )
     check_stop_state(case_dir)
-    if pcv := V.verify_effective_pool_config(run_dir, lop_d):
-        msg = f"Effective runtime config mismatch after engine launch: {'; '.join(pcv)}"
-        raise C.GateError(_G15, msg, data={"violations": pcv})
-    eff_doc = _rjson(eff_f) if eff_f.is_file() else None
-    ep_doc = _rjson(ep_f) if ep_f.is_file() else None
     rt_v: list[str] = []
+    deployment = V.runtime_deployment(run_dir, rt_v)
+    rt_v.extend(V.verify_effective_pool_config(run_dir, lop_d, deployment=deployment))
     rt_pdc = V.resolve_used_device_count(
         spec,
         manifest,
-        {"used_nodes": decl_un} if decl_un else {},
         allowed_nodes=nodes,
-        runtime_sources=(eff_doc, ep_doc),
+        runtime_sources=deployment,
         violations=rt_v,
     )
+    if physical_device_count is not None and rt_pdc != physical_device_count:
+        rt_v.append(f"Runtime device count {rt_pdc} != selected {physical_device_count}")
     if rt_v:
         raise C.GateError(
             _G15,
             f"Runtime deployed GPU check failed before client launch: {'; '.join(rt_v)}",
             data={"violations": rt_v},
         )
-    physical_device_count = rt_pdc
-    meta["physical_device_count"] = rt_pdc
-    meta["used_gpus"] = rt_pdc
-    if isinstance(eff_doc, dict) and isinstance(
-        eff_ns := (eff_doc.get("used_nodes") or eff_doc.get("nodes")), list
-    ):
-        clean_ens = [str(x).strip() for x in eff_ns if isinstance(x, str) and str(x).strip()]
-        if clean_ens:
-            meta["used_nodes"] = list(dict.fromkeys(clean_ens))
+    # Y0 has no selected operating point. Its first deployment establishes the denominator.
+    meta.update(used_gpus=rt_pdc, physical_device_count=rt_pdc)
+    if used_nodes := V.deployment_nodes(deployment[0]):
+        meta["used_nodes"] = used_nodes
     _wjson(run_dir / "meta_and_git.json", meta)
     if not cz.exists() and (eps := _load_endpoints(ep_f, manifest, spec)):
         fpaths, mpath, mkeys = _cache_probe_config(spec)
@@ -1375,7 +1361,7 @@ async def _default_formal_script_runner(
         raise C.GateError(_G15, msg, data={"cache_zero_path": str(cz), "violations": zcv})
     check_stop_state(case_dir)
     inv: dict[str, Any] = {"run_id": run_id, "case_id": case_dir.name, "commit_c": commit_c}
-    inv |= {"physical_device_count": physical_device_count, "used_gpus": physical_device_count}
+    inv |= {"physical_device_count": rt_pdc, "used_gpus": rt_pdc}
     if "used_nodes" in meta:
         inv["used_nodes"] = meta["used_nodes"]
     inv |= {"script": str(bench_script.relative_to(case_dir))}
@@ -1446,6 +1432,7 @@ async def _execute_six_step_formal_run(
     seal_root: Path | None,
     repo_root: Path | None,
     hooks: DaemonHooks | None,
+    selection: C.BundleVerificationResult | None = None,
 ) -> tuple[str, dict[str, Any], C.BundleVerificationResult]:
     """Run Steps 1-6 pure-Python zero-cache formal execution with guaranteed finally cleanup."""
     if not isinstance(man := _rjson(bundle_dir / "handoff_manifest.json"), dict):
@@ -1454,19 +1441,13 @@ async def _execute_six_step_formal_run(
     lp, bp = V.verified_bundle_scripts(bundle_dir, man)
     elog, craw = run_dir / "engine_logs", run_dir / "client_raw"
     elog.mkdir(parents=True, exist_ok=True)
-    craw.mkdir(parents=True, exist_ok=True)
     rroot = (repo_root or _repo_root_default()).resolve()
     q_set = await _reprobe_quarantined_nodes(
         case_dir, spec, loop_state, rroot, hooks, elog, seal_root
     )
     contract_nodes = _nodes(spec, _verified_recon(case_dir))
     healthy_nodes = _available_nodes(contract_nodes, loop_state)
-    raw_mn = man.get("used_nodes") if isinstance(man.get("used_nodes"), list) else man.get("nodes")
-    man_nodes = (
-        list(dict.fromkeys(str(x).strip() for x in raw_mn if isinstance(x, str) and str(x).strip()))
-        if isinstance(raw_mn, list)
-        else []
-    )
+    man_nodes = V.deployment_nodes(man)
     if man_nodes:
         if contract_nodes:
             bad_mn = [n for n in man_nodes if n not in contract_nodes]
@@ -1485,24 +1466,21 @@ async def _execute_six_step_formal_run(
     else:
         anodes = healthy_nodes
     pdc_v: list[str] = []
-    pdc = V.resolve_used_device_count(
-        spec,
-        man,
-        {"used_nodes": man_nodes} if man_nodes else {},
-        allowed_nodes=anodes,
-        violations=pdc_v,
-    )
+    pdc = V.resolve_used_device_count(spec, man, allowed_nodes=anodes, violations=pdc_v)
+    if selection is not None and pdc != selection.physical_device_count:
+        pdc_v.append(f"Formal device count {pdc} != S3 selection {selection.physical_device_count}")
     if pdc_v:
         raise C.GateError(
             _G15, f"Invalid used GPU denominator in handoff_manifest: {'; '.join(pdc_v)}"
         )
+    craw.mkdir(parents=True, exist_ok=True)
     rrel, brel = str(run_dir.relative_to(case_dir)), str(bundle_dir.relative_to(case_dir))
     kind = "y0" if round_id == 0 else "s4"
     fl = _in_flight(kind, run_id, run_tag, round_id, attempt_id, rrel, brel, sha)
     loop_state["formal_run_in_flight"] = fl | {"nodes": anodes, "started_at": _now()}
     _save_seal(case_dir, loop_state, seal_root)
     ekw = {"case_id": case_dir.name, "role": C.ROLE_E2E, "tier": C.ROLE_TIERS[C.ROLE_E2E]}
-    task_id = "s1_e2e_y0" if kind == "y0" else run_id
+    task_id = _formal_task_id(run_id, round_id)
     ekw |= {"task_id": task_id, "allowed_nodes": anodes, "run_id": run_id}
     ekw |= {"engine_log_dir": elog, "client_raw_dir": craw, "disable_client_warmup": True}
     fenv = AR.build_agent_env(**ekw)
@@ -1536,7 +1514,7 @@ async def _execute_six_step_formal_run(
                 commit_c=sha,
                 run_id=run_id,
                 nodes=anodes,
-                physical_device_count=pdc,
+                physical_device_count=pdc if selection is not None else None,
                 fenv=fenv,
             )
     except C.GateError as exc:
@@ -1548,11 +1526,14 @@ async def _execute_six_step_formal_run(
         if stopped_g03:
             loop_state["formal_run_in_flight"] = None
             _save_seal(case_dir, loop_state, seal_root)
-    return (
-        sha,
-        man,
-        V.verify_bundle(run_dir, spec, loop_state, mode="formal_e2e", case_dir=case_dir),
+    measured = V.verify_formal_measurement_only(
+        run_dir,
+        spec,
+        expected_run_id=run_id,
+        selection=selection,
+        locked_point=man.get("locked_operating_point"),
     )
+    return sha, man, measured
 
 
 def _commit_y0_ready(cdir, ls, yp, bpath, rec, *, write_rec=True, **kw):
@@ -1885,10 +1866,9 @@ async def run_s1_prepare(
     y0_rec_p, fb_p = y0_r / "y0_record.json", cdir / "accuracy/frozen_base.jsonl"
     lock_p = cdir / "accuracy_subset_lock.json"
     recon = _verified_recon(cdir)
-    if loop_state.get("quarantined_nodes"):
-        await _reprobe_quarantined_nodes(
-            cdir, spec, loop_state, rroot, hooks, cdir / "reprobe_logs", sroot
-        )
+    await _reprobe_quarantined_nodes(
+        cdir, spec, loop_state, rroot, hooks, cdir / "reprobe_logs", sroot
+    )
     initial_nodes = _available_nodes(_nodes(spec, recon), loop_state)
     ctx = _Ctx(
         cdir,
@@ -2247,19 +2227,13 @@ async def run_s1_prepare(
                 return False, "", {}, None
             return True, ev.commit_c or exp_sha, man_cur, ev
 
-        def _y0_client_invoked() -> bool:
-            craw_dir = y0_r / "client_raw"
-            return (y0_r / "run_invocation.json").is_file() or (
-                craw_dir.is_dir() and any(p.is_file() for p in craw_dir.rglob("*"))
-            )
-
         reused_ok, r_sha, r_man, r_vres = _try_reuse_valid_y0()
         first_client_invoked = False
         if reused_ok:
             y0_ok, sha, man, vres = True, r_sha, r_man, r_vres
             err1 = err2 = ""
             exc1 = exc2 = None
-        elif _y0_client_invoked():
+        elif _formal_client_invoked(y0_r):
             y0_ok, sha, man, vres = False, "", {}, None
             first_client_invoked = True
             err1 = (
@@ -2277,7 +2251,7 @@ async def run_s1_prepare(
                     err1 = err2 = ""
                     exc1 = exc2 = None
             if not y0_ok:
-                first_client_invoked = _y0_client_invoked()
+                first_client_invoked = _formal_client_invoked(y0_r)
 
         if not y0_ok and first_client_invoked:
             if err2 == err1 and not err1.startswith("Existing incomplete Y0 "):
@@ -2346,7 +2320,7 @@ async def run_s1_prepare(
                 if reused_ok:
                     y0_ok, sha, man, vres = True, r_sha, r_man, r_vres
                     err2, exc2 = "", None
-                elif _y0_client_invoked():
+                elif _formal_client_invoked(y0_r):
                     first_client_invoked = True
                     err2 = (
                         "Y0 client_raw/run_invocation.json became non-empty without valid export "
@@ -2577,10 +2551,8 @@ async def run_s2_wave(
     if resumed:
         V.verify_frozen_wave(rdir, frozen)
         wm = _rjson(planned_p)
-        live = _rjson(wm_p)
-        if _wave_definition_fingerprint(live) != _wave_definition_fingerprint(wm):
-            raise C.GateError(_G15, "wave_manifest task definition changed since dispatch")
         if "wave_manifest_sha256" in frozen:
+            live = _rjson(wm_p)
             approved = V.resolve_approved_task_ids(live)
             tasks_by_id = V.resolve_wave_tasks(live)
             if any(
@@ -2588,6 +2560,8 @@ async def run_s2_wave(
             ):
                 raise C.GateError(_G15, "S2 frozen approval or worker deliverable changed")
             return C.S2Outcome(wm_p, approved, len((_rjson(sh_p) or {}).get("hypotheses") or []))
+        # Until review is sealed, the live manifest is only a draft, not the issued plan.
+        _wjson(wm_p, wm)
     elif planned_p.exists() or (mr_root.is_dir() and any(mr_root.iterdir())):
         raise C.GateError(_G15, "Cannot re-plan over existing tasks without a frozen S2 plan")
     q_set = await _reprobe_quarantined_nodes(
@@ -2663,6 +2637,7 @@ async def run_s2_wave(
                 round_id,
                 attempt_id,
                 planned_wave_manifest_sha256=_sha256_file(planned_p),
+                module_outcomes={},
                 accuracy_subset_lock_sha256=_sha256_file(cdir / "accuracy_subset_lock.json"),
                 accuracy_base_sha256=_sha256_file(fp) if fp.is_file() else None,
             )
@@ -2672,37 +2647,11 @@ async def run_s2_wave(
 
         eng_repo, base_c = _resolve_engine_repo(spec, cdir, hooks), _base_commit(wm, ls, spec)
         planned_fp = _wave_definition_fingerprint(wm)
-        tasks = list(wm.get("tasks") or [])
-        rem: list[dict[str, Any]] = []
-        all_ok: list[str] = []
-        all_fail: list[str] = []
-        all_to: list[str] = []
-        all_ce: list[dict[str, Any]] = []
+        # The scheduler observes exits and timeouts that a PASS artifact cannot prove.
+        outcomes = frozen.setdefault("module_outcomes", {})
+        tasks = wm["tasks"]
+        rem = [t for t in tasks if t["task_id"] not in outcomes and t.get("status") != "SHELVED"]
         unsched: list[str] = []
-
-        for t in tasks:
-            if not isinstance(t, dict):
-                continue
-            tid = str(t.get("task_id") or "").strip()
-            tst = str(t.get("status", "PENDING")).strip().upper()
-            if tst == "SHELVED" or not tid:
-                continue
-            if not resumed or tst in {"FAILED", "TIMED_OUT"}:
-                rem.append(t)
-                continue
-            wp = SZ.verified_module_result(ctx, t, rdir)
-            if wp is None:
-                rem.append(t)
-                continue
-            role = str(t.get("role") or C.ROLE_WORKER)
-            wd = _rjson(wp)
-            if isinstance(wd, dict):
-                ce = wd.get("counter_evidence") if role in C.COUNTER_EVIDENCE_ROLES else None
-                if isinstance(ce, dict) and (
-                    ce.get("has_regression_or_anomaly") or ce.get("observations")
-                ):
-                    all_ce.append({"task_id": tid, "role": role, "result_path": str(wp), **ce})
-            all_ok.append(tid)
 
         async def _inv(**kw: Any) -> C.SessionResult:
             t, hb, cd = kw["task"], kw["heartbeat_fn"], kw["case_dir"]
@@ -2740,7 +2689,6 @@ async def run_s2_wave(
             check_stop_state(cdir)
             if not (pools := WS.build_node_pools(recon, rem, q_set)):
                 unsched = [str(t["task_id"]) for t in rem]
-                all_fail.extend(unsched)
                 break
             disp = {p.task_id for p in pools}
             batch = [t for t in rem if str(t["task_id"]) in disp]
@@ -2752,24 +2700,30 @@ async def run_s2_wave(
             }
             wkw |= {"spec": spec, "loop_state": ls, "repo_root": rroot}
             rep = await WS.execute_wave(cdir, rdir, batch, pools, **wkw)
-            all_ok.extend(rep.succeeded)
-            all_fail.extend(rep.failed)
-            all_to.extend(rep.timed_out)
-            all_ce.extend(rep.counter_evidences)
+            outcomes.update(dict.fromkeys(rep.succeeded, "succeeded"))
+            outcomes.update(dict.fromkeys(rep.failed, "failed"))
+            outcomes.update(dict.fromkeys(rep.timed_out, "timed_out"))
             ls["quarantined_nodes"] = sorted(q_set)
-            rem = [t for t in rem if str(t["task_id"]) not in disp]
+            ctx.save()
+            rem = [t for t in rem if t["task_id"] not in disp]
 
-        all_ok = list(dict.fromkeys(all_ok))
+        all_ok, all_fail, all_to, all_ce, mres = [], list(unsched), [], [], []
+        for task in tasks:
+            tid = task["task_id"]
+            if tid not in outcomes:
+                continue
+            if outcomes[tid] == "timed_out":
+                all_to.append(tid)
+            elif SZ.verified_module_result(ctx, task, rdir) is not None:
+                all_ok.append(tid)
+            else:
+                all_fail.append(tid)
+            wp = mr_root / tid / "worker_result.json"
+            if wp.is_file() and not wp.is_symlink():
+                mres.append(wp)
+                if ce := WS.counter_evidence(wp, task["role"], _rjson(wp)):
+                    all_ce.append(ce)
         ok_set = set(all_ok)
-        mres = [
-            p
-            for t in tasks
-            if isinstance(t, dict)
-            and (tid := str(t.get("task_id") or "").strip())
-            and (p := mr_root / tid / "worker_result.json").is_file()
-            and not p.is_symlink()
-        ]
-
         summary = {"succeeded": all_ok, "failed": all_fail, "timed_out": all_to}
         summary |= {"quarantined_nodes": sorted(q_set), "counter_evidences": all_ce}
         summary["unscheduled_insufficient_nodes"] = unsched
@@ -2937,7 +2891,9 @@ async def run_s3_integrate_and_select(
 
     def _merge_digest(manifest: dict[str, Any]) -> str:
         # Python alone replaces the operating point when selection is complete.
-        return _canon_digest({k: v for k, v in manifest.items() if k != "locked_operating_point"})
+        return SS.canonical_digest(
+            {k: v for k, v in manifest.items() if k != "locked_operating_point"}
+        )
 
     if "locked_operating_point" in frozen:
         checked = V.verify_bundle(s3_b, spec, ls, mode="s3_gate", case_dir=cdir)
@@ -3052,13 +3008,15 @@ async def run_s3_integrate_and_select(
             if rec["sweep_trial_count"]:
                 raise C.GateError(_G15, "Sweep submitted before Python requested fallback")
         else:
-            if _canon_digest(trials[:n]) != frozen["verified_trials_sha256"]:
+            if SS.canonical_digest(trials[:n]) != frozen["verified_trials_sha256"]:
                 raise C.GateError(_G15, "Sweep replaced, reordered or dropped verified trials")
-            measured = {(t["concurrency"], _canon_digest(t["pool_config"])) for t in trials[:n]}
+            measured = {
+                (t["concurrency"], SS.canonical_digest(t["pool_config"])) for t in trials[:n]
+            }
             for t in trials[n:]:
                 if (
                     t["arm"] != "sweep"
-                    or (t["concurrency"], _canon_digest(t["pool_config"])) in measured
+                    or (t["concurrency"], SS.canonical_digest(t["pool_config"])) in measured
                 ):
                     raise C.GateError(_G15, "Sweep may append only unmeasured grid points")
         return rec
@@ -3070,7 +3028,7 @@ async def run_s3_integrate_and_select(
             round_id,
             attempt_id,
             verified_trial_count=len(trials),
-            verified_trials_sha256=_canon_digest(trials),
+            verified_trials_sha256=SS.canonical_digest(trials),
         )
         ctx.save()
 
@@ -3269,12 +3227,9 @@ async def run_formal_bench(
         return result
 
     def _check_measurement(selection: C.BundleVerificationResult) -> C.BundleVerificationResult:
-        result = V.verify_formal_measurement_only(
+        return V.verify_formal_measurement_only(
             s4_r, spec, expected_run_id=rid, selection=selection, locked_point=lop
         )
-        if not result.passed:
-            raise C.GateError(_G15, "; ".join(result.violations))
-        return result
 
     async def _fail(
         gate: str, msg: str, cat: str, tids: list[str] | None = None
@@ -3289,25 +3244,23 @@ async def run_formal_bench(
     inf = ls.get("formal_run_in_flight")
     if inf and (inf.get("run_id") != rid or inf.get("commit_c") != sha):
         raise C.GateError(_G15, f"In-flight measurement conflicts with {rid}")
-    if not (
-        inf
-        or (s4_r / "run_invocation.json").exists()
-        or (s4_r / "client_raw").exists()
-        or (s4_r / "audit_receipt.json").exists()
-    ):
+    if not (inf or _formal_client_invoked(s4_r) or (s4_r / "audit_receipt.json").exists()):
         try:
-            _, _, measured = await ctx.formal(spec, bdir, s4_r, rid, round_id, attempt_id)
+            _, _, measured = await ctx.formal(
+                spec, bdir, s4_r, rid, round_id, attempt_id, selection=selection
+            )
         except C.GateError as exc:
             if exc.gate_code in {_G03, _G02, _G12}:
                 raise
             return await _fail(exc.gate_code, exc.detail, "FORMAL_CONTRACT_FAIL")
         except Exception as exc:  # noqa: BLE001
             return await _fail(_G15, f"S4 formal benchmark crashed: {exc}", "RUNTIME_CRASH")
-        if not measured.passed:
-            return await _fail(
-                measured.gate_code or _G15, "; ".join(measured.violations), "FORMAL_CONTRACT_FAIL"
-            )
-    _check_measurement(selection)
+    else:
+        measured = _check_measurement(selection)
+    if not measured.passed:
+        return await _fail(
+            measured.gate_code or _G15, "; ".join(measured.violations), "FORMAL_CONTRACT_FAIL"
+        )
 
     wm = _rjson(wm_p, {}) or {}
     s4_proofs, fb_to_tids = _collect_s4_activation_proofs(rdir, wm, man)
@@ -3371,6 +3324,8 @@ async def run_formal_bench(
     SS.verify_hmac_seal(cdir, sroot, ls["case_instance_id"])
     selection = _check_s3()
     vres = _check_measurement(selection)
+    if not vres.passed:
+        return await _fail(_G15, "; ".join(vres.violations), "FORMAL_CONTRACT_FAIL")
     notes = ""
     for nk in ("notes_excerpt", "notes", "rejection_reason", "reason"):
         if isinstance(nv := ar.get(nk), str) and nv.strip():
@@ -3421,7 +3376,7 @@ async def _project_s4_terminal(ctx: _Ctx, entry: dict[str, Any]) -> C.FormalOutc
     }.get(entry["entry_type"])
     if not verdict or entry.get("run_dir") != str(s4_r.relative_to(cdir)):
         raise C.GateError(_G02, f"Ledger run directory or type mismatch for {rid}")
-    digest = _canon_digest(entry)
+    digest = SS.canonical_digest(entry)
     if (ls["current_round"], ls["current_attempt"]) > (rnd, att):
         return C.FormalOutcome(digest, verdict)
     if (ls["current_round"], ls["current_attempt"]) != (rnd, att):
@@ -3629,7 +3584,17 @@ async def _reconcile_interrupted_formal_run_async(
             await _maybe_await(wf())
         return "REATTACHED"
 
-    if (rent := V.recover_uncommitted_export(rdir, cdir, spec, ls)) is not None:
+    rent = V.recover_uncommitted_export(rdir, cdir, spec, ls)
+    tid = _formal_task_id(rid, rnd)
+    leases = WS.node_leases(cdir)
+    if not probe_ok and (rent is None or set(nodes).intersection(leases)):
+        return "PROBE_UNKNOWN"
+    # The client can finish exporting before the ordinary finally block runs.
+    if rent is None and not leases:
+        WS.claim_node_leases(cdir, tid, rtag, nodes)
+    ctx = _Ctx(cdir, rroot, sroot, hooks, ls["stage"], ls, spec=spec)
+    await ctx.finish_lease(tid, rtag, rdir / "engine_logs")
+    if rent is not None:
         if is_s4:
             ls["stage"] = C.S4_FORMAL
             m_at = inf.get("measurement_completed_at") or _now()
@@ -3663,12 +3628,6 @@ async def _reconcile_interrupted_formal_run_async(
         _save_seal(cdir, ls, sroot)
         return "RECOVERED_FROM_RAW"
 
-    if not probe_ok:
-        return "PROBE_UNKNOWN"
-
-    elog = rdir / "engine_logs"
-    elog.mkdir(parents=True, exist_ok=True)
-    await _clean_nodes(cdir, spec, ls, nodes, rtag, elog, rroot, hooks)
     et = "INTERRUPTED_INCOMPLETE"
     entry = _write_ledger(
         cdir, sroot, inst, rid, et, rnd, att, sha, _pdc(spec), rrel, et, status=et
@@ -3678,7 +3637,7 @@ async def _reconcile_interrupted_formal_run_async(
         ls |= {"stage": C.S1_PREPARE, "current_round": 0, "current_attempt": 1}
         _save_seal(cdir, ls, sroot)
         return "ROLLED_BACK_TO_DEBUG_FIX"
-    await _project_s4_terminal(_Ctx(cdir, rroot, sroot, hooks, C.S4_FORMAL, ls), entry)
+    await _project_s4_terminal(ctx, entry)
     return "ROLLED_BACK_TO_DEBUG_FIX"
 
 

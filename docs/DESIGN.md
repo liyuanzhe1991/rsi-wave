@@ -314,6 +314,7 @@ stateDiagram-v2
   - `sizing` 在实测前产出 `rounds/r{N}/attempt_{M}/sizing_recommendation.json`（推荐 `pool_config`、正整数 `concurrency_c_star`、正有限 `predicted_tok_s_per_unit` 与合规 `narrow_sweep_grid`），经 `verifier.validate_sizing_recommendation` 校验后冻结。**`S3_INTEGRATE` 绝不写 `sizing_model_state.json`！**
 - **Step 3.3 按冻结推荐点实测、仅提交独立 `trials` 原件与 Python 核验选点（`e2e` + Python `verifier` / `daemon`）**：
   - `e2e` 读取冻结的 `sizing_recommendation.json`：存在可运行 `working_trunk.commit` 对照时严格按 **`A → B → B → A`** 顺序测量；确无可运行对照时仅测候选 **`B`**（不宣称相对收益，绝不把对照运行失败改称无对照）；每次试次原件写入 `s3_bundle/client_raw/<sub_dir>/` 独立子目录，`e2e` 在 `s3_bundle/abba_verdict.json` 中**只提交有序 `trials` 与原件摘要，严禁手填派生选点或误差字段**。
+  - 运行前按版本切换、引擎冷启、各次测量与清场的总耗时设置 `RSI_AGENT_TIMEOUT_S`。`RSI_FORMAL_TIMEOUT_S` 只控制正式脚本，不会延长 S3 派单；不能因预算不足删减对照试次。
   - Python 控制面（`verifier.verify_s3_selection_bundle` / `verifier.reconcile_sizing_in_s3`）经 `adapters/aiperf.py` 重算全部试次原件、核对路径/摘要/提交/配置/顺序，按合同冻结 `acceptance_policy.sizing_abba_error_tolerance_pct` 与 SLA 裁决并写入派生字段：
     1. **预测有效回代合格且满足 SLA**：Python 直接锁定原推荐点写入 `s3_bundle/handoff_manifest.json.locked_operating_point`，**零 Sweep**；
     2. **仅当有效同点观测超差或未达 SLA**：控制面在 `S3` 内**最多派发一次**窄区间 `Sweep` 回退，限定 `e2e` 仅补测 `remaining_grid`（合同允许的缺失候选点），复用已有同配置有效观测、保留原 ABBA 试次并追加 `arm: "sweep"` 试次（均绑定合流 `commit_c`），随后由 Python 选出合规最高实测点锁点；

@@ -9,7 +9,7 @@
 所有跨节点探测、引擎拉起、压测与清理操作必须通过外部注入的参数化模板完成，禁止内置固定主机拓扑：
 
 1. **模板占位符规范**：
-   - 通过 CLI 参数 `--jump-cmd-template <str>` 或 `--config <json>` 中的 `jump_cmd_template` 注入远端执行通道（例如包含 `{node}`、`{cmd}` 等占位符的 SSH 或调度器包装模板）。注意工具内部替换 `{node}` 与 `{cmd}` 时已自动执行 `shlex.quote`，编写两跳 SSH 模板时直接写 `ssh <jump_alias> ssh -F <remote_ssh_cfg> {node} {cmd}`，**切勿**在 `{cmd}` 外层再额外包裹单引号以免截断转义。
+   - 通过 CLI 参数 `--jump-cmd-template <str>` 或 `--config <json>` 中的 `jump_cmd_template` 注入远端执行通道（例如包含 `{node}`、`{cmd}` 等占位符的 SSH 或调度器包装模板）。工具按 SSH 层级对 `{node}` 和 `{cmd}` 转义，确保整条命令（包括变量展开和管道）在目标节点执行。两跳模板直接写 `ssh <jump_alias> ssh -F <remote_ssh_cfg> {node} {cmd}`，**切勿**在 `{cmd}` 外层再额外包裹单引号以免截断转义。
    - 设备探针命令（`device_probe_cmd` / `--idle-probe-cmd`）、远端清理命令（`cleanup_cmd_template`）、远端日志拉取命令（`log_pull_cmd_template`）及附加环境变量（`env`）全部经 CLI 或 `--config <json>` 外部注入；多目标节点任务与探针均并行执行。
    - **探针非空 JSON 输出契约（Fail-Closed）**：`device_probe_cmd` / `--idle-probe-cmd` 在标准输出上必须打印非空设备状态 JSON 数组（如 `[{"device_index": 0, "mem_used_mib": 0, "active_pids": [], "health_ok": true}]`）；未配置探针或输出为空一律按未知不洁判定（`clean_verified = false`）。
 2. **命令互斥与只读探测**：

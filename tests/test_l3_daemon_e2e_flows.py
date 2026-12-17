@@ -1470,6 +1470,123 @@ def test_l3_s4_crash_and_auditor_reject_route_to_debug_fix(
 
 
 @pytest.mark.parametrize(
+    "change",
+    [
+        "none",
+        "length",
+        "dataset",
+        "generation",
+        "missing",
+        "device_count",
+        "recovered",
+        "streaming",
+        "phase",
+    ],
+)
+def test_s4_measures_selected_deployment_and_workload(tmp_path: Path, change: str) -> None:
+    h, spec, _, hooks = _init_harness_case(tmp_path, change)
+    attempt = h.case_dir / "rounds/r1/attempt_1"
+    bundle, run = attempt / "s3_bundle", attempt / "s4_run"
+    fws = spec["benchmark"]["formal_window_spec"]
+    assert "workload" not in fws
+    ds = {
+        "type": "synthetic",
+        "prompt_tokens_mean": fws["input_distribution"]["mean_isl"],
+        "output_tokens_mean": fws["input_distribution"]["mean_osl"],
+    }
+    h.sizing_plans = [
+        {"abba_export_kwargs": {"duration_s": 30}, "abba_a_export_kwargs": {"duration_s": 30}}
+    ]
+    backend, formal = hooks.backend_runner, hooks.formal_exec_fn
+
+    async def agent(req: dict[str, Any]) -> Any:
+        result = await backend(req)
+        if req["task_id"].endswith("_s3_abba"):
+            path = bundle / "abba_verdict.json"
+            doc = read_json(path)
+            for trial in doc["trials"]:
+                raw = bundle / trial["client_raw_dir"] / "profile_export_aiperf.json"
+                data = read_json(raw)
+                data["input_config"]["datasets"] = [ds]
+                write_json(raw, data)
+                trial["raw_sha256"] = sha256_file(raw)
+            write_json(path, doc)
+        return result
+
+    raw = run / "client_raw/profile_export_aiperf.json"
+    digests = []
+
+    def measure(**kw: Any) -> Any:
+        result = formal(**kw)
+        if kw["run_dir"] == run:
+            data = read_json(raw)
+            ic = data["input_config"]
+            ic["datasets"] = [ds]
+            if change in {"length", "recovered"}:
+                ic["datasets"] = [ds | {"prompt_tokens_mean": 1024}]
+            elif change == "dataset":
+                ic["datasets"] = [{"type": "public", "dataset": "public_chat_v1"}]
+            elif change == "streaming":
+                cmd = data["run_info"]["cli_command"]
+                data["run_info"]["cli_command"] = cmd.replace(
+                    "--streaming", "--no-streaming"
+                ).replace("--use-server-token-count", "--no-use-server-token-count")
+            elif change == "phase":
+                ic["phases"][0]["type"] = "request_rate"
+            elif change == "generation":
+                ic["endpoint"] = {"extra": {"temperature": 0.9}}
+            elif change == "missing":
+                del ic["datasets"]
+            elif change == "device_count":
+                write_json(run / "effective_config.json", {"used_gpus": h.devices_per_node})
+                for name in ("run_invocation.json", "meta_and_git.json"):
+                    write_json(
+                        run / name,
+                        read_json(run / name) | {"physical_device_count": h.devices_per_node},
+                    )
+            write_json(raw, data)
+            digests.append(sha256_file(raw))
+            if change == "recovered":
+                raise _SimulatedInterrupt()
+        return result
+
+    hooks.backend_runner, hooks.formal_exec_fn = agent, measure
+
+    def advance(steps: int) -> str:
+        return asyncio.run(
+            daemon.run_case_daemon(
+                h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=steps
+            )
+        ).final_stage
+
+    assert advance(3) == S4_FORMAL
+    before = read_json(h.case_dir / "loop_state.json")
+    if change == "recovered":
+        with pytest.raises(_SimulatedInterrupt):
+            advance(1)
+    assert advance(1) == S2_OPTIMIZE
+    assert digests == [sha256_file(raw)]
+    assert sum(i.task_id == "r1_a1_failure_receipt" for i in h.invocations) == int(change != "none")
+    assert sum(not r["is_y0"] for r in h.s4_formal_runs) == 1
+    assert read_json(h.case_dir / "node_leases.json") == {}
+    after = read_json(h.case_dir / "loop_state.json")
+    assert after["formal_run_in_flight"] is None
+    rows = read_jsonl(h.case_dir / "e2e_ledger.jsonl")
+    assert sum(i.role == ROLE_AUDITOR for i in h.invocations) == int(change == "none")
+    if change == "none":
+        assert len(rows) == 2 and rows[-1]["entry_type"] == "S4_FORMAL_PASS"
+        assert after["current_round"] == 2 and after["best_champion"] != before["best_champion"]
+    else:
+        assert len(rows) == 1 and after["best_champion"] == before["best_champion"]
+        assert after["current_attempt"] == 2 and after["s2_mode"] == S2_MODE_DEBUG_FIX
+        receipt = read_json(attempt / "failure_receipt.json")
+        assert receipt["triggered_gate_id"] == G15_FORMAL_CONTRACT_VIOLATION
+        assert ("device count" if change == "device_count" else "workload") in receipt[
+            "error_summary"
+        ]
+
+
+@pytest.mark.parametrize(
     ("artifact", "after_audit"),
     [
         ("sizing_recommendation.json", False),
@@ -1543,7 +1660,9 @@ def test_s4_requires_original_selection(tmp_path: Path, artifact: str, after_aud
 # ---------------------------------------------------------------------------
 # TC-35: Interrupted Formal Run <=30s Reconciliation & Honest Ledger
 # ---------------------------------------------------------------------------
-def test_l3_formal_run_interrupted_30s_recovery_and_ledger(tmp_path: Path) -> None:
+def test_l3_formal_run_interrupted_30s_recovery_and_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """TC-35: Subcase A reattaches alive remote within 30s; Subcase B cleans nodes, appends INTERRUPTED_INCOMPLETE, routes to DEBUG_FIX."""
     # Subcase A: Remote process is still alive -> reattach & wait within <=30s
     harness_a, spec_a, loop_a, hooks_a = _init_harness_case(tmp_path / "case_a", "case_tc35a")
@@ -1676,7 +1795,22 @@ def test_l3_formal_run_interrupted_30s_recovery_and_ledger(tmp_path: Path) -> No
             raise _SimulatedInterrupt("interrupted after complete Y0 raw export")
 
         hooks_c.formal_exec_fn = _interrupt_after_y0_raw
-        with pytest.raises(_SimulatedInterrupt):
+
+        async def interrupt_cleanup(
+            case: Path,
+            tid: str,
+            tag: str,
+            *,
+            original_finish=wave_scheduler.finish_node_lease,
+            **kw: Any,
+        ) -> Any:
+            if tag.endswith("_y0_formal"):
+                raise _SimulatedInterrupt("daemon exited before cleanup")
+            return await original_finish(case, tid, tag, **kw)
+
+        with monkeypatch.context() as patch, pytest.raises(_SimulatedInterrupt):
+            if not boot_fix:
+                patch.setattr(wave_scheduler, "finish_node_lease", interrupt_cleanup)
             asyncio.run(
                 daemon.run_s1_prepare(
                     harness_c.case_dir,
@@ -1693,6 +1827,11 @@ def test_l3_formal_run_interrupted_30s_recovery_and_ledger(tmp_path: Path) -> No
         ls_mid = read_json(harness_c.case_dir / "loop_state.json")
         assert isinstance(ls_mid.get("formal_run_in_flight"), dict)
         assert ls_mid["formal_run_in_flight"]["kind"] == "y0"
+        leases = state_store.load_node_leases(harness_c.case_dir)
+        if not boot_fix:
+            assert set(leases) == set(harness_c.node_ids)
+            assert {lease["task_id"] for lease in leases.values()} == {"s1_e2e_y0"}
+        raw_before = _tree_sha256(harness_c.case_dir / "y0_run/client_raw")
 
         def _forbid_rerun(**_kw: Any) -> Any:
             raise AssertionError("Y0 recovery must reuse complete raw export without re-running")
@@ -1734,6 +1873,22 @@ def test_l3_formal_run_interrupted_30s_recovery_and_ledger(tmp_path: Path) -> No
         ls_c = read_json(harness_c.case_dir / "loop_state.json")
         assert ls_c["formal_run_in_flight"] is None
         assert ls_c["y0_status"] == Y0_READY
+        assert state_store.load_node_leases(harness_c.case_dir) == {}
+        assert _tree_sha256(harness_c.case_dir / "y0_run/client_raw") == raw_before
+        if not boot_fix:
+            assert all(node.is_clean() for node in harness_c.nodes.values())
+            status = asyncio.run(
+                daemon.run_case_daemon(
+                    harness_c.case_dir,
+                    harness_c.repo_root,
+                    harness_c.seal_root,
+                    hooks=hooks_c,
+                    max_steps=1,
+                )
+            )
+            assert status.final_stage == S3_INTEGRATE
+            assert any(rec.role == ROLE_WORKER for rec in harness_c.invocations)
+            assert read_jsonl(harness_c.case_dir / "e2e_ledger.jsonl") == ledger_c
 
 
 # ---------------------------------------------------------------------------

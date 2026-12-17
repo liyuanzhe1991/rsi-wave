@@ -718,11 +718,16 @@ def _verify_profiler_deliverable(
     return True
 
 
+def node_leases(case_dir: Path) -> dict[str, dict[str, str]]:
+    """Before the first claim there is no lease file."""
+    return load_node_leases(case_dir) if (case_dir / "node_leases.json").exists() else {}
+
+
 def claim_node_leases(case_dir: Path, task_id: str, run_tag: str, nodes: Sequence[str]) -> None:
     if not nodes:
         return
     path = case_dir / "node_leases.json"
-    leases = load_node_leases(case_dir) if path.exists() else {}
+    leases = node_leases(case_dir)
     for node in nodes:
         lease = {"node_id": node, "status": "LEASED", "task_id": task_id, "run_tag": run_tag}
         if node in leases and leases[node] != lease:
@@ -742,9 +747,12 @@ async def finish_node_lease(
 ) -> C.CleanupReceipt:
     """Keep ownership through log collection and idle checks, including during cancellation."""
     path = case_dir / "node_leases.json"
-    leases = load_node_leases(case_dir) if path.exists() else {}
+    leases = node_leases(case_dir)
+    status = "QUARANTINED" if options.get("action") == "probe_only" else "LEASED"
     owned = [
-        n for n, rec in leases.items() if (rec["task_id"], rec["run_tag"]) == (task_id, run_tag)
+        n
+        for n, rec in leases.items()
+        if (rec["task_id"], rec["run_tag"], rec["status"]) == (task_id, run_tag, status)
     ]
     if not owned:
         return C.CleanupReceipt(True, [], [], None)
@@ -777,11 +785,25 @@ async def finish_node_lease(
         for node in owned:
             if current.get(node) != leases[node]:
                 continue
-            if target and node in clean:
+            if node not in clean:
+                # Keep the probe identity without granting execution rights.
+                current[node]["status"] = "QUARANTINED"
+            elif target:
                 current[node].update(task_id=target[0], run_tag=target[1])
             else:
                 del current[node]
         atomic_write_json(path, current)
+
+
+def counter_evidence(path: Path, role: str, report: Any) -> dict[str, Any] | None:
+    ce = report.get("counter_evidence") if isinstance(report, dict) else None
+    if (
+        role in C.COUNTER_EVIDENCE_ROLES
+        and isinstance(ce, dict)
+        and (ce.get("has_regression_or_anomaly") or ce.get("observations"))
+    ):
+        return {**ce, "task_id": path.parent.name, "role": role, "result_path": str(path)}
+    return None
 
 
 async def execute_wave(
@@ -894,10 +916,8 @@ async def execute_wave(
                     rep.quarantined.append(bad)
         wp = tdir / "worker_result.json"
         wd = _rjson_dict(wp)
-        ce = wd.get("counter_evidence") if (wd and role in C.COUNTER_EVIDENCE_ROLES) else None
-        if isinstance(ce, dict) and (ce.get("has_regression_or_anomaly") or ce.get("observations")):
-            rec = {"task_id": tid, "role": role, "result_path": str(wp), **ce}
-            rep.counter_evidences.append(rec)
+        if ce := counter_evidence(wp, role, wd):
+            rep.counter_evidences.append(ce)
         if tid in to_ids:
             rep.timed_out.append(tid)
             return

@@ -17,7 +17,7 @@
 
 ## 2. 最小集 `accuracy_min.jsonl` 与完整集 `full_accuracy.jsonl` 配对协议
 
-系统在不同阶段使用不同覆盖规模的锁定题库，但均遵循统一的逐题配对统计协议：
+使用 `--subset-lock` 锁定题号，`--mode min` 只取 `min_subset_ids`，`--mode full` 取 `full_subset_ids`。提供 `--dataset` 只改变题目来源，不扩大锁定范围。缺题、缺答或提供基线但缺配对时返回 `G14` 和 `is_complete=false`，不补造答卷。
 
 1. **阶段分工与产出路径**：
    - **`S1_PREPARE`（基线冻结）**：`e2e` 锁定 `cases/<case_id>/accuracy_subset_lock.json`（含完整客观标准答案 Gold Labels、最小解码长度 `min_decode_tokens` 与 `zlib` 复读率上限）。当基线可运行时，采集并冻结只读基线 **`cases/<case_id>/accuracy/frozen_base.jsonl`**。

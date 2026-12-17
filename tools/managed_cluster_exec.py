@@ -112,11 +112,17 @@ class _Ctx:
         return f"rsi_{self.case_id}_{self.run_tag}" if self.case_id else f"rsi_{self.run_tag}"
 
     def _sh(self, node: str, cmd: str, jump: bool = True) -> list[str]:
-        return [
-            "bash",
-            "-c",
-            _render(self.jump, node=node, cmd=cmd) if (jump and self.jump) else cmd,
-        ]
+        if jump and self.jump:
+            # SSH joins the arguments after its host with spaces. Preserve both
+            # placeholders through each intermediate shell, not just the local one.
+            program, args = _HG._unwrap_head(shlex.split(self.jump))
+            while program == "ssh":
+                _, remote = _HG._ssh_host_cmd(args)
+                program, args = _HG._unwrap_head(remote)
+                if program == "ssh":
+                    node, cmd = shlex.quote(node), shlex.quote(cmd)
+            cmd = _render(self.jump, node=node, cmd=cmd)
+        return ["bash", "-c", cmd]
 
     def run(self, node: str, cmd: str, *, jump: bool = True, timeout: float | None = None):
         eff_timeout = self.aux_timeout_s if timeout is None else timeout

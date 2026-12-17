@@ -476,7 +476,11 @@ def check_remote_exec_scope(
         if case_dir is None:
             return _deny(_G08, f"Cannot resolve case_dir for S1 task {tid!r}")
         try:
-            owners = {n: row["task_id"] for n, row in load_node_leases(case_dir).items()}
+            owners = {
+                n: row["task_id"]
+                for n, row in load_node_leases(case_dir).items()
+                if row["status"] == "LEASED"
+            }
         except C.GateError as exc:
             return _deny(_G08, exc.detail)
         conflicts = {n: owners[n] for n in req if n in owners and owners[n] != tid}

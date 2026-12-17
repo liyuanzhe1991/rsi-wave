@@ -817,7 +817,6 @@ def test_l4_write_s3_trial_independent_exports_and_digest_integrity(tmp_path: Pa
         "physical_device_count",
         "client_raw_dir",
         "raw_sha256",
-        "workload_sha256",
     }
     for tr in (t_b1, t_b2, t_other_wl):
         assert required_keys.issubset(tr.keys())
@@ -826,8 +825,13 @@ def test_l4_write_s3_trial_independent_exports_and_digest_integrity(tmp_path: Pa
 
     assert t_b1["client_raw_dir"] != t_b2["client_raw_dir"]
     assert t_b1["raw_sha256"] != t_b2["raw_sha256"]
-    assert t_b1["workload_sha256"] == t_b2["workload_sha256"]
-    assert t_b1["workload_sha256"] != t_other_wl["workload_sha256"]
+    workloads = [
+        aiperf.parse_aiperf_export(
+            bundle_dir / tr["client_raw_dir"], physical_device_count=16
+        ).workload
+        for tr in (t_b1, t_b2, t_other_wl)
+    ]
+    assert workloads[0] == workloads[1] != workloads[2]
 
     raw_b1 = read_json(bundle_dir / t_b1["client_raw_dir"] / "profile_export_aiperf.json")
     raw_b2 = read_json(bundle_dir / t_b2["client_raw_dir"] / "profile_export_aiperf.json")
@@ -1004,6 +1008,20 @@ def test_l4_workload_public_dataset_spelling_and_grace(tmp_path, grace, flag, ex
     wl = aiperf.parse_aiperf_export(tmp_path, physical_device_count=8).workload
     assert wl["datasets"] == raw["input_config"]["datasets"]
     assert wl["phases"][0].get("grace_period") == expected
+
+
+@pytest.mark.parametrize("field", ["extra", "grace_period"])
+def test_workload_cli_fills_missing_settings(tmp_path: Path, field: str) -> None:
+    raw = _compact_real_export_copy()
+    config = raw["input_config"]
+    if field == "extra":
+        config["endpoint"]["extra"] = {}
+    else:
+        del config["phases"][0]["grace_period"]
+    write_json(tmp_path / "profile_export_aiperf.json", raw)
+    workload = aiperf.parse_aiperf_export(tmp_path, physical_device_count=8).workload
+    assert workload["extra_inputs"] == {"ignore_eos": True}
+    assert workload["phases"][0]["grace_period"] == 180
 
 
 def test_l4_aiperf_workload_missing_evidence_and_cli_shlex(tmp_path: Path) -> None:

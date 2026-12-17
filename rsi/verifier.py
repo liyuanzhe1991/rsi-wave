@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import copy
 import json
 import math
 import operator
@@ -132,7 +131,9 @@ def _acc(em: Any, v: list[str], **kw: Any) -> C.AccuracyGateResult:
 
 def _bres(v: list[str], g: str, cc: str = "", dev: int = 0, m: Any = None, **kw: Any) -> Any:
     act, acc = kw.get("act", True), kw.get("acc", True)
-    return C.BundleVerificationResult(not v, None if not v else g, cc, dev, m or {}, act, acc, v)
+    return C.BundleVerificationResult(
+        not v, None if not v else g, cc, dev, m or {}, act, acc, v, workload=kw.get("workload", {})
+    )
 
 
 def _chk_eq(a: Any, b: Any, msg: str, v: list[str]) -> None:
@@ -594,43 +595,65 @@ def _kendall_tau_b(xs: list[float], ys: list[float]) -> float:
     return (c - d) / den
 
 
+def question_gold(question: Mapping[str, Any]) -> Any:
+    keys = ("expected_answer", "gold_label", "gold_answer", "answer")
+    return next((question[k] for k in keys if question.get(k) is not None), None)
+
+
+def resolve_locked_question_set(
+    lock: Mapping[str, Any], *, is_full: bool
+) -> tuple[list[str], dict[str, Any]]:
+    """Use the same ordered IDs and gold labels for dispatch and scoring."""
+    gold: dict[str, Any] = {}
+    for key in toks("gold_labels gold_answers expected_answers answers"):
+        for k, val in as_dict(lock.get(key)).items():
+            if val is not None:
+                gold.setdefault(str(k), val)
+    questions = lock.get("questions")
+    ids = []
+    for q in questions if isinstance(questions, list) else ():
+        if isinstance(q, dict):
+            if qid := _qid(q):
+                ids.append(qid)
+                if (answer := question_gold(q)) is not None:
+                    gold.setdefault(qid, answer)
+        elif isinstance(q, (str, int)) and not isinstance(q, bool):
+            ids.append(q)
+    keys = (
+        "full_question_ids full_subset_ids"
+        if is_full
+        else "min_question_ids min_subset_ids smoke_subset_ids"
+    )
+    for key in toks(f"{keys} question_ids"):
+        if isinstance(seq := lock.get(key), list) and seq:
+            ids = seq
+            break
+    return list(dict.fromkeys(_clean_ids(ids))) or list(gold), gold
+
+
+def index_question_rows(
+    rows: Iterable[dict[str, Any]], role: str, errors: list[str]
+) -> dict[str, dict[str, Any]]:
+    indexed = {}
+    for rec in rows:
+        if not isinstance(rec, dict) or not (qid := _qid(rec)):
+            errors.append(f"{role} record missing question_id")
+        elif qid in indexed:
+            errors.append(f"duplicate {role} question_id: {qid}")
+        elif rec.get("error"):
+            errors.append(f"{role} {qid} error: {rec['error']}")
+        else:
+            indexed[qid] = rec
+    return indexed
+
+
 def _locked_answers(
     cand_jsonl: Path, lock: dict[str, Any], *, is_full: bool
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any], set[str], list[str]]:
-    """Index answers against the same lock for absolute and paired scoring."""
     crecs, v = _load_jsonl(Path(cand_jsonl))
-    gold, exp_ids = {}, set()
-    for gk in toks("gold_labels gold_answers expected_answers answers"):
-        for k, val in as_dict(lock.get(gk)).items():
-            if val is not None:
-                gold.setdefault(str(k), val)
-    qs = lock.get("questions") if isinstance(lock.get("questions"), list) else []
-    aks = toks("expected_answer gold_label gold_answer answer")
-    for q in qs:
-        if not isinstance(q, dict) or not (qid := _qid(q)):
-            continue
-        if (gv := next((q[ak] for ak in aks if q.get(ak) is not None), None)) is not None:
-            gold.setdefault(qid, gv)
-    fk = "full_question_ids full_subset_ids"
-    mk = "min_question_ids min_subset_ids smoke_subset_ids"
-    for k in toks(f"{fk if is_full else mk} question_ids"):
-        if isinstance(seq := lock.get(k), list) and seq:
-            exp_ids = {str(x) for x in seq}
-            break
-    if not exp_ids and qs:
-        for q in qs:
-            qid = _qid(q) if isinstance(q, dict) else (str(q) if isinstance(q, (str, int)) else "")
-            if qid:
-                exp_ids.add(qid)
-    exp_ids = exp_ids or set(gold)
-    cmap = {}
-    for rec in crecs:
-        if not (qid := _qid(rec)):
-            v.append("candidate record missing question_id")
-        elif qid in cmap:
-            v.append(f"duplicate candidate question_id: {qid}")
-        else:
-            cmap[qid] = rec
+    ids, gold = resolve_locked_question_set(lock, is_full=is_full)
+    exp_ids = set(ids)
+    cmap = index_question_rows(crecs, "candidate", v)
     if exp_ids and (miss := sorted(exp_ids - set(cmap))):
         v.append(f"candidate missing {len(miss)} locked question(s): {miss[:5]}")
     return cmap, gold, exp_ids, v
@@ -661,7 +684,7 @@ def verify_paired_accuracy(
     """Verify paired accuracy against `frozen_base.jsonl` or Gold Labels when `NOT_RUNNABLE`."""
     emode = "gold_labels_not_runnable" if frozen_base_jsonl is None else "paired_vs_frozen_base"
     lock, pol = subset_lock or {}, accuracy_policy or {}
-    cmap, gold, _, v = _locked_answers(cand_jsonl, lock, is_full=is_full)
+    cmap, gold, expected, v = _locked_answers(cand_jsonl, lock, is_full=is_full)
     if v:
         return _acc(emode, v)
     l_thr = int(lock.get("long_context_threshold", 0) or 0)
@@ -738,7 +761,9 @@ def verify_paired_accuracy(
     brecs, berrs = _load_jsonl(Path(frozen_base_jsonl))
     if berrs:
         return _acc(emode, v + berrs, **ckw)
-    bmap = {qid: rec for rec in brecs if (qid := _qid(rec))}
+    bmap = index_question_rows(brecs, "baseline", v)
+    if missing := sorted(expected - bmap.keys()):
+        v.append(f"baseline missing {len(missing)} locked question(s): {missing[:5]}")
     long_ids.update(q for q, rec in bmap.items() if _is_l(rec))
     paired = sorted(set(cmap) & set(bmap))
     if not paired:
@@ -881,7 +906,7 @@ def _extract_pools_from_maps(maps: Sequence[Mapping[str, Any]]) -> list[dict[str
     return out
 
 
-def _extract_nodes_list(*sources: Any) -> list[str]:
+def deployment_nodes(*sources: Any) -> list[str]:
     for s in sources:
         if not isinstance(s, Mapping):
             continue
@@ -895,6 +920,28 @@ def _extract_nodes_list(*sources: Any) -> list[str]:
         if isinstance(s, Mapping) and isinstance(sn := s.get("node"), str) and sn.strip():
             return [sn.strip()]
     return []
+
+
+def runtime_deployment(run_dir: Path, violations: list[str]) -> tuple[dict[str, Any], Any]:
+    """Read the deployment once for both topology and device accounting."""
+    effective, endpoints = None, None
+    path = run_dir / "effective_config.json"
+    if path.is_file():
+        effective, err = _load_obj(path)
+        if err:
+            violations.append(f"invalid effective_config.json: {err}")
+    # Plain URL lists carry no device evidence; structured endpoints may have it.
+    with contextlib.suppress(OSError, ValueError):
+        endpoints = json.loads((run_dir / "health_endpoints.json").read_text(encoding="utf-8"))
+    return effective or {}, endpoints
+
+
+def _instances(source: Any) -> list[Mapping[str, Any]]:
+    if isinstance(source, Mapping):
+        source = source.get("instances") or source.get("endpoints") or source.get("urls")
+    return (
+        [item for item in source if isinstance(item, Mapping)] if isinstance(source, list) else []
+    )
 
 
 def resolve_used_device_count(
@@ -922,12 +969,15 @@ def resolve_used_device_count(
     allowed_pool = [str(n).strip() for n in raw_al if isinstance(n, str) and str(n).strip()]
 
     decl_maps, rt_maps = _flat_maps(sources), _flat_maps(runtime_sources)
-    rt_nodes, decl_nodes = _extract_nodes_list(*rt_maps), _extract_nodes_list(*decl_maps)
+    instances = [_instances(src) for src in runtime_sources]
+    rt_maps.extend(group[0] for group in instances if len(group) == 1)
+    rt_nodes, decl_nodes = deployment_nodes(*rt_maps), deployment_nodes(*decl_maps)
     used_nodes = rt_nodes or decl_nodes
     if allowed_pool:
         allowed_set = set(allowed_pool)
-        for label, nlist in (("runtime", rt_nodes), ("declared", decl_nodes)):
-            if (bad_n := [n for n in nlist if n not in allowed_set]) and violations is not None:
+        for label, maps in (("runtime", rt_maps), ("declared", decl_maps)):
+            bad_n = sorted({n for m in maps for n in deployment_nodes(m)} - allowed_set)
+            if bad_n and violations is not None:
                 violations.append(f"{label} used nodes outside allowed ceiling: {bad_n}")
                 break
 
@@ -939,85 +989,36 @@ def resolve_used_device_count(
     )
     cap = min((x for x in (node_cap, ceil_gpus) if x > 0), default=0)
 
-    rt_pools, decl_pools = _extract_pools_from_maps(rt_maps), _extract_pools_from_maps(decl_maps)
-    rt_bounds = [_pool_gpu_bounds(pc) for pc in rt_pools]
-    decl_bounds = [_pool_gpu_bounds(pc) for pc in decl_pools]
-    min_cands = [b for _, b in (*rt_bounds, *decl_bounds) if b is not None]
-    for src in runtime_sources:
-        eps = (
-            src
-            if isinstance(src, list)
-            else (
-                src.get("endpoints") or src.get("instances") if isinstance(src, Mapping) else None
-            )
-        )
-        if isinstance(eps, list):
-            ep_mins = [
-                b
-                for it in eps
-                if isinstance(it, Mapping)
-                and (
-                    b := max(
-                        (
-                            mb
-                            for pc in _extract_pools_from_maps([it])
-                            if (mb := _pool_gpu_bounds(pc)[1]) is not None
-                        ),
-                        default=None,
-                    )
-                )
-                is not None
-            ]
-            if ep_mins:
-                min_cands.append(sum(ep_mins))
-    min_req = max(min_cands, default=None)
-
-    rt_pd = next((f for f, _ in rt_bounds if f is not None), None)
-    decl_pd = next((f for f, _ in decl_bounds if f is not None), None)
-    rt_u = (
-        int(f)
-        if (f := _fpos(rt_maps, "used_gpus deployed_gpus physical_device_count")) is not None
-        else None
-    )
-    decl_u = (
-        int(f)
-        if (f := _fpos(decl_maps, "used_gpus deployed_gpus physical_device_count_bench"))
-        is not None
-        else None
-    )
-
-    exact_totals = [
-        (lbl, val)
-        for lbl, val in (
-            ("runtime_used_gpus", rt_u),
-            ("declared_used_gpus", decl_u),
-            ("runtime_p_plus_d", rt_pd),
-            ("declared_p_plus_d", decl_pd),
-        )
-        if val is not None
-    ]
-    if len({val for _, val in exact_totals}) > 1 and violations is not None:
-        desc = ", ".join(f"{lbl}={val}" for lbl, val in exact_totals)
+    # Explicit counts and complete P+D splits are exact totals, not a priority list.
+    totals: dict[int, str] = {}
+    min_req = 0
+    for label, maps, count_key in (
+        ("runtime", rt_maps, "physical_device_count"),
+        ("declared", decl_maps, "physical_device_count_bench"),
+    ):
+        for pool in _extract_pools_from_maps(maps):
+            total, lower = _pool_gpu_bounds(pool)
+            min_req = max(min_req, lower or 0)
+            if total is not None:
+                totals.setdefault(total, f"{label}_p_plus_d")
+        for m in maps:
+            for key in ("used_gpus", "deployed_gpus", count_key):
+                if (count := _pos_int(m.get(key))) is not None:
+                    totals.setdefault(count, f"{label}.{key}")
+    for group in instances:
+        instances_min = 0
+        for instance in group:
+            bounds = [_pool_gpu_bounds(p)[1] or 0 for p in _extract_pools_from_maps([instance])]
+            count = _fpos((instance,), "used_gpus deployed_gpus physical_device_count")
+            instances_min += max([count or 0, *bounds])
+        min_req = max(min_req, instances_min)
+    if len(totals) > 1 and violations is not None:
+        desc = ", ".join(f"{label}={count}" for count, label in totals.items())
         violations.append(f"conflicting exact GPU totals: {desc}")
-    eff = next(
-        (
-            x
-            for x in (
-                rt_pd,
-                rt_u,
-                decl_pd,
-                decl_u,
-                node_cap if (used_nodes or req_nc is not None) else None,
-                ceil_gpus,
-            )
-            if x is not None and x > 0
-        ),
-        ceil_gpus,
-    )
-    checked = [x for x in (eff, rt_u, decl_u, rt_pd, decl_pd) if x is not None]
-    if min_req is not None and (low_v := min(checked)) < min_req and violations is not None:
+    eff = next(iter(totals), node_cap)
+    if (low_v := min(totals, default=eff)) < min_req and violations is not None:
         violations.append(f"used GPUs ({low_v}) < deployed topology GPUs ({min_req})")
-    if cap > 0 and (high_v := max(checked)) > cap and violations is not None:
+    if cap > 0 and (high_v := max(totals, default=eff)) > cap and violations is not None:
         violations.append(f"used GPUs ({high_v}) exceeds allowed capacity ({cap})")
     return eff
 
@@ -1219,6 +1220,7 @@ def verify_effective_pool_config(
     *,
     locked_pool: Mapping[str, Any] | None = None,
     locked_concurrency: int | None = None,
+    deployment: tuple[dict[str, Any], Any] | None = None,
 ) -> list[str]:
     """Verify runtime effective pool_config across run_dir artifacts against locked contract."""
     rp = Path(run_dir)
@@ -1248,36 +1250,17 @@ def verify_effective_pool_config(
                 f"effective pool_config mismatch in {src}: observed={obs!r} != locked={locked_norm!r}"
             )
 
-    eff_p = rp / "effective_config.json"
-    if eff_p.is_file():
-        ed, eerr = _load_obj(eff_p)
-        if eerr is not None or ed is None:
-            v.append(f"invalid effective_config.json: {eerr}")
-        else:
-            _check_pool_dict("effective_config.json", ed, locked_norm, extra_keys, v)
-            ec = _fpos(
-                (ed, as_dict(ed.get("operating_point"))), "concurrency candidate_concurrency"
-            )
-            if lc is not None and ec is not None and ec != lc:
-                v.append(f"effective_config.json concurrency mismatch: {ec} != locked {lc}")
+    ed, ep_raw = deployment or runtime_deployment(rp, v)
+    if ed:
+        _check_pool_dict("effective_config.json", ed, locked_norm, extra_keys, v)
+        ec = _fpos((ed, as_dict(ed.get("operating_point"))), "concurrency candidate_concurrency")
+        if lc is not None and ec is not None and ec != lc:
+            v.append(f"effective_config.json concurrency mismatch: {ec} != locked {lc}")
 
     if not locked_norm:
         return v
-
-    ep_p = rp / "health_endpoints.json"
-    if ep_p.is_file():
-        with contextlib.suppress(OSError, UnicodeDecodeError, json.JSONDecodeError):
-            ep_raw = json.loads(ep_p.read_text(encoding="utf-8"))
-            ep_objs: list[Mapping[str, Any]] = []
-            if isinstance(ep_raw, dict):
-                ep_objs.append(ep_raw)
-                for lk in ("endpoints", "instances", "urls"):
-                    if isinstance(sub_l := ep_raw.get(lk), list):
-                        ep_objs.extend(x for x in sub_l if isinstance(x, Mapping))
-            elif isinstance(ep_raw, list):
-                ep_objs.extend(x for x in ep_raw if isinstance(x, Mapping))
-            for eo in ep_objs:
-                _check_pool_dict("health_endpoints.json", eo, locked_norm, extra_keys, v)
+    for eo in (as_dict(ep_raw), *_instances(ep_raw)):
+        _check_pool_dict("health_endpoints.json", eo, locked_norm, extra_keys, v)
 
     craw = rp / "client_raw"
     if craw.is_dir():
@@ -1457,13 +1440,27 @@ def _diff_workload_maps(ref: Mapping[str, Any], cur: Mapping[str, Any]) -> list[
     return diffs
 
 
+def _workload_without_window(workload: Mapping[str, Any]) -> dict[str, Any]:
+    """Development and formal runs may have different budgets, not different traffic."""
+    result = dict(workload)
+    if isinstance(phases := workload.get("phases"), list):
+        result["phases"] = [
+            {k: v for k, v in phase.items() if k not in {"duration", "request_count"}}
+            if isinstance(phase, Mapping)
+            else phase
+            for phase in phases
+        ]
+    return result
+
+
 def _verify_export_workload(
     export: C.NormalizedBenchExport,
     spec: Mapping[str, Any],
     *,
-    label: str = "formal",
+    trial: str | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Shared workload verifier for Y0/S4 `formal_e2e` and S3 raw exports."""
+    label = trial or "formal"
     raw_wl = getattr(export, "workload", None)
     errs: list[str] = []
     if raw_wl is None:
@@ -1477,12 +1474,16 @@ def _verify_export_workload(
         actual = parsed_wl if parsed_wl is not None else {}
     req_wl, spec_errs = _extract_contract_workload(spec)
     errs.extend(spec_errs)
+    observed = actual
+    if trial is not None:
+        req_wl = _workload_without_window(req_wl)
+        observed = _workload_without_window(actual)
     for k, exp_val in req_wl.items():
-        if k not in actual:
+        if k not in observed:
             errs.append(
                 f"{label} export.workload missing contracted key {k!r} (expected {exp_val!r})"
             )
-        elif not C.json_equal(actual[k], exp_val):
+        elif not C.json_equal(observed[k], exp_val):
             errs.append(f"{label} export.workload[{k!r}]={actual[k]!r} != contract {exp_val!r}")
     return actual, errs
 
@@ -1536,19 +1537,12 @@ def verify_formal_contract(
 ) -> C.BundleVerificationResult:
     """Verify formal benchmark contract authenticity (`G15_FORMAL_CONTRACT_VIOLATION`)."""
     v: list[str] = []
-    rt_srcs = (
-        (
-            _load_obj(run_dir / "effective_config.json")[0],
-            _load_obj(run_dir / "health_endpoints.json")[0],
-        )
-        if run_dir is not None
-        else ()
-    )
+    rt_srcs = runtime_deployment(run_dir, v) if run_dir is not None else ()
     exp_dev = resolve_used_device_count(
         spec, meta_data, run_invocation, runtime_sources=rt_srcs, violations=v
     )
     v.extend(_export_consistency(export, exp_dev))
-    _, wl_errs = _verify_export_workload(export, spec, label="formal")
+    formal_wl, wl_errs = _verify_export_workload(export, spec)
     v.extend(wl_errs)
     bench = as_dict(spec.get("benchmark"))
     wcfg = as_dict(bench.get("formal_window_spec"))
@@ -1625,6 +1619,7 @@ def verify_formal_contract(
                 Path(run_dir),
                 locked_pool=locked_pool,
                 locked_concurrency=lc,
+                deployment=rt_srcs,
             )
         )
     elif locked_pool is not None:
@@ -1662,7 +1657,7 @@ def verify_formal_contract(
     metrics["warmup_request_count"] = float(export.warmup_request_count)
     if obs_rc is not None:
         metrics["request_count"] = float(obs_rc)
-    return _bres(v, _G15, "", exp_dev, metrics)
+    return _bres(v, _G15, "", exp_dev, metrics, workload=formal_wl)
 
 
 def _is_speculative_change_type(change_type: Any) -> bool:
@@ -2007,6 +2002,10 @@ def module_report_matches(
     )
 
 
+def _change_pct(reference: float, measured: float) -> float:
+    return round((measured - reference) / reference * 100.0, 4)
+
+
 def _verify_module_bench(
     rp: Path,
     spec: dict[str, Any],
@@ -2050,7 +2049,6 @@ def _verify_module_bench(
         _pos_int((wm_t or {}).get("node_count_requested")) if isinstance(wm_t, Mapping) else None
     )
     ceil_m = (len(leased_ns) * dpn_m) if leased_ns else ((req_m * dpn_m) if req_m else None)
-    rt_m = (_load_obj(rp / "effective_config.json")[0], _load_obj(rp / "health_endpoints.json")[0])
     exp_dev = resolve_used_device_count(
         spec,
         wr,
@@ -2059,7 +2057,7 @@ def _verify_module_bench(
         ld[0],
         allowed_nodes=leased_ns,
         max_gpus=ceil_m,
-        runtime_sources=rt_m,
+        runtime_sources=runtime_deployment(rp, v),
         violations=v,
     )
     has_wm = isinstance(wm_t, dict) and wm_t.get("activation_proof") is not None
@@ -2106,9 +2104,16 @@ def _verify_module_bench(
             )
             if claims:
                 metrics["candidate_tok_s_per_unit"] = float(e.tok_s_per_unit)
-            for key in ("baseline_tok_s_per_unit", "gain_pct"):
-                if _num(perf.get(key)):
-                    metrics[key] = float(perf[key])
+            # A single candidate export can check the arithmetic, not verify the baseline.
+            base, gain = perf.get("baseline_tok_s_per_unit"), perf.get("gain_pct")
+            if gain is not None and (
+                not _num(base)
+                or base <= 0
+                or not measurement_matches("gain_pct", gain, _change_pct(base, e.tok_s_per_unit))
+            ):
+                v.append(
+                    f"worker_result gain_pct={gain!r} inconsistent with client_raw and baseline={base!r}"
+                )
         except C.AdapterSchemaError as exc:
             v.append(f"client_raw error ({exc.code}): {exc.detail}")
     return _bres(v, gate or _G15, commit_c, exp_dev, metrics, act=act_ok, acc=acc_ok)
@@ -2202,7 +2207,7 @@ def _op_point_key(concurrency: int, norm_pool: Mapping[str, Any]) -> tuple[int, 
 def _signed_error_info(pred: float, obs: float | None) -> tuple[float | None, str]:
     if not _num(pred) or float(pred) <= 0.0 or obs is None or not _num(obs) or float(obs) <= 0.0:
         return None, "unknown"
-    signed = round(((float(obs) - float(pred)) / float(pred)) * 100.0, 4)
+    signed = _change_pct(float(pred), float(obs))
     if signed < 0.0:
         return signed, "overestimated"
     if signed > 0.0:
@@ -2986,20 +2991,12 @@ def _evaluate_s3_selection_impl(
         )
 
     fws = as_dict(bench.get("formal_window_spec"))
-    spec_wsha_raw = fws.get("workload_sha256") or bench.get("workload_sha256")
-    expected_wsha: str | None = None
-    if isinstance(spec_wsha_raw, str) and spec_wsha_raw.strip():
-        if not _HEX64.match(spec_wsha_raw.strip()):
-            raise C.GateError(_G15, f"case_spec workload_sha256 invalid 64-hex: {spec_wsha_raw!r}")
-        expected_wsha = spec_wsha_raw.strip().lower()
-
+    workload_sources = [
+        ("benchmark", bench),
+        ("formal_window_spec", fws),
+        ("abba_verdict", abba_result),
+    ]
     pred_created_ts = _parse_iso_ts(sizing_pred.get("created_at"))
-    manifest_nodes = (
-        manifest.get("nodes")
-        if isinstance(manifest.get("nodes"), list) and manifest.get("nodes")
-        else None
-    )
-
     seen_run_ids: set[str] = set()
     seen_dirs: list[tuple[str, Path]] = []
     seen_raw_shas: dict[str, str] = {}
@@ -3011,8 +3008,6 @@ def _evaluate_s3_selection_impl(
     a_trials: list[dict[str, Any]] = []
     b_trials: list[dict[str, Any]] = []
     sweep_groups: dict[tuple[int, str], list[dict[str, Any]]] = {}
-    sweep_order: list[tuple[int, str]] = []
-    sweep_count = 0
 
     for idx, tr in enumerate(raw_trials):
         arm = tr["arm"]
@@ -3070,17 +3065,6 @@ def _evaluate_s3_selection_impl(
                 _G15,
                 f"{lbl} physical_device_count must be positive int, "
                 f"got {tr.get('physical_device_count')!r}",
-            )
-
-        raw_wsha = tr.get("workload_sha256")
-        if not isinstance(raw_wsha, str) or not _HEX64.match(raw_wsha.strip()):
-            raise C.GateError(_G15, f"{lbl} missing/invalid 64-hex workload_sha256: {raw_wsha!r}")
-        wsha = raw_wsha.strip().lower()
-        if expected_wsha is None:
-            expected_wsha = wsha
-        elif wsha != expected_wsha:
-            raise C.GateError(
-                _G15, f"{lbl} workload_sha256 mismatch: {wsha} != expected {expected_wsha}"
             )
 
         raw_rsha = tr.get("raw_sha256")
@@ -3156,17 +3140,10 @@ def _evaluate_s3_selection_impl(
                     _G15,
                     f"{lbl} export {src_name} commit={ec!r} != trial commit_sha={csha}",
                 )
-        for src_name, src_map in (("metadata", exp_meta), ("input_config", exp_ic)):
-            ew = src_map.get("workload_sha256")
-            if isinstance(ew, str) and ew.strip() and ew.strip().lower() != expected_wsha:
-                raise C.GateError(
-                    _G15,
-                    f"{lbl} export {src_name}.workload_sha256={ew!r} != {expected_wsha}",
-                )
-
-        # Single source of truth for real benchmark workload: compare export.workload across
-        # trials and verify explicit contract workload/streaming/token_count_source requirements.
-        trial_wl, wl_errs = _verify_export_workload(parsed, spec, label=lbl)
+        workload_sources.extend(
+            ((lbl, tr), (f"{lbl}.metadata", exp_meta), (f"{lbl}.input_config", exp_ic))
+        )
+        trial_wl, wl_errs = _verify_export_workload(parsed, spec, trial=lbl)
         if wl_errs:
             raise C.GateError(_G15, "; ".join(wl_errs))
         if ref_workload is None:
@@ -3186,28 +3163,27 @@ def _evaluate_s3_selection_impl(
         ):
             if sub_obj:
                 _check_pool_dict(f"{lbl}/{sub_lbl}", sub_obj, t_pool, extra_pool_keys, pool_v)
-        if (trial_dir / "effective_config.json").is_file() or (
-            trial_dir / "health_endpoints.json"
-        ).is_file():
-            pool_v.extend(
-                verify_effective_pool_config(trial_dir, locked_pool=t_pool, locked_concurrency=tc)
+        deployment = runtime_deployment(trial_dir, pool_v)
+        pool_v.extend(
+            verify_effective_pool_config(
+                trial_dir, locked_pool=t_pool, locked_concurrency=tc, deployment=deployment
             )
+        )
         if pool_v:
             raise C.GateError(_G15, f"{lbl} pool_config conflict: {'; '.join(pool_v)}")
 
-        trial_decl: dict[str, Any] = {"pool_config": t_pool, "used_gpus": tpdc}
-        if isinstance(tr.get("nodes"), list) and tr.get("nodes"):
-            trial_decl["nodes"] = tr["nodes"]
-        elif manifest_nodes is not None:
-            trial_decl["nodes"] = manifest_nodes
-        rt_dev_srcs: list[dict[str, Any]] = []
-        if (exp_pdc := _pos_int(exp_meta.get("physical_device_count"))) is not None:
-            rt_dev_srcs.append({"physical_device_count": exp_pdc})
-        elif (top_pdc := _pos_int(raw_payload.get("physical_device_count"))) is not None:
-            rt_dev_srcs.append({"physical_device_count": top_pdc})
+        # The trial's reported denominator is a claim, not proof of its own deployment.
+        trial_decl = {
+            "pool_config": t_pool,
+            "nodes": deployment_nodes(tr, manifest),
+            "used_gpus": manifest.get("used_gpus"),
+        }
         dv: list[str] = []
         resolved_dev = resolve_used_device_count(
-            spec, trial_decl, runtime_sources=tuple(rt_dev_srcs), violations=dv
+            spec,
+            trial_decl,
+            runtime_sources=(*deployment, raw_payload, exp_meta, exp_ic),
+            violations=dv,
         )
         if dv or resolved_dev != tpdc:
             detail = "; ".join(dv) if dv else f"resolved={resolved_dev} != trial={tpdc}"
@@ -3248,29 +3224,27 @@ def _evaluate_s3_selection_impl(
             prev_trial_ts = ts_start
 
         verified_item = {
-            "arm": arm,
-            "run_id": rid,
-            "commit_sha": csha,
             "concurrency": tc,
-            "pool_config": dict(t_pool),
+            "pool_config": t_pool,
             "physical_device_count": tpdc,
-            "client_raw_dir": str(tr["client_raw_dir"]).strip(),
-            "raw_sha256": parsed.raw_sha256,
-            "workload_sha256": wsha,
-            "tok_s_per_unit": float(parsed.tok_s_per_unit),
+            "tok_s_per_unit": parsed.tok_s_per_unit,
             "metrics": t_metrics,
-            "workload": copy.deepcopy(trial_wl),
         }
         if arm == "A":
             a_trials.append(verified_item)
         elif arm == "B":
             b_trials.append(verified_item)
         else:
-            sweep_count += 1
-            if t_key not in sweep_groups:
-                sweep_groups[t_key] = []
-                sweep_order.append(t_key)
-            sweep_groups[t_key].append(verified_item)
+            sweep_groups.setdefault(t_key, []).append(verified_item)
+
+    # Hash the common normalized export, never a hand-written trial identifier.
+    workload_sha = SS.canonical_digest(ref_workload)
+    for name, source in workload_sources:
+        if (
+            "workload_sha256" in source
+            and str(source["workload_sha256"]).strip().lower() != workload_sha
+        ):
+            raise C.GateError(_G15, f"{name}.workload_sha256 does not match export.workload")
 
     c_star_pdc, _, _ = _summarize_trial_group(
         (*a_trials, *b_trials), concurrency=c_star, label="C* trials"
@@ -3286,8 +3260,7 @@ def _evaluate_s3_selection_impl(
 
     pdc_by_key: dict[tuple[int, str], int] = {rec_key: c_star_pdc}
     probed_for_reconcile: list[dict[str, Any]] = []
-    for skey in sweep_order:
-        grp = sweep_groups[skey]
+    for skey, grp in sweep_groups.items():
         grp_c = grp[0]["concurrency"]
         grp_pdc, s_tps, s_metrics = _summarize_trial_group(
             grp, concurrency=grp_c, label=f"repeated sweep trials for C={grp_c}"
@@ -3314,9 +3287,9 @@ def _evaluate_s3_selection_impl(
 
     result["c_star_metrics"] = dict(b_metrics)
     result["trial_count"] = len(raw_trials)
-    result["sweep_trial_count"] = sweep_count
-    result["workload_sha256"] = expected_wsha
-    result["workload"] = copy.deepcopy(ref_workload) if ref_workload is not None else {}
+    result["sweep_trial_count"] = len(raw_trials) - first_sweep
+    result["workload_sha256"] = workload_sha
+    result["workload"] = ref_workload
     result["trials"] = raw_trials
     result["candidate_commit_sha"] = candidate_sha
     if result["selected_concurrency"] is not None and result["selected_pool_config"] is not None:
@@ -3329,7 +3302,7 @@ def _evaluate_s3_selection_impl(
         _, a_tps, _ = _summarize_trial_group(a_trials, concurrency=c_star, label="A trials")
         result["baseline_commit_sha"] = baseline_sha
         result["baseline_tok_s_per_unit"] = a_tps
-        result["gain_pct"] = round(((b_tps - a_tps) / a_tps) * 100.0, 4)
+        result["gain_pct"] = _change_pct(a_tps, b_tps)
         result["baseline_comparison_mode"] = "abba"
     else:
         result["baseline_comparison_mode"] = "candidate_only"
@@ -3720,7 +3693,14 @@ def _verify_s3_gate(
     if not _verify_s3_activation_proofs(rp, {}, abba, None, (), v):
         act_ok, gate = False, gate or _G13
     return _bres(
-        v, gate or _G15, merge.commit_c, exp_dev, metrics, act=act_ok, acc=merge.accuracy_ok
+        v,
+        gate or _G15,
+        merge.commit_c,
+        exp_dev,
+        metrics,
+        act=act_ok,
+        acc=merge.accuracy_ok,
+        workload=rec["workload"] if rec is not None else {},
     )
 
 
@@ -3765,15 +3745,9 @@ def verify_formal_measurement_only(
         v.append(f"missing/invalid meta_and_git.json: {merr}")
     run_inv = _load_obj(rp / "run_invocation.json")[0]
     cache_z = _load_obj(rp / "pre_score_cache_zero.json")[0]
-    rt_srcs = (
-        _load_obj(rp / "effective_config.json")[0],
-        _load_obj(rp / "health_endpoints.json")[0],
-    )
-    pre_v: list[str] = []
     exp_dev = resolve_used_device_count(
-        spec, meta, run_inv, runtime_sources=rt_srcs, violations=pre_v
+        spec, meta, run_inv, runtime_sources=runtime_deployment(rp, v), violations=v
     )
-    v.extend(pre_v)
     if exp_dev <= 0:
         return _bres(v + ["physical_device_count must be > 0"], _G15, commit_c)
     craw = rp / "client_raw" if (rp / "client_raw").is_dir() else rp
@@ -3810,7 +3784,12 @@ def verify_formal_measurement_only(
             pool = _resolve_locked_pool(doc)
             if pool is not None and not C.json_equal(pool, point.get("pool_config")):
                 v.append("formal pool_config differs from S3 locked_operating_point")
-    return _bres(v, _G15, commit_c, exp_dev, fres.metrics)
+        diffs = _diff_workload_maps(
+            _workload_without_window(selection.workload), _workload_without_window(fres.workload)
+        )
+        if diffs:
+            v.append(f"formal export.workload differs from S3: {'; '.join(diffs)}")
+    return _bres(v, _G15, commit_c, exp_dev, fres.metrics, workload=fres.workload)
 
 
 def verify_bundle(
@@ -3839,7 +3818,7 @@ def verify_bundle(
         if not ares.passed:
             v.extend(ares.violations)
             gate = gate or _G16
-    return _bres(v, gate or _G15, commit_c, exp_dev, mres.metrics)
+    return _bres(v, gate or _G15, commit_c, exp_dev, mres.metrics, workload=mres.workload)
 
 
 def _iter_sla(tiers: Any) -> list[tuple[str, str, Any, str]]:

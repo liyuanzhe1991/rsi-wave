@@ -18,6 +18,7 @@ import pytest
 
 from rsi import contracts as C
 from rsi import sizing as S
+from rsi import verifier as V
 from tests.fake_cluster_harness import (
     make_accuracy_subset_lock,
     make_case_spec,
@@ -556,6 +557,28 @@ def test_inconsistent_worker_measurement_is_not_a_sizing_input(
     assert report not in S.sizing_inputs(ctx, 2, 1)
 
 
+def test_worker_gain_is_not_a_verified_measurement(tmp_path: Path) -> None:
+    cdir, spec, ls = _init_case(tmp_path, "gain", current_round=2)
+    ctx = _FakeCtx(cdir=cdir, rroot=REPO_ROOT, stage=C.S3_INTEGRATE, ls=ls, spec=spec)
+    report = _write_worker_bundle(cdir, 2, 1, "w", raw_tok_s=120)
+    task = {"task_id": "w", "role": C.ROLE_WORKER, "status": "APPROVED_FOR_S3"}
+    write_json(report.parents[2] / "wave_manifest.json", {"tasks": [task]})
+    doc = _read_json(report)
+    perf = doc["performance_summary"]
+    perf.update(candidate_tok_s_per_unit=120, baseline_tok_s_per_unit=100, gain_pct=-91.5)
+    write_json(report, doc)
+    assert report not in S.sizing_inputs(ctx, 2, 1)
+    perf["gain_pct"] = 20
+    for baseline in (True, False):
+        if not baseline:
+            del perf["baseline_tok_s_per_unit"], perf["gain_pct"]
+        write_json(report, doc)
+        verified = V.verify_bundle(report.parent, spec, ls, mode="module_bench", case_dir=cdir)
+        assert verified.passed and verified.metrics["candidate_tok_s_per_unit"] == 120
+        assert verified.metrics.keys().isdisjoint({"gain_pct", "baseline_tok_s_per_unit"})
+        assert report in S.sizing_inputs(ctx, 2, 1)
+
+
 def test_verified_module_result_and_sizing_inputs(tmp_path: Path) -> None:
     cdir, spec, ls = _init_case(tmp_path, "case_inputs", current_round=2, current_attempt=1)
     ctx = _FakeCtx(cdir=cdir, rroot=REPO_ROOT, stage=C.S2_OPTIMIZE, ls=ls, spec=spec)
@@ -722,7 +745,12 @@ def test_s3_calibration_reuses_verifier_historical_baseline_and_sla_miss(tmp_pat
                     last_online_round=round_num,
                     source_task_id=req["task_id"],
                     residuals=[
-                        {"round": 1, "attempt": 1, "observed_at_c_star_tok_s_per_unit": 132.0}
+                        {
+                            "round": 1,
+                            "attempt": 1,
+                            "observed_at_c_star_tok_s_per_unit": 132.0,
+                            "note": "diagnostic only",
+                        }
                     ],
                     extra={
                         "coefficients": {"kv_bw_scale": 0.91},
@@ -759,6 +787,7 @@ def test_s3_calibration_reuses_verifier_historical_baseline_and_sla_miss(tmp_pat
         assert len(residuals) == 2
 
         r1a1 = residuals[0]
+        assert "note" not in r1a1
         assert (r1a1["round"], r1a1["attempt"]) == (1, 1)
         assert r1a1["recommended_concurrency"] == 24
         # Strictly C* observation (mean of 130 & 134 = 132.0), NEVER sweep winner 149.0 or self-reported 999.0!
@@ -928,7 +957,7 @@ def test_s3_calibration_rejects_unfrozen_or_drifted_contracts(
     ],
 )
 def test_publish_rejects_forged_or_unverified_agent_residuals(
-    tmp_path: Path, bad_residual: dict[str, Any]
+    tmp_path: Path, bad_residual: dict[str, Any], caplog: pytest.LogCaptureFixture
 ) -> None:
     async def _run() -> None:
         cdir, spec, ls = _init_case(
@@ -972,6 +1001,7 @@ def test_publish_rejects_forged_or_unverified_agent_residuals(
         assert rs.start(ctx, 2, 1) is not None
         assert await rs.finish(ctx) is False
         assert S.load_published_model(cdir) is None
+        assert "r2_a1_sizing_online" in caplog.text and "calibration_residuals[0]" in caplog.text
         assert ls["active_agent_sessions"]["sizing_session_id"] == "sess_s1"
 
     asyncio.run(_run())

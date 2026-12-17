@@ -576,9 +576,6 @@ def write_aiperf_export(
     return export_path
 
 
-DEFAULT_S3_WORKLOAD_SHA256 = sha256_bytes(b"workload:synthetic-replay-v1")
-
-
 def write_s3_trial(
     bundle_dir: Path,
     *,
@@ -601,14 +598,6 @@ def write_s3_trial(
     kwargs = dict(export_kwargs)
     workload_sha = kwargs.pop("workload_sha256", None)
     raw_dir_name = kwargs.pop("client_raw_dir_name", None)
-    scenario = str(kwargs.get("scenario") or "synthetic-replay-v1")
-    if workload_sha is None:
-        workload_sha = (
-            DEFAULT_S3_WORKLOAD_SHA256
-            if scenario == "synthetic-replay-v1"
-            else sha256_bytes(f"workload:{scenario}".encode())
-        )
-
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", str(raw_dir_name or run_id)).strip("._") or "trial"
     rel_dir = f"client_raw/{safe_name}"
     trial_dir = bdir / rel_dir
@@ -634,7 +623,7 @@ def write_s3_trial(
         "physical_device_count": int(physical_device_count),
         "client_raw_dir": rel_dir,
         "raw_sha256": parsed.raw_sha256,
-        "workload_sha256": str(workload_sha),
+        **({"workload_sha256": workload_sha} if workload_sha is not None else {}),
     }
 
 

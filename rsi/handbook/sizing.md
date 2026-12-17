@@ -21,7 +21,7 @@
 
 启动后直接读取 `cases/<case_id>/dispatches/<task_id>_prompt.md` 注入的精确路径：
 - **`S1_PREPARE` 输入**：`cases/<case_id>/case_spec.json`、合同中声明的可访问数据集/轨迹路径，以及 `docs/tools/trace_replay.md`（不等待 `cluster_model_recon.json` 或 `Y0`）。
-- **`S2_OPTIMIZE` 输入**（`rsi.sizing.sizing_inputs`）：`case_spec.json`、`cluster_model_recon.json`、`workload_replay.json`、`e2e_ledger.jsonl`、有效 `y0_run/y0_record.json`、适用的已发布 `cases/<case_id>/sizing_model_state.json`（若已存在）、已核验通过的 `module_runs/<task_id>/worker_result.json` 与原件，以及此前各轮的 `sizing_recommendation.json` 与 `s3_bundle/abba_verdict.json`（含同点带符号残差与已核验试次）。
+- **`S2_OPTIMIZE` 输入**（`rsi.sizing.sizing_inputs`）：`case_spec.json`、`cluster_model_recon.json`、`workload_replay.json`、`e2e_ledger.jsonl`、有效 `y0_run/y0_record.json`、适用的已发布 `cases/<case_id>/sizing_model_state.json`（若已存在）、`module_runs/<task_id>/worker_result.json` 中经原件核验的单压观测（只用候选绝对吞吐；报告中的历史基准和增幅不是本次已核验收益），以及此前各轮的 `sizing_recommendation.json` 与 `s3_bundle/abba_verdict.json`（含同点带符号残差与已核验试次）。
 - **`S3_INTEGRATE` 输入**：上述共用输入（含即使晚于 `sizing_online` 结束的本轮已核验单压）**另加实际合流后的 `s3_bundle/handoff_manifest.json`**（仅接收经核验的观测，不读取未核验结果或整目录倾倒）。
 
 ---
@@ -34,7 +34,7 @@
 2. **`S2_OPTIMIZE` 并行校准与候选模型交付**：
    - 读取已发布 `cases/<case_id>/sizing_model_state.json`（若存在）恢复拟合系数、残差历史与单压参考建议；首轮尚无已发布模型时，从勘察、分布、有效 `Y0` 或已核验单压起步，**没有新证据绝不虚构拟合**；
    - 吸收上轮冻结推荐、同点 `C*` 带符号残差（`signed_error_pct`）、ABBA/Sweep 已核验试次、正式账本与已核验单压，对吞吐（`tok_s_per_unit`）与 SLA 尾延迟残差做定量归因（分离计算、访存、通信暴露、调度开销与排队等待）；
-   - 候选模型的 `calibration_residuals` 填 `[]` 即可，也可用 `round` 和 `attempt` 引用已核验记录；发布时由 Python 从原件按试次顺序重算，不要手填派生值。
+   - 候选模型的 `calibration_residuals` 填 `[]` 即可，也可用 `round` 和 `attempt` 引用已核验记录；分析说明写在模型顶层 `notes`，不要手填派生值或用单个 `run_id` 指代一组试次。发布时 Python 从原件按试次顺序重算残差，不保留行内备注。
    - **一次试次只参与一次校准**：按推荐与试次身份去重，重启、重入或重复引用绝不重复计权，新试次不因并发相同被合并；仅吸收已核验观测（已核实但未达 SLA 的有效观测仍可用于建模，未核验或功能无吞吐主张的运行不得混入拟合）；
    - 将更新后的候选模型写入本 attempt 目录 `cases/<case_id>/rounds/r{N}/attempt_{M}/sizing_model_state.json`（切勿绕过发布校验直接覆盖旧版本；微内核核验 case、版本与内容无误后原子发布到案例根）；可在 `pending_calibrations` 记录可选的 P/D 单压或原语标定建议供 `worker` / `profiler` 参考（仅作参考，不是审批或排单前置条件）。
 3. **三类物理量严格分层标注**：

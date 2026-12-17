@@ -128,6 +128,13 @@ def load_published_model(case_dir: Path) -> dict[str, Any] | None:
 
 def _module_report(ctx: Any, directory: Path, task_id: str, role: str) -> tuple[Path, bool] | None:
     """Return a verified delivery and whether it contains a calibration measurement."""
+    if ids := paths.attempt_ids(directory):
+        frozen = SS.frozen_attempt(ctx.ls, *ids)
+        if (
+            "planned_wave_manifest_sha256" in frozen
+            and frozen.get("module_outcomes", {}).get(task_id) != "succeeded"
+        ):
+            return None
     task_dir = directory / "module_runs" / task_id
     if task_dir.parent.is_symlink() or task_dir.is_symlink() or not task_dir.is_dir():
         return None
@@ -284,6 +291,9 @@ def _validate_candidate_residuals(
                 f"calibration_residuals[{idx}] references unverified attempt r{rnd}_a{attempt}",
             )
         for key, value in row.items():
+            # Only text annotations are disposable; an unknown identity is not a note.
+            if key == "note" and isinstance(value, str):
+                continue
             if key not in verified or not V.measurement_matches(key, value, verified[key]):
                 return (
                     False,
@@ -488,17 +498,21 @@ class RoundSizing:
                 return False
         return True
 
-    def _publish(self, run: _InFlightRun, ctx: Any, spec: Mapping[str, Any] | None) -> bool:
+    def _publish(self, run: _InFlightRun, ctx: Any, spec: Mapping[str, Any] | None) -> None:
         root = run.case_dir / "sizing_model_state.json"
-        if root.is_symlink() or not (candidate := _candidate(run)):
-            return False
+        if root.is_symlink():
+            raise ValueError(f"refusing to publish through symlink: {root}")
+        if not (candidate := _candidate(run)):
+            raise ValueError(f"missing, invalid or stale candidate: {run.output_path}")
         doc, version = candidate
         records = _collect_verified_s3_calibrations(
             run.case_dir, run.round_id, run.attempt_id, ctx.ls, spec
         )
-        ok, _ = _validate_candidate_residuals(doc["calibration_residuals"], records)
-        if not ok or not self._can_publish(run, spec):
-            return False
+        ok, reason = _validate_candidate_residuals(doc["calibration_residuals"], records)
+        if not ok:
+            raise ValueError(reason)
+        if not self._can_publish(run, spec):
+            raise ValueError("model publication window closed during validation")
         if doc["model_version"] > version:
             doc.update(
                 calibration_residuals=records,
@@ -506,7 +520,6 @@ class RoundSizing:
                 source_task_id=run.task_id,
             )
             SS.atomic_write_json(root, doc)
-        return True
 
     async def _run_online(
         self, run: _InFlightRun, ctx: Any, previous: asyncio.Task[bool] | None
@@ -534,12 +547,9 @@ class RoundSizing:
                     round_intent=ctx.ls.get("round_intent"),
                     is_done_fn=lambda: _candidate(run) is not None,
                 )
-            if (
-                result.status != "COMPLETED"
-                or result.exit_code != 0
-                or not self._publish(run, ctx, spec)
-            ):
+            if result.status != "COMPLETED" or result.exit_code != 0:
                 return False
+            self._publish(run, ctx, spec)
             run.output_sid = result.session_id
             return True
         except TimeoutError:

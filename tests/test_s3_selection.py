@@ -768,6 +768,31 @@ def test_s3_real_aiperf_export_workload_mismatch_without_monkeypatch(tmp_path: P
     assert exc_info.value.gate_code == G15 and "streaming" in exc_info.value.detail
 
 
+def test_s3_derives_workload_digest_and_checks_explicit_constraints(tmp_path: Path) -> None:
+    bdir = tmp_path / "s3_digest"
+    trials = _make_abba_trials(bdir)
+    assert not any("workload_sha256" in tr for tr in trials)
+    spec = _base_spec()
+    args = (
+        bdir,
+        spec,
+        {"working_trunk": {"commit": DEFAULT_BASE_COMMIT}},
+        _rec_doc(),
+        {"trials": trials},
+        {"commit_sha": DEFAULT_CAND_COMMIT},
+    )
+    result = V.evaluate_s3_selection(*args)
+    raw = json.dumps(result["workload"], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    expected = hashlib.sha256(raw.encode()).hexdigest()
+    assert result["workload_sha256"] == expected
+    window = spec["benchmark"]["formal_window_spec"]
+    window["workload_sha256"] = expected
+    assert V.evaluate_s3_selection(*args)["ok"]
+    window["workload_sha256"] = "f" * 64
+    with pytest.raises(C.GateError, match="workload_sha256"):
+        V.evaluate_s3_selection(*args)
+
+
 def test_s3_allows_short_dev_window_while_enforcing_contract_workload(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -782,6 +807,7 @@ def test_s3_allows_short_dev_window_while_enforcing_contract_workload(
             "workload": {
                 "datasets": SAMPLE_WORKLOAD["datasets"],
                 "scenario": "long_context_chat",
+                "phases": [{**SAMPLE_WORKLOAD["phases"][0], "duration": 600}],
                 "endpoint_type": "chat",
                 "extra_inputs": {"ignore_eos": True},
             },

@@ -38,6 +38,14 @@ def _utc_now_iso() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _canonical_json(obj: Any) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+def canonical_digest(obj: Any) -> str:
+    return hashlib.sha256(_canonical_json(obj)).hexdigest()
+
+
 def _sha256_file(path: Path) -> str:
     with path.open("rb") as fh:
         return hashlib.file_digest(fh, "sha256").hexdigest()
@@ -228,8 +236,7 @@ def _hmac_key(seal_dir: Path, *, create: bool) -> bytes:
 
 
 def _manifest_hmac(key: bytes, body: dict[str, Any]) -> str:
-    raw = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
-    return hmac.new(key, raw, hashlib.sha256).hexdigest()
+    return hmac.new(key, _canonical_json(body), hashlib.sha256).hexdigest()
 
 
 def seal_case(
@@ -348,9 +355,9 @@ def load_node_leases(case_dir: Path) -> dict[str, dict[str, str]]:
                 C.G08_NODE_LEASE_VIOLATION,
                 f"Lease entry for {nid!r} has missing or mismatched node_id",
             )
-        if not isinstance(st, str) or st.strip() != "LEASED":
+        if st not in ("LEASED", "QUARANTINED"):
             raise C.GateError(
-                C.G08_NODE_LEASE_VIOLATION, f"Lease entry for {nid!r} must have status='LEASED'"
+                C.G08_NODE_LEASE_VIOLATION, f"Invalid lease status for {nid!r}: {st!r}"
             )
         if not isinstance(tid, str) or not tid.strip():
             raise C.GateError(
@@ -374,7 +381,7 @@ def append_ledger_entry(
     lp = cr / "e2e_ledger.jsonl"
     if lp.is_symlink():
         _fail(_G04, f"Ledger file must not be a symlink: {lp}")
-    raw = json.dumps(entry, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode()
+    raw = _canonical_json(entry)
     fd = os.open(lp, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o644)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
