@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 from rsi.contracts import (
+    ALL_ENV_VARS,
     G02_CONTRACT_TAMPER_BLOCKED,
     G04_PATH_BOUNDS_OR_SYMLINK,
     G05_PROTECTED_FILE_WRITE,
@@ -21,6 +22,7 @@ from rsi.contracts import (
     G08_NODE_LEASE_VIOLATION,
     G09_WORKTREE_CROSS_WRITE,
     G10_SUBAGENT_NESTING_BLOCKED,
+    G11_DESTRUCTIVE_CMD_FORBIDDEN,
     G13_ACTIVATION_PROOF_UNMET,
     G14_ACCURACY_OR_TAU_FAILED,
     G15_FORMAL_CONTRACT_VIOLATION,
@@ -32,9 +34,12 @@ from rsi.contracts import (
     ROLE_SIZING,
     ROLE_WORKER,
     S0_CONTRACT,
+    S1_PREPARE,
     S2_OPTIMIZE,
+    S3_INTEGRATE,
     S4_FORMAL,
     SCHEMA_UNIT_MISSING,
+    TIER_HEAVY,
     TIER_LIGHT,
     TIER_MEDIUM,
     AdapterSchemaError,
@@ -114,7 +119,7 @@ def _setup_module_bench_dir(
     subset_lock: dict[str, Any],
     include_accuracy_min: bool,
 ) -> Path:
-    """Create a module_bench run directory plus wave_manifest.json and frozen_base.jsonl."""
+    """Build a functional module test with no throughput claim or benchmark."""
     round_dir = case_dir / "rounds" / "r1" / "attempt_1"
     run_dir = round_dir / "module_runs" / task_id
     (run_dir / "engine_logs").mkdir(parents=True, exist_ok=True)
@@ -200,14 +205,6 @@ def _setup_module_bench_dir(
         "pixelwise_exact": pixelwise_exact,
         "activation_verified": True,
         "activation_proof": proof_spec,
-        "performance_summary": {
-            "baseline_tok_s_per_unit": 100.0,
-            "candidate_tok_s_per_unit": 112.0,
-            "physical_device_count": 16,
-            "gain_pct": 12.0,
-            "sla_satisfied": True,
-            "metrics": {"ttft_ms": 250.0, "tpot_ms": 12.5},
-        },
         "accuracy_min_summary": {
             "file_path": "accuracy_min.jsonl" if include_accuracy_min else None,
             "sample_count": len(min_ids) if include_accuracy_min else 0,
@@ -850,18 +847,15 @@ def test_l2_verifier_short_window_reject_vs_user_confirmed_pass(
         submission_valid=False,
     )
 
-    spec_formal = build_case_spec(
-        case_id=case_id,
-        case_instance_id=case_instance_id,
-        duration_s=600,
-        user_confirmed_short_drill=False,
-    )
-    _assert_gate_blocked(
-        lambda: verifier.verify_bundle(
+    spec_formal = build_case_spec(case_id=case_id, case_instance_id=case_instance_id)
+    path = run_short / "run_invocation.json"
+    invocation = json.loads(path.read_text())
+    for permission in (False, "false", True):
+        path.write_text(json.dumps(invocation | {"user_confirmed_short_drill": permission}))
+        result = verifier.verify_bundle(
             run_short, spec_formal, loop_state, mode="formal_e2e", case_dir=case_dir
-        ),
-        G15_FORMAL_CONTRACT_VIOLATION,
-    )
+        )
+        assert not result.passed and result.gate_code == G15_FORMAL_CONTRACT_VIOLATION
 
     spec_drill = build_case_spec(
         case_id=case_id,
@@ -1405,3 +1399,678 @@ def test_unified_used_gpu_denominator_across_all_stages(tmp_path: Path) -> None:
         violations=v_s2_escape,
     )
     assert v_s2_escape
+
+
+# ---------------------------------------------------------------------------
+# S1 G08 Node-Lease Ownership Parity & Protected/Frozen Artifact Guards
+# ---------------------------------------------------------------------------
+def _clean_rsi_env(base_env: dict[str, str], updates: dict[str, str]) -> dict[str, str]:
+    env = {
+        k: v
+        for k, v in base_env.items()
+        if k not in (*ALL_ENV_VARS, "RSI_CASE_DIR", "RSI_REPO_ROOT", "RSI_STAGE", "RSI_SEAL_ROOT")
+    }
+    env.update(updates)
+    return env
+
+
+def _lease(
+    node_id: str, task_id: str, *, run_tag: str = "r_s1", status: str = "LEASED"
+) -> dict[str, str]:
+    return {"node_id": node_id, "status": status, "task_id": task_id, "run_tag": run_tag}
+
+
+@pytest.fixture()
+def _s1_lease_env(
+    tmp_path: Path, real_repo_root: Path, seal_root: Path, case_instance_id: str
+) -> dict[str, Any]:
+    """Shared S1 lease harness for hook (`check_pre_tool_use`/CLI) & `managed_cluster_exec.py` parity."""
+    import os
+    import subprocess
+    import sys
+
+    from rsi import hooks_guard
+
+    cid = "s1_lease_case"
+    cdir = tmp_path / "cases" / cid
+    log_dir = cdir / "s1_y0_bundle" / "engine_logs"
+    log_dir.mkdir(parents=True)
+    tool = real_repo_root / "tools" / "managed_cluster_exec.py"
+    idle_ok = (
+        f'{sys.executable} -c "import json; '
+        "print(json.dumps([{'device_index': 0, 'mem_used_mib': 0, 'active_pids': [], 'health_ok': True}]))\""
+    )
+
+    def write_stage(stage: str) -> None:
+        (cdir / "loop_state.json").write_text(
+            json.dumps(
+                build_loop_state(case_id=cid, case_instance_id=case_instance_id, stage=stage)
+            ),
+            encoding="utf-8",
+        )
+
+    def write_leases(payload: Any) -> None:
+        lp = cdir / "node_leases.json"
+        if lp.is_symlink() or lp.exists():
+            lp.unlink()
+        if payload is None:
+            return
+        if isinstance(payload, Path):
+            lp.symlink_to(payload)
+        elif isinstance(payload, str):
+            lp.write_text(payload, encoding="utf-8")
+        else:
+            lp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    def hook_exec(
+        command: str,
+        *,
+        role: str = ROLE_E2E,
+        task_id: str | None = "s1_e2e_y0",
+        allowed_nodes: list[str] | None = None,
+        stage: str = S1_PREPARE,
+        extra_event: dict[str, Any] | None = None,
+    ) -> GuardDecision:
+        ev = _make_pre_tool_event(
+            role=role,
+            tier=TIER_MEDIUM,
+            stage=stage,
+            task_id=task_id,
+            tool_name="exec",
+            tool_args={"command": command},
+            case_dir=cdir,
+            repo_root=real_repo_root,
+            seal_root=seal_root,
+            allowed_nodes=["gpu1", "gpu2"] if allowed_nodes is None else allowed_nodes,
+        )
+        if extra_event:
+            ev.update(extra_event)
+        return hooks_guard.check_pre_tool_use(ev)
+
+    def run_tool(
+        extra_args: list[str],
+        env_updates: dict[str, str],
+        *,
+        cwd: Path | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(tool), *extra_args, "--idle-probe-cmd", idle_ok],
+            cwd=str(cwd or cdir),
+            env=_clean_rsi_env(dict(os.environ), env_updates),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30.0,
+        )
+
+    def run_hook_cli(
+        command: str, env_updates: dict[str, str], *, cwd: Path
+    ) -> subprocess.CompletedProcess[str]:
+        payload = json.dumps({"tool_name": "exec", "tool_input": {"command": command}})
+        return subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "rsi.hooks_guard",
+                "--repo-root",
+                str(real_repo_root),
+                "--event-json",
+                payload,
+            ],
+            cwd=str(cwd),
+            env=_clean_rsi_env(
+                dict(os.environ), {**env_updates, "PYTHONPATH": str(real_repo_root)}
+            ),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30.0,
+        )
+
+    write_stage(S1_PREPARE)
+    return {
+        "cid": cid,
+        "cdir": cdir,
+        "log_dir": log_dir,
+        "tool": tool,
+        "idle_ok": idle_ok,
+        "write_stage": write_stage,
+        "write_leases": write_leases,
+        "hook_exec": hook_exec,
+        "run_tool": run_tool,
+        "run_hook_cli": run_hook_cli,
+    }
+
+
+_L_PROF = {"gpu1": _lease("gpu1", "s1_profiler"), "gpu2": _lease("gpu2", "s1_profiler")}
+_L_E2E = {"gpu1": _lease("gpu1", "s1_e2e_y0"), "gpu2": _lease("gpu2", "s1_e2e_y0")}
+_L_SPLIT = {"gpu1": _lease("gpu1", "s1_profiler"), "gpu2": _lease("gpu2", "s1_e2e_y0")}
+_CLI_G1 = ["--nodes", "gpu1", "--run-tag", "r_e2e", "--cmd", "true"]
+
+
+def _assert_s1_parity(
+    h: dict[str, Any],
+    tmp_path: Path,
+    *,
+    label: str,
+    leases: Any,
+    role: str = ROLE_E2E,
+    task_id: str | None = "s1_e2e_y0",
+    allowed: list[str] | None = None,
+    cli_args: list[str] | None = None,
+    expect_ok: bool = False,
+) -> None:
+    import shlex
+
+    h["write_leases"](leases)
+    allow = ["gpu1"] if allowed is None else allowed
+    sentinel = tmp_path / f"sentinel_{label}.txt"
+    args = [a.format(sentinel=sentinel) for a in (cli_args or _CLI_G1)]
+    cmd = f"python3 {h['tool']} " + " ".join(shlex.quote(a) for a in args)
+    dec = h["hook_exec"](cmd, role=role, task_id=task_id, allowed_nodes=allow)
+    env_up: dict[str, str] = {
+        "RSI_CASE_ID": h["cid"],
+        "RSI_ROLE": role,
+        "RSI_ALLOWED_NODES": ",".join(allow),
+        "RSI_ENGINE_LOG_DIR": str(h["log_dir"]),
+    }
+    if task_id:
+        env_up["RSI_TASK_ID"] = task_id
+    out_json = h["cdir"] / f"receipt_{label}.json"
+    proc = h["run_tool"]([*args, "--out-json", str(out_json)], env_up)
+    if expect_ok:
+        assert dec.allowed is True, (label, dec)
+        assert proc.returncode == 0, (label, proc.stderr)
+        assert json.loads(out_json.read_text("utf-8"))["all_devices_clean"] is True
+    else:
+        assert dec.allowed is False and dec.gate_code == G08_NODE_LEASE_VIOLATION, (label, dec)
+        assert proc.returncode == 12, (label, proc.stdout, proc.stderr)
+        assert json.loads(proc.stderr)["gate_code"] == G08_NODE_LEASE_VIOLATION
+        assert not sentinel.exists()
+
+
+@pytest.mark.parametrize(
+    ("label", "leases", "role", "tid", "cli_args", "ok"),
+    [
+        ("holder_ok", _L_PROF, ROLE_PROFILER, "s1_profiler", _CLI_G1, True),
+        (
+            "non_holder_explicit",
+            _L_PROF,
+            ROLE_E2E,
+            "s1_e2e_y0",
+            ["--nodes", "gpu1", "--run-tag", "r", "--cmd", "touch {sentinel}"],
+            False,
+        ),
+        (
+            "non_holder_implicit",
+            _L_PROF,
+            ROLE_E2E,
+            "s1_e2e_y0",
+            ["--run-tag", "r", "--cmd", "touch {sentinel}"],
+            False,
+        ),
+        (
+            "non_holder_cleanup",
+            _L_PROF,
+            ROLE_E2E,
+            "s1_e2e_y0",
+            ["--cleanup-only", "--nodes", "gpu1", "--run-tag", "r"],
+            False,
+        ),
+        (
+            "disjoint_own_ok",
+            _L_SPLIT,
+            ROLE_E2E,
+            "s1_e2e_y0",
+            ["--nodes", "gpu2", "--run-tag", "r", "--cmd", "true"],
+            True,
+        ),
+        (
+            "disjoint_overlap",
+            _L_SPLIT,
+            ROLE_E2E,
+            "s1_e2e_y0",
+            ["--nodes", "gpu1,gpu2", "--run-tag", "r", "--cmd", "true"],
+            False,
+        ),
+        (
+            "disjoint_nested_ssh",
+            _L_SPLIT,
+            ROLE_E2E,
+            "s1_e2e_y0",
+            ["--nodes", "gpu2", "--run-tag", "r", "--cmd", "ssh gpu1 hostname"],
+            False,
+        ),
+        (
+            "handoff_e2e_ok",
+            _L_E2E,
+            ROLE_E2E,
+            "s1_e2e_y0",
+            ["--nodes", "gpu1,gpu2", "--run-tag", "r", "--cmd", "true"],
+            True,
+        ),
+        ("handoff_old_holder", _L_E2E, ROLE_PROFILER, "s1_profiler", _CLI_G1, False),
+        (
+            "quarantined_original_owner",
+            {"gpu1": _lease("gpu1", "s1_profiler", status="QUARANTINED")},
+            ROLE_PROFILER,
+            "s1_profiler",
+            _CLI_G1,
+            False,
+        ),
+        (
+            "no_run_id_compat",
+            {"gpu1": _lease("gpu1", "s1_e2e_y0", run_tag="s1_y0_formal")},
+            ROLE_E2E,
+            "s1_y0_formal",
+            _CLI_G1,
+            False,
+        ),
+    ],
+)
+def test_l2_s1_lease_ownership_parity(
+    _s1_lease_env: dict[str, Any],
+    tmp_path: Path,
+    label: str,
+    leases: Any,
+    role: str,
+    tid: str,
+    cli_args: list[str],
+    ok: bool,
+) -> None:
+    """Hook and real `managed_cluster_exec.py` agree on S1 ownership, disjoint leases, handoff, and no run_id fallback."""
+    _assert_s1_parity(
+        _s1_lease_env,
+        tmp_path,
+        label=label,
+        leases=leases,
+        role=role,
+        task_id=tid,
+        allowed=["gpu1", "gpu2"],
+        cli_args=cli_args,
+        expect_ok=ok,
+    )
+
+
+@pytest.mark.parametrize(
+    ("label", "leases", "tid", "allowed"),
+    [
+        ("empty_allowed", {"gpu1": _lease("gpu1", "s1_e2e_y0")}, "s1_e2e_y0", []),
+        ("missing_caller_tid", {}, None, ["gpu1"]),
+        ("empty_leases", {}, "s1_e2e_y0", ["gpu1"]),
+        ("missing_file", None, "s1_e2e_y0", ["gpu1"]),
+        ("corrupt_json", "{corrupt", "s1_e2e_y0", ["gpu1"]),
+        ("legacy_list", [_lease("gpu1", "s1_e2e_y0")], "s1_e2e_y0", ["gpu1"]),
+        (
+            "missing_status",
+            {"gpu1": {"node_id": "gpu1", "task_id": "s1_e2e_y0", "run_tag": "r"}},
+            "s1_e2e_y0",
+            ["gpu1"],
+        ),
+        (
+            "non_leased_status",
+            {"gpu1": _lease("gpu1", "s1_e2e_y0", status="RELEASED")},
+            "s1_e2e_y0",
+            ["gpu1"],
+        ),
+        (
+            "missing_entry_tid",
+            {"gpu1": {"node_id": "gpu1", "status": "LEASED", "run_tag": "r"}},
+            "s1_e2e_y0",
+            ["gpu1"],
+        ),
+        (
+            "missing_entry_rtag",
+            {"gpu1": {"node_id": "gpu1", "status": "LEASED", "task_id": "s1_e2e_y0"}},
+            "s1_e2e_y0",
+            ["gpu1"],
+        ),
+        ("mismatched_node_id", {"gpu1": _lease("gpu2", "s1_e2e_y0")}, "s1_e2e_y0", ["gpu1"]),
+    ],
+)
+def test_l2_s1_lease_invalid_schema_and_identity_denied(
+    _s1_lease_env: dict[str, Any],
+    tmp_path: Path,
+    label: str,
+    leases: Any,
+    tid: str | None,
+    allowed: list[str],
+) -> None:
+    """Missing/corrupt/legacy/status-less leases or missing identity are rejected with G08 in both hook and tool."""
+    _assert_s1_parity(
+        _s1_lease_env, tmp_path, label=label, leases=leases, task_id=tid, allowed=allowed
+    )
+
+
+def test_l2_s1_lease_strict_source_and_non_blocking_paths(
+    _s1_lease_env: dict[str, Any],
+    tmp_path: Path,
+    real_repo_root: Path,
+    seal_root: Path,
+    case_instance_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify strict lease source (no injection/symlink), worktree/log-dir resolution, and non-blocking paths."""
+    import asyncio
+
+    from rsi import hooks_guard
+    from rsi import wave_scheduler as WS
+
+    h = _s1_lease_env
+    assert len(ALL_ENV_VARS) == 10
+
+    # 1. Direct ssh denied, injected event['node_leases'] ignored, symlink & unresolved case_dir denied
+    h["write_leases"]({"gpu1": _lease("gpu1", "s1_profiler", run_tag="r_p")})
+    assert h["hook_exec"]("ssh gpu1 nvidia-smi").gate_code == G08_NODE_LEASE_VIOLATION
+    injected = {"node_leases": {"gpu1": _lease("gpu1", "s1_e2e_y0", run_tag="r_e2e")}}
+    assert (
+        h["hook_exec"]("ssh gpu1 hostname", extra_event=injected).gate_code
+        == G08_NODE_LEASE_VIOLATION
+    )
+    assert (
+        hooks_guard.check_remote_exec_scope(
+            ["gpu1"], stage=S1_PREPARE, role=ROLE_E2E, allowed_nodes=["gpu1"], task_id="s1_e2e_y0"
+        ).gate_code
+        == G08_NODE_LEASE_VIOLATION
+    )
+    ext_leases = tmp_path / "ext_leases.json"
+    ext_leases.write_text(json.dumps({"gpu1": _lease("gpu1", "s1_e2e_y0")}), encoding="utf-8")
+    h["write_leases"](ext_leases)
+    assert h["hook_exec"]("ssh gpu1 hostname").gate_code == G08_NODE_LEASE_VIOLATION
+    p_sym = h["run_tool"](
+        ["--nodes", "gpu1", "--run-tag", "r_e2e", "--cmd", "true"],
+        {
+            "RSI_CASE_ID": h["cid"],
+            "RSI_ROLE": ROLE_E2E,
+            "RSI_TASK_ID": "s1_e2e_y0",
+            "RSI_ALLOWED_NODES": "gpu1",
+            "RSI_ENGINE_LOG_DIR": str(h["log_dir"]),
+        },
+    )
+    assert (
+        p_sym.returncode == 12 and json.loads(p_sym.stderr)["gate_code"] == G08_NODE_LEASE_VIOLATION
+    )
+
+    # 2. Local prep & read-only commands stay allowed for E2E while profiler holds all nodes
+    h["write_leases"](
+        {"gpu1": _lease("gpu1", "s1_profiler"), "gpu2": _lease("gpu2", "s1_profiler")}
+    )
+    for cmd in (
+        "python3 -m sglang.launch_server --host 0.0.0.0 --port 30000",
+        "echo preparing local subset lock",
+        f"cat {h['tool']}",
+        f"python3 {h['tool']} --help",
+    ):
+        assert h["hook_exec"](cmd).allowed is True, cmd
+    write_lock_ev = _make_pre_tool_event(
+        role=ROLE_E2E,
+        tier=TIER_MEDIUM,
+        stage=S1_PREPARE,
+        task_id="s1_e2e_y0",
+        tool_name="write",
+        tool_args={"file_path": str(h["cdir"] / "accuracy_subset_lock.json"), "content": "{}\n"},
+        case_dir=h["cdir"],
+        repo_root=real_repo_root,
+        seal_root=seal_root,
+        allowed_nodes=["gpu1", "gpu2"],
+    )
+    assert hooks_guard.check_pre_tool_use(write_lock_ev).allowed is True
+
+    # 3. Production worktree & RSI_ENGINE_LOG_DIR resolution in real hook CLI & tool subprocesses
+    wt_dir = h["cdir"] / "wt_s1_e2e_y0"
+    wt_dir.mkdir(parents=True)
+    wt_env = {
+        "RSI_CASE_ID": h["cid"],
+        "RSI_ROLE": ROLE_E2E,
+        "RSI_TASK_ID": "s1_e2e_y0",
+        "RSI_ALLOWED_NODES": "gpu1",
+        "RSI_WORKTREE": str(wt_dir),
+    }
+    p_hk_wt = h["run_hook_cli"]("ssh gpu1 hostname", wt_env, cwd=wt_dir)
+    assert p_hk_wt.returncode == 2 and G08_NODE_LEASE_VIOLATION in p_hk_wt.stderr
+    p_tl_wt = h["run_tool"](
+        ["--nodes", "gpu1", "--run-tag", "r_e2e", "--cmd", "true"], wt_env, cwd=wt_dir
+    )
+    assert (
+        p_tl_wt.returncode == 12
+        and json.loads(p_tl_wt.stderr)["gate_code"] == G08_NODE_LEASE_VIOLATION
+    )
+
+    other_cwd = tmp_path / "elsewhere"
+    other_cwd.mkdir()
+    log_env = {
+        "RSI_CASE_ID": h["cid"],
+        "RSI_ROLE": ROLE_E2E,
+        "RSI_TASK_ID": "s1_e2e_y0",
+        "RSI_ALLOWED_NODES": "gpu1",
+        "RSI_ENGINE_LOG_DIR": str(h["log_dir"]),
+    }
+    p_hk_lg = h["run_hook_cli"]("ssh gpu1 hostname", log_env, cwd=other_cwd)
+    assert p_hk_lg.returncode == 2 and G08_NODE_LEASE_VIOLATION in p_hk_lg.stderr
+    p_tl_lg = h["run_tool"](
+        ["--nodes", "gpu1", "--run-tag", "r_e2e", "--cmd", "true"], log_env, cwd=other_cwd
+    )
+    assert (
+        p_tl_lg.returncode == 12
+        and json.loads(p_tl_lg.stderr)["gate_code"] == G08_NODE_LEASE_VIOLATION
+    )
+
+    # 4. Control-plane cleanup passes during S1 with empty leases despite ambient RSI_ROLE/RSI_TASK_ID
+    h["write_leases"]({})
+    monkeypatch.setenv("RSI_ROLE", ROLE_E2E)
+    monkeypatch.setenv("RSI_TASK_ID", "s1_e2e_y0")
+    q_clean: set[str] = set()
+    rcpt = asyncio.run(
+        WS.verify_node_clean_or_quarantine(
+            ["gpu1"],
+            case_id=h["cid"],
+            run_tag="ctrl_cleanup",
+            engine_log_dir=h["log_dir"],
+            quarantined_nodes=q_clean,
+            idle_probe_cmd=h["idle_ok"],
+            spec=build_case_spec(case_id=h["cid"], node_count=1, devices_per_node=1),
+            case_dir=h["cdir"],
+            repo_root=real_repo_root,
+            action="cleanup_and_probe",
+        )
+    )
+    assert rcpt.clean_nodes == ["gpu1"] and rcpt.newly_quarantined == [] and q_clean == set()
+
+    # 5. S2_OPTIMIZE & S3_INTEGRATE allowed with empty node_leases.json in both hook & tool
+    for stg, role, tid in (
+        (S2_OPTIMIZE, ROLE_WORKER, "r1_w1"),
+        (S3_INTEGRATE, ROLE_E2E, "r1_a1_s3_abba"),
+    ):
+        h["write_stage"](stg)
+        assert h["hook_exec"](
+            "ssh gpu1 hostname", role=role, task_id=tid, allowed_nodes=["gpu1"], stage=stg
+        ).allowed
+        p_stg = h["run_tool"](
+            ["--nodes", "gpu1", "--run-tag", f"rt_{tid}", "--cmd", "true"],
+            {
+                "RSI_CASE_ID": h["cid"],
+                "RSI_ROLE": role,
+                "RSI_TASK_ID": tid,
+                "RSI_ALLOWED_NODES": "gpu1",
+                "RSI_ENGINE_LOG_DIR": str(h["log_dir"]),
+            },
+        )
+        assert p_stg.returncode == 0, (stg, p_stg.stderr)
+
+    # 6. Standalone offline tool invocation without RSI_* env vars succeeds
+    solo_dir = tmp_path / "solo"
+    solo_dir.mkdir()
+    solo_out = solo_dir / "solo_receipt.json"
+    p_solo = h["run_tool"](
+        ["--nodes", "n0", "--run-tag", "rt_solo", "--cmd", "true", "--out-json", str(solo_out)],
+        {},
+        cwd=solo_dir,
+    )
+    assert (
+        p_solo.returncode == 0
+        and json.loads(solo_out.read_text("utf-8"))["all_devices_clean"] is True
+    )
+
+
+def test_l2_hooks_protect_leases_sizing_root_and_frozen_artifacts(
+    case_dir: Path,
+    repo_root: Path,
+    seal_root: Path,
+    case_id: str,
+    case_instance_id: str,
+    case_spec: dict[str, Any],
+) -> None:
+    """Protect node_leases, case-root sizing_model_state, frozen manifests/recommendations, and external seal."""
+    from rsi import hooks_guard, state_store
+
+    r1a1 = case_dir / "rounds" / "r1" / "attempt_1"
+    r1a2 = case_dir / "rounds" / "r1" / "attempt_2"
+    r1a1.mkdir(parents=True, exist_ok=True)
+    r1a2.mkdir(parents=True, exist_ok=True)
+    state_store.atomic_write_json(case_dir / "case_spec.json", case_spec)
+    (case_dir / "e2e_ledger.jsonl").write_text("", encoding="utf-8")
+    (case_dir / "node_leases.json").write_text("{}\n", encoding="utf-8")
+    (case_dir / "sizing_model_state.json").write_text('{"model_version": 1}\n', encoding="utf-8")
+
+    def _set_loop(stage: str, *, attempt: int = 1) -> None:
+        state_store.atomic_write_json(
+            case_dir / "loop_state.json",
+            build_loop_state(
+                case_id=case_id,
+                case_instance_id=case_instance_id,
+                stage=stage,
+                current_round=1,
+                current_attempt=attempt,
+            ),
+        )
+
+    def _ev(role: str, stage: str, tool_name: str, tool_args: dict[str, Any]) -> GuardDecision:
+        tier = TIER_HEAVY if role in (ROLE_ARCHITECT, ROLE_SIZING, ROLE_AUDITOR) else TIER_MEDIUM
+        return hooks_guard.check_pre_tool_use(
+            _make_pre_tool_event(
+                role=role,
+                tier=tier,
+                stage=stage,
+                tool_name=tool_name,
+                tool_args=tool_args,
+                case_dir=case_dir,
+                repo_root=repo_root,
+                seal_root=seal_root,
+                allowed_nodes=["gpu1"],
+            )
+        )
+
+    _set_loop(S2_OPTIMIZE, attempt=1)
+
+    # 1. node_leases.json: read allowed; direct write, redir, and rm blocked
+    assert _ev(
+        ROLE_E2E, S1_PREPARE, "read", {"file_path": str(case_dir / "node_leases.json")}
+    ).allowed
+    assert (
+        _ev(
+            ROLE_E2E, S1_PREPARE, "write", {"file_path": str(case_dir / "node_leases.json")}
+        ).gate_code
+        == G05_PROTECTED_FILE_WRITE
+    )
+    for bad_cmd in (
+        f"echo '{{}}' > {case_dir / 'node_leases.json'}",
+        f"rm -f {case_dir / 'node_leases.json'}",
+        f"truncate -s 0 {case_dir / 'node_leases.json'}",
+    ):
+        dec = _ev(ROLE_E2E, S1_PREPARE, "exec", {"command": bad_cmd})
+        assert not dec.allowed and dec.gate_code in {
+            G05_PROTECTED_FILE_WRITE,
+            G11_DESTRUCTIVE_CMD_FORBIDDEN,
+        }
+
+    # 2. sizing_model_state.json: case-root blocked for all roles; attempt-scoped allowed only for sizing
+    for role, stg in (
+        (ROLE_SIZING, S1_PREPARE),
+        (ROLE_SIZING, S2_OPTIMIZE),
+        (ROLE_SIZING, S3_INTEGRATE),
+        (ROLE_E2E, S3_INTEGRATE),
+        (ROLE_ARCHITECT, S2_OPTIMIZE),
+    ):
+        assert (
+            _ev(
+                role, stg, "write", {"file_path": str(case_dir / "sizing_model_state.json")}
+            ).gate_code
+            == G05_PROTECTED_FILE_WRITE
+        )
+    att_model = r1a1 / "sizing_model_state.json"
+    assert _ev(ROLE_SIZING, S2_OPTIMIZE, "write", {"file_path": str(att_model)}).allowed
+    assert _ev(ROLE_SIZING, S3_INTEGRATE, "write", {"file_path": str(att_model)}).allowed
+    for role in (ROLE_E2E, ROLE_ARCHITECT):
+        assert (
+            _ev(role, S2_OPTIMIZE, "write", {"file_path": str(att_model)}).gate_code
+            == G05_PROTECTED_FILE_WRITE
+        )
+
+    # 3. wave_manifest.json: architect in active S2 only; frozen across role/stage/history/seal
+    wm1, wm2 = r1a1 / "wave_manifest.json", r1a2 / "wave_manifest.json"
+    wm1.write_text('{"tasks": []}\n', encoding="utf-8")
+    assert _ev(ROLE_ARCHITECT, S2_OPTIMIZE, "write", {"file_path": str(wm1)}).allowed
+    for role, stg in (
+        (ROLE_E2E, S2_OPTIMIZE),
+        (ROLE_SIZING, S2_OPTIMIZE),
+        (ROLE_ARCHITECT, S3_INTEGRATE),
+    ):
+        assert (
+            _ev(role, stg, "write", {"file_path": str(wm1)}).gate_code == G05_PROTECTED_FILE_WRITE
+        )
+    _set_loop(S2_OPTIMIZE, attempt=2)
+    assert (
+        _ev(ROLE_ARCHITECT, S2_OPTIMIZE, "write", {"file_path": str(wm1)}).gate_code
+        == G05_PROTECTED_FILE_WRITE
+    )
+    assert _ev(ROLE_ARCHITECT, S2_OPTIMIZE, "write", {"file_path": str(wm2)}).allowed
+    wm2.write_text('{"tasks": []}\n', encoding="utf-8")
+    state_store.seal_case(
+        case_dir,
+        seal_root,
+        case_instance_id,
+        extra_rel_paths=["rounds/r1/attempt_2/wave_manifest.json"],
+    )
+    assert (
+        _ev(ROLE_ARCHITECT, S2_OPTIMIZE, "write", {"file_path": str(wm2)}).gate_code
+        == G05_PROTECTED_FILE_WRITE
+    )
+
+    # 4. sizing_recommendation.json: sizing in active S3 before abba_verdict/seal; external seal boundary intact
+    _set_loop(S3_INTEGRATE, attempt=2)
+    rec1, rec2 = r1a1 / "sizing_recommendation.json", r1a2 / "sizing_recommendation.json"
+    assert _ev(ROLE_SIZING, S3_INTEGRATE, "write", {"file_path": str(rec2)}).allowed
+    for role, stg, p in (
+        (ROLE_E2E, S3_INTEGRATE, rec2),
+        (ROLE_SIZING, S4_FORMAL, rec2),
+        (ROLE_SIZING, S3_INTEGRATE, rec1),
+    ):
+        assert _ev(role, stg, "write", {"file_path": str(p)}).gate_code == G05_PROTECTED_FILE_WRITE
+    verdict = r1a2 / "s3_bundle" / "abba_verdict.json"
+    verdict.parent.mkdir(parents=True, exist_ok=True)
+    verdict.write_text('{"trials": []}\n', encoding="utf-8")
+    assert (
+        _ev(ROLE_SIZING, S3_INTEGRATE, "write", {"file_path": str(rec2)}).gate_code
+        == G05_PROTECTED_FILE_WRITE
+    )
+    verdict.unlink()
+    rec2.write_text('{"recommended_operating_point": {}}\n', encoding="utf-8")
+    state_store.seal_case(
+        case_dir,
+        seal_root,
+        case_instance_id,
+        extra_rel_paths=["rounds/r1/attempt_2/sizing_recommendation.json"],
+    )
+    assert (
+        _ev(ROLE_SIZING, S3_INTEGRATE, "write", {"file_path": str(rec2)}).gate_code
+        == G05_PROTECTED_FILE_WRITE
+    )
+    assert (
+        _ev(
+            ROLE_SIZING,
+            S3_INTEGRATE,
+            "read",
+            {"file_path": str(seal_root / case_instance_id / ".seal.json")},
+        ).gate_code
+        == G06_KERNEL_SOURCE_READ_BLOCKED
+    )

@@ -7,37 +7,38 @@
 ## 1. 职责边界与权限红线
 
 1. **核心职责**：
-   - **`S1_PREPARE` 集群勘察与负载轨迹回放**：对授权节点执行只读硬件拓扑探测、互联带宽/延迟原语实测与设备内存容量核验，产出 `cluster_model_recon.json`；并调用 `tools/replay_aiperf_trace.py` 全量分析工作负载轨迹，产出 `workload_replay.json`。
-   - **`S2_OPTIMIZE` 专项标定与热点剖析**：严格按 `architect` 下发的剖析任务卡执行算子形状拆解、通信消息阶梯曲线标定及生产负载热点剖析。
+   - **`S1_PREPARE` 硬件与模型拓扑勘察**：与 `s1_sizing`、`s1_e2e_y0` 三路同时起步，在授权独占节点上执行只读硬件拓扑探测、互联带宽/延迟原语实测、模型与设备内存容量核验，**仅产出 `cases/<case_id>/cluster_model_recon.json`**（测试集分布分析 `workload_replay.json` 由 `s1_sizing` 离线负责，不再由 `profiler` 产出）。
+   - **`S2_OPTIMIZE` 专项标定与热点剖析**：围绕待区分的工程/物理问题，严格按 `architect` 下发的剖析任务卡执行算子形状拆解、通信消息阶梯曲线标定及生产负载热点剖析（可参考已发布 `sizing_model_state.json` 中被任务卡引用的标定建议）。**`profiler` 仅做只读观测，绝不进入 `S3_INTEGRATE` 代码合流。**
 2. **权限与安全红线**：
-   - 严禁修改任何业务优化源码或跨工作树写入（`G09_WORKTREE_CROSS_WRITE`）；
-   - 严禁编造或平滑未经实测的物理量；
-   - 严禁访问或企图保留跨任务会话记忆，严禁访问仓外 `architect_notes.md`（`G07_ARCH_NOTE_ISOLATION`）；
-   - 严禁越出波次调度器授予的独占节点租约 `RSI_ALLOWED_NODES`（`G08_NODE_LEASE_VIOLATION`），严禁嵌套拉起二级子 Agent（`G10_SUBAGENT_NESTING_BLOCKED`）。
+   - `case_spec.json`、`loop_state.json`、`e2e_ledger.jsonl` 可只读不可写；严禁修改任何业务优化源码、受保护状态文件或跨工作树写入（`G05`/`G09`）；
+   - 严禁编造或平滑未经实测的物理量，若前提不符须保留原件与适用条件，不必迎合派单假设；
+   - 严禁访问或企图保留跨任务会话记忆，严禁访问仓外 `architect_notes.md`（`G07_ARCH_NOTE_ISOLATION`）或仓外密封密钥库（`G06_KERNEL_SOURCE_READ_BLOCKED`）；
+   - 严禁越出波次调度器授予的独占节点租约 `RSI_ALLOWED_NODES` 与 `node_leases.json` 实际持有归属（`G08_NODE_LEASE_VIOLATION`），严禁嵌套拉起二级子 Agent（`G10_SUBAGENT_NESTING_BLOCKED`）。
 
 ---
 
 ## 2. 输入原件与四段式派单导航
 
 启动后直接读取 `cases/<case_id>/dispatches/<task_id>_prompt.md` 注入的精确路径，禁止全局盲搜：
-- **`S1_PREPARE` 输入**：`cases/<case_id>/case_spec.json`、`docs/tools/cluster_exec.md`、`docs/tools/trace_replay.md`。
-- **`S2_OPTIMIZE` 专项标定输入**：本任务卡完整 8 要素（目标形状/消息尺寸矩阵、精度模式、独占节点 `RSI_ALLOWED_NODES`、日志目录 `RSI_ENGINE_LOG_DIR` / `RSI_CLIENT_RAW_DIR`）、`cases/<case_id>/cluster_model_recon.json`、相关 `kb/data/topics/<domain>.json` 及 `docs/tools/cluster_exec.md`。
+- **`S1_PREPARE` 输入**：`cases/<case_id>/case_spec.json`、`docs/tools/cluster_exec.md`。
+- **`S2_OPTIMIZE` 专项标定输入**：本任务卡完整要素（待区分问题、目标形状/消息尺寸矩阵、精度模式、原生单位、独占节点 `RSI_ALLOWED_NODES`、日志目录 `RSI_ENGINE_LOG_DIR` / `RSI_CLIENT_RAW_DIR`）、`cases/<case_id>/cluster_model_recon.json`、相关 `kb/data/topics/<domain>.json` 及派单注明的工具说明书。
 
 ---
 
 ## 3. 核心操作步骤
 
-1. **探测前节点清场与健康校验**：
-   通过 `tools/managed_cluster_exec.py --probe-only` 核验 `RSI_ALLOWED_NODES` 全部物理设备处于完全空闲状态（`mem_used_mib == 0`）、无残留进程且无硬件健康/ECC 告警。
-2. **`S1_PREPARE` 拓扑勘察与轨迹回放**：
-   - 完整勘察集群物理节点拓扑、设备计算能力、设备内存容量、跨设备/跨节点互联拓扑与原语带宽/延迟阶梯，原子写入 `cases/<case_id>/cluster_model_recon.json`；
-   - 调用 `tools/replay_aiperf_trace.py` 对输入轨迹执行全量特征统计并生成 `cases/<case_id>/workload_replay.json`，**必须显式区分并标注“离线无限容量前缀复用上界”与“在线受限容量真实命中率”之间的差异**。
+1. **探测前节点清场、租约核对与健康校验**：
+   - 仅操作当前 `RSI_ALLOWED_NODES` 且在 `node_leases.json` 中归属本 `task_id`（`S1` 为 `s1_profiler`）的节点；
+   - 通过 `tools/managed_cluster_exec.py --probe-only` 核验授权节点全部物理设备处于完全空闲状态（`mem_used_mib == 0`）、无残留进程且无硬件健康/ECC 告警。
+2. **`S1_PREPARE` 硬件与模型拓扑勘察**：
+   - 完整勘察集群物理节点拓扑、设备计算能力、设备内存容量、跨设备/跨节点互联拓扑、原语带宽/延迟阶梯与目标模型规模特征，显式区分设备上限 `[PHY_BOUND]` 与实测值 `[MEASURED]`，原子写入 `cases/<case_id>/cluster_model_recon.json`；
+   - 完成后及时清理归零设备，以便控制面将重叠节点的租约交接给 `s1_e2e_y0`。
 3. **`S2_OPTIMIZE` 专项标定与热点拆解**：
-   - 严格按任务卡给定的张量形状、消息字节阶梯、计算精度与重复次数执行实测，显式区分冷启预热段与稳态采样窗；
+   - 严格按任务卡给定的张量形状、消息字节阶梯、计算精度与重复次数执行可重复实测，显式区分冷启预热段与稳态采样窗、设备上限与当前运行值；
    - 对算子拆分访存耗时、计算耗时、核函数启动开销与尾块效应占比；对通信拆分延迟基线、带宽斜率与并发争用暴露；
-   - 全部实测数值在产出 JSON 中显式标注 `[MEASURED]` 并附原始导出文件索引。
+   - 只读标定保留其原生单位（不强转成客户端吞吐），全部实测数值在产出 JSON 中显式标注 `[MEASURED]` 并附原始导出文件索引；若受客观条件限制无法测得目标项，如实提交包含身份、缺失观测说明与 `counter_evidence` 的负向报告，严禁凑数。
 4. **日志回收与设备归零清场**：
-   无论实验成败，退出前必须确保通过 `tools/managed_cluster_exec.py` 先将完整引擎日志拉回 `RSI_ENGINE_LOG_DIR`、客户端原始导出拉回 `RSI_CLIENT_RAW_DIR`，再按 `--run-tag` 清理全部进程并校验全设备内存与占用归零（`all_devices_clean == true`，严防触发 `G12_POSTRUN_DEVICE_NOT_IDLE`）。
+   无论实验成败，退出前必须确保通过 `tools/managed_cluster_exec.py` 先将完整引擎日志拉回 `RSI_ENGINE_LOG_DIR`、客户端/工具原始导出拉回 `RSI_CLIENT_RAW_DIR`，再按 `--run-tag` 清理全部进程并校验全设备内存与占用归零（`all_devices_clean == true`，严防触发 `G12_POSTRUN_DEVICE_NOT_IDLE`）。
 
 ---
 
@@ -46,9 +47,9 @@
 作为一线真机测量角色，若实测发现：
 - 目标硬件缺失特定指令/原语或存在硬件特性限制；
 - 跨设备/跨节点互联存在物理降速或拓扑退化；
-- 实测物理量显著推翻 `architect` 的推导假设或 `[COND_EST]` 估算区间；
+- 实测物理量或适用前提显著推翻 `architect` 的推导假设或 `[COND_EST]` 估算区间；
 
-**必须在输出 JSON 的 `counter_evidence` 字段中如实上报**，完整附上原始导出路径、硬件计数器截图/摘要与可复现命令，严禁修改测量口径或筛选样本“凑数”。
+**必须在输出 JSON 的 `counter_evidence` 字段中如实上报**，完整附上原始导出路径、硬件计数器截图/摘要、适用条件与可复现命令，严禁修改测量口径或筛选样本“凑数”。
 
 ---
 
@@ -56,5 +57,5 @@
 
 | 适用阶段 | 唯一输出交付物精确路径 | 机器可检完成判据 |
 |---|---|---|
-| `S1_PREPARE` | `cases/<case_id>/cluster_model_recon.json`<br>`cases/<case_id>/workload_replay.json` | JSON 结构完整合法；全部实测字段标注 `[MEASURED]`；无硬件/模型硬编码；设备归零 `all_devices_clean == true` |
-| `S2_OPTIMIZE` | `cases/<case_id>/rounds/r{N}/attempt_{M}/module_runs/<task_id>/worker_result.json`<br>`cases/<case_id>/rounds/r{N}/attempt_{M}/module_runs/<task_id>/client_raw/`<br>`cases/<case_id>/rounds/r{N}/attempt_{M}/module_runs/<task_id>/engine_logs/` | `worker_result.json` 完整合法（含 `[MEASURED]` 指标与原始导出索引）；日志与原始导出已回收到位；节点经 `managed_cluster_exec` 清理后 `all_devices_clean == true`（无 `G12`） |
+| `S1_PREPARE` | `cases/<case_id>/cluster_model_recon.json` | JSON 结构完整合法；全部实测字段标注 `[MEASURED]`；无硬件/模型硬编码；设备归零 `all_devices_clean == true` |
+| `S2_OPTIMIZE` | `cases/<case_id>/rounds/r{N}/attempt_{M}/module_runs/<task_id>/worker_result.json`<br>`cases/<case_id>/rounds/r{N}/attempt_{M}/module_runs/<task_id>/client_raw/`<br>`cases/<case_id>/rounds/r{N}/attempt_{M}/module_runs/<task_id>/engine_logs/` | `worker_result.json` 完整合法（含 `[MEASURED]` 指标、原生单位与原始导出索引，或诚实负向报告与反证）；日志与原始导出已回收到位；节点经 `managed_cluster_exec` 清理后 `all_devices_clean == true`（无 `G12`）；**绝不进入 `S3` 合流** |

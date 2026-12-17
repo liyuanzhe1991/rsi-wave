@@ -480,7 +480,7 @@
       </div>
       <div class="s3-grid">
         <div class="s3-box"><span class="k">推荐并发 C*</span><b>${esc(sr.recommended_concurrency || "—")}</b><span>预测 ${esc(sr.predicted_tok_s_per_unit ? fmtNum(sr.predicted_tok_s_per_unit, 2) + " tok/s/u" : "—")}</span></div>
-        <div class="s3-box"><span class="k">选定并发</span><b>${esc(sr.selected_concurrency || "—")}</b><span>实测 ${esc(sr.measured_tok_s_per_unit ? fmtNum(sr.measured_tok_s_per_unit, 2) + " tok/s/u" : "—")}</span></div>
+        <div class="s3-box"><span class="k">选定并发</span><b>${esc(sr.selected_concurrency || "—")}</b><span>实测 ${esc(sr.selected_tok_s_per_unit ? fmtNum(sr.selected_tok_s_per_unit, 2) + " tok/s/u" : "—")}</span></div>
         <div class="s3-box"><span class="k">Sizing 误差</span><b>${esc(fmtNum(sr.sizing_error_pct, 2))}%</b><span>方法：${esc(sr.selection_method || "—")}</span></div>
       </div>
       ${ptsTable}`;

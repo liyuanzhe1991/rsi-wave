@@ -17,6 +17,7 @@ import pytest
 
 from rsi import __main__ as rsi_cli
 from rsi import daemon, paths, verifier
+from rsi.adapters import aiperf
 from rsi.board import server as board_server
 from rsi.contracts import (
     G04_PATH_BOUNDS_OR_SYMLINK,
@@ -34,6 +35,7 @@ from tests.fake_cluster_harness import (
     sha1_tag,
     utc_now_iso,
     write_json,
+    write_s3_trial,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -758,3 +760,480 @@ def test_l4_real_aiperf_013_dual_token_counters(tmp_path: Path) -> None:
     exp = aiperf_adapter.parse_aiperf_export(dual_dir, physical_device_count=16)
     assert exp.tok_s_per_unit == pytest.approx(117.235537 / 16.0, rel=1e-5)
     assert exp.in_flight_at_exit == 0
+
+
+def test_l4_write_s3_trial_independent_exports_and_digest_integrity(tmp_path: Path) -> None:
+    """Shared `write_s3_trial` emits distinct real parsed exports with unique benchmark_id & verifiable raw_sha256."""
+    bundle_dir = tmp_path / "s3_bundle"
+    commit_a = sha1_tag("l4_trial_commit_a")
+    commit_b = sha1_tag("l4_trial_commit_b")
+    pool = {"tp": 8, "dp": 2}
+
+    t_b1 = write_s3_trial(
+        bundle_dir,
+        arm="B",
+        run_id="r1_a1_b1",
+        commit_sha=commit_b,
+        concurrency=16,
+        pool_config=pool,
+        physical_device_count=16,
+        tok_s_per_unit=150.0,
+        ttft_ms=320.0,
+        itl_ms=12.0,
+        tpot_ms=12.0,
+    )
+    t_b2 = write_s3_trial(
+        bundle_dir,
+        arm="B",
+        run_id="r1_a1_b2",
+        commit_sha=commit_b,
+        concurrency=16,
+        pool_config=pool,
+        physical_device_count=16,
+        tok_s_per_unit=150.0,
+        ttft_ms=320.0,
+        itl_ms=12.0,
+        tpot_ms=12.0,
+    )
+    t_other_wl = write_s3_trial(
+        bundle_dir,
+        arm="A",
+        run_id="r1_a1_a_alt_wl",
+        commit_sha=commit_a,
+        concurrency=16,
+        pool_config=pool,
+        physical_device_count=16,
+        tok_s_per_unit=140.0,
+        scenario="alternate-workload-v2",
+    )
+
+    # Required summary fields present, distinct directories under client_raw/, distinct benchmark_ids & raw_sha256
+    required_keys = {
+        "arm",
+        "run_id",
+        "commit_sha",
+        "concurrency",
+        "pool_config",
+        "physical_device_count",
+        "client_raw_dir",
+        "raw_sha256",
+    }
+    for tr in (t_b1, t_b2, t_other_wl):
+        assert required_keys.issubset(tr.keys())
+        assert tr["client_raw_dir"].startswith("client_raw/")
+        assert "passed" not in tr and "sla_met" not in tr
+
+    assert t_b1["client_raw_dir"] != t_b2["client_raw_dir"]
+    assert t_b1["raw_sha256"] != t_b2["raw_sha256"]
+    workloads = [
+        aiperf.parse_aiperf_export(
+            bundle_dir / tr["client_raw_dir"], physical_device_count=16
+        ).workload
+        for tr in (t_b1, t_b2, t_other_wl)
+    ]
+    assert workloads[0] == workloads[1] != workloads[2]
+
+    raw_b1 = read_json(bundle_dir / t_b1["client_raw_dir"] / "profile_export_aiperf.json")
+    raw_b2 = read_json(bundle_dir / t_b2["client_raw_dir"] / "profile_export_aiperf.json")
+    assert raw_b1["benchmark_id"] != raw_b2["benchmark_id"]
+    assert raw_b1["run_info"]["benchmark_id"] == raw_b1["benchmark_id"]
+    assert raw_b2["run_info"]["benchmark_id"] == raw_b2["benchmark_id"]
+
+    # Re-parse via real verifier adapter matches reported raw_sha256 & metrics exactly
+    exp_b1 = verifier.recompute_from_export_dir(
+        bundle_dir / t_b1["client_raw_dir"], physical_device_count=16
+    )
+    assert exp_b1.raw_sha256 == t_b1["raw_sha256"]
+    assert exp_b1.tok_s_per_unit == pytest.approx(150.0, rel=1e-5)
+    assert exp_b1.ttft_ms == pytest.approx(320.0, rel=1e-5)
+
+    # Negative check: post-hoc export tampering invalidates raw_sha256
+    tampered_path = bundle_dir / t_b1["client_raw_dir"] / "profile_export_aiperf.json"
+    raw_b1["output_token_throughput"]["avg"] = 99999.0
+    write_json(tampered_path, raw_b1)
+    exp_tampered = verifier.recompute_from_export_dir(
+        bundle_dir / t_b1["client_raw_dir"], physical_device_count=16
+    )
+    assert exp_tampered.raw_sha256 != t_b1["raw_sha256"]
+
+
+def _compact_real_export_copy() -> dict[str, Any]:
+    """Return a small isolated dict copy preserving `sample_run_01`'s real workload schema."""
+    raw = read_json(SAMPLE_RUN_01 / "client_raw" / "profile_export_aiperf.json")
+    keep = (
+        "schema_version",
+        "aiperf_version",
+        "is_complete",
+        "was_cancelled",
+        "request_count",
+        "benchmark_duration",
+        "output_token_throughput",
+        "time_to_first_token",
+        "inter_token_latency",
+        "input_config",
+        "run_info",
+    )
+    return copy.deepcopy({k: raw[k] for k in keep if k in raw})
+
+
+def test_l4_aiperf_workload_real_replay_and_mutation_sensitivity(tmp_path: Path) -> None:
+    """Real export extracts canonical workload evidence, excludes run-unique fields, and detects drift."""
+    from rsi.adapters import aiperf as aiperf_adapter
+
+    exp_real = aiperf_adapter.parse_aiperf_export(
+        SAMPLE_RUN_01 / "client_raw", physical_device_count=8
+    )
+    expected_wl = {
+        "datasets": [
+            {
+                "dataset": "semianalysis_cc_traces_weka_062126",
+                "name": "main",
+                "random_seed": 20260707,
+                "type": "public",
+            }
+        ],
+        "endpoint_type": "chat",
+        "extra_inputs": {"ignore_eos": True},
+        "phases": [
+            {
+                "duration": 600,
+                "grace_period": 180,
+                "kind": "profiling",
+                "name": "profiling",
+                "system_idle_gap_cap_seconds": 10,
+                "timing_mode": "agentic_replay",
+                "trajectory_start_max_ratio": 1,
+                "trajectory_start_min_ratio": 0,
+                "type": "concurrency",
+            }
+        ],
+        "random_seed": 20260707,
+        "scenario": "inferencex-agentx-mvp",
+        "streaming": True,
+        "token_count_source": "server",
+    }
+    assert exp_real.workload == expected_wl
+    assert exp_real.to_dict()["workload"] == expected_wl
+    assert "fixed_schedule" not in exp_real.workload
+    assert "concurrency" not in exp_real.workload["phases"][0]
+
+    serialized = json.dumps(exp_real.workload, allow_nan=False, sort_keys=True)
+    for forbidden in (
+        "10.0.0.1",
+        "30105",
+        "/out/client_raw",
+        "/model",
+        "hlj-gpu-105",
+        "400493065d89",
+    ):
+        assert forbidden not in serialized
+
+    def _parse_variant(name: str, payload: dict[str, Any]) -> dict[str, Any]:
+        d = tmp_path / name
+        d.mkdir(parents=True)
+        write_json(d / "profile_export_aiperf.json", payload)
+        return aiperf_adapter.parse_aiperf_export(d, physical_device_count=8).workload
+
+    # Invariance: changing concurrency, URL, workdir, benchmark_id, measured metrics, key order, float int
+    same = _compact_real_export_copy()
+    same["input_config"]["phases"][0]["concurrency"] = 32
+    same["input_config"]["phases"][0]["duration"] = 600
+    same["input_config"]["endpoint"]["urls"] = ["http://127.0.0.1:9999"]
+    same["input_config"]["artifacts"]["dir"] = "/tmp/other_workdir"
+    same["run_info"]["benchmark_id"] = "deadbeefcafe"
+    same["run_info"]["hostname"] = "other-host"
+    same["run_info"]["cli_command"] = (
+        same["run_info"]["cli_command"]
+        .replace("--concurrency 8", "--concurrency 32")
+        .replace("http://10.0.0.1:30105", "http://127.0.0.1:9999")
+        .replace("/out/client_raw", "/tmp/other_workdir")
+    )
+    same["benchmark_duration"]["avg"] = 742.5
+    same["output_token_throughput"]["avg"] = 180.0
+    same["request_count"]["avg"] = 99.0
+    wl_same = _parse_variant("same_workload", same)
+    assert wl_same == expected_wl
+    assert json.dumps(wl_same, allow_nan=False) == serialized
+
+    # Drift sensitivity on datasets, streaming, token_count_source, declared phase duration
+    diff_ds = _compact_real_export_copy()
+    diff_ds["input_config"]["datasets"][0]["dataset"] = "alt_public_trace_v2"
+    diff_ds["run_info"]["cli_command"] = diff_ds["run_info"]["cli_command"].replace(
+        "semianalysis_cc_traces_weka_062126", "alt_public_trace_v2"
+    )
+    wl_ds = _parse_variant("diff_ds", diff_ds)
+    assert wl_ds != expected_wl
+    assert wl_ds["datasets"][0]["dataset"] == "alt_public_trace_v2"
+
+    diff_stream = _compact_real_export_copy()
+    diff_stream["input_config"]["endpoint"]["streaming"] = False
+    diff_stream["run_info"]["cli_command"] = diff_stream["run_info"]["cli_command"].replace(
+        "--streaming", "--no-streaming"
+    )
+    wl_stream = _parse_variant("diff_stream", diff_stream)
+    assert wl_stream["streaming"] is False
+    assert wl_stream != expected_wl
+
+    diff_tok = _compact_real_export_copy()
+    diff_tok["input_config"]["endpoint"]["use_server_token_count"] = False
+    diff_tok["run_info"]["cli_command"] = diff_tok["run_info"]["cli_command"].replace(
+        "--use-server-token-count", "--no-use-server-token-count"
+    )
+    wl_tok = _parse_variant("diff_tok", diff_tok)
+    assert wl_tok["token_count_source"] == "client"
+    assert wl_tok != expected_wl
+
+    diff_dur = _compact_real_export_copy()
+    diff_dur["input_config"]["phases"][0]["duration"] = 300.0
+    diff_dur["run_info"]["cli_command"] = diff_dur["run_info"]["cli_command"].replace(
+        "--benchmark-duration 600", "--benchmark-duration 300"
+    )
+    wl_dur = _parse_variant("diff_dur", diff_dur)
+    assert wl_dur["phases"][0]["duration"] == 300
+    assert wl_dur != expected_wl
+
+
+@pytest.mark.parametrize(
+    "grace,flag,expected", [(None, "inf", "inf"), (None, "", None), (25.0, "25", 25)]
+)
+def test_l4_workload_public_dataset_spelling_and_grace(tmp_path, grace, flag, expected):
+    raw = _compact_real_export_copy()
+    ds = raw["input_config"]["datasets"][0]["dataset"]
+    raw["input_config"]["phases"][0]["grace_period"] = grace
+    cmd = raw["run_info"]["cli_command"].replace(ds, ds.replace("_", "-"))
+    raw["run_info"]["cli_command"] = cmd.replace(
+        "--benchmark-grace-period 180", f"--benchmark-grace-period {flag}" if flag else ""
+    )
+    write_json(tmp_path / "profile_export_aiperf.json", raw)
+    wl = aiperf.parse_aiperf_export(tmp_path, physical_device_count=8).workload
+    assert wl["datasets"] == raw["input_config"]["datasets"]
+    assert wl["phases"][0].get("grace_period") == expected
+
+
+@pytest.mark.parametrize("field", ["extra", "grace_period"])
+def test_workload_cli_fills_missing_settings(tmp_path: Path, field: str) -> None:
+    raw = _compact_real_export_copy()
+    config = raw["input_config"]
+    if field == "extra":
+        config["endpoint"]["extra"] = {}
+    else:
+        del config["phases"][0]["grace_period"]
+    write_json(tmp_path / "profile_export_aiperf.json", raw)
+    workload = aiperf.parse_aiperf_export(tmp_path, physical_device_count=8).workload
+    assert workload["extra_inputs"] == {"ignore_eos": True}
+    assert workload["phases"][0]["grace_period"] == 180
+
+
+def test_latency_sla_uses_the_requested_statistic_and_metric(tmp_path: Path) -> None:
+    raw = _compact_real_export_copy()
+    raw["input_config"]["phases"].insert(0, {"kind": "warmup", "concurrency": 2})
+    token, chunk = "inter_token_latency", "inter_chunk_latency"
+    raw[token] = {"unit": "us", "sum": 60000, "count": 10, "p50": 4000}
+    raw[chunk] = {"unit": "ms", "p50": 10}
+
+    def meets(metric: str, limit: float) -> bool:
+        spec = {"sla_tiers": [{"metric": metric, "threshold": limit, "op": "<="}]}
+        return verifier.evaluate_sla_tiers(export.metrics, spec)
+
+    for drop in (None, token, chunk):
+        write_json(
+            tmp_path / "profile_export_aiperf.json", {k: v for k, v in raw.items() if k != drop}
+        )
+        export = aiperf.parse_aiperf_export(tmp_path, physical_device_count=8)
+        assert export.concurrency == 8
+        assert not meets("inter_chunk_latency_avg_ms", 100)
+        assert not meets("inter_chunk_latency_p50_ms", 5)
+        assert meets("inter_chunk_latency_p50_ms", 10) == (drop != chunk)
+        assert meets("inter_token_latency_p50_ms", 10) == (drop != token)
+        assert not meets("inter_token_latency_avg_ms", 5)
+        assert meets("tpot_ms", 6) == (drop != token)
+
+
+def test_l4_aiperf_workload_missing_evidence_and_cli_shlex(tmp_path: Path) -> None:
+    """Missing declarations stay omitted (no defaults/measured leaks); CLI evidence uses strict shlex."""
+    from rsi.adapters import aiperf as aiperf_adapter
+
+    def _minimal_base() -> dict[str, Any]:
+        return {
+            "schema_version": "1.0",
+            "aiperf_version": "0.13.0",
+            "is_complete": True,
+            "was_cancelled": False,
+            "request_count": {"unit": "requests", "avg": 40.0, "count": 40},
+            "benchmark_duration": {"unit": "sec", "avg": 612.3},
+            "output_token_throughput": {"unit": "tokens/sec", "avg": 120.0},
+            "time_to_first_token": {"unit": "ms", "p50": 200.0},
+            "inter_token_latency": {"unit": "ms", "p50": 15.0},
+        }
+
+    def _parse(name: str, payload: dict[str, Any]) -> dict[str, Any]:
+        d = tmp_path / name
+        d.mkdir(parents=True)
+        write_json(d / "profile_export_aiperf.json", payload)
+        return aiperf_adapter.parse_aiperf_export(d, physical_device_count=8).workload
+
+    # 1. Historical/simplified export with only measured metrics -> empty workload, no defaults
+    assert _parse("measured_only", _minimal_base()) == {}
+
+    # 2. Non-boolean endpoint flags are not coerced into defaults
+    non_bool = _minimal_base()
+    non_bool["input_config"] = {
+        "endpoint": {"streaming": "yes", "use_server_token_count": None, "urls": ["http://x:1"]},
+    }
+    assert _parse("non_bool_ep", non_bool) == {}
+
+    # 3. Exact fixed_schedule: explicit bool, exact CLI flag, and non-matching prefixes/values/synonyms
+    fs_true = _minimal_base()
+    fs_true["input_config"] = {"fixed_schedule": True}
+    assert _parse("fs_bool_true", fs_true) == {"fixed_schedule": True}
+
+    fs_cli_no = _minimal_base()
+    fs_cli_no["run_info"] = {
+        "benchmark_id": "id1",
+        "cli_command": (
+            "aiperf profile --no-fixed-schedule --streaming --no-use-server-token-count "
+            "--endpoint-type chat --random-seed 0 --extra-inputs 'ignore_eos:false'"
+        ),
+    }
+    assert _parse("fs_cli_no", fs_cli_no) == {
+        "endpoint_type": "chat",
+        "extra_inputs": {"ignore_eos": False},
+        "fixed_schedule": False,
+        "random_seed": 0,
+        "streaming": True,
+        "token_count_source": "client",
+    }
+
+    fs_cli_yes = _minimal_base()
+    fs_cli_yes["run_info"] = {"cli_command": "aiperf profile --fixed-schedule"}
+    assert _parse("fs_cli_yes", fs_cli_yes) == {"fixed_schedule": True}
+
+    # Prefix option, quoted flag-like scenario value, and synonym flags must NOT be guessed
+    no_false_match = _minimal_base()
+    no_false_match["run_info"] = {
+        "cli_command": (
+            "aiperf profile --fixed-schedule-auto-offset --scenario '--fixed-schedule' "
+            "--stream --fixed --seed 9 --url 'http://10.0.0.9:8000/--no-fixed-schedule'"
+        )
+    }
+    assert _parse("no_false_match", no_false_match) == {"scenario": "--fixed-schedule"}
+
+    # 4. Legacy input_config.loadgen preserves declared duration/request_count without concurrency
+    legacy = _minimal_base()
+    legacy["input_config"] = {
+        "loadgen": {
+            "concurrency": 16,
+            "benchmark_duration": 300.0,
+            "request_count": 200,
+        }
+    }
+    assert _parse("legacy_loadgen", legacy) == {"phases": [{"duration": 300, "request_count": 200}]}
+
+
+@pytest.mark.parametrize(
+    ("case_name", "mutator"),
+    [
+        (
+            "cli_vs_phase_concurrency",
+            lambda d: d["input_config"]["phases"][0].update(concurrency=4),
+        ),
+        (
+            "cli_repeated_concurrency",
+            lambda d: d["run_info"].update(
+                cli_command="aiperf profile --concurrency 8 --concurrency=4"
+            ),
+        ),
+        (
+            "cli_both_fixed_schedule",
+            lambda d: d["run_info"].__setitem__(
+                "cli_command",
+                f"{d['run_info']['cli_command']} --fixed-schedule --no-fixed-schedule",
+            ),
+        ),
+        (
+            "cli_both_streaming",
+            lambda d: d["run_info"].__setitem__(
+                "cli_command", f"{d['run_info']['cli_command']} --no-streaming"
+            ),
+        ),
+        (
+            "cli_both_tok_source",
+            lambda d: d["run_info"].__setitem__(
+                "cli_command", f"{d['run_info']['cli_command']} --no-use-server-token-count"
+            ),
+        ),
+        (
+            "ic_vs_meta_scenario",
+            lambda d: d.__setitem__("metadata", {"scenario": "other-scenario"}),
+        ),
+        (
+            "ic_vs_cli_fixed_schedule",
+            lambda d: (
+                d["input_config"].__setitem__("fixed_schedule", True),
+                d["run_info"].__setitem__(
+                    "cli_command", f"{d['run_info']['cli_command']} --no-fixed-schedule"
+                ),
+            ),
+        ),
+        (
+            "ic_vs_cli_streaming",
+            lambda d: d["input_config"]["endpoint"].__setitem__("streaming", False),
+        ),
+        (
+            "ic_vs_cli_tok_source",
+            lambda d: d["input_config"]["endpoint"].__setitem__("use_server_token_count", False),
+        ),
+        (
+            "ic_vs_cli_grace_period",
+            lambda d: d["input_config"]["phases"][0].__setitem__("grace_period", 10.0),
+        ),
+        (
+            "ic_vs_cli_phase_duration",
+            lambda d: d["input_config"]["phases"][0].__setitem__("duration", 300.0),
+        ),
+        (
+            "ic_vs_cli_dataset",
+            lambda d: d["input_config"]["datasets"][0].__setitem__("dataset", "other_ds"),
+        ),
+        (
+            "run_info_vs_cli_seed",
+            lambda d: d["run_info"].__setitem__(
+                "random_seed", d["input_config"]["datasets"][0]["random_seed"] + 1
+            ),
+        ),
+        (
+            "ep_extra_vs_cli_extra",
+            lambda d: d["input_config"]["endpoint"]["extra"].__setitem__("ignore_eos", False),
+        ),
+    ],
+)
+def test_l4_aiperf_workload_conflicts_rejected(
+    tmp_path: Path, case_name: str, mutator: Any
+) -> None:
+    """Conflicting workload declarations across structured JSON and CLI options fail closed."""
+    from rsi import contracts as C
+    from rsi.adapters import aiperf as aiperf_adapter
+
+    payload = _compact_real_export_copy()
+    mutator(payload)
+    d = tmp_path / case_name
+    d.mkdir(parents=True)
+    write_json(d / "profile_export_aiperf.json", payload)
+    with pytest.raises(C.AdapterSchemaError) as exc:
+        aiperf_adapter.parse_aiperf_export(d, physical_device_count=8)
+    assert exc.value.code == aiperf_adapter.SCHEMA_CONFLICTING_WORKLOAD
+
+
+def test_l4_aiperf_workload_malformed_cli_rejected(tmp_path: Path) -> None:
+    """Unparseable shlex cli_command fails closed with SCHEMA_INVALID_WORKLOAD."""
+    from rsi import contracts as C
+    from rsi.adapters import aiperf as aiperf_adapter
+
+    payload = _compact_real_export_copy()
+    payload["run_info"]["cli_command"] = "aiperf profile --scenario 'unterminated"
+    d = tmp_path / "bad_cli"
+    d.mkdir(parents=True)
+    write_json(d / "profile_export_aiperf.json", payload)
+    with pytest.raises(C.AdapterSchemaError) as exc:
+        aiperf_adapter.parse_aiperf_export(d, physical_device_count=8)
+    assert exc.value.code == aiperf_adapter.SCHEMA_INVALID_WORKLOAD

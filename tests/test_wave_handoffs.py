@@ -1,0 +1,1147 @@
+"""Behavioral regressions for S1 post-cleanup lease handoff and S3 fallback resume.
+
+Runs offline over isolated `tmp_path` sandboxes, independent `seal_root`,
+`FakeClusterHarness`, and local process or `asyncio.Event` barriers.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import copy
+import dataclasses
+import json
+import multiprocessing
+import sys
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from rsi import agent_runner, daemon, hooks_guard
+from rsi import contracts as C
+from rsi import wave_scheduler as WS
+from tests.fake_cluster_harness import (
+    FakeClusterHarness,
+    read_json,
+    read_jsonl,
+    sha256_file,
+    write_json,
+    write_s3_trial,
+)
+from tools import openai_accuracy_harness
+
+_T = 10.0
+_NODES = ("node-01", "node-02")
+_PROF = {"node-01": "s1_profiler", "node-02": "s1_profiler"}
+_E2E = {"node-01": "s1_e2e_y0", "node-02": "s1_e2e_y0"}
+_G03, _G08, _G15 = (
+    C.G03_CASE_STOPPED_BY_USER,
+    C.G08_NODE_LEASE_VIOLATION,
+    C.G15_FORMAL_CONTRACT_VIOLATION,
+)
+_SWEEP_PLAN = [
+    {
+        "c_star": 16,
+        "predicted_tok_s_per_unit": 140.0,
+        "abba_b_trials": [88.0, 92.0],
+        "abba_sla_met": True,
+        "narrow_sweep_grid": [12, 16, 20],
+        "sweep_points": [
+            {"concurrency": 12, "tok_s_per_unit": 125.0, "sla_met": True},
+            {"concurrency": 20, "tok_s_per_unit": 150.0, "sla_met": True},
+        ],
+    }
+]
+
+
+@dataclasses.dataclass
+class _Spy:
+    clean: list[tuple[str, list[str], dict[str, str]]] = dataclasses.field(default_factory=list)
+    formal: list[tuple[str, list[str], list[str]]] = dataclasses.field(default_factory=list)
+    dispatched: list[str] = dataclasses.field(default_factory=list)
+    clean_s: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+    clean_r: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+
+
+def _leases(case_dir: Path) -> dict[str, str]:
+    lp = case_dir / "node_leases.json"
+    raw = read_json(lp) if lp.is_file() else {}
+    return {
+        str(n): str(e.get("task_id") or "")
+        for n, e in (raw.items() if isinstance(raw, dict) else ())
+        if isinstance(e, dict) and e.get("status") == "LEASED"
+    }
+
+
+def _guard(h: FakeClusterHarness, node: str, role: str, tid: str) -> Any:
+    return hooks_guard.check_remote_exec_scope(
+        [node],
+        stage=C.S1_PREPARE,
+        role=role,
+        task_id=tid,
+        allowed_nodes=h.node_ids,
+        case_dir=h.case_dir,
+    )
+
+
+def _setup(
+    tmp_path: Path,
+    case_id: str,
+    *,
+    plan: list[dict[str, Any]] | None = None,
+    pause_clean: bool = False,
+    wrap: Callable[[dict[str, Any], Callable[[dict[str, Any]], Any]], Any] | None = None,
+) -> tuple[FakeClusterHarness, dict[str, Any], dict[str, Any], Any, _Spy]:
+    h = FakeClusterHarness(tmp_path / case_id, case_id=case_id, node_ids=_NODES)
+    if plan is not None:
+        h.sizing_plans = copy.deepcopy(plan)
+    init = daemon.run_s0_freeze(h.case_dir, h.build_seed_spec_file(), h.seal_root)
+    base, spy = h.make_daemon_hooks(), _Spy()
+    oc, of, orun = base.cluster_exec_fn, base.formal_exec_fn, base.backend_runner
+
+    async def _clean(**kw: Any) -> Any:
+        tag = str(kw.get("run_tag") or "")
+        if str(kw.get("action") or "cleanup_and_probe") != "probe_only":
+            spy.clean.append((tag, list(kw.get("nodes") or []), _leases(h.case_dir)))
+            if pause_clean and tag.endswith("_s1_profiler"):
+                spy.clean_s.set()
+                await spy.clean_r.wait()
+        return oc(**kw)
+
+    def _formal(**kw: Any) -> Any:
+        spy.formal.append(
+            (
+                str(kw.get("run_tag") or ""),
+                list(kw.get("nodes") or []),
+                [t for t, _, _ in spy.clean],
+            )
+        )
+        return of(**kw)
+
+    async def _runner(req: dict[str, Any]) -> Any:
+        spy.dispatched.append(str(req["task_id"]))
+        return await (wrap(req, orun) if wrap else orun(req))
+
+    hooks = dataclasses.replace(
+        base, cluster_exec_fn=_clean, formal_exec_fn=_formal, backend_runner=_runner
+    )
+    return h, init["case_spec"], init["loop_state"], hooks, spy
+
+
+async def _start_s1(
+    h: FakeClusterHarness,
+    spec: dict[str, Any],
+    ls: dict[str, Any],
+    hooks: Any,
+    *,
+    arch: bool = True,
+) -> tuple[asyncio.Task[Any], dict[str, tuple[asyncio.Event, asyncio.Event]]]:
+    tids = ["s1_profiler", "s1_sizing", "s1_e2e_y0"] + (["s1_architect"] if arch else [])
+    bars = {t: h.set_task_barrier(t) for t in tids}
+    task = asyncio.create_task(
+        daemon.run_s1_prepare(
+            h.case_dir, spec, ls, repo_root=h.repo_root, seal_root=h.seal_root, hooks=hooks
+        )
+    )
+    await asyncio.wait_for(asyncio.gather(*(bars[t][0].wait() for t in tids[:3])), timeout=_T)
+    return task, bars
+
+
+async def _race_clean(spy: _Spy, other: asyncio.Event | asyncio.Task[Any]) -> None:
+    w1 = asyncio.create_task(spy.clean_s.wait())
+    w2 = other if isinstance(other, asyncio.Task) else asyncio.create_task(other.wait())
+    _, pend = await asyncio.wait({w1, w2}, timeout=_T, return_when=asyncio.FIRST_COMPLETED)
+    for p in pend:
+        if p is w1 or not isinstance(other, asyncio.Task):
+            p.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await p
+
+
+async def _wait_settled(case_dir: Path, task_id: str) -> None:
+    sp = case_dir / "agent_sessions.json"
+    for _ in range(300):
+        rows = read_json(sp) if sp.is_file() else []
+        if any(r.get("task_id") == task_id and r.get("status") != "RUNNING" for r in rows):
+            await asyncio.sleep(0)
+            return
+        await asyncio.sleep(0)
+    raise AssertionError(f"{task_id} did not settle")
+
+
+async def _teardown(h: FakeClusterHarness, task: asyncio.Task[Any], spy: _Spy) -> None:
+    h.release_all_barriers()
+    spy.clean_r.set()
+    if not task.done():
+        task.cancel()
+        with contextlib.suppress(BaseException):
+            await task
+
+
+def _s3_trial(s3_d: Path, ref: dict[str, Any], **kw: Any) -> dict[str, Any]:
+    base = {
+        "arm": ref["arm"],
+        "run_id": str(ref["run_id"]),
+        "commit_sha": str(ref["commit_sha"]),
+        "concurrency": int(ref["concurrency"]),
+        "pool_config": dict(ref["pool_config"]),
+        "physical_device_count": int(ref["physical_device_count"]),
+        "ttft_ms": 300.0,
+        "itl_ms": 11.0,
+        "tpot_ms": 11.0,
+    }
+    return write_s3_trial(s3_d, **(base | kw))
+
+
+def _assert_g15(out: Any, h: FakeClusterHarness, spy: _Spy) -> None:
+    assert out.ok is False and out.failure_receipt_path and out.failure_receipt_path.is_file()
+    assert read_json(out.failure_receipt_path)["triggered_gate_id"] == _G15
+    assert read_json(h.case_dir / "loop_state.json")["stage"] != C.S4_FORMAL
+    assert [r for r in h.s4_formal_runs if not r["is_y0"]] == []
+    assert [f for f in spy.formal if "y0" not in f[0]] == []
+
+
+def test_s1_parallel_cleanup_before_handoff_and_quarantine(tmp_path: Path) -> None:
+    """S1 holds conflict leases through profiler cleanup, then hands off only clean nodes."""
+
+    async def _run() -> None:
+        h, spec, ls, hooks, spy = _setup(tmp_path, "case_s1_handoff", pause_clean=True)
+        h.set_node_dirty("node-02", persist_after_cleanup=True)
+        task, bars = await _start_s1(h, spec, ls, hooks)
+        try:
+            assert not bars["s1_architect"][0].is_set() and _leases(h.case_dir) == _PROF
+            assert _guard(h, "node-01", C.ROLE_PROFILER, "s1_profiler").allowed
+            assert _guard(h, "node-01", C.ROLE_E2E, "s1_e2e_y0").gate_code == _G08
+
+            bars["s1_profiler"][1].set()
+            bars["s1_sizing"][1].set()
+            await _race_clean(spy, bars["s1_architect"][0])
+            assert spy.clean_s.is_set() and not bars["s1_architect"][0].is_set()
+            assert _leases(h.case_dir) == _PROF
+            assert _guard(h, "node-01", C.ROLE_E2E, "s1_e2e_y0").gate_code == _G08
+
+            spy.clean_r.set()
+            await asyncio.wait_for(bars["s1_architect"][0].wait(), timeout=_T)
+            assert _leases(h.case_dir) == {"node-01": "s1_e2e_y0"}
+            assert _guard(h, "node-01", C.ROLE_E2E, "s1_e2e_y0").allowed
+            assert _guard(h, "node-02", C.ROLE_E2E, "s1_e2e_y0").gate_code == _G08
+            assert _guard(h, "node-01", C.ROLE_PROFILER, "s1_profiler").gate_code == _G08
+
+            bars["s1_architect"][1].set()
+            bars["s1_e2e_y0"][1].set()
+            assert (await asyncio.wait_for(task, timeout=_T)).y0_status == C.Y0_READY
+            assert [(t, n) for t, n, _ in spy.clean] == [
+                (f"{h.case_id}_s1_profiler", list(_NODES)),
+                (f"{h.case_id}_s1_e2e_y0", ["node-01"]),
+                (f"{h.case_id}_y0_formal", ["node-01"]),
+            ]
+            assert spy.clean[0][2] == _PROF and spy.clean[1][2] == {"node-01": "s1_e2e_y0"}
+            assert [n for _, n, _ in spy.formal] == [["node-01"]]
+            assert "node-02" in (
+                read_json(h.case_dir / "loop_state.json").get("quarantined_nodes") or []
+            )
+            assert _leases(h.case_dir) == {}
+        finally:
+            await _teardown(h, task, spy)
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("owner", ["s1_profiler", "s1_e2e_y0"])
+def test_s1_resume_during_preparation_cleanup(tmp_path: Path, monkeypatch, owner: str) -> None:
+    transferred = asyncio.Event()
+
+    async def agent(req, orig):
+        if req["task_id"] == "s1_architect":
+            transferred.set()
+        if req["task_id"] == owner == "s1_e2e_y0":
+            await transferred.wait()
+        return await orig(req)
+
+    h, _, _, hooks, spy = _setup(tmp_path, "resume", wrap=agent)
+    finish = WS.finish_node_lease
+
+    async def interrupt(case_dir, tid, tag, **kw):
+        if tid == owner and tid in _leases(case_dir).values():
+            raise asyncio.CancelledError
+        return await finish(case_dir, tid, tag, **kw)
+
+    def advance():
+        run = daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=1)
+        return asyncio.run(asyncio.wait_for(run, timeout=_T)).final_stage
+
+    with monkeypatch.context() as patch:
+        patch.setattr(WS, "finish_node_lease", interrupt)
+        with pytest.raises(asyncio.CancelledError):
+            advance()
+    assert set(_leases(h.case_dir).values()) == {owner} and not spy.formal
+    assert advance() == C.S2_OPTIMIZE
+    assert spy.dispatched.count(owner) == 1 and not WS.node_leases(h.case_dir)
+    assert len(spy.formal) == len(read_jsonl(h.case_dir / "e2e_ledger.jsonl")) == 1
+    assert spy.formal[0][2].count(f"{h.case_id}_{owner}") == 1
+
+
+def test_s1_conflicting_formal_lease_stops_dependent_branches(tmp_path: Path) -> None:
+    h, _, _, hooks, spy = _setup(tmp_path, "conflict")
+    WS.claim_node_leases(h.case_dir, "s1_e2e_y0", f"{h.case_id}_y0_formal", _NODES)
+    before = WS.node_leases(h.case_dir)
+    run = daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=1)
+    with pytest.raises(C.GateError) as err:
+        asyncio.run(asyncio.wait_for(run, timeout=_T))
+    assert err.value.gate_code == _G08
+    assert WS.node_leases(h.case_dir) == before
+    assert not spy.clean and not spy.formal
+
+
+@pytest.mark.parametrize("still_active", [False, True])
+def test_s1_reprobe_checks_original_owner_before_y0(tmp_path: Path, still_active: bool) -> None:
+    h, _, _, hooks, spy = _setup(tmp_path, "reprobe")
+    clean = hooks.cluster_exec_fn
+    tag = f"{h.case_id}_s1_profiler"
+    probes = []
+
+    async def probe(**kw: Any) -> Any:
+        if kw["action"] == "probe_only":
+            probes.append((kw["run_tag"], kw["nodes"]))
+            return {
+                "postrun_devices": h.probe_nodes(kw["nodes"]),
+                "node_run_active": {"node-02": still_active and kw["run_tag"] == tag},
+            }
+        receipt = await clean(**kw)
+        if kw["run_tag"] == tag:
+            return C.CleanupReceipt(False, ["node-01"], ["node-02"])
+        return receipt
+
+    hooks.cluster_exec_fn = probe
+    asyncio.run(
+        daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=1)
+    )
+    expected = ["node-01"] if still_active else list(_NODES)
+    assert [nodes for _, nodes, _ in spy.formal] == [expected]
+    assert probes == [(tag, ["node-02"])]
+    assert spy.clean[-1][2] == {node: "s1_e2e_y0" for node in expected}
+    assert _leases(h.case_dir) == {}
+    assert read_json(h.case_dir / "loop_state.json")["quarantined_nodes"] == (
+        ["node-02"] if still_active else []
+    )
+
+
+def test_s4_retry_only_before_client_invocation(tmp_path: Path) -> None:
+    h, _, _, hooks, spy = _setup(tmp_path, "retry")
+    clean = hooks.cluster_exec_fn
+    probes = []
+
+    async def probe(**kw: Any) -> Any:
+        if kw["action"] == "probe_only":
+            probes.append(kw["run_tag"])
+            if len(probes) == 1:
+                return {"probe_succeeded": False}
+            return {"postrun_devices": h.probe_nodes(kw["nodes"])}
+        receipt = await clean(**kw)
+        if kw["run_tag"].endswith("_s3_abba"):
+            return C.CleanupReceipt(False, [], kw["nodes"])
+        return receipt
+
+    def advance(steps: int) -> str:
+        return asyncio.run(
+            daemon.run_case_daemon(
+                h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=steps
+            )
+        ).final_stage
+
+    hooks.cluster_exec_fn = probe
+    assert advance(3) == C.S4_FORMAL
+    with pytest.raises(C.GateError) as err:
+        advance(1)
+    assert err.value.gate_code == C.G12_POSTRUN_DEVICE_NOT_IDLE
+    run = h.case_dir / "rounds/r1/attempt_1/s4_run"
+    assert not (run / "run_invocation.json").exists()
+    assert read_json(h.case_dir / "loop_state.json")["formal_run_in_flight"] is None
+    assert len(spy.formal) == 1  # Y0 only
+    (run / "client_raw").mkdir(parents=True, exist_ok=True)
+    assert advance(1) == C.S2_OPTIMIZE
+    assert probes == [f"{h.case_id}_r1_a1_s3_abba"] * 2
+    assert len(spy.formal) == 2 and _leases(h.case_dir) == {}
+    assert [row["entry_type"] for row in read_jsonl(h.case_dir / "e2e_ledger.jsonl")] == [
+        "Y0_BASELINE",
+        "S4_FORMAL_PASS",
+    ]
+
+
+def _review_summary(req: dict[str, Any]) -> dict[str, Any]:
+    text = req["prompt_text"].split("Inline Context Summary", 1)[1]
+    return json.JSONDecoder().raw_decode(text.lstrip())[0]
+
+
+def _assert_worker_handoff(h, attempt, review, good, bad):
+    merged = read_json(attempt / "s3_bundle/handoff_manifest.json")["merged_task_ids"]
+    assert review["succeeded"] == merged == [good]
+    sizing = next(i for i in h.invocations if i.task_id == "r1_a1_sizing_s3")
+    assert f"{good}/worker_result.json" in sizing.prompt_text
+    assert f"{bad}/worker_result.json" not in sizing.prompt_text
+
+
+@pytest.mark.parametrize("fault", ["failed_worker", "review_exit", "review_change"])
+def test_s2_review_reentry_uses_issued_tasks_and_execution(tmp_path: Path, fault: str) -> None:
+    tid = "r1_a1_t01"
+    reviews = []
+
+    async def run(req: dict[str, Any], orig: Callable[..., Any]) -> Any:
+        review = req["task_id"] == "r1_a1_architect_review"
+        if review:
+            reviews.append((read_json(manifest), _review_summary(req)))
+        res = await orig(req)
+        if req["task_id"] == tid and fault == "failed_worker":
+            return dataclasses.replace(res, exit_code=1)
+        if review and len(reviews) == 1:
+            if fault == "review_change":
+                doc = read_json(manifest)
+                doc["tasks"][0]["activation_proof"]["locator"] = "regex:other_marker"
+                write_json(manifest, doc)
+            else:
+                return dataclasses.replace(res, exit_code=1)
+        return res
+
+    h, _, _, hooks, spy = _setup(tmp_path, fault, wrap=run)
+    attempt = h.case_dir / "rounds/r1/attempt_1"
+    manifest = attempt / "wave_manifest.json"
+
+    def advance(steps: int) -> str:
+        return asyncio.run(
+            daemon.run_case_daemon(
+                h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=steps
+            )
+        ).final_stage
+
+    with pytest.raises(C.GateError if fault == "review_change" else RuntimeError):
+        advance(2)
+    report = attempt / "module_runs" / tid / "worker_result.json"
+    before = sha256_file(report)
+    assert read_json(report)["status"] in C.MODULE_PASS_STATUSES
+    if fault == "failed_worker":
+        with pytest.raises(C.GateError) as err:
+            advance(2)
+        assert err.value.gate_code == _G15
+    if fault == "review_exit":
+        assert advance(2) == C.S4_FORMAL
+        assert read_json(attempt / "s3_bundle/handoff_manifest.json")["merged_task_ids"] == [tid]
+    else:
+        h.shelve_task_ids.add(tid)
+        assert advance(1) == C.S2_OPTIMIZE
+        assert read_json(h.case_dir / "loop_state.json")["current_attempt"] == 2
+        assert "r1_a1_s3_merge" not in spy.dispatched
+    assert spy.dispatched.count(tid) == spy.dispatched.count("r1_a1_architect_plan") == 1
+    assert len(reviews) == (3 if fault == "failed_worker" else 2)
+    for draft, summary in reviews:
+        assert draft == read_json(attempt / "wave_manifest.planned.json")
+        assert summary["succeeded"] == ([] if fault == "failed_worker" else [tid])
+        assert summary["failed"] == ([tid] if fault == "failed_worker" else [])
+    assert sha256_file(report) == before and _leases(h.case_dir) == {}
+    assert len(read_jsonl(h.case_dir / "e2e_ledger.jsonl")) == len(spy.formal) == 1
+
+
+@pytest.mark.parametrize("flag", [None, "false"])
+def test_s2_invalid_accuracy_exemption_is_not_dispatched(tmp_path: Path, flag: str | None) -> None:
+    async def agent(req, orig):
+        res = await orig(req)
+        if req["task_id"].endswith("_architect_plan"):
+            path = Path(req["output_paths"][0])
+            plan = read_json(path)
+            task = plan["tasks"][0]
+            task.pop("pixelwise_exact")
+            if flag is not None:
+                task["pixelwise_exact"] = flag
+            write_json(path, plan)
+        return res
+
+    h, _, _, hooks, spy = _setup(tmp_path, "exemption", wrap=agent)
+    with pytest.raises(C.GateError, match="pixelwise_exact"):
+        asyncio.run(
+            daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=2)
+        )
+    assert "r1_a1_t01" not in spy.dispatched
+    assert not (h.case_dir / "rounds/r1/attempt_1/wave_manifest.planned.json").exists()
+
+
+def _setup_reused_task(
+    tmp_path: Path, first_round_nodes: int
+) -> tuple[FakeClusterHarness, _Spy, Callable[[int], str]]:
+    async def agent(req, orig):
+        res = await orig(req)
+        if req["task_id"].endswith("_architect_plan"):
+            path = Path(req["output_paths"][0])
+            plan = read_json(path)
+            plan["tasks"][0].update(
+                task_id="decode",
+                node_count_requested=first_round_nodes if plan["round"] == 1 else 1,
+            )
+            write_json(path, plan)
+        return res
+
+    h, _, _, hooks, spy = _setup(tmp_path, "same_name", wrap=agent)
+
+    def advance(n):
+        return asyncio.run(
+            daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=n)
+        ).final_stage
+
+    return h, spy, advance
+
+
+def test_s2_reused_task_id_does_not_inherit_previous_attempt_quarantine(tmp_path: Path) -> None:
+    h, _, advance = _setup_reused_task(tmp_path, first_round_nodes=1)
+    assert advance(1) == C.S2_OPTIMIZE
+    h.shelve_task_ids.add("decode")
+    h.nodes["node-01"].health_ok = False
+    assert advance(1) == C.S2_OPTIMIZE
+    feedback = read_json(h.case_dir / "rounds/r1/attempt_1/s2_wave_feedback.json")
+    assert feedback["succeeded"] == ["decode"]
+    isolated = WS.node_leases(h.case_dir)
+    assert isolated["node-01"]["status"] == "QUARANTINED"
+
+    h.shelve_task_ids.clear()
+    assert advance(1) == C.S3_INTEGRATE
+    assert [i.allowed_nodes for i in h.invocations if i.task_id == "decode"] == [
+        ["node-01"],
+        ["node-02"],
+    ]
+    assert WS.node_leases(h.case_dir) == isolated
+
+
+def test_s2_reused_task_id_keeps_historical_capacity_and_reviewed_delivery(tmp_path: Path) -> None:
+    h, spy, advance = _setup_reused_task(tmp_path, first_round_nodes=2)
+    assert advance(5) == C.S3_INTEGRATE
+    reports = [
+        h.case_dir / f"rounds/r{r}/attempt_1/module_runs/decode/worker_result.json" for r in (1, 2)
+    ]
+    assert [read_json(p)["performance_summary"]["physical_device_count"] for p in reports] == [
+        2 * h.devices_per_node,
+        h.devices_per_node,
+    ]
+    for path, change in (
+        (reports[1], {"result_commit_sha": "0" * 40}),
+        (reports[1].with_name("launch_delta.json"), {"cli_args": ["--late"]}),
+    ):
+        original = read_json(path)
+        write_json(path, original | change)
+        with pytest.raises(C.GateError) as err:
+            advance(1)
+        assert err.value.gate_code == _G15 and "r2_a1_s3_merge" not in spy.dispatched
+        write_json(path, original)
+    assert advance(1) == C.S4_FORMAL
+    sizing = next(i for i in h.invocations if i.task_id == "r2_a1_sizing_s3")
+    assert all(str(p) in sizing.prompt_text for p in reports)
+
+
+def _start_interrupted_wave(h: FakeClusterHarness) -> None:
+    hooks = h.make_daemon_hooks()
+    backend = hooks.backend_runner
+
+    async def run(req):
+        tid = req["task_id"]
+        if tid == "r1_a1_t01":
+            return await agent_runner._default_devin_backend(req)
+        if tid == "r1_a1_t02":
+            await asyncio.Event().wait()
+        result = await backend(req)
+        if tid.endswith("_architect_plan"):
+            path = Path(req["output_paths"][0])
+            plan = read_json(path)
+            plan["tasks"].append(dict(plan["tasks"][0], task_id="r1_a1_t02"))
+            write_json(path, plan)
+        return result
+
+    hooks.backend_runner = run
+    asyncio.run(
+        daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=2)
+    )
+
+
+def test_s2_resume_does_not_replace_a_live_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h, _, _, hooks, spy = _setup(tmp_path, "interrupted")
+    old, other = "r1_a1_t01", "r1_a1_t02"
+    cli = tmp_path / "worker"
+    cli.write_text(
+        f"#!{sys.executable}\n"
+        + """import signal, time
+from pathlib import Path
+signal.alarm(20)
+Path('writing').touch()
+while not Path(__file__).with_name('release').exists():
+    time.sleep(0.02)
+"""
+    )
+    cli.chmod(0o700)
+    monkeypatch.setenv("RSI_AGENT_CLI", str(cli))
+    parent = multiprocessing.get_context("spawn").Process(target=_start_interrupted_wave, args=(h,))
+    marker = h.case_dir / f"wt_{old}/writing"
+
+    def resume():
+        return asyncio.run(
+            daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=1)
+        )
+
+    parent.start()
+    try:
+        deadline = time.monotonic() + _T
+        while not marker.exists():
+            assert parent.is_alive() and time.monotonic() < deadline
+            time.sleep(0.02)
+        parent.terminate()
+        parent.join(_T)
+        assert not parent.is_alive()
+        lease = WS.node_leases(h.case_dir)[_NODES[0]]
+        with pytest.raises(C.GateError) as error:
+            resume()
+        assert error.value.gate_code == _G08
+        assert marker.exists() and WS.node_leases(h.case_dir) == {_NODES[0]: lease}
+        assert not any(tag == lease["run_tag"] for tag, _, _ in spy.clean)
+        assert other in spy.dispatched and old not in spy.dispatched
+        assert "r1_a1_architect_review" not in spy.dispatched
+    finally:
+        (tmp_path / "release").touch()
+        if parent.is_alive():
+            parent.terminate()
+            parent.join(_T)
+
+    deadline = time.monotonic() + _T
+    while True:
+        with WS.lock_wave_tasks(h.case_dir, [{"task_id": old}]) as locks:
+            if old in locks:
+                break
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    # The lock is free, but this same execution still needs a successful cleanup.
+    h.nodes[_NODES[0]].health_ok = False
+    with pytest.raises(C.GateError) as error:
+        resume()
+    assert error.value.gate_code == _G08 and marker.exists() and old not in spy.dispatched
+    h.set_node_clean(_NODES[0])
+    assert resume().final_stage == C.S3_INTEGRATE
+    assert spy.dispatched.count(old) == spy.dispatched.count(other) == 1
+    assert [tag for tag, _, _ in spy.clean].count(lease["run_tag"]) == 2
+    assert not WS.node_leases(h.case_dir)
+
+
+@pytest.mark.parametrize("failed", ["r1_a1_t01", "r1_a1_t02"])
+def test_s2_cancel_mid_batch_keeps_finished_task_and_isolates_retry(
+    tmp_path: Path, failed: str
+) -> None:
+    fast, slow = "r1_a1_t01", "r1_a1_t02"
+    delivered = asyncio.Event()
+    review = {}
+
+    async def agent(req, orig):
+        tid = req["task_id"]
+        if tid == slow == failed and delivered.is_set():
+            return C.SessionResult("read-only", "COMPLETED", 0, 1, False)
+        result = await orig(req)
+        if tid.endswith("_architect_plan"):
+            plan = read_json(manifest)
+            plan["tasks"].append(dict(plan["tasks"][0], task_id=slow))
+            write_json(manifest, plan)
+        elif tid == fast == failed:
+            return dataclasses.replace(result, exit_code=1)
+        elif tid == slow and not delivered.is_set():
+            delivered.set()
+            await asyncio.Event().wait()
+        elif tid.endswith("_architect_review"):
+            review.update(_review_summary(req))
+        return result
+
+    h, _, _, hooks, spy = _setup(tmp_path, "mid_batch", wrap=agent)
+    h.shelve_task_ids.add(failed)
+    attempt = h.case_dir / "rounds/r1/attempt_1"
+    manifest = attempt / "wave_manifest.json"
+    reports = {t: attempt / "module_runs" / t / "worker_result.json" for t in (fast, slow)}
+
+    async def run():
+        args = (h.case_dir, h.repo_root, h.seal_root)
+        batch = asyncio.create_task(daemon.run_case_daemon(*args, hooks=hooks, max_steps=2))
+        await delivered.wait()
+        while fast in _leases(h.case_dir).values():
+            await asyncio.sleep(0)
+        batch.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await batch
+        assert not WS.node_leases(h.case_dir)
+        before = {t: sha256_file(p) for t, p in reports.items()}
+        result = await daemon.run_case_daemon(*args, hooks=hooks, max_steps=2)
+        assert result.final_stage == C.S4_FORMAL
+        assert sha256_file(reports[fast]) == before[fast]
+        assert before[slow] in {
+            sha256_file(p) for p in attempt.rglob("worker_result.json") if p != reports[slow]
+        }
+
+    asyncio.run(asyncio.wait_for(run(), timeout=_T))
+    assert spy.dispatched.count(fast) == spy.dispatched.count("r1_a1_architect_plan") == 1
+    assert spy.dispatched.count(slow) == 2 and review["failed"] == [failed]
+    _assert_worker_handoff(h, attempt, review, slow if failed == fast else fast, failed)
+
+
+@pytest.mark.parametrize("fault", ["timed_out", "false_gain"])
+def test_s2_partial_success_after_review_exit(tmp_path: Path, fault: str) -> None:
+    good, bad = "r1_a1_t01", "r1_a1_t02"
+    reviews = []
+
+    async def run(req, orig):
+        tid = req["task_id"]
+        result = await orig(req)
+        if tid.endswith("_architect_plan"):
+            plan = read_json(manifest)
+            plan["tasks"].append(dict(plan["tasks"][0], task_id=bad, heartbeat_paused=True))
+            write_json(manifest, plan)
+        elif tid == bad:
+            if fault == "timed_out":
+                await asyncio.sleep(_T)
+            doc = read_json(report)
+            doc["performance_summary"]["gain_pct"] = -91.5
+            write_json(report, doc)
+        elif tid.endswith("_architect_review"):
+            reviews.append(_review_summary(req))
+            if len(reviews) == 1:
+                return dataclasses.replace(result, exit_code=1)
+        return result
+
+    h, _, _, hooks, spy = _setup(tmp_path, fault, wrap=run)
+    h.shelve_task_ids.add(bad)
+    if fault == "timed_out":
+        hooks.heartbeat_timeout_s = 0.25
+    attempt = h.case_dir / "rounds/r1/attempt_1"
+    manifest = attempt / "wave_manifest.json"
+    report = attempt / "module_runs" / bad / "worker_result.json"
+    with pytest.raises(RuntimeError, match="review"):
+        asyncio.run(
+            daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=2)
+        )
+    digest = sha256_file(report)
+    result = asyncio.run(
+        daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=2)
+    )
+    assert result.final_stage == C.S4_FORMAL and _leases(h.case_dir) == {}
+    assert spy.dispatched.count(good) == spy.dispatched.count(bad) == 1
+    assert len(reviews) == 2 and reviews[0] == reviews[1]
+    assert reviews[0]["timed_out" if fault == "timed_out" else "failed"] == [bad]
+    assert sha256_file(report) == digest
+    _assert_worker_handoff(h, attempt, reviews[0], good, bad)
+
+
+@pytest.mark.parametrize("early_fail", [False, True])
+def test_s1_unleased_local_prep_early_exit_no_clean_or_late_handoff(
+    tmp_path: Path, early_fail: bool
+) -> None:
+    """Unleased `s1_e2e_y0` exiting early never cleans profiler nodes or receives late leases."""
+
+    async def _run() -> None:
+        leases_at_arch: list[dict[str, str]] = []
+
+        async def _wrap(req: dict[str, Any], orig: Any) -> Any:
+            if req["task_id"] == "s1_architect":
+                leases_at_arch.append(_leases(Path(req["case_dir"])))
+            return await orig(req)
+
+        h, spec, ls, hooks, spy = _setup(
+            tmp_path, f"case_s1_early_{int(early_fail)}", pause_clean=early_fail, wrap=_wrap
+        )
+        if early_fail:
+
+            def _crash(_req: dict[str, Any]) -> Any:
+                raise RuntimeError("early local prep crash")
+
+            h.set_task_handler("s1_e2e_y0", _crash)
+
+        task, bars = await _start_s1(h, spec, ls, hooks, arch=False)
+        try:
+            if early_fail:
+                bars["s1_profiler"][1].set()
+                bars["s1_sizing"][1].set()
+                await asyncio.wait_for(spy.clean_s.wait(), timeout=_T)
+                bars["s1_e2e_y0"][1].set()
+                await _wait_settled(h.case_dir, "s1_e2e_y0")
+                assert [t for t, _, _ in spy.clean] == [f"{h.case_id}_s1_profiler"]
+                assert _leases(h.case_dir) == _PROF
+                spy.clean_r.set()
+                with pytest.raises(RuntimeError, match="early local prep crash"):
+                    await asyncio.wait_for(task, timeout=_T)
+                assert leases_at_arch == [{}] and spy.formal == []
+            else:
+                bars["s1_e2e_y0"][1].set()
+                await _wait_settled(h.case_dir, "s1_e2e_y0")
+                assert spy.clean == [] and spy.formal == [] and _leases(h.case_dir) == _PROF
+                bars["s1_profiler"][1].set()
+                bars["s1_sizing"][1].set()
+                assert (await asyncio.wait_for(task, timeout=_T)).y0_status == C.Y0_READY
+                assert [(t, n) for t, n, _ in spy.clean] == [
+                    (f"{h.case_id}_s1_profiler", list(_NODES)),
+                    (f"{h.case_id}_y0_formal", list(_NODES)),
+                ]
+                assert f"{h.case_id}_s1_profiler" in spy.formal[0][2]
+            assert _leases(h.case_dir) == {}
+        finally:
+            await _teardown(h, task, spy)
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("mode", ["before_handoff", "after_handoff", "stop_g03"])
+def test_s1_cancel_and_stop_leave_no_leases(tmp_path: Path, mode: str) -> None:
+    """Cancellation and G03 stop clean leased nodes by owner without handoff or lease leaks."""
+
+    async def _run() -> None:
+        h, spec, ls, hooks, spy = _setup(
+            tmp_path, f"case_s1_cancel_{mode}", pause_clean=(mode == "before_handoff")
+        )
+        task, bars = await _start_s1(h, spec, ls, hooks)
+        try:
+            if mode == "before_handoff":
+                task.cancel()
+                await _race_clean(spy, task)
+                if spy.clean_s.is_set():
+                    assert _leases(h.case_dir) == _PROF
+                    spy.clean_r.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=_T)
+                expected = [(f"{h.case_id}_s1_profiler", list(_NODES))]
+            elif mode == "after_handoff":
+                bars["s1_profiler"][1].set()
+                bars["s1_sizing"][1].set()
+                await asyncio.wait_for(bars["s1_architect"][0].wait(), timeout=_T)
+                assert _leases(h.case_dir) == _E2E
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=_T)
+                expected = [
+                    (f"{h.case_id}_s1_profiler", list(_NODES)),
+                    (f"{h.case_id}_s1_e2e_y0", list(_NODES)),
+                ]
+                assert spy.clean[1][2] == _E2E
+            else:
+                write_json(h.case_dir / "stop_state.json", {"stopped": True, "reason": "stop S1"})
+                bars["s1_sizing"][1].set()
+                with pytest.raises(C.GateError) as exc:
+                    await asyncio.wait_for(task, timeout=_T)
+                assert exc.value.gate_code == _G03
+                expected = [(f"{h.case_id}_s1_profiler", list(_NODES))]
+            assert [(t, n) for t, n, _ in spy.clean] == expected
+            assert spy.formal == [] and _leases(h.case_dir) == {}
+        finally:
+            await _teardown(h, task, spy)
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "effective",
+        "endpoints",
+        "instance",
+        "export",
+        "conflict",
+        "manifest",
+        "changed_before_launch",
+        "match",
+    ],
+)
+def test_s3_sweep_deployment_and_formal_denominator(tmp_path: Path, source: str) -> None:
+    plan = copy.deepcopy(_SWEEP_PLAN)
+    plan[0]["sweep_points"][1]["tok_s_per_unit"] = 90.0
+    originals = {}
+
+    async def run(req: dict[str, Any], orig: Any) -> Any:
+        result = await orig(req)
+        if req["task_id"].endswith("_s3_merge"):
+            path = bundle / "handoff_manifest.json"
+            write_json(path, read_json(path) | {"nodes": list(_NODES)})
+        if req["task_id"].endswith("_s3_narrow_sweep"):
+            doc = read_json(verdict)
+            trial = next(t for t in doc["trials"] if t["concurrency"] == 20)
+            raw = bundle / trial["client_raw_dir"]
+            export = raw / "profile_export_aiperf.json"
+            data = read_json(export)
+            assert data["metadata"].pop("physical_device_count") == 16
+            if source == "export":
+                data["physical_device_count"] = 16
+            if source == "conflict":
+                data["metadata"]["physical_device_count"] = 8
+            if source in {"effective", "conflict", "match"}:
+                write_json(
+                    raw / "effective_config.json",
+                    {"used_gpus": 16, "pool_config": trial["pool_config"]},
+                )
+            if source == "changed_before_launch":
+                write_json(raw / "effective_config.json", {"used_gpus": 8})
+            if source == "endpoints":
+                write_json(raw / "health_endpoints.json", {"used_gpus": 16})
+            if source == "instance":
+                write_json(raw / "health_endpoints.json", [{"used_gpus": 16}])
+            write_json(export, data)
+            trial["raw_sha256"] = sha256_file(export)
+            if source != "match":
+                trial["physical_device_count"] = 8
+            originals.update({p: sha256_file(p) for p in raw.glob("*.json")})
+            write_json(verdict, doc)
+        return result
+
+    h, _, _, hooks, spy = _setup(tmp_path, source, plan=plan, wrap=run)
+    attempt = h.case_dir / "rounds/r1/attempt_1"
+    bundle = attempt / "s3_bundle"
+    verdict = bundle / "abba_verdict.json"
+    kw = {"hooks": hooks, "seal_root": h.seal_root, "repo_root": h.repo_root}
+    asyncio.run(daemon.run_case_daemon(h.case_dir, max_steps=3, **kw))
+    state = read_json(h.case_dir / "loop_state.json")
+    if state["stage"] == C.S4_FORMAL:
+        asyncio.run(daemon.run_case_daemon(h.case_dir, max_steps=1, **kw))
+    assert spy.dispatched.count("r1_a1_s3_narrow_sweep") == 1 and _leases(h.case_dir) == {}
+    assert originals and all(sha256_file(p) == digest for p, digest in originals.items())
+    ledger = read_jsonl(h.case_dir / "e2e_ledger.jsonl")
+    if source == "match":
+        assert read_json(verdict)["selected_tok_s_per_unit"] == 125.0
+        assert len(spy.formal) == len(ledger) == 2
+        assert h.s4_formal_runs[-1]["concurrency"] == 12
+        assert ledger[-1]["entry_type"] == "S4_FORMAL_PASS"
+        assert ledger[-1]["physical_device_count"] == 16
+    else:
+        assert len(spy.formal) == len(ledger) == 1
+        assert "r1_a1_auditor" not in spy.dispatched
+        receipt = read_json(attempt / "failure_receipt.json")
+        assert receipt["triggered_gate_id"] == _G15
+        assert receipt["failed_stage"] == (
+            C.S4_FORMAL if source == "changed_before_launch" else C.S3_INTEGRATE
+        )
+        assert read_json(h.case_dir / "loop_state.json")["s2_mode"] == C.S2_MODE_DEBUG_FIX
+
+
+@pytest.mark.parametrize("source", ["forced", "unknown", "mixed", "length", "natural", "ordinary"])
+def test_offline_tau_evidence_controls_s3_dispatch(tmp_path: Path, source: str) -> None:
+    async def merge(req, orig):
+        result = await orig(req)
+        if not req["task_id"].endswith("_s3_merge"):
+            return result
+        bundle = attempt / "s3_bundle"
+        manifest = bundle / "handoff_manifest.json"
+        if source != "ordinary":
+            write_json(manifest, read_json(manifest) | {"change_type": "speculative"})
+        out = bundle / "full_accuracy.jsonl"
+        rows = read_jsonl(out)
+        for i, row in enumerate(rows):
+            row["accepted_tokens_per_step"] = [2, 3]
+            if source in {"forced", "ordinary"} or (source == "mixed" and i == 0):
+                row.update(ignore_eos=True, finish_reason="length")
+            elif source == "unknown":
+                del row["ignore_eos"]
+            elif source == "length":
+                row["finish_reason"] = "length"
+        raw = tmp_path / "raw.jsonl"
+        raw.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        args = ["--ignore-eos", "false"] if source == "forced" else []
+        openai_accuracy_harness.main(
+            [
+                "--mode",
+                "full",
+                "--measure-tau",
+                *args,
+                "--subset-lock",
+                str(h.case_dir / "accuracy_subset_lock.json"),
+                "--baseline-jsonl",
+                str(h.case_dir / "accuracy/frozen_base.jsonl"),
+                "--candidates-jsonl",
+                str(raw),
+                "--out-jsonl",
+                str(out),
+                "--out-summary",
+                str(summary),
+            ]
+        )
+        return result
+
+    h, _, _, hooks, spy = _setup(tmp_path, source, wrap=merge)
+    attempt = h.case_dir / "rounds/r1/attempt_1"
+    summary = tmp_path / "summary.json"
+    asyncio.run(
+        daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=3)
+    )
+    accepted = source in {"natural", "ordinary"}
+    assert ("r1_a1_s3_abba" in spy.dispatched) is accepted
+    assert read_json(summary)["natural_tau_mean"] == (2.5 if source == "natural" else None)
+    if not accepted:
+        failure = read_json(attempt / "failure_receipt.json")
+        assert failure["triggered_gate_id"] == C.G14_ACCURACY_OR_TAU_FAILED
+        assert len(spy.formal) == len(read_jsonl(h.case_dir / "e2e_ledger.jsonl")) == 1
+
+
+@pytest.mark.parametrize("source", ["metrics", "log", "sweep", "timed", "commit", "concurrency"])
+def test_s3_uses_observed_trial_conditions(tmp_path: Path, source: str) -> None:
+    sample = Path(__file__).parent / "fixtures/real_exports/sample_run_01/client_raw"
+    export = "profile_export_aiperf.json"
+
+    async def measure(req, orig):
+        result = await orig(req)
+        if not req["task_id"].endswith("_s3_abba"):
+            return result
+        doc = read_json(verdict)
+        for i, trial in enumerate(doc["trials"]):
+            if trial["arm"] != "B" and source not in {"sweep", "timed"}:
+                continue
+            raw = verdict.parent / trial["client_raw_dir"]
+            data = read_json(raw / export)
+            if source == "log":
+                lines = (sample / "logs/aiperf.log").read_text().splitlines()
+                (raw / "logs/warmup.log").write_text("\n".join(s for s in lines if "warmup" in s))
+            elif source == "timed":
+                data["input_config"]["phases"].insert(0, {"kind": "warmup", "duration": 5})
+                data["warmup_metrics"] = {"completed_request_count": i + 1}
+            elif source == "commit":
+                data["metadata"].update(commit_sha=trial["commit_sha"], commit_c="0" * 40)
+            elif source == "concurrency":
+                c = trial["concurrency"]
+                data["concurrency"] = c
+                data["input_config"]["phases"][0]["concurrency"] = c // 2
+                cmd = data["run_info"]["cli_command"]
+                data["run_info"]["cli_command"] = cmd.replace(
+                    f"--concurrency {c}", f"--concurrency={c // 2}"
+                )
+            else:
+                data["warmup_metrics"] = read_json(sample / export)["warmup_metrics"]
+            write_json(raw / export, data)
+            trial["raw_sha256"] = sha256_file(raw / export)
+        write_json(verdict, doc)
+        return result
+
+    plan = _SWEEP_PLAN if source == "sweep" else None
+    h, _, _, hooks, spy = _setup(tmp_path, source, plan=plan, wrap=measure)
+    attempt = h.case_dir / "rounds/r1/attempt_1"
+    verdict = attempt / "s3_bundle/abba_verdict.json"
+    asyncio.run(
+        daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=3)
+    )
+    assert spy.dispatched.count("r1_a1_s3_narrow_sweep") == int(source == "sweep")
+    if source == "timed":
+        assert read_json(h.case_dir / "loop_state.json")["stage"] == C.S4_FORMAL
+    else:
+        failure = read_json(attempt / "failure_receipt.json")
+        assert failure["triggered_gate_id"] == _G15
+        field = source if source in {"commit", "concurrency"} else "warmup_request_count"
+        assert field in failure["error_summary"]
+        assert len(spy.formal) == len(read_jsonl(h.case_dir / "e2e_ledger.jsonl")) == 1
+
+
+@pytest.mark.parametrize("mutation", ["swap_b1_b2", "rewrite_raw_and_sha"])
+def test_s3_fallback_rejects_reordered_or_rewritten_abba_trials(
+    tmp_path: Path, mutation: str
+) -> None:
+    """Swapping B1/B2 or rewriting B1 raw export + raw_sha256 during sweep triggers G15."""
+
+    async def _run() -> None:
+        async def _tamper(req: dict[str, Any], orig: Any) -> Any:
+            res = await orig(req)
+            if str(req["task_id"]).endswith("_s3_narrow_sweep"):
+                s3_d = Path(req["case_dir"]) / "rounds" / "r1" / "attempt_1" / "s3_bundle"
+                doc = read_json(s3_d / "abba_verdict.json")
+                if mutation == "swap_b1_b2":
+                    doc["trials"][1], doc["trials"][2] = doc["trials"][2], doc["trials"][1]
+                else:
+                    b1 = doc["trials"][1]
+                    rewritten = _s3_trial(
+                        s3_d, b1, tok_s_per_unit=138.0, benchmark_id="rewritten_b1"
+                    )
+                    assert rewritten["raw_sha256"] != b1["raw_sha256"]
+                    doc["trials"][1] = rewritten
+                write_json(s3_d / "abba_verdict.json", doc)
+            return res
+
+        h, _, _, hooks, spy = _setup(
+            tmp_path, f"case_s3_{mutation}", plan=_SWEEP_PLAN, wrap=_tamper
+        )
+        await daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=2)
+        out = await daemon.run_s3_integrate_and_select(
+            h.case_dir, 1, 1, repo_root=h.repo_root, seal_root=h.seal_root, hooks=hooks
+        )
+        _assert_g15(out, h, spy)
+
+    asyncio.run(_run())
+
+
+def test_s3_partial_sweep_resume_and_completed_reentry_noop(tmp_path: Path) -> None:
+    """Interrupted partial sweep resumes only remaining_grid, keeps hashes, and completed re-entry is a no-op."""
+
+    async def _run() -> None:
+        prompts: list[str] = []
+        once = {"fail": True}
+
+        async def _partial(req: dict[str, Any], orig: Any) -> Any:
+            if str(req["task_id"]).endswith("_s3_narrow_sweep"):
+                prompts.append(str(req.get("prompt_text") or ""))
+                if once["fail"]:
+                    once["fail"] = False
+                    s3_d = Path(req["case_dir"]) / "rounds" / "r1" / "attempt_1" / "s3_bundle"
+                    av = read_json(s3_d / "abba_verdict.json")
+                    hm = read_json(s3_d / "handoff_manifest.json")
+                    av["trials"].append(
+                        _s3_trial(
+                            s3_d,
+                            av["trials"][1],
+                            arm="sweep",
+                            run_id="r1_a1_sweep_partial_c12",
+                            commit_sha=str(hm["commit_sha"]),
+                            concurrency=12,
+                            tok_s_per_unit=125.0,
+                        )
+                    )
+                    write_json(s3_d / "abba_verdict.json", av)
+                    return C.SessionResult(
+                        "e2e_partial", "FAILED", 1, 2, False, "interrupted", 0.01
+                    )
+            return await orig(req)
+
+        h, _, _, hooks, spy = _setup(tmp_path, "case_s3_resume", plan=_SWEEP_PLAN, wrap=_partial)
+        s3_d = h.case_dir / "rounds" / "r1" / "attempt_1" / "s3_bundle"
+        abba_p, man_p = s3_d / "abba_verdict.json", s3_d / "handoff_manifest.json"
+        s3_kw = {"repo_root": h.repo_root, "seal_root": h.seal_root, "hooks": hooks}
+        await daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=2)
+
+        _assert_g15(await daemon.run_s3_integrate_and_select(h.case_dir, 1, 1, **s3_kw), h, spy)
+        av1 = read_json(abba_p)
+        assert [t["concurrency"] for t in av1["trials"]] == [16, 16, 16, 16, 12]
+        meta1 = [(t["arm"], t["run_id"], t["concurrency"], t["raw_sha256"]) for t in av1["trials"]]
+        shas1 = {
+            t["run_id"]: sha256_file(s3_d / t["client_raw_dir"] / "profile_export_aiperf.json")
+            for t in av1["trials"]
+        }
+
+        out2 = await daemon.run_s3_integrate_and_select(h.case_dir, 1, 1, **s3_kw)
+        assert out2.ok is True and out2.locked_operating_point is not None
+        assert out2.locked_operating_point["candidate_concurrency"] == 20
+        assert read_json(h.case_dir / "loop_state.json")["stage"] == C.S4_FORMAL
+        sw_ctx, _ = json.JSONDecoder().raw_decode(prompts[1], prompts[1].index('{"instruction"'))
+        assert [int(pt["concurrency"]) for pt in sw_ctx["remaining_grid"]] == [20]
+        av2 = read_json(abba_p)
+        assert [
+            (t["arm"], t["run_id"], t["concurrency"], t["raw_sha256"]) for t in av2["trials"][:5]
+        ] == meta1
+        assert av2["trials"][5]["arm"] == "sweep" and av2["trials"][5]["concurrency"] == 20
+        for tr in av2["trials"][:5]:
+            assert (
+                sha256_file(s3_d / tr["client_raw_dir"] / "profile_export_aiperf.json")
+                == shas1[tr["run_id"]]
+            )
+        counts = {
+            k: sum(t.endswith(k) for t in spy.dispatched)
+            for k in ("_s3_merge", "_sizing_s3", "_s3_abba", "_s3_narrow_sweep")
+        }
+        assert counts == {"_s3_merge": 1, "_sizing_s3": 1, "_s3_abba": 1, "_s3_narrow_sweep": 2}
+
+        snap = (len(spy.dispatched), len(spy.clean), len(h.s4_formal_runs))
+        abba_sha, man_sha = sha256_file(abba_p), sha256_file(man_p)
+        out3 = await daemon.run_s3_integrate_and_select(h.case_dir, 1, 1, **s3_kw)
+        assert out3.ok is True and out3.commit_c == out2.commit_c
+        assert out3.locked_operating_point == out2.locked_operating_point
+        assert (len(spy.dispatched), len(spy.clean), len(h.s4_formal_runs)) == snap
+        assert sha256_file(abba_p) == abba_sha and sha256_file(man_p) == man_sha
+
+    asyncio.run(_run())

@@ -44,6 +44,7 @@ def build_case_spec(
     sla_tiers: list[dict[str, Any]] | None = None,
     zero_cache_required: bool = True,
     user_confirmed_short_drill: bool = False,
+    sizing_abba_error_tolerance_pct: float | None = 10.0,
 ) -> dict[str, Any]:
     """Construct a valid, hardware/model/engine-neutral v3 case_spec.json payload."""
     total_devices = (
@@ -109,6 +110,11 @@ def build_case_spec(
             "module_min_gain_pct": 3.0,
             "s3_min_gain_pct": 0.5,
             "s3_min_sigma": 2.0,
+            **(
+                {"sizing_abba_error_tolerance_pct": float(sizing_abba_error_tolerance_pct)}
+                if sizing_abba_error_tolerance_pct is not None
+                else {}
+            ),
         },
     }
 

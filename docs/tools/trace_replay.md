@@ -1,6 +1,6 @@
 # `trace_replay` 通用轨迹分析与受控回放规范
 
-> **定位与零硬编码约束**：本文档定义 `tools/replay_aiperf_trace.py` 的轨迹输入校验、缓存块对齐统计口径、长度分位数计算及物理边界说明规范，主要服务于 `S1_PREPARE` 阶段 `profiler` 生成 `cases/<case_id>/workload_replay.json` 及受控回放序列生成。全文严禁硬编码任何 Case ID、模型名、推理引擎名、硬件型号或固定窗口参数。
+> **定位与零硬编码约束**：本文档定义 `tools/replay_aiperf_trace.py` 的轨迹输入校验、缓存块对齐统计口径、长度分位数计算及物理边界说明规范，主要服务于 `S1_PREPARE` 阶段 `sizing`（`s1_sizing`）离线分析轨迹生成 `cases/<case_id>/workload_replay.json` 及受控回放序列生成。全文严禁硬编码任何 Case ID、模型名、推理引擎名、硬件型号或固定窗口参数。
 
 ---
 

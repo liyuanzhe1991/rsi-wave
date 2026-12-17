@@ -17,7 +17,7 @@
 
 ## 2. 最小集 `accuracy_min.jsonl` 与完整集 `full_accuracy.jsonl` 配对协议
 
-系统在不同阶段使用不同覆盖规模的锁定题库，但均遵循统一的逐题配对统计协议：
+使用 `--subset-lock` 锁定题号，`--mode min` 只取 `min_subset_ids`，`--mode full` 取 `full_subset_ids`。提供 `--dataset` 只改变题目来源。验收按阶段锁定的题号配对，卷外题不计分。锁内重复题不选取任一答案；重复、缺题、缺答或提供基线但缺配对时返回 `G14` 和 `is_complete=false`，不补造答卷。
 
 1. **阶段分工与产出路径**：
    - **`S1_PREPARE`（基线冻结）**：`e2e` 锁定 `cases/<case_id>/accuracy_subset_lock.json`（含完整客观标准答案 Gold Labels、最小解码长度 `min_decode_tokens` 与 `zlib` 复读率上限）。当基线可运行时，采集并冻结只读基线 **`cases/<case_id>/accuracy/frozen_base.jsonl`**。
@@ -33,7 +33,7 @@
 
 ## 3. `NOT_RUNNABLE` 首轮客观标准答案（Gold Labels）无环验收机制
 
-当原装基线在当前目标物理环境下确认不可运行（`loop_state.y0_status == "NOT_RUNNABLE"`，记 `Y0 = 0`）时，系统尚未拥有 `accuracy/frozen_base.jsonl`。为防止“没有基线就无法验精度”的死锁，执行以下无环验收协议：
+当原装基线在当前目标物理环境下确认不可运行（`loop_state.y0_status == "NOT_RUNNABLE"`，不以 `0` 冒充测得零吞吐）时，系统尚未拥有 `accuracy/frozen_base.jsonl`。为防止“没有基线就无法验精度”的死锁，执行以下无环验收协议：
 
 1. **首轮无基线直验客观标准答案**：
    - 在 `S1_PREPARE` 阶段，`accuracy_subset_lock.json` 已预先锁定包含客观标准答案（`expected_answer`，即 Gold Labels）的评测集。
@@ -61,7 +61,7 @@
 针对推理优化中常见的“死循环复读退化”和“空输出/极短早退作弊”，强制执行双重内容完整性校验：
 
 1. **`zlib` 复读率检测**：
-   - 对每道题的生成文本 `response_text` 计算基于 `zlib` 压缩比（结合后缀重复特征）的复读指标 `zlib_ratio`，超过 `--zlib-ratio-threshold` 时标记 `is_repetition = true`。
+   - 从每题的 `response_text` 重算 `zlib_ratio`，不以自报标记代替原文。达到最小字节数且压缩比低于阈值时标记 `is_repetition = true`。
    - 硬门禁要求：与基线配对相比，**新增复读题数 `zlib_new_repetitions <= max(3 题, 0.3%)`**，且候选集**总复读占比 `zlib_total_ratio < 1%`**。
 2. **最小解码长度（`min_decode_tokens`）**：
    - 强制校验每题有效生成长度 **`decode_tokens >= min_decode_tokens`**（默认约束如 `>= 2`）。
@@ -76,5 +76,5 @@
 1. **强制关闭 `ignore_eos`**：
    - 测量自然接受长度 $\tau$ 时，必须显式确保 **`--ignore-eos` 关闭（`ignore_eos = false`）** 并开启 `--measure-tau`，使请求在真实生成结束符（EOS）时自然终止。
 2. **输出与门禁核验**：
-   - 逐题记录 `accepted_tokens_per_step`、`finish_reason` 与 `ignore_eos: false`，在 `accuracy_summary.json` 中汇总输出 `natural_tau_measured: true` 与 `natural_tau_mean`。
+   - `--ignore-eos` 只控制在线请求；离线 `--candidates-jsonl` 保留逐题设置，缺失或混合时汇总的 `ignore_eos` 为 `null`。锁内每题都须有 `ignore_eos: false`、`finish_reason: "stop"` 和接受长度实测值，才按题平均得到 `natural_tau_mean`。证据不足时不报告自然终止成绩，普通精度仍可独立评测。
    - 任何修改了生成逻辑或采样接受机制的方案，若未在 `ignore_eos=false` 下重测 $\tau$ 或 `natural_tau_mean` 与有效输出一致性不达标，均直接触发 **`G14_ACCURACY_OR_TAU_FAILED`**。

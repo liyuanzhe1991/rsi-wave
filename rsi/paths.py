@@ -7,10 +7,11 @@ import os
 import re
 import stat
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, NoReturn
 
-from rsi.contracts import G04_PATH_BOUNDS_OR_SYMLINK, GateError
+from rsi.contracts import G04_PATH_BOUNDS_OR_SYMLINK, GateError, validate_task_id
 
 DEFAULT_SEAL_ROOT = Path.home() / ".config" / "devin" / "rsi_seals"
 _G04, _OV_PREF = G04_PATH_BOUNDS_OR_SYMLINK, "devin-overflows-"
@@ -23,6 +24,57 @@ def _g04(msg: str, **data: Any) -> NoReturn:
 
 def _res(p: str | Path) -> Path:
     return Path(p).expanduser().resolve(strict=False)
+
+
+def dedup_paths(paths: Iterable[Path]) -> list[Path]:
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for p in paths:
+        rp = p.resolve()
+        if rp not in seen:
+            seen.add(rp)
+            out.append(p)
+    return out
+
+
+def task_worktree(case_dir: Path, task_id: str) -> Path:
+    return case_dir / f"wt_{validate_task_id(task_id)}"
+
+
+def attempt_key(round_id: int, attempt_id: int) -> str:
+    return f"r{round_id}_a{attempt_id}"
+
+
+def attempt_dir(case_dir: Path, round_id: int, attempt_id: int) -> Path:
+    return case_dir / "rounds" / f"r{round_id}" / f"attempt_{attempt_id}"
+
+
+def attempt_ids(directory: Path) -> tuple[int, int] | None:
+    """Only a canonical rN/attempt_M path can identify a frozen attempt."""
+    match = re.fullmatch(
+        r"r([1-9]\d*)/attempt_([1-9]\d*)", f"{directory.parent.name}/{directory.name}"
+    )
+    return (int(match[1]), int(match[2])) if match else None
+
+
+def prior_attempts(case_dir: Path, round_id: int, attempt_id: int) -> list[tuple[int, int, Path]]:
+    root = case_dir / "rounds"
+    if root.is_symlink() or not root.is_dir():
+        return []
+    found = []
+    for rnd in root.glob("r*"):
+        if rnd.is_symlink() or not rnd.is_dir():
+            continue
+        for directory in rnd.glob("attempt_*"):
+            ids = attempt_ids(directory)
+            if (
+                ids
+                and ids < (round_id, attempt_id)
+                and not directory.is_symlink()
+                and directory.is_dir()
+            ):
+                found.append((*ids, directory))
+    return sorted(found)
 
 
 def _find_overflow_root(path: Path) -> Path | None:
