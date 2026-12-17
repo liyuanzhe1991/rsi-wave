@@ -1,0 +1,148 @@
+{
+ "id": "e2e.incidents",
+ "domain": "e2e",
+ "owner_role": "e2e",
+ "category": "profiling_bench_and_audit",
+ "title": "E2E 启动前必读：跨案例故障与验证记录",
+ "summary": "按硬件、版本、负载与错误特征匹配。先离线排除脚本和数据问题，再用最小可行部署验证。历史值不是本案配置、测量或授权。",
+ "sources": {
+  "A": "dsv41f-pb16n-15ms-live，RSI 4cf177b。probe 指 y0_run/engine_logs/ 下的同名采集，step 指 dispatches/s1_e2e_y0_trace.json 的 step_id（SHA-256 前缀 0f7ed7dbdefc3204）。未执行正式 Y0。",
+  "B": "dsv41f-pb12n-15ms，y0_run/y0_record.json 为 READY。A、B 的原装引擎提交均为 25c1c439424d0d781d409c462e944cf6197b250c。仅引用证据，不跨案读工作区。"
+ },
+ "methods": [
+  {
+   "id": "e2e.incidents.stock_launch",
+   "title": "原装启动配置：SM120 + DeepSeek-V4.1-Flash NVFP4",
+   "requires_traits": [
+    "arch:sm120",
+    "engine:sglang"
+   ],
+   "summary": "同一提交重复排查启动兼容性，单次冷启耗时数分钟。先检查以下两条后端故障。",
+   "cause": "旧案启动脚本没有随新案派单带入；相同硬件也可能有不同的镜像、软件包和可用显存。",
+   "fix": "B 的单机原装基线使用 TP8、EP8、flashinfer_cutlass、下条索引器记录中的三个环境变量、mem-fraction-static=0.80、max-running-requests=32、enable-metrics。仅提取需要的兼容配置，启动前检查当前版本 --help、权重、容量和实际生效路径。",
+   "scope": "只证明这组配置在 B 能跑。A 的脚本后来还改过，不是正式配方。不可照搬旧节点、并发、时限、分母或负载；不能据此给 P/D 架构排序。",
+   "evidence_tier": "verified",
+   "evidence": "B: y0_bundle/{handoff_manifest.json,engine_launch.sh} (脚本 SHA-256 前缀 24571a4cd6255646), y0_run/y0_record.json；A: step 29。"
+  },
+  {
+   "id": "e2e.incidents.moe_backend",
+   "title": "SM120 默认 MoE 后端没有可执行内核",
+   "requires_traits": [
+    "arch:sm120",
+    "quant:nvfp4"
+   ],
+   "summary": "SGLang 25c1c439: trtllm-gen batched GEMM cubin manifest contains no kernels runnable on sm120。",
+   "cause": "当前镜像的默认 FlashInfer TRTLLM MoE 路径没有该计算能力的可运行内核。",
+   "fix": "验证镜像支持后选用原装参数 --moe-runner-backend flashinfer_cutlass，并记录实际后端。第二次已越过该错误，配合索引器配置后服务就绪。",
+   "scope": "限该后端、卡型和构建组合；单独更换 MoE 后端不能修复索引器错误，不是性能最优结论。",
+   "evidence_tier": "verified",
+   "evidence": "A: probe_y0_gpu105/*.stderr.log:81、probe_y0_gpu105_v2、probe_y0_gpu105_v3/*.stdout.log (READY in 227s)；B: y0_bundle/engine_launch.sh。"
+  },
+  {
+   "id": "e2e.incidents.index_metadata",
+   "title": "DeepGEMM 索引器 t.is_cuda() 断言",
+   "requires_traits": [
+    "arch:sm120",
+    "engine:sglang"
+   ],
+   "summary": "V4.1 FP4 索引解码经过 full_topk._deep_gemm_decode，fp8_fp4_paged_mqa_logits_legacy 在 layout.hpp:50 断言。",
+   "cause": "该提交在 SM120 上默认选择 Torch/TileLang，metadata.py 在未强制构造时会省略 DeepGEMM 元数据，FP4 分支却仍调用 DeepGEMM。调用栈与此不匹配相符；没有逐开关消融。",
+   "fix": "先确认安装的 sgl-deep-gemm 支持当前架构的 FP32 legacy 路径。已验证的组合：SGLANG_FP8_PAGED_MQA_LOGITS_TORCH=0、SGLANG_OPT_USE_TILELANG_INDEXER=0、SGLANG_OPT_USE_JIT_INDEXER_METADATA=0，配合前述 CUTLASS 后端。",
+   "scope": "验证版本 0.2.8。legacy + indices 和 BF16 探针仍失败，不能推及变长索引、投机验证或其他构建。",
+   "evidence_tier": "verified",
+   "evidence": "A: probe_y0_gpu105_v2/*.stderr.log:78-99、probe_dg_legacy/*.stdout.log、probe_y0_gpu105_v3；B: y0_bundle/engine_launch.sh:62-64。"
+  },
+  {
+   "id": "e2e.incidents.harness_import",
+   "title": "精度脚本 ModuleNotFoundError: No module named rsi",
+   "requires_traits": [
+    "tool:openai_accuracy_harness"
+   ],
+   "summary": "服务已经就绪，远端单独运行精度脚本时导入 rsi 失败。",
+   "cause": "只拷贝了工具，没有同版本包和模块搜索路径。",
+   "fix": "用已能 import rsi 的本地仓库环境先运行工具 --help 和锁题加载预检；持有租约后经授权的环回转发访问推理端点，回收转发和日志。",
+   "scope": "仅适用于端点允许受控转发的环境。不能替换模型、换题或以启动成功代替精度结果。",
+   "evidence_tier": "verified",
+   "evidence": "A: probe_y0_gpu105_v3/*.stderr.log:4、step 29/35/36，accuracy/frozen_base.jsonl (SHA-256 前缀 fd499314dba66aa6，重算 28/32)。"
+  },
+  {
+   "id": "e2e.incidents.harness_args",
+   "title": "精度工具 --out 歧义与锁题路径失效",
+   "requires_traits": [
+    "tool:openai_accuracy_harness"
+   ],
+   "summary": "ambiguous option: --out；修正后 --dataset 指向不存在的文件，加载再次失败。",
+   "cause": "--out 同时匹配两个必填参数；显式 --dataset 优先于锁题文件内嵌的 questions。",
+   "fix": "按当前 build_parser 核对 --endpoint、--model、--subset-lock、--out-jsonl、--out-summary 和 --timeout-s。若锁题已含完整 questions，就用锁题本身；先本地加载并核对全部 ID 与标签。",
+   "scope": "无内嵌题目时验证合同数据路径与摘要。不得重抽题、改锁或覆盖已核验的 frozen_base。",
+   "evidence_tier": "verified",
+   "evidence": "A: step 29/33/35/36；tools/openai_accuracy_harness.py: build_parser、_load_dataset。"
+  },
+  {
+   "id": "e2e.incidents.jump_and_lease",
+   "title": "双跳脚本落在跳板机或触发 G08",
+   "requires_traits": [
+    "transport:ssh"
+   ],
+   "summary": "远端设备检查落到跳板，或查日志时出现 G08_NODE_LEASE_VIOLATION。",
+   "cause": "多行命令经第二次 shell 解析失去边界；直接以跳板机为执行目标也不具备计算节点租约。",
+   "fix": "用合同的 managed_cluster_exec 跳板模板指定真实目标；先核对两层引号、目标身份、RSI_ALLOWED_NODES 及实时 task_id/run_tag。已验证的传输方式是脚本经 stdin 送到最终节点 bash -s，日志走托管回收。",
+   "scope": "跳板只是传输通道，不得加入计算租约或绕过 G08。未持有目标租约时只做本地准备。",
+   "evidence_tier": "verified",
+   "evidence": "A: step 10/11 修复传参，step 16 记录 G08，step 29 转发就绪；docs/tools/cluster_exec.md。"
+  },
+  {
+   "id": "e2e.incidents.cache_probe",
+   "title": "健康检查通过但零缓存校验失败",
+   "requires_traits": [
+    "engine:sglang"
+   ],
+   "summary": "精度采集后调用 flush，实例空闲但 num_used_tokens 仍为 2816，zero_verified=false。",
+   "cause": "HTTP 成功和空闲不证明缓存已归零；该次读数不能区分指标延迟与真实残留。",
+   "fix": "读取完整响应后核对每实例的缓存和队列。未归零不发压；保留回执，按原标签清场，必要时在正式客户端尚未启动前冷启并重新核验。该案冷启后读到零。",
+   "scope": "不能忽略非零指标、伪造回执或将缺失计数当零。不能据此断定所有版本均需冷重启。",
+   "evidence_tier": "verified",
+   "evidence": "A: step 36 与 step 44 的零缓存回执；rsi/daemon.py: _flush_and_probe_sync。"
+  },
+  {
+   "id": "e2e.incidents.offline_dataset",
+   "title": "AIPerf 离线加载命中深层 .incomplete",
+   "requires_traits": [
+    "tool:aiperf",
+    "dataset:weka"
+   ],
+   "summary": "0.13.0 加载 Weka 时 DatasetLoaderError，报 .incomplete/dataset_info.json 不存在。",
+   "cause": "只在缓存顶层排除残留目录，链接的子树内仍可见未完成快照。",
+   "fix": "在独立运行目录按层建立投影，递归跳过 .incomplete 和 .lock，链接完整只读文件，核对容器内链接目标。用 HF_DATASETS_CACHE 指向投影，HF_DATASETS_OFFLINE=1。该案先离线载入 393 条，再重构出 9843 条会话。",
+   "scope": "不清空共享缓存，不伪造缺失文件。区分数据预处理和禁止的计分前请求预热；样本数仅针对该快照。",
+   "evidence_tier": "verified",
+   "evidence": "A: step 44-48，y0_bundle/client_bench.sh:110-126。"
+  },
+  {
+   "id": "e2e.incidents.traffic_and_drain",
+   "title": "AIPerf fixed_schedule 缺证和尾部取消",
+   "requires_traits": [
+    "tool:aiperf"
+   ],
+   "summary": "0.13.0 冒烟 error_rate=0、完成 6 条，但 PhaseRunner 取消 1 条，且缺失合同要求的 fixed_schedule=false。",
+   "cause": "CLI 和结构化配置都未明确关闭固定调度；窗口结束后未完全排空。两者是独立问题。",
+   "fix": "按当前版本 --help 显式给出合同要求的调度模式；该版本 --no-fixed-schedule 经隔离副本解析能得到 false。用原生导出逐项对照 workload，检查 complete、无取消、取消数为零、退出在途为零。正式发压前只在合同允许范围内选取可排空并发。",
+   "scope": "仅离线验证参数解析。没有用新参数跑过正式 Y0，也没有已证实能在该排空时限内完成的并发。禁止改写原件、延长合同窗口或借用旧案 grace。",
+   "evidence_tier": "supported",
+   "evidence": "A: step 49-54；冒烟 profile_export_aiperf.json (SHA-256 前缀 0aed0d639564a04d)、logs/aiperf.log:106；tests/test_l4_real_exports_replay.py::test_l4_aiperf_workload_missing_evidence_and_cli_shlex。"
+  },
+  {
+   "id": "e2e.incidents.lease_timeout",
+   "title": "Agent 等待租约耗尽预算与 Y0 恢复",
+   "requires_traits": [
+    "stage:s1"
+   ],
+   "summary": "旧版 E2E 派单后 7200 秒退出，锁题与基线已齐但缺交接清单，正式客户端未启动。",
+   "cause": "旧进程墙钟包含等待 Profiler 清场的时间。缺交接清单不表示缺锁题或原装引擎不可运行。",
+   "fix": "新版默认 4 小时执行预算，等待冲突租约不计费。先核对清场和日志；仅新增可核验精度检查点且无正式客户端痕迹时由控制面续派一次。续派沿用锁题和冻结精度，只补未完成交付。",
+   "scope": "恢复路径只做过离线回归。见正式调用记录或原始导出先交控制面核销，不重发。用户停机不自动恢复。",
+   "evidence_tier": "supported",
+   "evidence": "A: agent_sessions.json (7200.0166 s)、y0_run/engine_logs/exec_receipt.json；tests/test_wave_handoffs.py::test_e2e_timeout_after_accuracy_checkpoint。"
+  }
+ ]
+}

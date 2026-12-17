@@ -446,10 +446,10 @@ class TestContractsUnit:
             assert out_ok.read_text("utf-8").strip() == "hi_out"
             assert err_ok.read_text("utf-8").strip() == "hi_err"
 
-            # Timeout invokes _terminate_process_group and reaps background child
+            # A child ignoring SIGTERM must not outlive the CLI that started it.
             pid_file = tmp_path / "managed_child.pid"
             rc_to, was_to = await C.run_managed_proc(
-                ["bash", "-c", f"sleep 30 & echo $! > {pid_file}; wait"],
+                ["bash", "-c", f"(trap '' TERM; exec sleep 10) & echo $! > {pid_file}; wait"],
                 stdout_path=tmp_path / "to.stdout",
                 stderr_path=tmp_path / "to.stderr",
                 timeout_s=0.2,

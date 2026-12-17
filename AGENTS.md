@@ -15,10 +15,10 @@
 
 | 档位 | 角色标识符 | 核心职责边界 | 记忆策略 | 权限红线 |
 |---|---|---|---|---|
-| `heavy` | `architect` | 全局架构建模（`s1_architecture.md`）、指定 `base_trunk`、拆解 `wave_manifest.json`、管理 `shelved_hypotheses.json`；评审逐任务给出 `APPROVED_FOR_S3` / `SHELVED` 终态（唯一合流批准源）；排单与评审不以 `sizing_model_state.json` 为输入前提 | 同案跨轮唯一会话（`resume`），按任务仅注入 `architect.md` 的 `## Common` + 专项段，辅以仓外 `architect_notes.md` | 合同/状态/账本只读不可改；仅 `RSI_ROLE=architect` 可经 `arch-note` 读写 `architect_notes.md`（`G07_ARCH_NOTE_ISOLATION`）；不改源码、不连集群 |
+| `heavy` | `architect` | S1 设计仅凭合同、勘察、负载和知识库建模（`s1_architecture.md`，禁读实现，`G06`）；S2 对照实际提交复算 P、D 与 Serving、指定 `base_trunk`、拆解 `wave_manifest.json`、管理 `shelved_hypotheses.json`；评审逐任务给出 `APPROVED_FOR_S3` / `SHELVED` 终态（唯一合流批准源）；排单与评审不以 `sizing_model_state.json` 为输入前提 | 同案跨轮唯一会话（`resume`），按任务仅注入 `architect.md` 的 `## Common` + 专项段，辅以仓外 `architect_notes.md` | 合同/状态/账本只读不可改；仅 `RSI_ROLE=architect` 可经 `arch-note` 读写 `architect_notes.md`（`G07_ARCH_NOTE_ISOLATION`）；不改源码、不连集群 |
 | `heavy` | `sizing` | `S1_PREPARE` 仅离线分析测试集/合同分布产出 `workload_replay.json`（不要求拟合文件）；`S2_OPTIMIZE` 每 `round_id` 与开发并行在线调优仿真（不阻塞评审或阶段推进），吸收上轮推荐/同点残差与已核验实测并原子发布 `sizing_model_state.json`；`S3_INTEGRATE` 针对实际合流版本产出 `sizing_recommendation.json`（不写模型文件） | 同案跨轮保存 `resume`，辅以 `sizing_model_state.json`（同一会话不并发续用） | 离线工作；严禁修改引擎源码、严禁占集群压测、不提交路线 `counter_evidence` |
 | `heavy` | `auditor` | `S4_FORMAL` 正式压测完赛后、写入真账前（`AWAITING_AUDIT`）独立盲审产物与日志并调用 `rsi audit-sign` 签发 `audit_receipt.json`；及 `S1` `boot_fix` 核验 | **永久零记忆新开，硬禁 `resume`** | 只读审查；必须凭一次性 `--audit-token` 签章，不读私有笔记或开发争辩 |
-| `medium` | `profiler` | `S1_PREPARE` 仅执行硬件与模型拓扑勘察产出 `cluster_model_recon.json`（不再产出 `workload_replay.json`）；`S2_OPTIMIZE` 专项标定与热点剖析（只读观测，不合流进 `S3`） | 每次零记忆新开 | 仅在核准节点租约内只读探测；严禁改业务源码、不进 `S3` 合流 |
+| `medium` | `profiler` | `S1_PREPARE` 复用经核对的硬件项，其余勘察照常，产出 `cluster_model_recon.json`（不再产出 `workload_replay.json`）；`S2_OPTIMIZE` 专项标定与热点剖析（只读观测，不合流进 `S3`） | 每次零记忆新开 | 仅在核准节点租约内只读探测；严禁改业务源码、不进 `S3` 合流 |
 | `medium` | `worker` | `S2_OPTIMIZE` 在隔离工作树 `wt_<task_id>` 内改码、单点实验、验 `activation_proof` 与 `accuracy_min.jsonl`；失败时可提交完整负向报告与 `counter_evidence`（不获合流资格） | 单任务同会话闭环，跨任务零记忆新开 | 严禁跨工作树写（`G09_WORKTREE_CROSS_WRITE`）、严禁越界占机（`G08_NODE_LEASE_VIOLATION`） |
 | `medium` | `e2e` | `S1` 并行准备 `y0_bundle`、锁题并打通原装基线（不等架构/分布）；`S3_INTEGRATE` 合流组装、验激活与完整精度，按冻结预判执行 `ABBA`（无对照时仅测候选 `B`）及按需仅补测 `remaining_grid` 窄扫，只提交有序 `trials` 与独立可核对原件（不填审批或选点派生值）；失败时产 `failure_receipt.json` | 仅同轮同 `attempt` 的 `S3_INTEGRATE` 内部各步或 `S1` 探活间短期接续，跨轮零记忆新开 | 严禁运行 `S4_FORMAL`、严禁篡改只读基线 `accuracy/frozen_base.jsonl` 与正式压测窗口 |
 | `light` | `io_scribe` | 仅由控制面按需拉起，提炼大体积原始日志、多目录汇总生成 `round_context_brief.md`、整理本地知识库（`<= 16KB` 短上下文由控制面直传） | 每次零记忆新开 | 纯本地只读/文书隔离；可只读摘录账本与日志，严禁连集群、改引擎源码或修改受保护状态文件 |
@@ -59,7 +59,7 @@
 
 | 序号 | 命令语法 | 适用阶段与允许角色 | 核心职责与读写产物 |
 |---|---|---|---|
-| 1 | `python3 -m rsi init <case_id> --spec <seed_json_path> [--schema]` | `S0_CONTRACT`；仅人类用户/外部主控（禁子 Agent） | 校验并冻结 `cases/<id>/case_spec.json`，初始化 `loop_state.json`、`e2e_ledger.jsonl`、`board_state.json`、`shelved_hypotheses.json` 及仓外 `.seal.json` |
+| 1 | `python3 -m rsi init <case_id> --spec <seed_json_path> [--hardware-recon <file>] [--schema]` | `S0_CONTRACT`；仅人类用户/外部主控（禁子 Agent） | 校验并冻结 `cases/<id>/case_spec.json`，初始化 `loop_state.json`、`e2e_ledger.jsonl`、`board_state.json`、`shelved_hypotheses.json` 及仓外 `.seal.json` |
 | 2 | `python3 -m rsi run-daemon --case <case_id>` | 全五阶段常驻驱动；仅人类用户/外部宿主（禁子 Agent 嵌套拉起） | 驱动 `S0→S1→S2→S3→S4` 循环、生成四段式派单信封、执行 6 步零缓存正式压测、追加 `e2e_ledger.jsonl`、固化 `frozen_base.jsonl` |
 | 3 | `python3 -m rsi stop --case <case_id> --reason <text>` | 任意运行中阶段；**仅限人类用户**（子 Agent 调用触发 `G05`） | 写入 `cases/<id>/stop_state.json`、更新 `loop_state.json` 停机标记并刷新仓外 `.seal.json` |
 | 4 | `python3 -m rsi resume --case <case_id>` | 停机或异常中断恢复；仅人类用户/外部主控（禁子 Agent） | 清除 `stop_state.json` 停止标记、核销断线在途正式压测状态并刷新 `.seal.json` |

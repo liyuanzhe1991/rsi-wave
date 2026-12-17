@@ -593,6 +593,8 @@ def test_all_roles_kb_and_path_mounting_and_shelved_decoupling(tmp_path: Path) -
 
         assert len(hb_paths) == 1 and hb_paths[0].is_file() and hb_paths[0].name == f"{role}.md"
         assert in_paths, f"{tid} missing Required Input Files"
+        incidents = repo_root / "kb/data/topics/e2e.incidents.json"
+        assert (incidents in in_paths) == (role == C.ROLE_E2E)
         for ip in in_paths:
             assert ip.exists(), f"{tid} input path missing on disk: {ip}"
         for op in out_paths:

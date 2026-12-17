@@ -447,6 +447,66 @@ def test_l2_hooks_allow_devin_overflows(case_dir: Path, repo_root: Path, seal_ro
 # ---------------------------------------------------------------------------
 # TC-11: hooks_guard Blocks Reading seal_root & Anti-Cheat Kernel Sources
 # ---------------------------------------------------------------------------
+def test_s1_architect_design_reads_only_evidence_and_can_still_model(
+    case_dir: Path,
+    repo_root: Path,
+    seal_root: Path,
+) -> None:
+    from rsi import hooks_guard
+
+    def check(tool, *, stage=S1_PREPARE, tid="s1_architect", **args):
+        event = _make_pre_tool_event(
+            role=ROLE_ARCHITECT,
+            tier=TIER_HEAVY,
+            task_id=tid,
+            stage=stage,
+            tool_name=tool,
+            tool_args=args,
+            case_dir=case_dir,
+            repo_root=repo_root,
+            seal_root=seal_root,
+        )
+        return hooks_guard.check_pre_tool_use(event)
+
+    engine = repo_root / "engine_src/dispatch.py"
+    for path in (
+        case_dir / "case_spec.json",
+        case_dir / "cluster_model_recon.json",
+        case_dir / "workload_replay.json",
+        repo_root / "kb/data/topics/prefill.parallelism.json",
+    ):
+        assert check("read", file_path=str(path)).allowed
+    assert check("write", file_path=str(case_dir / "s1_architecture.md")).allowed
+    assert check("exec", command="python3 -m rsi kb show prefill.parallelism").allowed
+    assert check(
+        "exec",
+        command="python3 - <<'PY'\nimport math\nprint([math.ceil(8/i) for i in range(1, 5)])\nPY",
+    ).allowed
+    assert check(
+        "read", stage=S2_OPTIMIZE, tid="r1_a1_architect_plan", file_path=str(engine)
+    ).allowed
+    receipt = case_dir / "y0_run/engine_logs"
+    assert check("read", tid="s1_architect_y0_escalation", file_path=str(receipt)).allowed
+    (case_dir / "workload_replay.json").symlink_to(engine)
+    for path in (engine, receipt, repo_root / "rsi/daemon.py", case_dir / "workload_replay.json"):
+        assert check("read", file_path=str(path)).gate_code == G06_KERNEL_SOURCE_READ_BLOCKED
+    for tool, args in [
+        ("grep", {}),
+        ("find_file_by_name", {"path": str(repo_root)}),
+        ("code_search", {"search_folder_absolute_uri": str(engine.parent)}),
+        ("read", {"paths": [str(case_dir / "case_spec.json"), str(engine)]}),
+    ]:
+        assert not check(tool, **args).allowed
+    for cmd in (
+        "git show HEAD:dispatch.py",
+        "python3 -m rsi kb find ep && cat dispatch.py",
+        "python3 - <<'PY'\nprint(open('dispatch.py').read())\nPY",
+        "python3 - <<'PY'\nimport pathlib\nPY",
+        "python3 - <<'PY'\nprint(1)\nPY\nls\nPY",
+    ):
+        assert check("exec", command=cmd).gate_code == G06_KERNEL_SOURCE_READ_BLOCKED
+
+
 def test_l2_hooks_block_forbidden_kernel_source_read(
     case_dir: Path, repo_root: Path, seal_root: Path, case_instance_id: str
 ) -> None:

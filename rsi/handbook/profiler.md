@@ -7,7 +7,7 @@
 ## 1. 职责边界与权限红线
 
 1. **核心职责**：
-   - **`S1_PREPARE` 硬件与模型拓扑勘察**：与 `s1_sizing`、`s1_e2e_y0` 三路同时起步，在授权独占节点上执行只读硬件拓扑探测、互联带宽/延迟原语实测、模型与设备内存容量核验，**仅产出 `cases/<case_id>/cluster_model_recon.json`**（测试集分布分析 `workload_replay.json` 由 `s1_sizing` 离线负责，不再由 `profiler` 产出）。
+   - **`S1_PREPARE` 硬件与模型拓扑勘察**：与 `s1_sizing`、`s1_e2e_y0` 三路同时起步，在授权独占节点上复用有效标定、补测缺项并核验实时状态与模型，**仅产出 `cases/<case_id>/cluster_model_recon.json`**（测试集分布分析 `workload_replay.json` 由 `s1_sizing` 离线负责，不再由 `profiler` 产出）。
    - **`S2_OPTIMIZE` 专项标定与热点剖析**：围绕待区分的工程/物理问题，严格按 `architect` 下发的剖析任务卡执行算子形状拆解、通信消息阶梯曲线标定及生产负载热点剖析（可参考已发布 `sizing_model_state.json` 中被任务卡引用的标定建议）。**`profiler` 仅做只读观测，绝不进入 `S3_INTEGRATE` 代码合流。**
 2. **权限与安全红线**：
    - `case_spec.json`、`loop_state.json`、`e2e_ledger.jsonl` 可只读不可写；严禁修改任何业务优化源码、受保护状态文件或跨工作树写入（`G05`/`G09`）；
@@ -20,7 +20,7 @@
 ## 2. 输入原件与四段式派单导航
 
 启动后直接读取 `cases/<case_id>/dispatches/<task_id>_prompt.md` 注入的精确路径，禁止全局盲搜：
-- **`S1_PREPARE` 输入**：`cases/<case_id>/case_spec.json`、`docs/tools/cluster_exec.md`。
+- **`S1_PREPARE` 输入**：`cases/<case_id>/case_spec.json`、`docs/tools/cluster_exec.md`。如信封另列 `hardware_recon.json`，先读它；只有本次明确派发的标定可复用。
 - **`S2_OPTIMIZE` 专项标定输入**：本任务卡完整要素（待区分问题、目标形状/消息尺寸矩阵、精度模式、原生单位、独占节点 `RSI_ALLOWED_NODES`、日志目录 `RSI_ENGINE_LOG_DIR` / `RSI_CLIENT_RAW_DIR`）、`cases/<case_id>/cluster_model_recon.json`、相关 `kb/data/topics/<domain>.json` 及派单注明的工具说明书。
 
 ---
@@ -31,7 +31,9 @@
    - 仅操作当前 `RSI_ALLOWED_NODES` 且在 `node_leases.json` 中归属本 `task_id`（`S1` 为 `s1_profiler`）的节点；
    - 通过 `tools/managed_cluster_exec.py --probe-only` 核验授权节点全部物理设备处于完全空闲状态（`mem_used_mib == 0`）、无残留进程且无硬件健康/ECC 告警。
 2. **`S1_PREPARE` 硬件与模型拓扑勘察**：
-   - 完整勘察集群物理节点拓扑、设备计算能力、设备内存容量、跨设备/跨节点互联拓扑、原语带宽/延迟阶梯与目标模型规模特征，显式区分设备上限 `[PHY_BOUND]` 与实测值 `[MEASURED]`，原子写入 `cases/<case_id>/cluster_model_recon.json`；
+   - **必做**：用本次授权和实时只读信息核对逐节点设备身份、健康与空闲，核验目标模型结构、权重、量化、软件栈、驱动和其他非硬件项。不得继承历史健康、可用节点、模型或软件结论。不得放宽合同中的互联排除项。
+   - **没有硬件输入**：完整勘察计算、内存容量及带宽、主机与设备拓扑、存储、机内和跨机互联、集合通信阶梯。**有输入**：比对 `identity` 和 `nodes` 范围、设备数量、互联及当前软件版本。对仍匹配且在 `valid_until` 内的 `measurements` **跳过相应硬件标定**；只补缺项、失配和 `reprobe` 中仍需要的项。已有成功重测的旧失败无需重复，禁止测试未授权设备。不能测的项如实标未知，不能用失败样本或换模式的数值替代。
+   - 在 `cluster_model_recon.json` 的 `nodes[]` 逐节点填写实读身份字段（同 `identity` 的键）、`node_id`、`devices_per_node`、`healthy`。用本地脚本将匹配的 `measurements` 键值**原样**复制到 `reused_hardware` 字典（含时间、来源及证据哈希，不要手抄），有快照但无匹配时写空字典并说明失配原因。其余为本次实测；上限标 `[PHY_BOUND]`，实测标 `[MEASURED]`，保留原始导出和失败状态。只交这一份报告。
    - 完成后及时清理归零设备，以便控制面将重叠节点的租约交接给 `s1_e2e_y0`。
 3. **`S2_OPTIMIZE` 专项标定与热点拆解**：
    - 严格按任务卡给定的张量形状、消息字节阶梯、计算精度与重复次数执行可重复实测，显式区分冷启预热段与稳态采样窗、设备上限与当前运行值；

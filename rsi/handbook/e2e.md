@@ -20,6 +20,7 @@
 ## 2. 输入原件与四段式派单导航
 
 启动后直接读取 `cases/<case_id>/dispatches/<task_id>_prompt.md` 注入的精确路径：
+- **所有派单第一份必读输入**：`kb/data/topics/e2e.incidents.json`（`python3 -m rsi kb show e2e.incidents`）。编写脚本、启动服务、重试或诊断前先匹配设备、构建、负载和错误特征，核对原件及适用边界。复用已验证的兼容修法，不照搬历史配置、授权或成绩。新问题在本案日志或失败回执中记录环境、现象、根因、验证结果、边界与证据路径，供维护者去敏后更新原条目；不要直接改共享库。
 - **`S1_PREPARE` 输入**：`cases/<case_id>/case_spec.json`、`docs/tools/{cluster_exec,accuracy_harness,aiperf}.md`（以及若已就绪的 `cases/<case_id>/cluster_model_recon.json`；**不等待架构书或分布报告**）。
 - **`S3_INTEGRATE` 输入**：
   - 合流与验证阶段：`cases/<case_id>/case_spec.json`、`cases/<case_id>/loop_state.json`、`wave_manifest.json`、获批任务的 `module_runs/<task_id>/{worker_result.json, launch_delta.json}` 与可用的只读 `wt_<task_id>`、`accuracy_subset_lock.json`、`accuracy/frozen_base.jsonl`（若已建立）、`docs/tools/*.md`；
@@ -33,6 +34,7 @@
 ### 3.1 `S1_PREPARE` 并行本地准备、租约交接与原装基线闭合
 1. **本地先行准备与节点租约互斥**：
    - `S0` 冻结后立即启动，不等待 `s1_profiler` / `s1_sizing` / `s1_architect`。在未获得远端节点租约前，仅执行本地工作（编写脚本模板、初始化 `y0_bundle/`、锁定 `cases/<case_id>/accuracy_subset_lock.json`），不占集群设备；
+   - 先在实际执行环境预检脚本语法、依赖、工具 `--help`、锁题加载及输出路径；获租约后先验证目标身份、数据集加载和客户端参数，再用满足容量的最少设备探活。冒烟原件与正式目录隔离，预检不向计分实例发预热请求。续派时优先核对已给的锁题和冻结精度，只补缺项；正式客户端已有调用或原件时不得重发。
    - 任何远端操作仅在 `RSI_ALLOWED_NODES` 上界内且 `node_leases.json` 对应节点 `task_id` 等于当前 `RSI_TASK_ID` 时执行（与 `s1_profiler` 无节点交集则无需等待；有重叠节点待勘察清场交接后再远端执行；绝不探索优化配置）。
 2. **探活、原装基线脚本编写（`y0_bundle/`）与 `NOT_RUNNABLE` 严格界定**：
    - 验证原装引擎是否可启动（若仅因启动参数/环境适配无法直接拉起，实施最小语义等价 `boot_fix` 并完整登记；**严禁将原装已跑通但不达 SLA、客户端配置错误、未交卷或临时资源不可用宣告为 `NOT_RUNNABLE`**，仅在原装确实无法运行时保留客观证据记录 `NOT_RUNNABLE`，不以 `0` 冒充测得零吞吐）。

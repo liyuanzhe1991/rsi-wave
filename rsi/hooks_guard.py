@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import ast
+import builtins
 import contextlib
 import json
 import os
@@ -782,6 +784,65 @@ def _inspect_segments(
     return _ALLOW
 
 
+def _design_command(command: Any) -> bool:
+    """S1 design only needs read-only KB queries and self-contained arithmetic."""
+    if not isinstance(command, str):
+        return False
+    lines = command.strip().splitlines()
+    if len(lines) == 1:
+        return all(
+            re.fullmatch(
+                r"""python3 -m rsi kb (?:find|route|show)(?: [\w.,:'"=+ -]+)?""", part.strip()
+            )
+            for part in lines[0].split("&&")
+        )
+    if not lines or lines[0] != "python3 - <<'PY'" or lines[-1] != "PY" or "PY" in lines[1:-1]:
+        return False
+    try:
+        tree = ast.parse("\n".join(lines[1:-1]))
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    numeric = [
+        "abs",
+        "all",
+        "any",
+        "bool",
+        "dict",
+        "enumerate",
+        "filter",
+        "float",
+        "int",
+        "len",
+        "list",
+        "map",
+        "max",
+        "min",
+        "pow",
+        "print",
+        "range",
+        "reversed",
+        "round",
+        "set",
+        "sorted",
+        "str",
+        "sum",
+        "tuple",
+        "zip",
+    ]
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.ImportFrom, ast.ClassDef)):
+            return False
+        if isinstance(node, ast.alias) and node.name not in {"math", "itertools"}:
+            return False
+        if isinstance(node, ast.Name) and (
+            node.id.startswith("__") or (node.id in vars(builtins) and node.id not in numeric)
+        ):
+            return False
+        if isinstance(node, ast.Attribute) and node.attr.startswith("_"):
+            return False
+    return True
+
+
 def check_pre_tool_use(event: dict[str, Any]) -> C.GuardDecision:
     """Unified PreToolUse guard checking G04..G11 in deterministic order."""
     cd = Path(event["case_dir"]) if event.get("case_dir") else None
@@ -815,10 +876,55 @@ def check_pre_tool_use(event: dict[str, Any]) -> C.GuardDecision:
         "seal_root": sr,
         "worktree": wt,
     }
+    design = role == C.ROLE_ARCHITECT and (
+        tid == "s1_architect" or (stage == C.S1_PREPARE and tid != "s1_architect_y0_escalation")
+    )
+    if design and tl not in _READ_TOOLS | _WRITE_TOOLS:
+        if tl == "todo_write":
+            return _ALLOW
+        cwd = targs.get("workdir") or targs.get("cwd") or cd
+        if (
+            tl != "exec"
+            or not cwd
+            or _res(cwd) not in {cd, rr}
+            or targs.get("argv")
+            or not _design_command(targs.get("command"))
+        ):
+            return _deny(
+                _G06,
+                "S1 design: use only the assigned files, KB queries or inline math (import math/itertools).",
+            )
     if tl in _READ_TOOLS or tl in _WRITE_TOOLS:
         ps = [targs.get(k) for k in ("file_path", "path", "target_path", "target", "directory")]
         ps.extend(targs["paths"] if isinstance(targs.get("paths"), (list, tuple)) else ())
-        for p in (os.fspath(x) for x in ps if isinstance(x, (str, Path)) and str(x).strip()):
+        files = [os.fspath(x) for x in ps if isinstance(x, (str, Path)) and str(x).strip()]
+        if design:
+            if (
+                not files
+                or not cd
+                or not rr
+                or tl not in {"read", "read_file", "grep", "write", "edit", "multi_edit"}
+            ):
+                return _deny(
+                    _G06,
+                    "S1 design requires explicit input or delivery paths; no repository searches.",
+                )
+            for raw in files:
+                path = _res(cd / raw)
+                if path.parent == cd and path.name in C.S1_DESIGN_OUTPUTS:
+                    continue
+                if tl in _WRITE_TOOLS:
+                    return _deny(_G05, "S1 design may write only the two assigned deliverables.")
+                if path.parent == cd and path.name in C.S1_DESIGN_INPUTS:
+                    continue
+                if path == cd / "dispatches/s1_architect_prompt.md":
+                    continue
+                if not (path.is_relative_to(rr / "kb/data") and path.suffix == ".json"):
+                    return _deny(
+                        _G06,
+                        "S1 design: read the contract, recon, replay and KB only. Defer source to S2.",
+                    )
+        for p in files:
             if not (d := _check_path(p, is_write=tl in _WRITE_TOOLS, ctx=ctx)).allowed:
                 return d
         return _ALLOW

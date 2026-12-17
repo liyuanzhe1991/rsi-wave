@@ -11,13 +11,14 @@ import asyncio
 import json
 import re
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from rsi import __main__ as rsi_cli
-from rsi import agent_runner, daemon, state_store, verifier, wave_scheduler
+from rsi import agent_runner, daemon, hardware, state_store, verifier, wave_scheduler
 from rsi.contracts import (
     COUNTER_EVIDENCE_ROLES,
     G03_CASE_STOPPED_BY_USER,
@@ -146,6 +147,113 @@ def _init_harness_case(
     init_res = daemon.run_s0_freeze(harness.case_dir, seed_spec_path, harness.seal_root)
     hooks = harness.make_daemon_hooks()
     return harness, init_res["case_spec"], init_res["loop_state"], hooks
+
+
+def test_s0_hardware_reuse_is_per_measurement_and_profiler_still_runs(tmp_path: Path) -> None:
+    h = FakeClusterHarness(tmp_path, node_ids=("n1", "n2"))
+    seed = h.build_seed_spec_file()
+    spec = read_json(seed)
+    tag = "previous_probe"
+    outputs = [tmp_path / f"cmd_{n}_{tag}.stdout.log" for n in h.node_ids]
+    for path in outputs:
+        path.write_text("bandwidth_gb_s=42")
+    receipt = write_json(
+        tmp_path / "exec_receipt.json",
+        {
+            "run_tag": tag,
+            "nodes": h.node_ids,
+            "exit_code": 0,
+            "timed_out": False,
+            "interrupted": False,
+            "logs_pulled": True,
+            "all_devices_clean": True,
+            "cleanup_succeeded": True,
+            "probe_succeeded": True,
+            "run_active": False,
+            "healthy": True,
+            "pulled_files": [str(p) for p in outputs],
+        },
+    )
+    evidence = {p.name: sha256_file(p) for p in [receipt, *outputs]}
+    link = {
+        "nodes": h.node_ids,
+        "scope": "network",
+        "status": "PASS",
+        "source_tag": "[MEASURED]",
+        "values": {"bandwidth_gb_s": 42},
+        "evidence": evidence,
+    }
+    local = link | {
+        "nodes": ["n1"],
+        "scope": "node",
+        "evidence": {k: v for k, v in evidence.items() if k != outputs[1].name},
+    }
+    identity = {
+        "device_model": "unit",
+        "device_memory_mib": 100,
+        "cpu_model": "host",
+        "driver_version": "1",
+    }
+    now = datetime.now(UTC)
+    archive = {
+        "schema_version": "rsi.hardware_recon.v1",
+        "run_tag": tag,
+        "hardware_pool": spec["target"]["hardware_pool"],
+        "devices_per_node": h.devices_per_node,
+        "collected_at": (now - timedelta(days=1)).isoformat(),
+        "valid_until": (now + timedelta(days=1)).isoformat(),
+        "identity": dict.fromkeys(h.node_ids, identity),
+        "network": {"rdma_devices": None, "exclude_rdma_devices": None},
+        "measurements": {
+            "memory": local,
+            "link": link,
+            "subtest": link | {"status": "TIMED_OUT"},
+            "missing_peer": link | {"evidence": local["evidence"]},
+        },
+    }
+    source = write_json(tmp_path / hardware.FILE, archive)
+    init = daemon.run_s0_freeze(h.case_dir, seed, h.seal_root, hardware_recon=source)
+    assert init["hardware_candidates"] == ["link", "memory"]
+    assert hardware.FILE in init["seal"]["files_sha256"]
+    frozen = h.case_dir / hardware.FILE
+    snapshot = read_json(frozen)
+    assert snapshot["reprobe"] == ["missing_peer", "subtest"]
+    # A later archive change affects new imports only. Bad links do not discard local evidence.
+    changed = spec | {"cluster": {"exclude_rdma_devices": {"n1": ["port"]}}}
+    assert list(hardware.snapshot(source, changed)["measurements"]) == ["memory"]
+    outputs[1].write_text("corrupt")
+    assert list(hardware.snapshot(source, spec)["measurements"]) == ["memory"]
+    write_json(source, archive | {"valid_until": now.isoformat()})
+    assert hardware.snapshot(source, spec) is None
+
+    hooks = h.make_daemon_hooks()
+    run = hooks.backend_runner
+
+    async def dispatch(req):
+        res = await run(req)
+        if req["task_id"] == "s1_profiler":
+            assert frozen in _required_input_paths(req["envelope_path"])
+            recon = h.cluster_recon()
+            for node in recon["nodes"]:
+                node.update(identity)
+            recon["reused_hardware"] = snapshot["measurements"]
+            write_json(h.case_dir / "cluster_model_recon.json", recon)
+        else:
+            assert frozen not in _required_input_paths(req["envelope_path"])
+        return res
+
+    hooks.backend_runner = dispatch
+    status = asyncio.run(
+        daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=1)
+    )
+    assert status.final_stage == S2_OPTIMIZE
+    assert sum(i.task_id == "s1_profiler" for i in h.invocations) == 1
+    assert not state_store.load_node_leases(h.case_dir)
+    recon = read_json(h.case_dir / "cluster_model_recon.json")
+    recon["nodes"][1]["driver_version"] = "changed"
+    assert [m.split(":")[0] for m in hardware.invalid_reuse(recon, snapshot)] == ["link"]
+    recon["reused_hardware"]["memory"]["values"]["bandwidth_gb_s"] += 1
+    assert len(hardware.invalid_reuse(recon, snapshot)) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -678,7 +786,16 @@ def test_l3_s3_sizing_abba_direct_adoption(tmp_path: Path) -> None:
         (harness.case_dir / "case_spec.json").resolve(),
         (harness.case_dir / "cluster_model_recon.json").resolve(),
         (harness.case_dir / "workload_replay.json").resolve(),
-    } <= s1_req
+    } == s1_req
+    for req_set in (plan_req, rev_req):
+        assert (
+            s1_req
+            | {
+                harness.engine_repo.resolve(),
+                (harness.case_dir / "y0_run/y0_record.json").resolve(),
+            }
+            <= req_set
+        )
     assert {
         (harness.case_dir / "case_spec.json").resolve(),
         (harness.case_dir / "s1_architecture.md").resolve(),

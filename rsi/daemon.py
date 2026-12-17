@@ -22,8 +22,8 @@ from typing import Any, Literal
 
 from rsi import agent_runner as AR
 from rsi import contracts as C
+from rsi import hardware, paths
 from rsi import kb as KB
-from rsi import paths
 from rsi import sizing as SZ
 from rsi import state_store as SS
 from rsi import verifier as V
@@ -60,8 +60,9 @@ _NO_FAIL = {"present": False, "gate_code": None, "source_stage": None}
 _NO_FAIL |= {"summary": None, "receipt_path": None}
 _P_EP = 'engine_launch.sh MUST write ready instance URL JSON array to "$RSI_HEALTH_ENDPOINTS_FILE".'
 _P_S1 = (
-    "Start local script preparation and lock accuracy_subset_lock.json immediately without waiting "
-    "for architecture or workload replay; only run remote node operations once conflicting nodes in "
+    "Prepare local scripts and lock questions without waiting for architecture or workload replay. "
+    "Keep assigned accuracy_subset_lock.json and frozen_base.jsonl unchanged; fill only missing "
+    "deliverables. Only run remote node operations once conflicting nodes in "
     "node_leases.json transfer from s1_profiler to s1_e2e_y0. Generate y0_bundle and "
     "accuracy/frozen_base.jsonl when runnable (Y0 does NOT require meeting target SLA thresholds: "
     "measure and record stock baseline as RUNNABLE even if latency misses SLA; system auto-marks "
@@ -199,6 +200,7 @@ class _Ctx:
         ikw |= {"output_paths": outs, "verify_cmd": dkw.get("verify_cmd")}
         ikw["resume_scope_matches"] = dkw.get("resume_scope_matches", True)
         ikw["pass_fds"] = dkw.get("pass_fds", ())
+        ikw["lease_after"] = dkw.get("lease_after")
         if dkw.get("is_done_fn") is not None:
             ikw["is_done_fn"] = dkw["is_done_fn"]
         if dkw.get("allow_same_task_followup"):
@@ -238,9 +240,14 @@ class _Ctx:
         cancelled = False
         try:
             res = await AR.invoke_agent(**ckw, envelope_path=ep, **ikw, **ekw)
+            if res.status == "TIMED_OUT" and self.stage == C.S1_PREPARE:
+                raise TimeoutError(f"{tid}: {res.error}")
             if sk:
                 sessions[sk] = res.session_id
             return res
+        except C.GateError as exc:
+            cancelled = exc.gate_code == _G03
+            raise
         except asyncio.CancelledError:
             cancelled = True
             raise
@@ -265,6 +272,11 @@ class _Ctx:
                 "tool_calls_count": int(res.tool_calls_count) if res is not None else 0,
                 "context_tokens": _read_trace_context_tokens(self.cdir, tid),
             }
+            if res is not None:
+                final_row["lease_wait_s"] = round(res.lease_wait_s, 4)
+                final_row["exit_code"] = res.exit_code
+                if res.status == "TIMED_OUT":
+                    final_row["error"] = res.error
             _upsert_agent_session(self.cdir, tid, final_row, match_started_at=started_at)
             build_board_state(self.cdir)
 
@@ -567,6 +579,18 @@ def _default_role_kb_and_docs(
             for rel in ("kb/data/principles.json", "kb/data/index.json")
             if (p := rroot / rel).is_file()
         ]
+        if role == C.ROLE_ARCHITECT:
+            topics = (
+                "prefill.parallelism",
+                "decode.parallelism",
+                "serving.architecture",
+                "serving.routing",
+                "comm.interconnect_runtime",
+                "sizing.capacity_and_pd_planning",
+                "kvcache.tiering_offload",
+                "specdec.viability_and_calibration",
+            )
+            base_f.extend(_resolve_kb_domain_files(rroot, topics))
         return {"topic_files": base_f}, docs
     doms = _ROLE_DEFAULT_DOMAINS.get(role, ())
     tfiles = _resolve_kb_domain_files(rroot, doms) if doms else []
@@ -713,9 +737,10 @@ def _s2_architect_common_inputs(
     if brief_p is not None and brief_p.is_file() and not brief_p.is_symlink():
         items.append(brief_p)
     items.extend(cdir / n for n in _CORE_F)
-    arch_p = cdir / "s1_architecture.md"
-    if arch_p.is_file() and not arch_p.is_symlink():
-        items.append(arch_p)
+    for name in (*C.S1_DESIGN_INPUTS, "s1_architecture.md", "y0_run/y0_record.json"):
+        path = cdir / name
+        if path.is_file() and not path.is_symlink():
+            items.append(path)
     items.extend(rc.failure_receipt_paths)
     items.extend(rc.feedback_paths)
     items.extend(rc.ce_paths)
@@ -1571,7 +1596,9 @@ def _commit_y0_ready(cdir, ls, yp, bpath, rec, *, write_rec=True, **kw):
         ls["best_champion"] = None
 
 
-def run_s0_freeze(case_dir: Path, seed_spec_path: Path, seal_root: Path) -> dict[str, Any]:
+def run_s0_freeze(
+    case_dir: Path, seed_spec_path: Path, seal_root: Path, *, hardware_recon: Path | None = None
+) -> dict[str, Any]:
     """Validate seed contract (G01), create skeleton, freeze spec, and write external HMAC seal."""
     cdir = Path(case_dir).expanduser().resolve(strict=False)
     sroot = Path(seal_root).expanduser().resolve(strict=False)
@@ -1607,7 +1634,18 @@ def run_s0_freeze(case_dir: Path, seed_spec_path: Path, seal_root: Path) -> dict
     ls |= {"stopped_by_user": False, "updated_at": _now()}
     _wjson(cdir / "loop_state.json", ls)
     build_board_state(cdir)
-    return {"case_spec": spec, "loop_state": ls, "seal": SS.seal_case(cdir, sroot, inst)}
+    snapshot = (
+        hardware.snapshot(hardware_recon.expanduser().resolve(), spec) if hardware_recon else None
+    )
+    if snapshot:
+        _wjson(cdir / hardware.FILE, snapshot)
+    seal = SS.seal_case(cdir, sroot, inst, [hardware.FILE] if snapshot else [])
+    return {
+        "case_spec": spec,
+        "loop_state": ls,
+        "seal": seal,
+        "hardware_candidates": sorted(snapshot["measurements"]) if snapshot else [],
+    }
 
 
 def _boot_fix_declared(doc: Any) -> bool:
@@ -1674,13 +1712,19 @@ def _detect_s1_boot_failure(y0_b: Path, res: C.SessionResult, *, case_dir=None) 
     return {"status": C.Y0_RUNNABLE, "boot_fix_applied": False, "needs_boot_fix": False}
 
 
-def _s1_recon_missing(recon_p: Path) -> list[str]:
+def _s1_recon_missing(recon_p: Path, assigned: dict[str, Any] | None = None) -> list[str]:
     miss: list[str] = []
     recon = _rjson(recon_p)
     if not isinstance(recon, dict) or not recon:
         miss.append(f"{recon_p.name} missing or not a non-empty JSON object")
     elif not (isinstance(recon.get("nodes"), list) and len(recon["nodes"]) > 0):
         miss.append(f"{recon_p.name} missing non-empty 'nodes' list")
+    elif assigned is not None or "reused_hardware" in recon:
+        # Check fresh deliveries against the snapshot actually dispatched. A completed
+        # recon remains evidence for later rounds when the import window has expired.
+        frozen = assigned if assigned is not None else _rjson(recon_p.parent / hardware.FILE, {})
+        if frozen or "reused_hardware" in recon:
+            miss.extend(hardware.invalid_reuse(recon, frozen))
     return miss
 
 
@@ -1967,12 +2011,20 @@ async def run_s1_prepare(
     async def _profiler_branch() -> None:
         if recon is not None:
             return
+        inputs = [sp]
+        hw = cdir / hardware.FILE
+        assigned = {}
+        if hw.is_file():
+            seal = SS.verify_hmac_seal(cdir, sroot, loop_state["case_instance_id"])
+            if hw.name in seal["files_sha256"] and hardware.current(doc := _rjson(hw, {})):
+                inputs.append(hw)
+                assigned = doc
         WS.claim_node_leases(cdir, "s1_profiler", prof_tag, ctx.nodes)
         try:
             pres = await ctx.run(
                 C.ROLE_PROFILER,
                 "s1_profiler",
-                [sp],
+                inputs,
                 [recon_p],
                 leased=True,
                 elog=prof_elog,
@@ -1980,14 +2032,14 @@ async def run_s1_prepare(
             if (
                 pres.status == "COMPLETED"
                 and pres.exit_code == 0
-                and (pmiss := _s1_recon_missing(recon_p))
+                and (pmiss := _s1_recon_missing(recon_p, assigned))
             ):
                 p_ic = (
-                    "Previous s1_profiler turn completed but missed required core keys: "
+                    "Previous s1_profiler turn has incomplete or invalid evidence: "
                     + "; ".join(pmiss)
                     + ". Deliver cluster_model_recon.json with a non-empty 'nodes' list."
                 )
-                p_in = paths.dedup_paths([sp, *([recon_p] if recon_p.exists() else [])])
+                p_in = [*inputs, *([recon_p] if recon_p.exists() else [])]
                 pres = await ctx.run(
                     C.ROLE_PROFILER,
                     "s1_profiler",
@@ -2000,7 +2052,7 @@ async def run_s1_prepare(
                     allow_same_task_followup=True,
                 )
             _ok(pres, recon_p, jdict=True, label="S1 profiler")
-            if pmiss := _s1_recon_missing(recon_p):
+            if pmiss := _s1_recon_missing(recon_p, assigned):
                 raise RuntimeError(f"S1 profiler missing required core keys: {'; '.join(pmiss)}")
         finally:
 
@@ -2037,15 +2089,44 @@ async def run_s1_prepare(
         ares = await ctx.run(
             C.ROLE_ARCHITECT,
             "s1_architect",
-            [sp, recon_p, replay_p],
-            [arch_md, cdir / "shelved_hypotheses.json"],
+            [cdir / name for name in C.S1_DESIGN_INPUTS],
+            [cdir / name for name in C.S1_DESIGN_OUTPUTS],
             sess="arch",
+            res=None,
             architect_section="design",
         )
         _ok(ares, arch_md, label="S1 architect")
 
-    async def _y0_branch() -> C.S1Outcome:
+    async def _prepare_y0() -> C.SessionResult:
         nonlocal e2e_active
+        # While the profiler holds the pool, only local preparation is allowed.
+        check_stop_state(cdir)
+        e_in = [sp, *(p for p in _accuracy_inputs(cdir) if p.is_file())]
+        if t_prof.done():
+            # A cancelled profiler may still own its lease. Propagate cancellation first.
+            if not t_prof.exception():
+                e_in.append(recon_p)
+            WS.claim_node_leases(
+                cdir, "s1_e2e_y0", e2e_rid, _available_nodes(ctx.nodes, loop_state)
+            )
+        e2e_active = True
+        try:
+            return await ctx.run(
+                C.ROLE_E2E,
+                "s1_e2e_y0",
+                e_in,
+                y0_outs,
+                leased=True,
+                lease_after=t_prof if ctx.nodes and not t_prof.done() else None,
+                task_objective=_P_S1,
+                raw=y0_r / "client_raw",
+                is_done_fn=_s1_e2e_done,
+            )
+        finally:
+            e2e_active = False
+            await ctx.finish_lease("s1_e2e_y0", e2e_rid, elog)
+
+    async def _y0_branch() -> C.S1Outcome:
         y0_st = str(loop_state.get("y0_status") or "").strip().upper()
         existing_y0 = _rjson(y0_rec_p)
         if (
@@ -2063,28 +2144,18 @@ async def run_s1_prepare(
         if _s1_e2e_done() and ok_e2e:
             eres = C.SessionResult(prev_e2e_sid, "COMPLETED", 0, 1, True, None, 0.0)
         else:
-            # While the profiler holds the pool, only local preparation is allowed.
-            e_in = [sp]
-            if t_prof.done():
-                # A cancelled profiler may still own its lease. Propagate cancellation first.
-                if not t_prof.exception():
-                    e_in.append(recon_p)
-                WS.claim_node_leases(cdir, "s1_e2e_y0", e2e_rid, ctx.nodes)
-            e2e_active = True
+            if _formal_client_invoked(y0_r):
+                raise RuntimeError("Interrupted Y0 client invocation; refusing a second dispatch")
+            had_base = _fb_ready()
             try:
-                eres = await ctx.run(
-                    C.ROLE_E2E,
-                    "s1_e2e_y0",
-                    e_in,
-                    y0_outs,
-                    leased=True,
-                    task_objective=_P_S1,
-                    raw=y0_r / "client_raw",
-                    is_done_fn=_s1_e2e_done,
-                )
-            finally:
-                e2e_active = False
-                await ctx.finish_lease("s1_e2e_y0", e2e_rid, elog)
+                eres = await _prepare_y0()
+            except TimeoutError:
+                # Resume only on a new verified checkpoint, after cleanup, never after scoring.
+                if had_base or _formal_client_invoked(y0_r) or _evaluate_y0_accuracy(cdir) is None:
+                    raise
+                ctx.save(extra=[str(p.relative_to(cdir)) for p in _accuracy_inputs(cdir)])
+                eres = await _prepare_y0()
+                SS.verify_hmac_seal(cdir, sroot, loop_state["case_instance_id"])
 
         ctx.raw = y0_r / "client_raw"
         e2e_sid = eres.session_id
@@ -2541,6 +2612,8 @@ async def run_s2_wave(
         rsz.start(ctx, round_id, attempt_id)
 
         rc = _collect_round_context(cdir, round_id, attempt_id, ls)
+        eng_repo = _resolve_engine_repo(spec, cdir, hooks)
+        source = [eng_repo] if eng_repo else []
         if not resumed:
             ain = _s2_architect_common_inputs(cdir, rc)
             inline_a: str | None = None
@@ -2572,7 +2645,7 @@ async def run_s2_wave(
             ares = await ctx.run(
                 C.ROLE_ARCHITECT,
                 at_p,
-                ain,
+                [*ain, *source],
                 [wm_p],
                 sess="arch",
                 architect_section="debug_fix" if s2_mode == C.S2_MODE_DEBUG_FIX else "plan",
@@ -2581,7 +2654,7 @@ async def run_s2_wave(
             wm = None if wm_p.is_symlink() else _rjson(wm_p)
             wm_ok = isinstance(wm, dict) and isinstance(wm.get("tasks"), list)
             wm_fresh = wm_ok and (not had_prev or wm_p.stat().st_mtime_ns != prev_mt)
-            if ((ares.status != "COMPLETED" or ares.exit_code != 0) and not wm_fresh) or not wm_ok:
+            if ares.status == "TIMED_OUT" or (not _ok(ares) and not wm_fresh) or not wm_ok:
                 st_s = f"(status={ares.status}, exit_code={ares.exit_code}, error={ares.error})"
                 raise RuntimeError(
                     f"S2 architect failed to produce valid wave_manifest.json {st_s}"
@@ -2609,7 +2682,7 @@ async def run_s2_wave(
                 ls["round_intent"] = str(wm["round_intent"])
             ctx.save(extra=[str(planned_p.relative_to(cdir))])
 
-        eng_repo, base_c = _resolve_engine_repo(spec, cdir, hooks), _base_commit(wm, ls, spec)
+        base_c = _base_commit(wm, ls, spec)
         planned_fp = _wave_definition_fingerprint(wm)
         # The scheduler observes exits and timeouts that a PASS artifact cannot prove.
         outcomes = frozen.setdefault("module_outcomes", {})
@@ -2720,7 +2793,13 @@ async def run_s2_wave(
         summary = {"succeeded": all_ok, "failed": all_fail, "timed_out": all_to}
         summary |= {"quarantined_nodes": sorted(q_set), "unscheduled_insufficient_nodes": unsched}
         rev_in = paths.dedup_paths(
-            [*_s2_architect_common_inputs(cdir, rc, brief_p=brief_p), wm_p, planned_p, *mres]
+            [
+                *_s2_architect_common_inputs(cdir, rc, brief_p=brief_p),
+                *source,
+                wm_p,
+                planned_p,
+                *mres,
+            ]
         )
         sic = json.dumps(summary | {"counter_evidences": all_ce}, ensure_ascii=False, indent=2)
         rres = await ctx.run(

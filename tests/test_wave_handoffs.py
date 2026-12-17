@@ -12,6 +12,7 @@ import copy
 import dataclasses
 import json
 import multiprocessing
+import os
 import sys
 import time
 from collections.abc import Callable
@@ -248,6 +249,107 @@ def test_s1_parallel_cleanup_before_handoff_and_quarantine(tmp_path: Path) -> No
             await _teardown(h, task, spy)
 
     asyncio.run(_run())
+
+
+def test_agent_deadline_waits_for_lease_and_reaps_cli(tmp_path: Path, monkeypatch) -> None:
+    async def run():
+        ready = asyncio.get_running_loop().create_future()
+        started = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def work(req):
+            started.set()
+            await finish.wait()
+            return C.SessionResult("local", "COMPLETED", 0, 1, True)
+
+        args = {
+            "case_dir": tmp_path,
+            "role": C.ROLE_E2E,
+            "tier": C.TIER_MEDIUM,
+            "task_id": "s1_e2e_y0",
+            "envelope_path": prompt,
+        }
+        task = asyncio.create_task(
+            agent_runner.invoke_agent(**args, lease_after=ready, backend_runner=work)
+        )
+        await started.wait()
+        await asyncio.sleep(0.3)
+        assert not task.done()
+        ready.set_result(None)
+        await asyncio.sleep(0.02)
+        finish.set()
+        res = await task
+        assert res.status == "COMPLETED" and res.lease_wait_s >= 0.25
+        # Start the real process clock only after the executable has reached its wait.
+        handoff = asyncio.get_running_loop().create_future()
+        child = asyncio.create_task(agent_runner.invoke_agent(**args, lease_after=handoff))
+        while not (tmp_path / "pid").exists() and not child.done():
+            await asyncio.sleep(0.01)
+        handoff.set_result(None)
+        res = await child
+        assert res.status == "TIMED_OUT" and res.exit_code == 124
+        assert "execution timed out" in res.error and not res.artifacts_ready
+        with pytest.raises(ProcessLookupError):
+            os.kill(int((tmp_path / "pid").read_text()), 0)
+
+    cli = tmp_path / "fake-cli"
+    cli.write_text("#!/bin/sh\necho $$ > pid\nexec sleep 30\n")
+    cli.chmod(0o700)
+    prompt = tmp_path / "prompt.md"
+    prompt.write_text("prepare")
+    monkeypatch.setenv("RSI_AGENT_TIMEOUT_S", "0.25")
+    monkeypatch.setenv("RSI_AGENT_CLI", str(cli))
+    asyncio.run(asyncio.wait_for(run(), timeout=_T))
+
+
+@pytest.mark.parametrize("state", ["checkpoint", "client_started", "incomplete"])
+def test_e2e_timeout_after_accuracy_checkpoint(tmp_path: Path, state: str) -> None:
+    async def run(req, orig):
+        if req["task_id"] == "s1_architect":
+            transferred.set()
+        if req["task_id"] != "s1_e2e_y0":
+            return await orig(req)
+        await transferred.wait()
+        assert _leases(h.case_dir) == _E2E
+        if spy.dispatched.count("s1_e2e_y0") == 1:
+            if state == "incomplete":
+                write_json(h.case_dir / "accuracy_subset_lock.json", {"pending": True})
+                write_json(h.case_dir / "y0_bundle/boot_probe_result.json", {"not_runnable": True})
+            else:
+                await orig(req)
+            if state == "client_started":
+                write_json(h.case_dir / "y0_run/run_invocation.json", {"started": True})
+            return C.SessionResult("interrupted", "TIMED_OUT", 124, error="budget expired")
+        assert spy.clean[-1][0].endswith("_s1_e2e_y0")
+        assert str(h.case_dir / "accuracy/frozen_base.jsonl") in req["prompt_text"]
+        return C.SessionResult("recovered", "COMPLETED", 0, 1, True)
+
+    transferred = asyncio.Event()
+    h, _, _, hooks, spy = _setup(tmp_path, "deadline", wrap=run)
+
+    def advance():
+        coro = daemon.run_case_daemon(
+            h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=1
+        )
+        return asyncio.run(asyncio.wait_for(coro, timeout=_T))
+
+    if state != "checkpoint":
+        with pytest.raises(TimeoutError, match="budget expired"):
+            advance()
+        if state == "client_started":
+            with pytest.raises(RuntimeError, match="client invocation"):
+                advance()
+        assert spy.dispatched.count("s1_e2e_y0") == 1 and not spy.formal
+        assert not read_jsonl(h.case_dir / "e2e_ledger.jsonl")
+    else:
+        assert advance().final_stage == C.S2_OPTIMIZE
+        assert spy.dispatched.count("s1_e2e_y0") == 2 and len(spy.formal) == 1
+        assert all(
+            spy.dispatched.count(k) == 1 for k in ("s1_architect", "s1_profiler", "s1_sizing")
+        )
+    assert not _leases(h.case_dir)
+    rows = read_json(h.case_dir / "agent_sessions.json")
+    assert any(r["status"] == "TIMED_OUT" and r["exit_code"] == 124 for r in rows)
 
 
 @pytest.mark.parametrize("owner", ["s1_profiler", "s1_e2e_y0"])
@@ -684,7 +786,7 @@ def test_s2_cancel_mid_batch_keeps_finished_task_and_isolates_retry(
     _assert_worker_handoff(h, attempt, review, slow if failed == fast else fast, failed)
 
 
-@pytest.mark.parametrize("fault", ["timed_out", "false_gain"])
+@pytest.mark.parametrize("fault", ["timed_out", "agent_timeout", "false_gain"])
 def test_s2_partial_success_after_review_exit(tmp_path: Path, fault: str) -> None:
     good, bad = "r1_a1_t01", "r1_a1_t02"
     reviews = []
@@ -697,6 +799,8 @@ def test_s2_partial_success_after_review_exit(tmp_path: Path, fault: str) -> Non
             plan["tasks"].append(dict(plan["tasks"][0], task_id=bad, heartbeat_paused=True))
             write_json(manifest, plan)
         elif tid == bad:
+            if fault == "agent_timeout":
+                return dataclasses.replace(result, status="TIMED_OUT", exit_code=124)
             if fault == "timed_out":
                 await asyncio.sleep(_T)
             doc = read_json(report)
@@ -726,7 +830,7 @@ def test_s2_partial_success_after_review_exit(tmp_path: Path, fault: str) -> Non
     assert result.final_stage == C.S4_FORMAL and _leases(h.case_dir) == {}
     assert spy.dispatched.count(good) == spy.dispatched.count(bad) == 1
     assert len(reviews) == 2 and reviews[0] == reviews[1]
-    assert reviews[0]["timed_out" if fault == "timed_out" else "failed"] == [bad]
+    assert reviews[0]["failed" if fault == "false_gain" else "timed_out"] == [bad]
     assert sha256_file(report) == digest
     _assert_worker_handoff(h, attempt, reviews[0], good, bad)
 

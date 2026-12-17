@@ -927,6 +927,11 @@ async def execute_wave(
             rr = await _maybe_await(invoke_fn(**flt) if flt else invoke_fn(task, pool))
             sess = _coerce_result(rr, default_sid="", elapsed_s=0.0) if rr is not None else None
             ok = sess is None or (sess.status == "COMPLETED" and sess.exit_code == 0)
+            if sess and sess.status == "TIMED_OUT":
+                to_ids.add(tid)
+        except C.GateError as exc:
+            if exc.gate_code == C.G03_CASE_STOPPED_BY_USER:
+                return  # Cleanup, but leave the stopped task pending for resume.
         except asyncio.CancelledError:
             if tid not in to_ids:
                 raise
