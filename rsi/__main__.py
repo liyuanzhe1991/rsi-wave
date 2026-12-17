@@ -99,7 +99,10 @@ def _case_spec_schema() -> dict[str, Any]:
     }
     fwp: dict[str, Any] = {
         "duration_or_request_count": i1,
-        "input_distribution": obj,
+        "input_distribution": {
+            **obj,
+            "description": "Descriptive only. Use workload to require specific generation settings.",
+        },
         "concurrency_levels": {"type": "array", "minItems": 1, "items": i1},
         "workload": {**obj, "minProperties": 1, "properties": wl_p},
         "streaming": b,

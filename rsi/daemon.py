@@ -198,6 +198,7 @@ class _Ctx:
         ikw = {"resume_id": dkw.get("resume_id"), "backend_runner": br, "max_followups": mf}
         ikw |= {"output_paths": outs, "verify_cmd": dkw.get("verify_cmd")}
         ikw["resume_scope_matches"] = dkw.get("resume_scope_matches", True)
+        ikw["pass_fds"] = dkw.get("pass_fds", ())
         if dkw.get("is_done_fn") is not None:
             ikw["is_done_fn"] = dkw["is_done_fn"]
         if dkw.get("allow_same_task_followup"):
@@ -267,8 +268,8 @@ class _Ctx:
             _upsert_agent_session(self.cdir, tid, final_row, match_started_at=started_at)
             build_board_state(self.cdir)
 
-    def save(self, extra: list[str] | None = None, s3_rec: Any = None) -> None:
-        _save_seal(self.cdir, self.ls, self.sroot, extra=extra, s3_rec=s3_rec)
+    def save(self, extra: list[str] | None = None) -> None:
+        _save_seal(self.cdir, self.ls, self.sroot, extra=extra)
 
     def ledger(self, rid, et, rnd, att, sha, pdc, rdir, verd, **kw) -> dict[str, Any]:
         inst = str(self.ls["case_instance_id"])
@@ -393,13 +394,10 @@ def _load_ls(cdir: Path) -> dict[str, Any]:
     return d
 
 
-def _save_seal(cdir: Path, ls: dict[str, Any], sroot: Path | None, *, extra=None, s3_rec=None):
+def _save_seal(cdir: Path, ls: dict[str, Any], sroot: Path | None, *, extra=None):
     ls["updated_at"] = _now()
     _wjson(cdir / "loop_state.json", ls)
-    board = build_board_state(cdir)
-    if s3_rec is not None:
-        board["s3_sizing_reconciliation"] = s3_rec
-        _wjson(cdir / "board_state.json", board)
+    build_board_state(cdir)
     if inst := str(ls.get("case_instance_id") or ""):
         SS.seal_case(cdir, sroot or paths.DEFAULT_SEAL_ROOT, inst, extra_rel_paths=extra)
 
@@ -648,11 +646,15 @@ def _collect_round_context(cdir: Path, rid: int, aid: int, ls: dict[str, Any]) -
         for sub in ("s4_run/engine_logs", "s3_bundle/engine_logs"):
             if (sd := pd / sub).exists():
                 raw_dirs.append(sd)
-        if (mr := pd / "module_runs").exists():
-            for td in sorted(p for p in mr.iterdir() if p.is_dir()):
+        if (mr := pd / "module_runs").is_dir() and not mr.is_symlink():
+            manifest = _rjson(pd / "wave_manifest.json")
+            tasks = V._task_map(manifest)
+            for td in sorted(p for p in mr.iterdir() if p.is_dir() and not p.is_symlink()):
                 wp = td / "worker_result.json"
-                wr = _rjson(wp)
-                role = str(wr.get("role") or C.ROLE_WORKER) if isinstance(wr, dict) else ""
+                wr = None if wp.is_symlink() else _rjson(wp)
+                role = tasks.get(td.name, {}).get("role")
+                if manifest is None:
+                    role = aiperf.as_dict(wr).get("role", C.ROLE_WORKER)
                 if ce := WS.counter_evidence(wp, role, wr):
                     ce_paths.append(wp)
                     line = f"counter_evidence: {json.dumps(ce, ensure_ascii=False)}"
@@ -1725,8 +1727,7 @@ def _settle_y0_baseline(
     y0_rid: str,
     sha: str,
     man: dict[str, Any],
-    metrics: dict[str, Any],
-    pdc: int,
+    measurement: C.BundleVerificationResult,
     asha: str | None = None,
     recovered_from_raw: bool = False,
     advance_if_ready: bool = False,
@@ -1750,6 +1751,7 @@ def _settle_y0_baseline(
         "accuracy_eval_mode": "gold_labels_absolute" if counts else "unknown",
     }
     verdict = "PASS" if bf_applied else "Y0_EXEMPT"
+    metrics, pdc = measurement.metrics, measurement.physical_device_count
     tps = float(metrics.get("tok_s_per_unit", 0.0))
     sla = bool(V.evaluate_sla_tiers(metrics, spec))
     rinv = _rjson(y0_r / "run_invocation.json", {}) or {}
@@ -1766,7 +1768,8 @@ def _settle_y0_baseline(
         "pdc": pdc,
         "metrics": metrics,
     }
-    details = dict(accuracy)
+    ls["baseline_workload"] = V.workload_without_window(measurement.workload)
+    details = dict(accuracy, baseline_workload=ls["baseline_workload"])
     if recovered_from_raw:
         details["recovered_from_raw"] = True
     _commit_y0_ready(
@@ -2063,9 +2066,10 @@ async def run_s1_prepare(
             # While the profiler holds the pool, only local preparation is allowed.
             e_in = [sp]
             if t_prof.done():
-                WS.claim_node_leases(cdir, "s1_e2e_y0", e2e_rid, ctx.nodes)
+                # A cancelled profiler may still own its lease. Propagate cancellation first.
                 if not t_prof.exception():
                     e_in.append(recon_p)
+                WS.claim_node_leases(cdir, "s1_e2e_y0", e2e_rid, ctx.nodes)
             e2e_active = True
             try:
                 eres = await ctx.run(
@@ -2404,8 +2408,7 @@ async def run_s1_prepare(
             y0_rid=y0_rid,
             sha=sha,
             man=man,
-            metrics=vres.metrics,
-            pdc=vres.physical_device_count,
+            measurement=vres,
             asha=asha,
             recovered_from_raw=False,
             advance_if_ready=False,
@@ -2583,7 +2586,11 @@ async def run_s2_wave(
                 raise RuntimeError(
                     f"S2 architect failed to produce valid wave_manifest.json {st_s}"
                 )
-            V.resolve_wave_tasks(wm)
+            for tid, task in V.resolve_wave_tasks(wm).items():
+                if task["role"] == C.ROLE_WORKER and not isinstance(
+                    task.get("pixelwise_exact"), bool
+                ):
+                    raise C.GateError(_G15, f"Worker {tid!r} requires boolean pixelwise_exact")
             _base_commit(wm, ls, spec)
             fp = cdir / "accuracy/frozen_base.jsonl"
             if fp.is_symlink() or (not fp.is_file() and ls.get("y0_status") != C.Y0_NOT_RUNNABLE):
@@ -2624,7 +2631,7 @@ async def run_s2_wave(
                 vcmd = None
             else:
                 outs = [tdir / "worker_result.json", tdir / "launch_delta.json"]
-                if t.get("pixelwise_exact") is False:
+                if t.get("pixelwise_exact") is not True:
                     outs.append(tdir / "accuracy_min.jsonl")
                 tin = [cd / "case_spec.json", wm_p, *_accuracy_inputs(cd)]
                 vcmd = f"python3 -m rsi verify-bundle --case {cd.name} --mode module_bench --dir {tdir}"
@@ -2635,47 +2642,69 @@ async def run_s2_wave(
             kb["entry_ids"] = list(dict.fromkeys([*doms, *(t.get("kb_ids") or [])]))
             rkw = {"kb": kb, "rsm": False, "vcmd": vcmd, "wt": kw["worktree"]}
             rkw |= {"ic": json.dumps(t_payload, ensure_ascii=False, indent=2)}
-            rkw |= {"nodes": kw["pool"].nodes, "rid": kw["run_tag"]}
+            rkw |= {"nodes": kw["pool"].nodes, "rid": kw["run_tag"], "pass_fds": (locks[tid],)}
             rkw |= {"elog": kw["engine_log_dir"], "raw": kw["client_raw_dir"]}
             hb()
             res = await ctx.run(role, tid, tin, outs, **rkw)
             hb()
             return res
 
-        def _record_outcome(tid: str, outcome: str) -> None:
+        def _record_outcome(tid: str, outcome: dict[str, Any]) -> None:
             outcomes[tid] = outcome
             ls["quarantined_nodes"] = sorted(q_set)
             ctx.save()
 
-        while rem:
-            check_stop_state(cdir)
-            if not (pools := WS.build_node_pools(recon, rem, q_set)):
-                unsched = [t["task_id"] for t in rem]
-                break
-            await WS.execute_wave(
-                cdir,
-                rdir,
-                rem,
-                pools,
-                invoke_fn=_inv,
-                on_outcome=_record_outcome,
-                quarantined_nodes=q_set,
-                engine_repo=eng_repo,
-                base_commit=base_c,
-                heartbeat_timeout_s=hooks.heartbeat_timeout_s if hooks else None,
-                cluster_exec_fn=hooks.cluster_exec_fn if hooks else None,
-                spec=spec,
-                loop_state=ls,
-                repo_root=rroot,
+        with WS.lock_wave_tasks(cdir, rem) as locks:
+            # A surviving CLI still owns its files and nodes. Reap only this attempt's exited owners.
+            held = WS.node_leases(cdir)
+            owners = {
+                (e["task_id"], e["run_tag"]) for e in held.values() if e["status"] == "LEASED"
+            }
+            for tid, tag in owners:
+                if tid in locks and tag == WS.wave_run_tag(cdir, rdir, tid):
+                    logs = mr_root / tid / "engine_logs"
+                    if logs.is_symlink() or logs.parent.is_symlink():
+                        raise C.GateError(_G15, f"Invalid module path: {logs}")
+                    await ctx.finish_lease(tid, tag, logs)
+            q_set.update(ls.get("quarantined_nodes") or ())
+            held = WS.node_leases(cdir)
+            eligible = locks.keys() - {e["task_id"] for e in held.values()}
+            blocked = {t["task_id"] for t in rem} - eligible
+            rem = [t for t in rem if t["task_id"] in eligible]
+            while rem:
+                check_stop_state(cdir)
+                if not (pools := WS.build_node_pools(recon, rem, q_set | held.keys())):
+                    unsched = [t["task_id"] for t in rem]
+                    break
+                await WS.execute_wave(
+                    cdir,
+                    rdir,
+                    rem,
+                    pools,
+                    invoke_fn=_inv,
+                    on_outcome=_record_outcome,
+                    quarantined_nodes=q_set,
+                    engine_repo=eng_repo,
+                    base_commit=base_c,
+                    heartbeat_timeout_s=hooks.heartbeat_timeout_s if hooks else None,
+                    cluster_exec_fn=hooks.cluster_exec_fn if hooks else None,
+                    spec=spec,
+                    loop_state=ls,
+                    repo_root=rroot,
+                )
+                rem = [t for t in rem if t["task_id"] not in outcomes]
+
+        if blocked:
+            raise C.GateError(
+                C.G08_NODE_LEASE_VIOLATION, f"S2 tasks still in use: {sorted(blocked)}"
             )
-            rem = [t for t in rem if t["task_id"] not in outcomes]
 
         verified, all_fail, all_to, all_ce, mres = {}, list(unsched), [], [], []
         for task in tasks:
             tid = task["task_id"]
             if tid not in outcomes:
                 continue
-            if outcomes[tid] == "timed_out":
+            if SS.module_outcome(frozen, tid).get("status") == "timed_out":
                 all_to.append(tid)
             elif SZ.verified_module_result(ctx, task, rdir) is not None:
                 verified[tid] = task
@@ -3063,9 +3092,7 @@ async def run_s3_integrate_and_select(
         return await _fail(gres.gate_code or _G15, "; ".join(gres.violations) or "s3_gate failed")
     ls["stage"] = C.S4_FORMAL
     ls["active_agent_sessions"][_SESS["e2e"]] = None
-    bks = ("recommended_concurrency", "abba_verified", "sweep_triggered", "probed_points")
-    bks += ("selected_concurrency", "sizing_error_pct")
-    ctx.save(s3_rec={k: rec[k] for k in bks})
+    ctx.save()
     return C.S3Outcome(True, s3_b, sha, lop)
 
 
@@ -3276,6 +3303,9 @@ async def run_formal_bench(
     if not aok:
         reason = f"Auditor rejected S4 formal run (verdict={rver}, commit_bound_ok={bound}, files_sha256_ok={files_ok})"
         evidence["notes_excerpt"] = "; ".join(filter(None, (reason, files_reason, notes)))
+    elif "baseline_workload" not in ls:
+        # The ledger can outlive a crash before the first successful bringup is projected.
+        evidence["baseline_workload"] = V.workload_without_window(vres.workload)
     entry = ctx.ledger(
         rid,
         et,
@@ -3363,6 +3393,8 @@ async def _project_s4_terminal(ctx: _Ctx, entry: dict[str, Any]) -> C.FormalOutc
         if source == fa:
             SS._atomic_write_bytes(fb, fa.read_bytes())
         ls["y0_status"] = C.Y0_READY
+    if "baseline_workload" in entry:
+        ls["baseline_workload"] = entry["baseline_workload"]
     args = (
         entry["commit_sha"],
         str(bdir.relative_to(cdir)),
@@ -3487,6 +3519,8 @@ async def _reconcile_interrupted_formal_run_async(
         if is_s4:
             await _project_s4_terminal(_Ctx(cdir, rroot, sroot, hooks, C.S4_FORMAL, ls), entry)
             return "NOOP"
+        if "baseline_workload" in entry:
+            ls["baseline_workload"] = entry["baseline_workload"]
         ls["formal_run_in_flight"] = None
         _save_seal(cdir, ls, sroot)
         return "NOOP"
@@ -3518,21 +3552,22 @@ async def _reconcile_interrupted_formal_run_async(
             await _maybe_await(wf())
         return "REATTACHED"
 
-    rent = V.recover_uncommitted_export(rdir, cdir, spec, ls)
+    # Recovery establishes completeness only; normal settlement owns audit and scoring.
+    measured = V.verify_formal_measurement_only(rdir, spec)
     tid = _formal_task_id(rid, rnd)
     leases = WS.node_leases(cdir)
-    if not probe_ok and (rent is None or set(nodes).intersection(leases)):
+    if not probe_ok and (not measured.passed or set(nodes).intersection(leases)):
         return "PROBE_UNKNOWN"
     # The client can finish exporting before the ordinary finally block runs.
-    if rent is None and not leases:
+    if not measured.passed and not leases:
         WS.claim_node_leases(cdir, tid, rtag, nodes)
     ctx = _Ctx(cdir, rroot, sroot, hooks, ls["stage"], ls, spec=spec)
     await ctx.finish_lease(tid, rtag, rdir / "engine_logs")
-    if rent is not None:
+    if measured.passed:
         if is_s4:
             ls["stage"] = C.S4_FORMAL
             m_at = inf.get("measurement_completed_at") or _now()
-            bpath, rsha = str(inf.get("bundle_dir") or ""), rent.get("commit_sha") or sha
+            bpath, rsha = str(inf.get("bundle_dir") or ""), measured.commit_c or sha
             fl = _in_flight("s4", rid, rtag, rnd, att, rrel, bpath, rsha, phase="AWAITING_AUDIT")
             ls["formal_run_in_flight"] = inf | fl | {"measurement_completed_at": m_at}
             _save_seal(cdir, ls, sroot)
@@ -3540,10 +3575,6 @@ async def _reconcile_interrupted_formal_run_async(
         bpath = str(inf.get("bundle_dir") or "y0_bundle")
         y0_b = (cdir / bpath).resolve()
         man_y0 = _rjson(y0_b / "handoff_manifest.json", {}) or {}
-        rmet = dict(rent["formal_metrics"]) if isinstance(rent.get("formal_metrics"), dict) else {}
-        r_rid = str(rent.get("run_id") or rid)
-        r_sha = str(rent.get("commit_sha") or sha or "")
-        r_pdc = int(rent.get("physical_device_count") or _pdc(spec))
         _settle_y0_baseline(
             cdir,
             sroot,
@@ -3551,11 +3582,10 @@ async def _reconcile_interrupted_formal_run_async(
             ls,
             y0_b=y0_b,
             y0_r=rdir,
-            y0_rid=r_rid,
-            sha=r_sha,
+            y0_rid=rid,
+            sha=measured.commit_c,
             man=man_y0,
-            metrics=rmet,
-            pdc=r_pdc,
+            measurement=measured,
             recovered_from_raw=True,
             advance_if_ready=True,
         )

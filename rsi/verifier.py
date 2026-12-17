@@ -65,7 +65,7 @@ _ANS_PREFIX_PATS = (
     re.compile(r"答案(?:\*+)?\s*(?:(?:为|是)(?:\s*[:：])?|[:：])(?:\*+)?\s*"),
 )
 _SL_S = "ttft:ttft time_to_first_token time_to_first_output_token;tpot:tpot time_per_output_token;"
-_SL_S += "itl:itl inter_token_latency inter_chunk_latency;"
+_SL_S += "itl:itl inter_token_latency;"
 _SL_S += "request_latency:request_latency e2e_latency http_req_duration"
 _SLA_LAT = {k: toks(v) for p in _SL_S.split(";") for k, v in [p.split(":")]}
 _SLA_LAT_PFX = {a: c for c, als in _SLA_LAT.items() for a in als}
@@ -544,6 +544,13 @@ def _extract_final_answer_from_response(response_text: str) -> str:
     return _clean_extracted_answer(candidate)
 
 
+def structured_answer(record: Mapping[str, Any]) -> str | None:
+    for key in ("predicted_answer", "answer", "prediction"):
+        if record.get(key) is not None and (answer := str(record[key]).strip()):
+            return answer
+    return None
+
+
 def evaluate_gold_correct(record: dict[str, Any], gold_answer: Any) -> bool:
     """Evaluate a record's predicted answer or final response line against `gold_answer`."""
 
@@ -552,9 +559,8 @@ def evaluate_gold_correct(record: dict[str, Any], gold_answer: Any) -> bool:
 
     if gold_answer is None or not (gn := _norm(gold_answer)):
         return False
-    for pk in ("predicted_answer", "answer", "prediction"):
-        if record.get(pk) is not None and (ps := str(record[pk]).strip()):
-            return _norm(ps) == gn
+    if (answer := structured_answer(record)) is not None:
+        return _norm(answer) == gn
     if not isinstance(resp := record.get("response_text"), str):
         return False
     extracted = _norm(_extract_final_answer_from_response(resp))
@@ -599,7 +605,10 @@ def _kendall_tau_b(xs: list[float], ys: list[float]) -> float:
 
 def question_gold(question: Mapping[str, Any]) -> Any:
     keys = ("expected_answer", "gold_label", "gold_answer", "answer")
-    return next((question[k] for k in keys if question.get(k) is not None), None)
+    return next(
+        (question[k] for k in keys if question.get(k) is not None and str(question[k]).strip()),
+        None,
+    )
 
 
 def resolve_locked_question_set(
@@ -609,7 +618,7 @@ def resolve_locked_question_set(
     gold: dict[str, Any] = {}
     for key in toks("gold_labels gold_answers expected_answers answers"):
         for k, val in as_dict(lock.get(key)).items():
-            if val is not None:
+            if val is not None and str(val).strip():
                 gold.setdefault(str(k), val)
     questions = lock.get("questions")
     ids = []
@@ -634,44 +643,83 @@ def resolve_locked_question_set(
 
 
 def index_question_rows(
-    rows: Iterable[dict[str, Any]], role: str, errors: list[str]
+    rows: Iterable[dict[str, Any]],
+    role: str,
+    errors: list[str],
+    *,
+    expected: set[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     indexed = {}
+    seen = set()
     for rec in rows:
         if not isinstance(rec, dict) or not (qid := _qid(rec)):
             errors.append(f"{role} record missing question_id")
-        elif qid in indexed:
+            continue
+        if expected is not None and qid not in expected:
+            continue
+        if qid in seen:
+            # Never publish a usable first (or last) answer for an ambiguous question.
+            indexed.pop(qid, None)
             errors.append(f"duplicate {role} question_id: {qid}")
         elif rec.get("error"):
             errors.append(f"{role} {qid} error: {rec['error']}")
         else:
             indexed[qid] = rec
+        seen.add(qid)
     return indexed
 
 
 def _locked_answers(
-    cand_jsonl: Path, lock: dict[str, Any], *, is_full: bool
-) -> tuple[dict[str, dict[str, Any]], dict[str, Any], set[str], list[str]]:
-    crecs, v = _load_jsonl(Path(cand_jsonl))
-    ids, gold = resolve_locked_question_set(lock, is_full=is_full)
-    exp_ids = set(ids)
-    cmap = index_question_rows(crecs, "candidate", v)
-    if exp_ids and (miss := sorted(exp_ids - set(cmap))):
-        v.append(f"candidate missing {len(miss)} locked question(s): {miss[:5]}")
-    return cmap, gold, exp_ids, v
+    path: Path, expected: set[str], role: str, errors: list[str]
+) -> dict[str, dict[str, Any]]:
+    rows, issues = _load_jsonl(path)
+    errors.extend(issues)
+    answers = index_question_rows(rows, role, errors, expected=expected)
+    if missing := sorted(expected - answers.keys()):
+        errors.append(f"{role} missing {len(missing)} locked question(s): {missing[:5]}")
+    return answers
 
 
 def measure_y0_accuracy(frozen_base: Path, subset_lock: dict[str, Any]) -> tuple[int, int]:
     """Score the stock engine against gold, not itself or a candidate threshold."""
-    answers, gold, expected, errors = _locked_answers(frozen_base, subset_lock, is_full=True)
-    if not expected or set(answers) != expected:
-        errors.append("Y0 answers must cover exactly the locked question IDs")
-    if not expected <= gold.keys():
+    ids, gold = resolve_locked_question_set(subset_lock, is_full=True)
+    errors: list[str] = []
+    answers = _locked_answers(frozen_base, set(ids), "Y0", errors)
+    if not ids or not set(ids) <= gold.keys():
         errors.append("Y0 accuracy requires a locked gold label for each question")
     hits = sum(_resolve_ok(r, q, gold, errors, "Y0") for q, r in answers.items())
     if errors:
         raise C.GateError(_G14, "; ".join(errors))
     return hits, len(answers)
+
+
+def natural_tau_mean(rows: Iterable[Mapping[str, Any]]) -> float | None:
+    """Average per question, never over a hand-picked subset of a mixed run."""
+    means = []
+    for row in rows:
+        if row.get("ignore_eos") is not False or row.get("finish_reason") != "stop":
+            return None
+        values = row.get("accepted_tokens_per_step")
+        if values is None:
+            values = _fnum((row,), "natural_tau tau avg_accept_len mean_accepted_tokens")
+        steps = values if isinstance(values, list) else [values]
+        if not steps or not all(_num(x) and x >= 0 for x in steps):
+            return None
+        means.append(sum(steps) / len(steps))
+    return sum(means) / len(means) if means else None
+
+
+def repetition_stats(
+    record: Mapping[str, Any], threshold: float, min_bytes: int
+) -> tuple[float, bool]:
+    """When the response is available, derived flags cannot override the frozen rule."""
+    text = record.get("response_text")
+    if isinstance(text, str):
+        ratio = compute_zlib_ratio(text)
+        return ratio, len(text.encode("utf-8")) >= min_bytes and ratio < threshold
+    if _num(ratio := record.get("zlib_ratio")):
+        return ratio, ratio < threshold
+    return 1.0, record.get("is_repetition") is True
 
 
 def verify_paired_accuracy(
@@ -682,11 +730,17 @@ def verify_paired_accuracy(
     *,
     is_full: bool,
     requires_natural_tau: bool = False,
+    pixelwise_exact: bool = False,
 ) -> C.AccuracyGateResult:
     """Verify paired accuracy against `frozen_base.jsonl` or Gold Labels when `NOT_RUNNABLE`."""
     emode = "gold_labels_not_runnable" if frozen_base_jsonl is None else "paired_vs_frozen_base"
     lock, pol = subset_lock or {}, accuracy_policy or {}
-    cmap, gold, expected, v = _locked_answers(cand_jsonl, lock, is_full=is_full)
+    paired, gold = resolve_locked_question_set(lock, is_full=is_full)
+    expected = set(paired)
+    if not expected or (frozen_base_jsonl is None and not expected <= gold.keys()):
+        return _acc(emode, ["Missing locked question IDs or gold labels"])
+    v: list[str] = []
+    cmap = _locked_answers(cand_jsonl, expected, "candidate", v)
     if v:
         return _acc(emode, v)
     l_thr = int(lock.get("long_context_threshold", 0) or 0)
@@ -709,13 +763,7 @@ def verify_paired_accuracy(
     z_max_tot = float(_fnum((pol, lock), "zlib_max_total_ratio max_zlib_total_ratio", 0.01) or 0.01)
 
     def _rep(r: dict[str, Any]) -> bool:
-        if isinstance(exp := r.get("is_repetition"), bool):
-            return exp
-        txt = r.get("response_text")
-        nb = len(txt.encode("utf-8")) if isinstance(txt, str) else 0
-        if _num(zr := r.get("zlib_ratio")):
-            return (float(zr) < z_thr) if (nb == 0 or nb >= z_min_b) else False
-        return isinstance(txt, str) and nb >= z_min_b and compute_zlib_ratio(txt) < z_thr
+        return repetition_stats(r, z_thr, z_min_b)[1]
 
     short: list[str] = []
     for q, r in cmap.items():
@@ -728,24 +776,15 @@ def verify_paired_accuracy(
     if short:
         v.append(f"min_decode_tokens ({min_dec}) violated on {len(short)}: {short[:5]}")
     crep, ntot = {q: _rep(r) for q, r in cmap.items()}, len(cmap)
-    z_tot = (sum(crep.values()) / ntot) if ntot else 0.0
+    z_tot = sum(crep.values()) / ntot
     if z_tot >= z_max_tot:
         v.append(f"total zlib repetition ratio {z_tot:.4f} >= {z_max_tot:.4f}")
-    taus: list[float] = []
-    for r in cmap.values():
-        if r.get("ignore_eos") is not False:
-            continue
-        t = _fnum((r,), "natural_tau tau avg_accept_len mean_accepted_tokens")
-        ps = r.get("accepted_tokens_per_step")
-        if t is None:
-            ns = [float(x) for x in ps if _num(x)] if isinstance(ps, list) else []
-            t = float(ps) if _num(ps) else (sum(ns) / len(ns) if ns else None)
-        if t is not None:
-            taus.append(t)
-    nat_tau = (sum(taus) / len(taus)) if taus else None
+    nat_tau = natural_tau_mean(cmap.values())
     if requires_natural_tau:
-        if not any(r.get("ignore_eos") is False for r in cmap.values()) or nat_tau is None:
-            v.append("requires_natural_tau=True but lacks ignore_eos=False tau records")
+        if nat_tau is None:
+            v.append(
+                "natural_tau requires ignore_eos=False, finish_reason=stop and acceptance data on each locked question"
+            )
         elif _num(mt := pol.get("min_natural_tau")) and nat_tau < float(mt):
             v.append(f"natural_tau {nat_tau:.4f} < {float(mt):.4f}")
         elif nat_tau <= 0.0:
@@ -753,25 +792,17 @@ def verify_paired_accuracy(
     ckw = {"zlib_total_ratio": z_tot, "min_decode_ok": not short, "natural_tau": nat_tau}
     if frozen_base_jsonl is None:
         hits = sum(_resolve_ok(r, q, gold, v, "candidate") for q, r in cmap.items())
-        c_acc = hits / ntot if ntot else 0.0
-        if not ntot:
-            v.append("no valid candidate records for gold-label eval")
+        c_acc = hits / ntot
         min_g = _fnum((pol, lock), "min_gold_accuracy min_objective_score min_absolute_accuracy")
         if min_g is not None and c_acc < min_g - 1e-12:
             v.append(f"gold accuracy {c_acc:.4f} < {min_g:.4f}")
         return _acc(emode, v, base_acc=None, cand_acc=c_acc, **ckw)
-    brecs, berrs = _load_jsonl(Path(frozen_base_jsonl))
-    if berrs:
-        return _acc(emode, v + berrs, **ckw)
-    bmap = index_question_rows(brecs, "baseline", v)
-    if missing := sorted(expected - bmap.keys()):
-        v.append(f"baseline missing {len(missing)} locked question(s): {missing[:5]}")
+    bmap = _locked_answers(frozen_base_jsonl, expected, "baseline", v)
+    if len(bmap) != len(paired):
+        return _acc(emode, v, **ckw)
+    if pixelwise_exact:
+        v.extend(_verify_pixelwise_exact_match(cmap, bmap))
     long_ids.update(q for q, rec in bmap.items() if _is_l(rec))
-    paired = sorted(set(cmap) & set(bmap))
-    if not paired:
-        return _acc(emode, v + ["no paired question_id overlap with frozen_base"], **ckw)
-    if is_full and (mb := sorted(set(bmap) - set(cmap))):
-        v.append(f"full accuracy missing {len(mb)} frozen_base question(s): {mb[:5]}")
     bok = {q: _resolve_ok(bmap[q], q, gold, v, "baseline") for q in paired}
     cok = {q: _resolve_ok(cmap[q], q, gold, v, "candidate") for q in paired}
     b_acc, c_acc = sum(bok.values()) / len(paired), sum(cok.values()) / len(paired)
@@ -1442,7 +1473,7 @@ def _diff_workload_maps(ref: Mapping[str, Any], cur: Mapping[str, Any]) -> list[
     return diffs
 
 
-def _workload_without_window(workload: Mapping[str, Any]) -> dict[str, Any]:
+def workload_without_window(workload: Mapping[str, Any]) -> dict[str, Any]:
     """Development and formal runs may have different budgets, not different traffic."""
     result = dict(workload)
     if isinstance(phases := workload.get("phases"), list):
@@ -1454,6 +1485,17 @@ def _workload_without_window(workload: Mapping[str, Any]) -> dict[str, Any]:
             if not is_warmup_phase(phase)
         ]
     return result
+
+
+def _baseline_workload_error(state: Mapping[str, Any], workload: Mapping[str, Any]) -> str | None:
+    baseline = state.get("baseline_workload")
+    if baseline is None:
+        return None
+    if not isinstance(baseline, Mapping):
+        return "Invalid baseline_workload in loop_state"
+    if diffs := _diff_workload_maps(baseline, workload_without_window(workload)):
+        return f"export.workload differs from the case baseline: {'; '.join(diffs)}"
+    return None
 
 
 def _verify_export_workload(
@@ -1479,8 +1521,8 @@ def _verify_export_workload(
     errs.extend(spec_errs)
     observed = actual
     if trial is not None:
-        req_wl = _workload_without_window(req_wl)
-        observed = _workload_without_window(actual)
+        req_wl = workload_without_window(req_wl)
+        observed = workload_without_window(actual)
     for k, exp_val in req_wl.items():
         if k not in observed:
             errs.append(
@@ -1549,9 +1591,11 @@ def verify_formal_contract(
     v.extend(wl_errs)
     bench = as_dict(spec.get("benchmark"))
     wcfg = as_dict(bench.get("formal_window_spec"))
-    sd_k = ("user_confirmed_short_drill", "allow_short_window_drill")
-    sd_srcs = [s for s in (run_invocation, bench, wcfg) if isinstance(s, dict)]
-    allow_short = user_confirmed_short_drill or any(s.get(k) for s in sd_srcs for k in sd_k)
+    allow_short = user_confirmed_short_drill is True or any(
+        source.get(key) is True
+        for source in (bench, wcfg)
+        for key in ("user_confirmed_short_drill", "allow_short_window_drill")
+    )
     rc_a, em = getattr(export, "request_count", None), getattr(export, "metrics", None)
     obs_rc = rc_a if isinstance(rc_a, int) and not isinstance(rc_a, bool) and rc_a >= 0 else None
     if obs_rc is None and isinstance(em, Mapping):
@@ -1716,15 +1760,11 @@ def resolve_task_requirements(
             or _requires_tau_from_obj(wr_acc)
         ):
             req_tau = True
-        wm_px = _extract_pixelwise_flag(task)
-        wr_px = _extract_pixelwise_flag(wr)
-        if wm_px is False or wr_px is False:
-            task_px = False
-        elif wm_px is True or wr_px is True:
-            task_px = True
-        else:
-            task_px = False
-        all_px = all_px and task_px
+        all_px = (
+            all_px
+            and as_dict(task).get("pixelwise_exact") is True
+            and _extract_pixelwise_flag(wr) is not False
+        )
     return {"requires_natural_tau": req_tau, "pixelwise_exact": all_px}
 
 
@@ -1746,28 +1786,22 @@ def _collect_s3_task_ids(
     return list(dict.fromkeys(ids))
 
 
-def _verify_pixelwise_exact_match(amin: Path, fbase: Path) -> list[str]:
-    crecs, cerrs = _load_jsonl(amin)
-    brecs, berrs = _load_jsonl(fbase)
-    if cerrs or berrs:
-        return cerrs + berrs
-    cm = {q: r for r in crecs if (q := _qid(r))}
-    bm = {q: r for r in brecs if (q := _qid(r))}
-    paired = sorted(set(cm) & set(bm))
-    if not paired:
-        return ["pixelwise_exact: no paired question_id overlap with frozen_base"]
+def _verify_pixelwise_exact_match(
+    cm: dict[str, dict[str, Any]], bm: dict[str, dict[str, Any]]
+) -> list[str]:
+    """Compare the same validated, locked pairs used for accuracy."""
     bad: list[str] = []
-    for q in paired:
-        ct, bt = cm[q].get("raw_token_ids"), bm[q].get("raw_token_ids")
+    for q, candidate in cm.items():
+        ct, bt = candidate.get("raw_token_ids"), bm[q].get("raw_token_ids")
         if isinstance(ct, list) and isinstance(bt, list) and ct and bt:
             ok = ct == bt
         else:
-            cx = re.sub(r"\s+", " ", str(cm[q].get("response_text") or "").strip())
+            cx = re.sub(r"\s+", " ", str(candidate.get("response_text") or "").strip())
             bx = re.sub(r"\s+", " ", str(bm[q].get("response_text") or "").strip())
             ok = cx == bx
         if not ok:
             bad.append(q)
-    return [f"pixelwise_exact mismatch {len(bad)}/{len(paired)}: {bad[:5]}"] if bad else []
+    return [f"pixelwise_exact mismatch {len(bad)}/{len(cm)}: {bad[:5]}"] if bad else []
 
 
 def verify_accuracy_gates(
@@ -1820,26 +1854,24 @@ def verify_accuracy_gates(
         wr_acc = as_dict(wr.get("accuracy_min_summary"))
         req_tau = req_tau or any(_requires_tau_from_obj(o) for o in (wm, wr, wr_acc, pol))
         wr_px = _extract_pixelwise_flag(wr)
-        wm_px = _extract_pixelwise_flag(wm)
+        wm_px = wm.get("pixelwise_exact") if wm is not None else pixelwise_exact
         if wm_px is False and (wr_px is True or pixelwise_exact is True):
             return _acc(emode, ["worker_result pixelwise_exact=True overrides wave_manifest False"])
-        px_vals = [x for x in (wm_px, pixelwise_exact, wr_px) if x is not None]
-        eff_px = bool(px_vals) and all(px_vals)
+        eff_px = wm_px is True and pixelwise_exact is not False and wr_px is not False
         amin = rp / "accuracy_min.jsonl"
         if not amin.is_file():
             if eff_px:
                 return _acc(emode, [], cand_acc=1.0)
             return _acc(emode, ["pixelwise_exact=False but accuracy_min.jsonl missing"])
-        pkw = {"is_full": False, "requires_natural_tau": req_tau}
-        res = verify_paired_accuracy(amin, fbase, lock, pol, **pkw)
-        if (
-            eff_px is True
-            and fbase is not None
-            and (px_errs := _verify_pixelwise_exact_match(amin, fbase))
-        ):
-            res.violations.extend(px_errs)
-            res.passed, res.gate_code = False, _G14
-        return res
+        return verify_paired_accuracy(
+            amin,
+            fbase,
+            lock,
+            pol,
+            is_full=False,
+            requires_natural_tau=req_tau,
+            pixelwise_exact=eff_px,
+        )
     if mode == "s3_gate":
         hm = _load_obj(rp / "handoff_manifest.json")[0]
         wpath = rp.parent / "wave_manifest.json"
@@ -2037,7 +2069,17 @@ def _verify_module_bench(
     if any((rp / name).is_symlink() for name in ("worker_result.json", "launch_delta.json")):
         v.append("module report and launch delta must be original files")
     wm_t = _load_wave_task(rp, wr)
-    leased_ns = [str(x).strip() for x in leased_nodes if str(x).strip()] if leased_nodes else None
+    # A later round may reuse the task ID and overwrite the live dispatch envelope.
+    attempt = _resolve_frozen_attempt_entry(rp.parent, loop_state)
+    record = SS.module_outcome(attempt[1], rp.name) if attempt else {}
+    if "result_commit_sha" in record:
+        _chk_eq(wr.get("base_commit_sha"), record.get("base_commit_sha"), "worker base changed", v)
+        _chk_eq(commit_c, record["result_commit_sha"], "worker result_commit_sha changed", v)
+        try:
+            verify_frozen_artifact(record, "launch_delta_sha256", rp / "launch_delta.json")
+        except C.GateError as exc:
+            v.append(exc.detail)
+    leased_ns = record.get("nodes", leased_nodes)
     if leased_ns is None:
         env_p = cp / "dispatches" / f"{rp.name}_prompt.md"
         if env_p.is_file():
@@ -3009,6 +3051,7 @@ def _evaluate_s3_selection_impl(
     seen_bench_ids: dict[str, str] = {}
     ref_workload: dict[str, Any] | None = None
     ref_workload_rid = ""
+    ref_warmup = 0
     prev_trial_ts: float | None = None
 
     a_trials: list[dict[str, Any]] = []
@@ -3136,16 +3179,12 @@ def _evaluate_s3_selection_impl(
         exp_ri = as_dict(raw_payload.get("run_info"))
 
         for src_name, src_map in (("metadata", exp_meta), ("run_info", exp_ri)):
-            ec = src_map.get("commit_sha") or src_map.get("commit_c")
-            if (
-                isinstance(ec, str)
-                and ec.strip()
-                and (not _HEX40.match(ec.strip()) or ec.strip().lower() != csha)
-            ):
-                raise C.GateError(
-                    _G15,
-                    f"{lbl} export {src_name} commit={ec!r} != trial commit_sha={csha}",
-                )
+            for key in ("commit_sha", "commit_c"):
+                ec = src_map.get(key)
+                if ec is not None and str(ec).strip().lower() != csha:
+                    raise C.GateError(
+                        _G15, f"{lbl} export {src_name}.{key}={ec!r} != trial commit_sha={csha}"
+                    )
         workload_sources.extend(
             ((lbl, tr), (f"{lbl}.metadata", exp_meta), (f"{lbl}.input_config", exp_ic))
         )
@@ -3154,6 +3193,14 @@ def _evaluate_s3_selection_impl(
             raise C.GateError(_G15, "; ".join(wl_errs))
         if ref_workload is None:
             ref_workload, ref_workload_rid = trial_wl, rid
+            ref_warmup = parsed.warmup_request_count
+        elif bool(parsed.warmup_request_count) != bool(ref_warmup):
+            # Timed warmup may complete different numbers of requests, but cannot mix cold and warm.
+            raise C.GateError(
+                _G15,
+                f"{lbl} warmup_request_count={parsed.warmup_request_count} conflicts with "
+                f"{ref_workload_rid!r} ({ref_warmup})",
+            )
         elif wl_diffs := _diff_workload_maps(ref_workload, trial_wl):
             raise C.GateError(
                 _G15,
@@ -3243,6 +3290,10 @@ def _evaluate_s3_selection_impl(
         else:
             sweep_groups.setdefault(t_key, []).append(verified_item)
 
+    # All trials share one workload; compare it with the first trusted formal run only once.
+    assert ref_workload is not None
+    if error := _baseline_workload_error(loop_state, ref_workload):
+        raise C.GateError(_G15, error)
     # Hash the common normalized export, never a hand-written trial identifier.
     workload_sha = SS.canonical_digest(ref_workload)
     for name, source in workload_sources:
@@ -3791,7 +3842,7 @@ def verify_formal_measurement_only(
             if pool is not None and not C.json_equal(pool, point.get("pool_config")):
                 v.append("formal pool_config differs from S3 locked_operating_point")
         diffs = _diff_workload_maps(
-            _workload_without_window(selection.workload), _workload_without_window(fres.workload)
+            workload_without_window(selection.workload), workload_without_window(fres.workload)
         )
         if diffs:
             v.append(f"formal export.workload differs from S3: {'; '.join(diffs)}")
@@ -3815,9 +3866,26 @@ def verify_bundle(
         return _verify_s3_gate(rp, spec, loop_state, cp)
     if mode != "formal_e2e":
         raise ValueError(f"Unsupported verify_bundle mode: {mode!r}")
-    mres = verify_formal_measurement_only(rp, spec)
+    # Standalone exports have no frozen attempt. Case S4 replays must use the same S3 as the daemon.
+    attempt = _resolve_frozen_attempt_entry(rp, loop_state) if rp.name == "s4_run" else None
+    if attempt:
+        key, frozen = attempt
+        selection = _verify_s3_gate(rp.parent / "s3_bundle", spec, loop_state, cp)
+        if not selection.passed:
+            return selection
+        mres = verify_formal_measurement_only(
+            rp,
+            spec,
+            expected_run_id=f"{cp.name}_{key}_s4",
+            selection=selection,
+            locked_point=frozen.get("locked_operating_point"),
+        )
+    else:
+        mres = verify_formal_measurement_only(rp, spec)
     v, commit_c, exp_dev = list(mres.violations), mres.commit_c, mres.physical_device_count
-    gate = _G15 if not mres.passed else None
+    if not attempt and (error := _baseline_workload_error(loop_state, mres.workload)):
+        v.append(error)
+    gate = _G15 if v else None
     if (rp / "audit_receipt.json").is_file():
         akw = {"expected_commit": commit_c or None, "require_receipt": True}
         ares = verify_audit_and_commit_binding(rp, **akw)
@@ -3937,54 +4005,3 @@ def _inspect_sla_tiers(
 def evaluate_sla_tiers(metrics: Mapping[str, Any], spec: Mapping[str, Any]) -> bool:
     """Single-source SLA evaluator with canonical unit conversion and fail-closed missing metrics."""
     return _inspect_sla_tiers(metrics, spec)[0]
-
-
-def recover_uncommitted_export(
-    run_dir: Path, case_dir: Path, spec: dict[str, Any], loop_state: dict[str, Any]
-) -> dict[str, Any] | None:
-    """Recover a valid completed formal export that exited before ledger append."""
-    rp, cp = Path(run_dir), Path(case_dir)
-    res = verify_formal_measurement_only(rp, spec)
-    if not res.passed:
-        return None
-    ri = _load_obj(rp / "run_invocation.json")[0] or {}
-    is_y0, sla_ok = rp.name == "y0_run", evaluate_sla_tiers(res.metrics, spec)
-    tps = float(res.metrics.get("tok_s_per_unit", 0.0))
-    ap, asha = rp / "audit_receipt.json", None
-    if is_y0:
-        av, etype = "Y0_EXEMPT", "Y0_BASELINE"
-    elif ap.is_file():
-        asha, ad = _sha256(ap), _load_obj(ap)[0]
-        raw_v = ad.get("verdict") if ad else None
-        av = raw_v.strip().upper() if isinstance(raw_v, str) else "PENDING_AUDIT"
-        if av == "PASS":
-            ares = verify_audit_and_commit_binding(
-                rp, expected_commit=res.commit_c or None, require_receipt=True
-            )
-            if not ares.passed:
-                av = "PENDING_AUDIT"
-        et_m = {"PASS": "S4_FORMAL_PASS", "REJECT": "S4_FORMAL_REJECTED"}
-        etype = et_m.get(av, "S4_FORMAL_PENDING_AUDIT")
-    else:
-        av, etype = "PENDING_AUDIT", "S4_FORMAL_PENDING_AUDIT"
-    bc, wt = as_dict(loop_state.get("best_champion")), as_dict(loop_state.get("working_trunk"))
-    pbest = float(bc["tok_s_per_unit"]) if _num(bc.get("tok_s_per_unit")) else None
-    ok_c = is_y0 or (ap.is_file() and av == "PASS")
-    new_champ = ok_c and sla_ok and (pbest is None or tps > pbest)
-    try:
-        rel_dir = str(rp.resolve().relative_to(cp.resolve()))
-    except ValueError:
-        rel_dir = str(rp)
-    rnd = int(ri.get("round", 0 if is_y0 else loop_state.get("current_round", 0)))
-    att = int(ri.get("attempt", 0 if is_y0 else loop_state.get("current_attempt", 0)))
-    cid = str(spec.get("case_id") or loop_state.get("case_id") or cp.name)
-    rid = str(ri.get("run_id") or f"recovered_{rp.name}")
-    bsha = wt["commit"] if isinstance(wt.get("commit"), str) else None
-    k1 = "schema_version run_id case_id entry_type round attempt commit_sha base_trunk_sha"
-    k2 = "is_new_champion tok_s_per_unit physical_device_count sla_satisfied formal_metrics"
-    k3 = "accuracy_score audit_verdict audit_receipt_sha256 run_dir recorded_at recovered_from_raw"
-    v1 = ("rsi.e2e_ledger_entry.v1", rid, cid, etype, rnd, att, res.commit_c or None, bsha)
-    v2 = (new_champ, tps, res.physical_device_count, sla_ok, res.metrics)
-    acc_s, now = float(ri.get("accuracy_score", 0.0)), datetime.now(UTC).isoformat()
-    v3 = (acc_s, av, asha, rel_dir, now, True)
-    return dict(zip(f"{k1} {k2} {k3}".split(), (*v1, *v2, *v3), strict=True))

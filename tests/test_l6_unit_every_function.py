@@ -2513,6 +2513,7 @@ class TestOpenaiAccuracyHarnessUnit:
             ("full", "questions", None),
             ("min", "dataset", "question"),
             ("min", "questions", "candidate"),
+            ("min", "questions", "duplicate"),
             ("min", "questions", "baseline"),
             ("full", "questions", "candidate"),
         ],
@@ -2539,6 +2540,8 @@ class TestOpenaiAccuracyHarnessUnit:
             else:
                 lock[source] = path
         candidates = [r for r in rows if r["question_id"] in expected]
+        if missing == "duplicate":
+            candidates.append(candidates[-1] | {"response_text": "wrong"})
         base = write_jsonl(tmp_path / "base.jsonl", rows[:-1] if missing == "baseline" else rows)
         cand = write_jsonl(
             tmp_path / "cand.jsonl", candidates[:-1] if missing == "candidate" else candidates
@@ -2562,7 +2565,7 @@ class TestOpenaiAccuracyHarnessUnit:
             ]
         )
         result = read_json(summary)
-        answered = expected[:-1] if missing in ("candidate", "question") else expected
+        answered = expected[:-1] if missing in ("candidate", "question", "duplicate") else expected
         assert [r["question_id"] for r in read_jsonl(out)] == answered
         assert result["total_questions"] == len(expected)
         assert result["evaluated_questions"] == result["candidate_correct"] == len(answered)
@@ -2576,6 +2579,39 @@ class TestOpenaiAccuracyHarnessUnit:
             == gate.gate_code
             == (C.G14_ACCURACY_OR_TAU_FAILED if missing else None)
         )
+
+    def test_default_offline_output_cannot_dilute_min_subset(self, tmp_path: Path) -> None:
+        lock = build_subset_lock(full_count=8, min_count=4, long_ctx_count=0)
+        ids = lock["full_question_ids"]
+        base = write_jsonl(
+            tmp_path / "base.jsonl", make_accuracy_records(lock, correct_ids=set(ids[:6]))
+        )
+        rows = make_accuracy_records(lock, correct_ids=set(ids[:2] + ids[4:]))
+        for row, key in zip(rows[:2], ("answer", "prediction"), strict=True):
+            row[key], row["response_text"] = row["response_text"], "Explanation follows the answer."
+        out = tmp_path / "accuracy_min.jsonl"
+        assert (
+            oah.main(
+                [
+                    "--subset-lock",
+                    str(_write_json(tmp_path / "lock.json", lock)),
+                    "--baseline-jsonl",
+                    str(base),
+                    "--candidates-jsonl",
+                    str(write_jsonl(tmp_path / "source.jsonl", rows)),
+                    "--out-jsonl",
+                    str(out),
+                    "--out-summary",
+                    str(tmp_path / "summary.json"),
+                ]
+            )
+            == 0
+        )
+        full = V.verify_paired_accuracy(out, base, lock, {}, is_full=True)
+        assert full.passed and full.cand_acc == full.base_acc == 0.75
+        minimum = V.verify_paired_accuracy(out, base, lock, {}, is_full=False)
+        assert minimum.gate_code == C.G14_ACCURACY_OR_TAU_FAILED
+        assert (minimum.base_acc, minimum.cand_acc) == (1.0, 0.5)
 
     def test_parse_bool_gold_load_dataset_and_grade(self, tmp_path: Path) -> None:
         # _parse_bool
@@ -2594,7 +2630,7 @@ class TestOpenaiAccuracyHarnessUnit:
         # _load_dataset: jsonl lock, list lock, dict lock with gold_labels, dataset_path, --dataset, neither
         def load(dataset, lock):
             errors = []
-            questions, count = oah._load_dataset(dataset, lock, "sampled_eval", errors)
+            questions, count, _ = oah._load_dataset(dataset, lock, "sampled_eval", errors)
             assert not errors and len(questions) == count
             return questions
 
@@ -3798,9 +3834,7 @@ class TestVerifierRemainingUnit:
         assert bad_res.gate_code == C.G14_ACCURACY_OR_TAU_FAILED
         assert any("kendall_tau" in msg for msg in bad_res.violations)
 
-    def test_verify_pixelwise_exact_match_direct_and_via_accuracy_gates(
-        self, case_dir: Path
-    ) -> None:
+    def test_verify_pixelwise_exact_match_via_accuracy_gates(self, case_dir: Path) -> None:
         lock = build_subset_lock(full_count=10, min_count=8, long_ctx_count=2)
         _write_json(case_dir / "accuracy_subset_lock.json", lock)
         base_recs = make_accuracy_records(lock)
@@ -3811,20 +3845,23 @@ class TestVerifierRemainingUnit:
         spec = build_case_spec(case_id=case_dir.name)
         ls = build_loop_state(case_id=case_dir.name, y0_status=C.Y0_READY)
 
-        # Direct edge cases: missing file & disjoint question_ids
-        assert V._verify_pixelwise_exact_match(run_dir / "absent.jsonl", fbase)
+        def check(path):
+            return V.verify_paired_accuracy(
+                path, fbase, lock, {}, is_full=False, pixelwise_exact=True
+            )
+
+        assert not check(run_dir / "absent.jsonl").passed
         disjoint = write_jsonl(
             run_dir / "disjoint.jsonl",
             [{"question_id": "other_q", "response_text": "hi", "decode_tokens": 4}],
         )
-        assert any(
-            "no paired question_id" in e for e in V._verify_pixelwise_exact_match(disjoint, fbase)
-        )
+        assert not check(disjoint).passed
 
-        # 1. Exact token match -> passes both direct helper and verify_accuracy_gates
+        # Only locked pairs count, including for exact token checks.
         min_recs = [dict(r) for r in base_recs[:8]]
+        min_recs.append(base_recs[-1] | {"raw_token_ids": [999]})
         amin = write_jsonl(run_dir / "accuracy_min.jsonl", min_recs)
-        assert V._verify_pixelwise_exact_match(amin, fbase) == []
+        assert check(amin).passed
         res_ok = V.verify_accuracy_gates(
             run_dir, spec, ls, mode="module_bench", case_dir=case_dir, pixelwise_exact=True
         )
@@ -3835,7 +3872,7 @@ class TestVerifierRemainingUnit:
         tok_diff = [dict(r) for r in min_recs]
         tok_diff[0] = {**tok_diff[0], "raw_token_ids": [999, 998, 997]}
         write_jsonl(amin, tok_diff)
-        errs_tok = V._verify_pixelwise_exact_match(amin, fbase)
+        errs_tok = check(amin).violations
         assert len(errs_tok) == 1 and "pixelwise_exact mismatch 1/8" in errs_tok[0]
         res_tok = V.verify_accuracy_gates(
             run_dir, spec, ls, mode="module_bench", case_dir=case_dir, pixelwise_exact=True
@@ -3854,7 +3891,7 @@ class TestVerifierRemainingUnit:
             "response_text": "  " + cand_no_tok[0]["response_text"].replace(" ", "   ") + " \n",
         }
         write_jsonl(amin, cand_no_tok)
-        assert V._verify_pixelwise_exact_match(amin, fbase) == []
+        assert check(amin).passed
 
         # Different response_text (still gold-correct via predicted_answer) -> G14 mismatch
         cand_no_tok[0] = {

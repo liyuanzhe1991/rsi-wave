@@ -8,6 +8,7 @@ purely locally inside `FakeClusterHarness` (zero cluster / SSH / network access)
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import time
 from pathlib import Path
@@ -346,6 +347,7 @@ def test_l3_s1_unimplemented_model_defers_base_to_bringup(tmp_path: Path) -> Non
 
     ls_after_s1 = read_json(harness.case_dir / "loop_state.json")
     assert ls_after_s1["y0_status"] == Y0_NOT_RUNNABLE
+    assert "baseline_workload" not in ls_after_s1
     assert ls_after_s1["best_champion"] is None
     assert ls_after_s1["working_trunk"] is None
 
@@ -422,6 +424,7 @@ def test_l3_s1_unimplemented_model_defers_base_to_bringup(tmp_path: Path) -> Non
     ls_final = read_json(harness.case_dir / "loop_state.json")
     assert ls_final["y0_status"] == Y0_READY
     assert ls_final["best_champion"]["tok_s_per_unit"] == pytest.approx(85.0, rel=1e-4)
+    assert ls_final["baseline_workload"]["streaming"] is True
     # Historical bringup still uses gold, not its own subsequently promoted reference.
     replay = verifier.verify_bundle(
         s3_out.s3_bundle_dir, spec, ls_final, mode="s3_gate", case_dir=harness.case_dir
@@ -849,8 +852,10 @@ def test_l3_s3_sizing_miscalibration_fallback_to_sweep(tmp_path: Path) -> None:
         assert not (read_json(root_model_path).get("calibration_residuals") or [])
 
     board = read_json(harness.case_dir / "board_state.json")
-    assert board["s3_sizing_reconciliation"]["sweep_triggered"] is True
-    assert board["s3_sizing_reconciliation"]["selected_concurrency"] == 16
+    recon = board["s3_sizing_reconciliation"]
+    assert recon["sweep_triggered"] is True
+    assert (recon["recommended_concurrency"], recon["measured_tok_s_per_unit"]) == (24, 132)
+    assert (recon["selected_concurrency"], recon["selected_tok_s_per_unit"]) == (16, 149)
 
     # Observation 2: Complete Round 1 S4 (verifying actual S4 config uses C=16) and advance into Round 2 S2/S3
     s4_r1 = asyncio.run(
@@ -901,65 +906,34 @@ def test_l3_counter_evidence_and_brief_routing(tmp_path: Path) -> None:
     assert ROLE_SIZING not in COUNTER_EVIDENCE_ROLES
     assert {ROLE_PROFILER, ROLE_WORKER, ROLE_E2E} == set(COUNTER_EVIDENCE_ROLES)
 
-    harness, spec, loop_state, hooks = _init_harness_case(tmp_path, "case_tc32")
-    ce_r1 = {
-        "has_regression_or_anomaly": True,
-        "hypothesis_challenged": "kv_cache_fits_single_pool",
-        "observations": ["Observed memory pressure 18% above architectural estimate"],
-        "evidence_paths": ["rounds/r1/attempt_1/module_runs/r1_a1_t01/engine_logs/engine.log"],
-    }
-    ce_r2 = {
-        "has_regression_or_anomaly": True,
-        "hypothesis_challenged": "allreduce_overlaps_gemm",
-        "observations": ["Profiler trace shows 34% communication stall on inter-node boundary"],
-        "evidence_paths": ["rounds/r2/attempt_1/module_runs/r2_a1_t01/engine_logs/huge_trace.log"],
-    }
-    harness.counter_evidences = [ce_r1, ce_r2]
+    harness, _, _, hooks = _init_harness_case(tmp_path, "case_tc32")
+    ce_r1 = {"kv_cache_fits_single_pool": {"observed_excess_pct": 18}}
+    ce_r2 = {"allreduce_overlaps_gemm": {"stall_pct": 34}}
+    harness.counter_evidences = [
+        ce_r1,
+        ce_r2,
+        {"has_regression_or_anomaly": False, "observations": []},
+    ]
+    args = (harness.case_dir, harness.repo_root, harness.seal_root)
 
-    asyncio.run(
-        daemon.run_s1_prepare(
-            harness.case_dir,
-            spec,
-            loop_state,
-            repo_root=harness.repo_root,
-            seal_root=harness.seal_root,
-            hooks=hooks,
-        )
-    )
+    def advance(steps: int) -> None:
+        asyncio.run(daemon.run_case_daemon(*args, hooks=hooks, max_steps=steps))
 
-    # Round 1: worker emits ce_r1 with tiny logs (< 16KB)
-    asyncio.run(
-        daemon.run_s2_wave(
-            harness.case_dir,
-            1,
-            1,
-            s2_mode=S2_MODE_DEV_OPT,
-            repo_root=harness.repo_root,
-            seal_root=harness.seal_root,
-            hooks=hooks,
+    def check_review(prefix: str, role: str, findings: dict[str, Any]) -> Path:
+        review = next(i for i in harness.invocations if i.task_id == f"{prefix}_architect_review")
+        text = review.prompt_text.split("Inline Context Summary", 1)[1]
+        summary = json.JSONDecoder().raw_decode(text.lstrip())[0]
+        tid = f"{prefix}_t01"
+        report = next(
+            p for p in _required_input_paths(review.envelope_path) if p.parent.name == tid
         )
-    )
-    s3_r1 = asyncio.run(
-        daemon.run_s3_integrate_and_select(
-            harness.case_dir,
-            1,
-            1,
-            repo_root=harness.repo_root,
-            seal_root=harness.seal_root,
-            hooks=hooks,
-        )
-    )
-    asyncio.run(
-        daemon.run_formal_bench(
-            harness.case_dir,
-            1,
-            1,
-            s3_r1.s3_bundle_dir,
-            repo_root=harness.repo_root,
-            seal_root=harness.seal_root,
-            hooks=hooks,
-        )
-    )
+        assert summary["counter_evidences"] == [
+            findings | {"result_path": str(report), "task_id": tid, "role": role}
+        ]
+        return report
+
+    advance(4)
+    worker = check_review("r1_a1", ROLE_WORKER, ce_r1)
 
     # Verify sizing role counter_evidence is ignored by _collect_round_context_payload
     fake_sizing_dir = (
@@ -979,17 +953,8 @@ def test_l3_counter_evidence_and_brief_routing(tmp_path: Path) -> None:
 
     # Round 2 S2 (Scenario A: <=16KB -> inline directly to architect, NO io_scribe!)
     harness.worker_task_role = ROLE_PROFILER
-    s2_r2 = asyncio.run(
-        daemon.run_s2_wave(
-            harness.case_dir,
-            2,
-            1,
-            s2_mode=S2_MODE_DEV_OPT,
-            repo_root=harness.repo_root,
-            seal_root=harness.seal_root,
-            hooks=hooks,
-        )
-    )
+    advance(1)
+    profiler = check_review("r2_a1", ROLE_PROFILER, ce_r2)
     assert not any(r.task_id == "r2_a1_io_scribe" for r in harness.invocations)
     assert not (
         harness.case_dir / "rounds" / "r2" / "attempt_1" / "round_context_brief.md"
@@ -999,9 +964,13 @@ def test_l3_counter_evidence_and_brief_routing(tmp_path: Path) -> None:
     assert arch_r2.prompt_text is not None
     assert "kv_cache_fits_single_pool" in arch_r2.prompt_text
     assert "SIZING_MUST_BE_IGNORED" not in arch_r2.prompt_text
+    assert worker in _required_input_paths(arch_r2.envelope_path)
+    assert fake_sizing_dir / "worker_result.json" not in _required_input_paths(
+        arch_r2.envelope_path
+    )
 
     # Pure profiler wave produces zero code commits, so S2 stays in S2_OPTIMIZE (attempt 2).
-    assert s2_r2.approved_task_ids == []
+    assert read_json(harness.case_dir / "loop_state.json")["current_attempt"] == 2
     huge_log = (
         harness.case_dir
         / "rounds"
@@ -1018,17 +987,7 @@ def test_l3_counter_evidence_and_brief_routing(tmp_path: Path) -> None:
 
     # Round 2 Attempt 2 S2 (Scenario B: >16KB -> triggers zero-memory io_scribe -> round_context_brief.md)
     harness.worker_task_role = ROLE_WORKER
-    asyncio.run(
-        daemon.run_s2_wave(
-            harness.case_dir,
-            2,
-            2,
-            s2_mode=S2_MODE_DEV_OPT,
-            repo_root=harness.repo_root,
-            seal_root=harness.seal_root,
-            hooks=hooks,
-        )
-    )
+    advance(1)
     scribe_r2 = next((r for r in harness.invocations if r.task_id == "r2_a2_io_scribe"), None)
     assert scribe_r2 is not None
     assert scribe_r2.role == ROLE_IO_SCRIBE
@@ -1036,7 +995,7 @@ def test_l3_counter_evidence_and_brief_routing(tmp_path: Path) -> None:
     # Verify io_scribe envelope ITSELF received the counter_evidence & worker_result.json path (#7763549380)!
     assert scribe_r2.prompt_text is not None
     assert "allreduce_overlaps_gemm" in scribe_r2.prompt_text
-    assert "r2_a1_t01/worker_result.json" in scribe_r2.prompt_text
+    assert profiler in _required_input_paths(scribe_r2.envelope_path)
 
     brief_path = harness.case_dir / "rounds" / "r2" / "attempt_2" / "round_context_brief.md"
     assert brief_path.is_file()
@@ -1045,7 +1004,9 @@ def test_l3_counter_evidence_and_brief_routing(tmp_path: Path) -> None:
     assert "worker_result.json" in brief_text
 
     arch_r2_a2 = next(r for r in harness.invocations if r.task_id == "r2_a2_architect_plan")
-    assert arch_r2_a2.prompt_text is not None and "round_context_brief.md" in arch_r2_a2.prompt_text
+    assert {profiler, brief_path} <= _required_input_paths(arch_r2_a2.envelope_path)
+    review = next(i for i in harness.invocations if i.task_id == "r2_a2_architect_review")
+    assert '"counter_evidences": []' in review.prompt_text
 
 
 # ---------------------------------------------------------------------------
@@ -1473,6 +1434,7 @@ def test_l3_s4_crash_and_auditor_reject_route_to_debug_fix(
     "change",
     [
         "none",
+        "both",
         "length",
         "dataset",
         "generation",
@@ -1485,7 +1447,9 @@ def test_l3_s4_crash_and_auditor_reject_route_to_debug_fix(
         "warmup_cli",
     ],
 )
-def test_s4_measures_selected_deployment_and_workload(tmp_path: Path, change: str) -> None:
+def test_s4_measures_selected_deployment_and_workload(
+    tmp_path: Path, change: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     h, spec, _, hooks = _init_harness_case(tmp_path, change)
     attempt = h.case_dir / "rounds/r1/attempt_1"
     bundle, run = attempt / "s3_bundle", attempt / "s4_run"
@@ -1524,10 +1488,11 @@ def test_s4_measures_selected_deployment_and_workload(tmp_path: Path, change: st
 
     def measure(**kw: Any) -> Any:
         result = formal(**kw)
-        if kw["run_dir"] == run:
-            data = read_json(raw)
-            ic = data["input_config"]
-            ic["datasets"] = [ds]
+        export = kw["run_dir"] / "client_raw/profile_export_aiperf.json"
+        data = read_json(export)
+        ic = data["input_config"]
+        ic["datasets"] = [ds]
+        if export == raw:
             ic["phases"][0]["grace_period"] = 180
             if change in {"length", "recovered"}:
                 ic["datasets"] = [ds | {"prompt_tokens_mean": 1024}]
@@ -1555,7 +1520,8 @@ def test_s4_measures_selected_deployment_and_workload(tmp_path: Path, change: st
                         run / name,
                         read_json(run / name) | {"physical_device_count": h.devices_per_node},
                     )
-            write_json(raw, data)
+        write_json(export, data)
+        if export == raw:
             digests.append(sha256_file(raw))
             if change == "recovered":
                 raise _SimulatedInterrupt()
@@ -1570,15 +1536,30 @@ def test_s4_measures_selected_deployment_and_workload(tmp_path: Path, change: st
             )
         ).final_stage
 
-    assert advance(3) == S4_FORMAL
-    before = read_json(h.case_dir / "loop_state.json")
-    if change == "recovered":
-        with pytest.raises(_SimulatedInterrupt):
-            advance(1)
     assert advance(1) == S2_OPTIMIZE
-    assert digests == [sha256_file(raw)]
+    before = read_json(h.case_dir / "loop_state.json")
+    if change == "both":
+        # S3 and S4 still agree with each other, but not with the measured Y0.
+        ds["prompt_tokens_mean"] //= 2
+        assert advance(2) == S2_OPTIMIZE
+        assert not digests
+    else:
+        assert advance(2) == S4_FORMAL
+        if change == "recovered":
+            with pytest.raises(_SimulatedInterrupt):
+                advance(1)
+        assert advance(1) == S2_OPTIMIZE
+        assert digests == [sha256_file(raw)]
+        monkeypatch.setattr(rsi_cli, "_repo_root", lambda: h.repo_root)
+        capsys.readouterr()
+        rc = rsi_cli.main(
+            ["verify-bundle", "--case", h.case_id, "--mode", "formal_e2e", "--dir", str(run)]
+        )
+        replay = json.loads(capsys.readouterr().out)
+        assert rc == (0 if change == "none" else 13), replay
+        assert replay["gate_code"] == (None if change == "none" else G15_FORMAL_CONTRACT_VIOLATION)
     assert sum(i.task_id == "r1_a1_failure_receipt" for i in h.invocations) == int(change != "none")
-    assert sum(not r["is_y0"] for r in h.s4_formal_runs) == 1
+    assert sum(not r["is_y0"] for r in h.s4_formal_runs) == int(change != "both")
     assert read_json(h.case_dir / "node_leases.json") == {}
     after = read_json(h.case_dir / "loop_state.json")
     assert after["formal_run_in_flight"] is None
@@ -1883,6 +1864,7 @@ def test_l3_formal_run_interrupted_30s_recovery_and_ledger(
         ls_c = read_json(harness_c.case_dir / "loop_state.json")
         assert ls_c["formal_run_in_flight"] is None
         assert ls_c["y0_status"] == Y0_READY
+        assert ls_c["baseline_workload"]["streaming"] is True
         assert state_store.load_node_leases(harness_c.case_dir) == {}
         assert _tree_sha256(harness_c.case_dir / "y0_run/client_raw") == raw_before
         if not boot_fix:

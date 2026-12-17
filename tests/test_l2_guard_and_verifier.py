@@ -847,18 +847,15 @@ def test_l2_verifier_short_window_reject_vs_user_confirmed_pass(
         submission_valid=False,
     )
 
-    spec_formal = build_case_spec(
-        case_id=case_id,
-        case_instance_id=case_instance_id,
-        duration_s=600,
-        user_confirmed_short_drill=False,
-    )
-    _assert_gate_blocked(
-        lambda: verifier.verify_bundle(
+    spec_formal = build_case_spec(case_id=case_id, case_instance_id=case_instance_id)
+    path = run_short / "run_invocation.json"
+    invocation = json.loads(path.read_text())
+    for permission in (False, "false", True):
+        path.write_text(json.dumps(invocation | {"user_confirmed_short_drill": permission}))
+        result = verifier.verify_bundle(
             run_short, spec_formal, loop_state, mode="formal_e2e", case_dir=case_dir
-        ),
-        G15_FORMAL_CONTRACT_VIOLATION,
-    )
+        )
+        assert not result.passed and result.gate_code == G15_FORMAL_CONTRACT_VIOLATION
 
     spec_drill = build_case_spec(
         case_id=case_id,

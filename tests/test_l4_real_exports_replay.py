@@ -1024,6 +1024,31 @@ def test_workload_cli_fills_missing_settings(tmp_path: Path, field: str) -> None
     assert workload["phases"][0]["grace_period"] == 180
 
 
+def test_latency_sla_uses_the_requested_statistic_and_metric(tmp_path: Path) -> None:
+    raw = _compact_real_export_copy()
+    raw["input_config"]["phases"].insert(0, {"kind": "warmup", "concurrency": 2})
+    token, chunk = "inter_token_latency", "inter_chunk_latency"
+    raw[token] = {"unit": "us", "sum": 60000, "count": 10, "p50": 4000}
+    raw[chunk] = {"unit": "ms", "p50": 10}
+
+    def meets(metric: str, limit: float) -> bool:
+        spec = {"sla_tiers": [{"metric": metric, "threshold": limit, "op": "<="}]}
+        return verifier.evaluate_sla_tiers(export.metrics, spec)
+
+    for drop in (None, token, chunk):
+        write_json(
+            tmp_path / "profile_export_aiperf.json", {k: v for k, v in raw.items() if k != drop}
+        )
+        export = aiperf.parse_aiperf_export(tmp_path, physical_device_count=8)
+        assert export.concurrency == 8
+        assert not meets("inter_chunk_latency_avg_ms", 100)
+        assert not meets("inter_chunk_latency_p50_ms", 5)
+        assert meets("inter_chunk_latency_p50_ms", 10) == (drop != chunk)
+        assert meets("inter_token_latency_p50_ms", 10) == (drop != token)
+        assert not meets("inter_token_latency_avg_ms", 5)
+        assert meets("tpot_ms", 6) == (drop != token)
+
+
 def test_l4_aiperf_workload_missing_evidence_and_cli_shlex(tmp_path: Path) -> None:
     """Missing declarations stay omitted (no defaults/measured leaks); CLI evidence uses strict shlex."""
     from rsi.adapters import aiperf as aiperf_adapter
@@ -1108,6 +1133,16 @@ def test_l4_aiperf_workload_missing_evidence_and_cli_shlex(tmp_path: Path) -> No
 @pytest.mark.parametrize(
     ("case_name", "mutator"),
     [
+        (
+            "cli_vs_phase_concurrency",
+            lambda d: d["input_config"]["phases"][0].update(concurrency=4),
+        ),
+        (
+            "cli_repeated_concurrency",
+            lambda d: d["run_info"].update(
+                cli_command="aiperf profile --concurrency 8 --concurrency=4"
+            ),
+        ),
         (
             "cli_both_fixed_schedule",
             lambda d: d["run_info"].__setitem__(

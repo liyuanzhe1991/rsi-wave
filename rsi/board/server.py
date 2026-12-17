@@ -118,7 +118,7 @@ def _build_tasks(adir: Path | None, wm: dict[str, Any] | None) -> list[dict[str,
             rw = _rjson(mruns / tid / "worker_result.json") if mruns else None
             r, s = str(it.get("role") or "worker"), str(it.get("status") or "PENDING")
             row = _enrich(
-                tid, r, s, bool(it.get("pixelwise_exact")), rw if isinstance(rw, dict) else None
+                tid, r, s, it.get("pixelwise_exact") is True, rw if isinstance(rw, dict) else None
             )
             if desc := str(
                 it.get("title") or it.get("objective") or it.get("description") or ""
@@ -132,7 +132,7 @@ def _build_tasks(adir: Path | None, wm: dict[str, Any] | None) -> list[dict[str,
             if isinstance(wr := _rjson(ch / "worker_result.json"), dict):
                 seen.add(ch.name)
                 r, s = str(wr.get("role") or "worker"), str(wr.get("status") or "PASS")
-                out.append(_enrich(ch.name, r, s, bool(wr.get("pixelwise_exact")), wr))
+                out.append(_enrich(ch.name, r, s, wr.get("pixelwise_exact") is True, wr))
     return out
 
 
@@ -140,7 +140,7 @@ def _build_s3_recon(adir: Path | None) -> dict[str, Any]:
     res: dict[str, Any] = {"recommended_concurrency": 0, "abba_verified": False}
     res |= {"sweep_triggered": False, "probed_points": [], "selected_concurrency": 0}
     res |= {"sizing_error_pct": 0.0, "predicted_tok_s_per_unit": 0.0}
-    res |= {"measured_tok_s_per_unit": 0.0, "selection_method": ""}
+    res |= {"measured_tok_s_per_unit": 0.0, "selected_tok_s_per_unit": 0.0, "selection_method": ""}
     if adir is None:
         return res
     sr = _rjson(adir / "sizing_recommendation.json")
@@ -157,6 +157,10 @@ def _build_s3_recon(adir: Path | None) -> dict[str, Any]:
         res["selected_concurrency"] = _inum(abba.get("selected_concurrency"))
         res["sizing_error_pct"] = round(_num(abba.get("sizing_error_pct")), 3)
         res["measured_tok_s_per_unit"] = round(_num(abba.get("measured_tok_s_per_unit")), 4)
+        selected = abba.get("selected_tok_s_per_unit")
+        if selected is None and res["selected_concurrency"] == abba.get("concurrency"):
+            selected = res["measured_tok_s_per_unit"]
+        res["selected_tok_s_per_unit"] = round(_num(selected), 4)
         res["selection_method"] = str(abba.get("selection_method") or "")
         if isinstance(pts := abba.get("probed_points"), list):
             p_out = []

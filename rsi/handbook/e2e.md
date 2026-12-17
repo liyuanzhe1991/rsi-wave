@@ -47,7 +47,7 @@
 
 ### 3.2 `S3_INTEGRATE` 合流、验证与独立可核对 `trials` 实测
 1. **合流与标准化脚本组装**：
-   在独立合流工作树中按 `wave_manifest.json` 逐任务终态为 `APPROVED_FOR_S3` 的核准集合合并补丁与互斥 `launch_delta.json`，生成完整 40 位 `commit_c`（显式写入 `s3_bundle/handoff_manifest.json.commit_sha`，严禁以 `base_trunk` 顶替），编写幂等读取 10 个规范 `RSI_*` 环境变量的 `s3_bundle/engine_launch.sh` 与 `s3_bundle/client_bench.sh`：
+   在独立合流工作树中按 `wave_manifest.json` 逐任务终态为 `APPROVED_FOR_S3` 的核准集合，按已核验的 `result_commit_sha` 合并补丁与互斥 `launch_delta.json`（不以工作树当前 HEAD 代替），生成完整 40 位 `commit_c`（显式写入 `s3_bundle/handoff_manifest.json.commit_sha`，严禁以 `base_trunk` 顶替），编写幂等读取 10 个规范 `RSI_*` 环境变量的 `s3_bundle/engine_launch.sh` 与 `s3_bundle/client_bench.sh`：
    - **`RSI_HEALTH_ENDPOINTS_FILE` 强制交付契约**：同 3.1，写入所有实例基础 HTTP URL 的 JSON 数组并暴露清零与 `/metrics` 接口；
    - **运行点交接**：合流时尚未选点，不在脚本中固定并发或分池。正式运行时读取 `RSI_LOCKED_CONCURRENCY` 和 `RSI_LOCKED_POOL_CONFIG_JSON`，将实际生效配置写入 `RSI_EFFECTIVE_CONFIG_FILE`。`client_bench.sh` 按 3.1 的禁预热和原件归档要求执行。
 2. **`activation_proof` 集成复核**：
@@ -57,7 +57,7 @@
    - 当 `loop_state.y0_status == "NOT_RUNNABLE"` 且尚未建立 `frozen_base.jsonl` 时，按 `accuracy_subset_lock.json` 客观标准答案（Gold Labels）、最小解码长度与 `zlib` 复读率上限验收；
    - 当 `frozen_base.jsonl` 已存在时，与 `accuracy/frozen_base.jsonl` 执行逐题配对验收（不通过触发 `G14_ACCURACY_OR_TAU_FAILED`）。
 4. **按冻结 `sizing_recommendation.json` 实测并只交独立原件与 `trials`**：
-   - 同次 S3 各臂和补测使用一致的负载与窗口配置。与正式窗口相比，开发窗可调整预热、时长、请求数和排空时限，不得更换数据集、生成参数或计分阶段的发压方式。每次都须完全排空，正式窗口仍按合同执行且禁止预热。
+   - 沿用 Y0（不可运行时用首次正式通过版本）的实测负载 `loop_state.json.baseline_workload`，不得换数据集、生成参数或计分阶段的发压方式。各轮可重新选并发，开发窗可调整预热、时长、请求数和排空时限；同组各臂和补测须保持窗口配置一致，不能混用冷、热实测。每次都须完全排空，正式窗口仍按合同执行且禁止预热。
    - 待 `sizing` 针对本合流版本产出并经 Python 校验冻结 `sizing_recommendation.json` 后，按 `recommended_operating_point`（`concurrency_c_star` 与 `pool_config`）执行测量（**禁止擅自更换并发、放宽配置或默认向更高并发顺探**）；
    - **先确认是否有可用对照版本**：
      - 派单给出当轮冻结的对照提交时：严格按 **`A` → `B` → `B` → `A`** 交替顺序执行 4 次独立试次（`A` 为对照版本，`B` 为本次合流候选 `commit_c`）；

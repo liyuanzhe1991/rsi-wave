@@ -541,7 +541,7 @@ DELIVERABLE_SCHEMAS: dict[str, dict[str, Any]] = {
                 "dict (non-empty measured metrics, e.g. concurrency, measured_tok_s_per_unit; "
                 "required for performance claims and profiler measurements)"
             ),
-            "counter_evidence": "dict (failure evidence; otherwise optional)",
+            "counter_evidence": "dict (non-empty findings keyed by name or observations; omit if none)",
             "evidence_paths": "list[str] (optional; reference existing non-empty evidence)",
         },
     },
@@ -747,6 +747,7 @@ async def run_managed_proc(
     stdout_path: Path,
     stderr_path: Path,
     timeout_s: float | None = None,
+    pass_fds: tuple[int, ...] = (),
 ) -> tuple[int, bool]:
     """Run subprocess in its own session with disk-file stdout/stderr and pgid cleanup.
 
@@ -762,6 +763,7 @@ async def run_managed_proc(
             cwd=str(cwd) if cwd is not None else None,
             env=env,
             start_new_session=True,
+            pass_fds=pass_fds,
         )
         try:
             if timeout_s is not None:

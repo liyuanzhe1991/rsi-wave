@@ -50,7 +50,7 @@ def _scale_map(spec: str) -> dict[str, float]:
 
 
 _PCTS = toks("p1 p5 p10 p25 p50 p75 p90 p95 p99 p999 min max")
-_PRI_KEYS = toks("avg value mean p50 median val")
+_PRI_KEYS = toks("avg value mean val")
 _CONTAINERS = ("metrics", "summary", "records")
 _REC_SKIP = words(
     "request_id session_id id error error_message error_code status status_code http_status "
@@ -174,7 +174,6 @@ _RE_IN_FLIGHT = re.compile(rf"\b(?:in_flight_at_exit|in_flight)=({_LOG_INT})\b")
 _RE_WAS_CANC = re.compile(r"\bwas_cancelled=(True|False)\b")
 _RE_SESS = re.compile(r"\bsessions\s*:", _IC)
 _RE_TCONC = re.compile(rf"phase\s+profiling.*target\s+concurrency\s+({_LOG_INT})\b", _IC)
-_RE_CCONC = re.compile(r"--concurrency(?:\s+|=)(\d+)")
 
 
 def _log_int(raw: str) -> int:
@@ -326,6 +325,10 @@ def _normalize_layer(
             pcts = [(p, float(entry[p])) for p in _PCTS if is_number(entry.get(p))]
             r_sum = float(entry["sum"]) if is_number(entry.get("sum")) else None
             r_cnt = float(entry["count"]) if is_number(entry.get("count")) else None
+            if is_number(entry.get("median")) and not is_number(entry.get("p50")):
+                pcts.append(("p50", float(entry["median"])))
+            if kind == "latency" and pri is None and r_sum is not None and (r_cnt or 0) > 0:
+                pri = r_sum / r_cnt
             if pri is None:
                 pri = r_cnt if kind == "req_count" else (r_sum if kind == "token_count" else None)
             if pri is None and not pcts:
@@ -547,7 +550,7 @@ def _parse_aiperf_log(raw_dir: Path, allowed: frozenset[str] | None = None) -> d
             if _RE_P_START.search(line) or ("(profiling)" in low and "complete" in low):
                 in_warm, in_prof = False, True
             if m := _RE_TCONC.search(line):
-                log["concurrency"] = _log_int(m.group(1))
+                log.setdefault("concurrency", []).append((path.name, _log_int(m.group(1))))
             is_branch = "branchorchestrator" in low or "branch_orchestrator" in low
             skip = ("warmup" in low and "profiling" not in low) or is_branch
             if (in_prof or "profiling" in low or not in_warm) and not skip:
@@ -859,12 +862,13 @@ def _parse_cli_opt(flag: str, raw: str) -> Any:
             raise C.AdapterSchemaError(SCHEMA_INVALID_WORKLOAD, f"Empty value for {flag}")
         return _norm_public_dataset(s) if flag == "--public-dataset" else s
     if flag in {
+        "--concurrency",
         "--random-seed",
         "--request-count",
         "--warmup-request-count",
         "--num-warmup-sessions",
     }:
-        minimum = 1 if flag == "--request-count" else 0
+        minimum = 1 if flag in {"--request-count", "--concurrency"} else 0
         if not _RE_INT.match(s) or (flag != "--random-seed" and int(s) < minimum):
             raise C.AdapterSchemaError(SCHEMA_INVALID_WORKLOAD, f"Invalid {flag}: {raw!r}")
         return int(s)
@@ -893,6 +897,7 @@ _CLI_VAL_KEYS: dict[str, str] = {
     "--scenario": "scenario",
     "--endpoint-type": "endpoint_type",
     "--public-dataset": "public_dataset",
+    "--concurrency": "concurrency",
     "--random-seed": "random_seed",
     "--request-count": "phase_request_count",
     "--benchmark-duration": "phase_duration",
@@ -1080,12 +1085,11 @@ def _extract_phases(
 
 
 def _extract_workload(
-    raw: dict[str, Any],
-    ic: dict[str, Any],
-    meta: dict[str, Any],
-    phases: list[dict[str, Any]],
-) -> dict[str, Any]:
-    """Build canonical workload evidence: structured input_config first, CLI cross-checked."""
+    layers: tuple[dict[str, Any], ...], ic: dict[str, Any], log: dict[str, Any]
+) -> tuple[dict[str, Any], int]:
+    """Check each run's operating point separately from its cross-run workload."""
+    raw = layers[0]
+    meta = as_dict(raw.get("metadata"))
     run_info, ep = as_dict(raw.get("run_info")), as_dict(ic.get("endpoint"))
     lg, bm = as_dict(ic.get("loadgen")), as_dict(ic.get("benchmark"))
     cli_src, cli_extra = _parse_cli_workload(run_info.get("cli_command"))
@@ -1148,17 +1152,35 @@ def _extract_workload(
             ("server" if ustc else "client") if ustc is not None else None,
         ),
     )
-    fs_srcs = (
+    phases = _extract_phases(ic, lg, bm, cli_src)
+    scoring_sources = (
         ("input_config", ic),
         ("input_config.loadgen", lg),
         ("input_config.benchmark", bm),
         ("input_config.timing", as_dict(ic.get("timing"))),
-        *((f"input_config.phases[{i}]", p) for i, p in enumerate(phases) if not is_warmup_phase(p)),
+        *(
+            (f"input_config.phases[{i}]", p)
+            for i, p in enumerate(ic.get("phases") or [])
+            if not is_warmup_phase(p)
+        ),
     )
     _put(
         "fixed_schedule",
-        *((f"{lbl}.fixed_schedule", _b(d.get("fixed_schedule"))) for lbl, d in fs_srcs),
+        *((f"{lbl}.fixed_schedule", _b(d.get("fixed_schedule"))) for lbl, d in scoring_sources),
     )
+    sources = (
+        *scoring_sources,
+        ("metadata", meta),
+        ("run_info", run_info),
+        *((f"export[{i}]", d) for i, d in enumerate(layers)),
+    )
+    targets = [(lbl, d["concurrency"]) for lbl, d in sources if d.get("concurrency") is not None]
+    targets.extend(cli_src.get("concurrency", ()))
+    targets.extend(log.get("concurrency", ()))
+    target = _merge_val("concurrency", targets)
+    concurrency = _as_exact_int(target)
+    if target is not None and (concurrency is None or concurrency <= 0):
+        raise C.AdapterSchemaError(SCHEMA_INVALID_WORKLOAD, f"Invalid concurrency: {target!r}")
     seed_srcs = (
         ("run_info", run_info),
         ("input_config", ic),
@@ -1195,10 +1217,10 @@ def _extract_workload(
         out["extra_inputs"] = extra
 
     # 4. phases (declared duration/request_count/grace_period/etc., excluding concurrency & run info)
-    if norm_phases := _extract_phases(ic, lg, bm, cli_src):
-        out["phases"] = norm_phases
+    if phases:
+        out["phases"] = phases
 
-    return {k: out[k] for k in sorted(out)}
+    return {k: out[k] for k in sorted(out)}, concurrency or 0
 
 
 def parse_aiperf_export(
@@ -1235,13 +1257,9 @@ def parse_aiperf_export(
     norm_vals, unit_map = normalize_metrics_units(raw)
     log = _parse_aiperf_log(raw_dir, allowed)
 
-    meta, ic = as_dict(raw.get("metadata")), as_dict(raw.get("input_config"))
-    raw_ic_phases = ic.get("phases")
-    phases = (
-        [p for p in raw_ic_phases if isinstance(p, dict)] if isinstance(raw_ic_phases, list) else []
-    )
-    workload = _extract_workload(raw, ic, meta, phases)
+    ic = as_dict(raw.get("input_config"))
     dict_layers = tuple(_iter_dict_layers(raw))
+    workload, concurrency = _extract_workload(dict_layers, ic, log)
     aux_dicts: list[dict[str, Any]] = []
     raw_recs: list[dict[str, Any]] = []
     for ly in dict_layers:
@@ -1270,15 +1288,6 @@ def parse_aiperf_export(
         return True if any(s.get(key) is True for s in flag_layers) else default
 
     is_complete = False if rec_inc else _bflag("is_complete", bool(log.get("is_complete")))
-    phases = [p for p in phases if not is_warmup_phase(p)]
-    prof_ph = [p for p in phases if "profiling" in (p.get("kind"), p.get("name"))]
-    lg, bm = as_dict(ic.get("loadgen")), as_dict(ic.get("benchmark"))
-    c_srcs = (raw, *prof_ph, *phases, lg, bm, ic, *dict_layers[1:], meta)
-    concurrency = next((v for s in c_srcs if (v := _as_int(s.get("concurrency"))) and v >= 1), None)
-    cli_cmd = as_dict(raw.get("run_info")).get("cli_command")
-    if concurrency is None:
-        m = _RE_CCONC.search(cli_cmd) if isinstance(cli_cmd, str) else None
-        concurrency = int(m.group(1)) if m else (_as_int(log.get("concurrency")) or 0)
     d_val = canon.get("duration_s", 0.0)
     duration_s = d_val if d_val > 0.0 else _measured_timestamp_span(dict_layers, records)
 
@@ -1384,6 +1393,7 @@ def parse_aiperf_export(
                     or (is_number(bq) and float(bq) > 0)
                 ):
                     cb = True
+    cli_cmd = as_dict(raw.get("run_info")).get("cli_command")
     cli_unsafe = isinstance(cli_cmd, str) and "--unsafe-override" in cli_cmd
     sub_valid = (
         False
@@ -1396,17 +1406,15 @@ def parse_aiperf_export(
 
     # Stage 2.4: Latency summaries & percentiles (fail-closed NaN when genuinely unobserved).
     ttft_obs = _first_val(canon, "ttft_ms", "time_to_first_output_token")
-    itl_obs = _first_val(canon, "itl_ms", "inter_chunk_latency")
-    tpot_raw, tps_u = canon.get("tpot_ms"), canon.get("output_token_throughput_per_user")
-    tpot_obs = tpot_raw if tpot_raw is not None else itl_obs
-    if tpot_obs is None and tps_u is not None and tps_u > 0.0:
-        tpot_obs = 1000.0 / tps_u
+    itl_obs = canon.get("itl_ms")
+    # AIPerf reports per-request time per output token as inter_token_latency.
+    tpot_obs = _first_val(canon, "tpot_ms", "itl_ms")
 
     m_out = {k: float(v) for k, v in norm_vals.items() if is_number(v) and not k.startswith("_")}
     for fam, stems in (
         ("ttft", ("ttft_ms", "time_to_first_output_token")),
-        ("itl", ("itl_ms", "inter_chunk_latency")),
-        ("tpot", ("tpot_ms",)),
+        ("itl", ("itl_ms",)),
+        ("tpot", ("tpot_ms", "itl_ms")),
         ("request_latency", ("request_latency", "http_req_duration")),
     ):
         if fam == "request_latency" and (rl := _first_val(canon, *stems)) is not None:
@@ -1414,10 +1422,6 @@ def parse_aiperf_export(
         for pct in _PCTS:
             if (pv := _first_val(canon, *(f"{st}_{pct}" for st in stems))) is not None:
                 m_out[f"{fam}_{pct}_ms"] = pv
-    if tpot_raw is None and itl_obs is not None and itl_obs > 0.0:
-        for pct in _PCTS:
-            if f"itl_{pct}_ms" in m_out:
-                m_out.setdefault(f"tpot_{pct}_ms", m_out[f"itl_{pct}_ms"])
 
     m_out.update(
         total_tok_s=tot_tps,

@@ -336,6 +336,12 @@ def frozen_attempt(state: Mapping[str, Any], round_id: int, attempt_id: int) -> 
     return entry
 
 
+def module_outcome(frozen: Mapping[str, Any], task_id: str) -> dict[str, Any]:
+    """Older checkpoints recorded only the scheduler's terminal status."""
+    record = frozen.get("module_outcomes", {}).get(task_id, {})
+    return {"status": record} if isinstance(record, str) else record
+
+
 def load_node_leases(case_dir: Path) -> dict[str, dict[str, str]]:
     """Strictly load ``<case_dir>/node_leases.json``."""
     lp = _res(case_dir) / "node_leases.json"

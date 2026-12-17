@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import signal
 import sys
@@ -34,10 +33,12 @@ if _REPO_ROOT not in sys.path:
 from rsi.verifier import (
     DEFAULT_ZLIB_MIN_BYTES,
     DEFAULT_ZLIB_RATIO_THRESHOLD,
-    compute_zlib_ratio,
     evaluate_gold_correct,
     index_question_rows,
+    natural_tau_mean,
+    repetition_stats,
     resolve_locked_question_set,
+    structured_answer,
 )
 from rsi.verifier import question_gold as _gold
 
@@ -60,7 +61,7 @@ def _load_jsonl(path: Path) -> list[dict[str, Any]]:
 
 def _load_dataset(
     dataset: Path | None, subset_lock: Path | None, mode: str, errors: list[str]
-) -> tuple[list[dict[str, Any]], int]:
+) -> tuple[list[dict[str, Any]], int, dict[str, Any]]:
     lock = {}
     if subset_lock is not None:
         doc = (
@@ -90,7 +91,7 @@ def _load_dataset(
         if qid in gold and _gold(question) is None:
             question["gold_answer"] = gold[qid]
         questions.append(question)
-    return questions, len(ids)
+    return questions, len(ids), lock
 
 
 def _query_http(
@@ -124,7 +125,9 @@ def _query_http(
     req = urllib.request.Request(url, data=data, headers=hdrs, method="POST")
     t0 = time.monotonic()
     res: dict[str, Any] = {"response_text": "", "raw_token_ids": [], "decode_tokens": 0}
-    res.update({"finish_reason": "error", "accepted_tokens_per_step": None, "error": None})
+    res.update(
+        ignore_eos=args.ignore_eos, finish_reason="error", accepted_tokens_per_step=None, error=None
+    )
     try:
         with urllib.request.urlopen(req, timeout=args.timeout_s) as resp:
             raw = json.loads(resp.read().decode("utf-8"))
@@ -136,9 +139,7 @@ def _query_http(
         res.update(
             response_text=text, raw_token_ids=first.get("token_ids") or [], decode_tokens=d_tok
         )
-        res.update(
-            finish_reason=str(first.get("finish_reason") or "stop"), accepted_tokens_per_step=acc
-        )
+        res.update(finish_reason=first.get("finish_reason"), accepted_tokens_per_step=acc)
     except (OSError, json.JSONDecodeError) as exc:
         res["error"] = str(exc)
     res["latency_ms"] = (time.monotonic() - t0) * 1000.0
@@ -168,28 +169,28 @@ def _eval_one(
 ) -> dict[str, Any]:
     qid = str(q.get("question_id") or cand.get("question_id"))
     text, raw_ids = str(cand.get("response_text") or ""), list(cand.get("raw_token_ids") or [])
-    d_tok, zr = int(cand.get("decode_tokens", len(raw_ids))), compute_zlib_ratio(text)
+    d_tok = int(cand.get("decode_tokens", len(raw_ids)))
+    zr, is_rep = repetition_stats(cand, args.zlib_ratio_threshold, args.zlib_min_bytes)
     base_err = str(cand["error"]) if cand.get("error") else None
     force_no = d_tok < args.min_decode_tokens or bool(base_err)
     ok, g_errs = _grade(cand, qid, _gold(q), "candidate", viols, force_no)
     errs = ([base_err] if base_err else []) + g_errs
-    is_rep = len(text.encode("utf-8")) >= args.zlib_min_bytes and zr < args.zlib_ratio_threshold
     rec: dict[str, Any] = {
         "question_id": qid,
         "correct": ok,
         "response_text": text,
         "raw_token_ids": raw_ids,
         "decode_tokens": d_tok,
-        "finish_reason": str(cand.get("finish_reason") or "stop"),
-        "ignore_eos": args.ignore_eos,
+        "finish_reason": cand.get("finish_reason"),
+        "ignore_eos": cand.get("ignore_eos"),
         "zlib_ratio": round(zr, 6),
         "is_repetition": is_rep,
         "accepted_tokens_per_step": cand.get("accepted_tokens_per_step"),
         "latency_ms": float(cand.get("latency_ms") or 0.0),
         "error": "; ".join(errs) if errs else None,
     }
-    if cand.get("predicted_answer") is not None:
-        rec["predicted_answer"] = cand["predicted_answer"]
+    if (answer := structured_answer(cand)) is not None:
+        rec["predicted_answer"] = answer
     return rec
 
 
@@ -224,13 +225,17 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     results, viols = [], []
-    questions, total = _load_dataset(args.dataset, args.subset_lock, args.mode, viols)
+    questions, total, lock = _load_dataset(args.dataset, args.subset_lock, args.mode, viols)
+    args.zlib_ratio_threshold = lock.get("zlib_ratio_threshold", args.zlib_ratio_threshold)
+    args.zlib_min_bytes = lock.get("zlib_min_bytes", args.zlib_min_bytes)
     if not total:
         viols.append("empty question dataset")
     base_rows = _load_jsonl(args.baseline_jsonl) if args.baseline_jsonl else ()
     cand_rows = _load_jsonl(args.candidates_jsonl) if args.candidates_jsonl else ()
-    base_map = index_question_rows(base_rows, "baseline", viols)
-    cand_map = index_question_rows(cand_rows, "candidate", viols)
+    q_map = {q["question_id"]: q for q in questions}
+    expected = set(q_map)
+    base_map = index_question_rows(base_rows, "baseline", viols, expected=expected)
+    cand_map = index_question_rows(cand_rows, "candidate", viols, expected=expected)
     cancelled = [False]
     prev_term = signal.signal(signal.SIGTERM, lambda _s, _f: cancelled.__setitem__(0, True))
     prev_int = signal.signal(signal.SIGINT, lambda _s, _f: cancelled.__setitem__(0, True))
@@ -298,27 +303,14 @@ def main(argv: list[str] | None = None) -> int:
         signal.signal(signal.SIGTERM, prev_term)
         signal.signal(signal.SIGINT, prev_int)
 
-    q_map = {str(q["question_id"]): q for q in questions}
     paired = base_ok = cand_ok = long_tot = long_loss = z_new = z_tot = px_err = 0
     min_dec: int | None = None
-    tau_samples: list[float] = []
     answered = index_question_rows(results, "candidate", viols)
     for rec in answered.values():
         qid, c_ok, d_tok = rec["question_id"], rec["correct"] is True, int(rec["decode_tokens"])
         q = q_map.get(qid, {})
         cand_ok, z_tot = cand_ok + int(c_ok), z_tot + int(rec["is_repetition"] is True)
         min_dec = d_tok if min_dec is None else min(min_dec, d_tok)
-        # Never fabricate natural tau from decode_tokens when accepted_tokens_per_step is absent.
-        if not args.ignore_eos and rec.get("finish_reason") != "error":
-            val = rec.get("accepted_tokens_per_step")
-            vals = val if isinstance(val, list) else ([val] if val is not None else [])
-            nums = [
-                float(x)
-                for x in vals
-                if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
-            ]
-            if nums:
-                tau_samples.append(sum(nums) / len(nums))
         if (b := base_map.get(qid)) is not None:
             paired += 1
             b_ok, _ = _grade(b, qid, _gold(q), "baseline", viols)
@@ -330,7 +322,9 @@ def main(argv: list[str] | None = None) -> int:
             if is_long:
                 long_tot += 1
                 long_loss += int(b_ok and not c_ok) - int(not b_ok and c_ok)
-            z_new += int(rec["is_repetition"] is True and b.get("is_repetition") is not True)
+            if rec["is_repetition"]:
+                _, base_rep = repetition_stats(b, args.zlib_ratio_threshold, args.zlib_min_bytes)
+                z_new += int(not base_rep)
             if args.mode == "pixelwise_exact" and (
                 rec["raw_token_ids"] != list(b.get("raw_token_ids") or [])
                 or rec["response_text"] != str(b.get("response_text") or "")
@@ -342,12 +336,16 @@ def main(argv: list[str] | None = None) -> int:
         viols.append(f"baseline missing {n_res - paired} candidate answer(s)")
     fallback_rel = 1.0 if cand_ok == 0 and paired == 0 else float(cand_ok)
     rel = (cand_ok / base_ok) if base_ok > 0 else fallback_rel
-    tau_mean = round(sum(tau_samples) / len(tau_samples), 6) if tau_samples else None
+    complete = not cancelled[0] and not viols and n_res == total
+    tau_mean = natural_tau_mean(answered.values()) if complete else None
+    ignore_eos = results[0]["ignore_eos"] if results else None
+    if not isinstance(ignore_eos, bool) or any(r["ignore_eos"] is not ignore_eos for r in results):
+        ignore_eos = None
     summary = {
         "schema_version": "v3",
         "run_tag": run_tag,
         "mode": args.mode,
-        "ignore_eos": args.ignore_eos,
+        "ignore_eos": ignore_eos,
         "total_questions": total,
         "evaluated_questions": n_res,
         "paired_questions": paired,
@@ -360,11 +358,11 @@ def main(argv: list[str] | None = None) -> int:
         "zlib_total_repetitions": z_tot,
         "zlib_total_ratio": round((z_tot / n_res) if n_res else 0.0, 6),
         "min_decode_tokens_observed": min_dec if min_dec is not None else 0,
-        "natural_tau_measured": bool(tau_samples),
+        "natural_tau_measured": tau_mean is not None,
         "natural_tau_mean": tau_mean,
         "natural_tau": tau_mean,
         "pixelwise_mismatches": px_err,
-        "is_complete": not cancelled[0] and not viols and n_res == total,
+        "is_complete": complete,
         "was_cancelled": cancelled[0],
         "gate_code": "G14_ACCURACY_OR_TAU_FAILED" if viols else None,
         "violations": viols,

@@ -1,7 +1,7 @@
 """Behavioral regressions for S1 post-cleanup lease handoff and S3 fallback resume.
 
 Runs offline over isolated `tmp_path` sandboxes, independent `seal_root`,
-`FakeClusterHarness`, and `asyncio.Event` barriers (zero wall-clock sleeps).
+`FakeClusterHarness`, and local process or `asyncio.Event` barriers.
 """
 
 from __future__ import annotations
@@ -11,14 +11,17 @@ import contextlib
 import copy
 import dataclasses
 import json
+import multiprocessing
+import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from rsi import agent_runner, daemon, hooks_guard
 from rsi import contracts as C
-from rsi import daemon, hooks_guard
 from rsi import wave_scheduler as WS
 from tests.fake_cluster_harness import (
     FakeClusterHarness,
@@ -28,6 +31,7 @@ from tests.fake_cluster_harness import (
     write_json,
     write_s3_trial,
 )
+from tools import openai_accuracy_harness
 
 _T = 10.0
 _NODES = ("node-01", "node-02")
@@ -439,6 +443,157 @@ def test_s2_review_reentry_uses_issued_tasks_and_execution(tmp_path: Path, fault
     assert len(read_jsonl(h.case_dir / "e2e_ledger.jsonl")) == len(spy.formal) == 1
 
 
+@pytest.mark.parametrize("flag", [None, "false"])
+def test_s2_invalid_accuracy_exemption_is_not_dispatched(tmp_path: Path, flag: str | None) -> None:
+    async def agent(req, orig):
+        res = await orig(req)
+        if req["task_id"].endswith("_architect_plan"):
+            path = Path(req["output_paths"][0])
+            plan = read_json(path)
+            task = plan["tasks"][0]
+            task.pop("pixelwise_exact")
+            if flag is not None:
+                task["pixelwise_exact"] = flag
+            write_json(path, plan)
+        return res
+
+    h, _, _, hooks, spy = _setup(tmp_path, "exemption", wrap=agent)
+    with pytest.raises(C.GateError, match="pixelwise_exact"):
+        asyncio.run(
+            daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=2)
+        )
+    assert "r1_a1_t01" not in spy.dispatched
+    assert not (h.case_dir / "rounds/r1/attempt_1/wave_manifest.planned.json").exists()
+
+
+def test_s2_reused_task_id_keeps_historical_capacity_and_reviewed_delivery(tmp_path: Path) -> None:
+    async def agent(req, orig):
+        res = await orig(req)
+        if req["task_id"].endswith("_architect_plan"):
+            path = Path(req["output_paths"][0])
+            plan = read_json(path)
+            plan["tasks"][0].update(
+                task_id="decode", node_count_requested=2 if plan["round"] == 1 else 1
+            )
+            write_json(path, plan)
+        return res
+
+    h, _, _, hooks, spy = _setup(tmp_path, "same_name", wrap=agent)
+
+    def advance(n):
+        return asyncio.run(
+            daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=n)
+        ).final_stage
+
+    assert advance(5) == C.S3_INTEGRATE
+    reports = [
+        h.case_dir / f"rounds/r{r}/attempt_1/module_runs/decode/worker_result.json" for r in (1, 2)
+    ]
+    assert [read_json(p)["performance_summary"]["physical_device_count"] for p in reports] == [
+        2 * h.devices_per_node,
+        h.devices_per_node,
+    ]
+    for path, change in (
+        (reports[1], {"result_commit_sha": "0" * 40}),
+        (reports[1].with_name("launch_delta.json"), {"cli_args": ["--late"]}),
+    ):
+        original = read_json(path)
+        write_json(path, original | change)
+        with pytest.raises(C.GateError) as err:
+            advance(1)
+        assert err.value.gate_code == _G15 and "r2_a1_s3_merge" not in spy.dispatched
+        write_json(path, original)
+    assert advance(1) == C.S4_FORMAL
+    sizing = next(i for i in h.invocations if i.task_id == "r2_a1_sizing_s3")
+    assert all(str(p) in sizing.prompt_text for p in reports)
+
+
+def _start_interrupted_wave(h: FakeClusterHarness) -> None:
+    hooks = h.make_daemon_hooks()
+    backend = hooks.backend_runner
+
+    async def run(req):
+        tid = req["task_id"]
+        if tid == "r1_a1_t01":
+            return await agent_runner._default_devin_backend(req)
+        if tid == "r1_a1_t02":
+            await asyncio.Event().wait()
+        result = await backend(req)
+        if tid.endswith("_architect_plan"):
+            path = Path(req["output_paths"][0])
+            plan = read_json(path)
+            plan["tasks"].append(dict(plan["tasks"][0], task_id="r1_a1_t02"))
+            write_json(path, plan)
+        return result
+
+    hooks.backend_runner = run
+    asyncio.run(
+        daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=2)
+    )
+
+
+def test_s2_resume_does_not_replace_a_live_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h, _, _, hooks, spy = _setup(tmp_path, "interrupted")
+    old, other = "r1_a1_t01", "r1_a1_t02"
+    cli = tmp_path / "worker"
+    cli.write_text(
+        f"#!{sys.executable}\n"
+        + """import signal, time
+from pathlib import Path
+signal.alarm(20)
+Path('writing').touch()
+while not Path(__file__).with_name('release').exists():
+    time.sleep(0.02)
+"""
+    )
+    cli.chmod(0o700)
+    monkeypatch.setenv("RSI_AGENT_CLI", str(cli))
+    parent = multiprocessing.get_context("spawn").Process(target=_start_interrupted_wave, args=(h,))
+    marker = h.case_dir / f"wt_{old}/writing"
+
+    def resume():
+        return asyncio.run(
+            daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=1)
+        )
+
+    parent.start()
+    try:
+        deadline = time.monotonic() + _T
+        while not marker.exists():
+            assert parent.is_alive() and time.monotonic() < deadline
+            time.sleep(0.02)
+        parent.terminate()
+        parent.join(_T)
+        assert not parent.is_alive()
+        lease = WS.node_leases(h.case_dir)[_NODES[0]]
+        with pytest.raises(C.GateError) as error:
+            resume()
+        assert error.value.gate_code == _G08
+        assert marker.exists() and WS.node_leases(h.case_dir) == {_NODES[0]: lease}
+        assert not any(tag == lease["run_tag"] for tag, _, _ in spy.clean)
+        assert other in spy.dispatched and old not in spy.dispatched
+        assert "r1_a1_architect_review" not in spy.dispatched
+    finally:
+        (tmp_path / "release").touch()
+        if parent.is_alive():
+            parent.terminate()
+            parent.join(_T)
+
+    deadline = time.monotonic() + _T
+    while True:
+        with WS.lock_wave_tasks(h.case_dir, [{"task_id": old}]) as locks:
+            if old in locks:
+                break
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    assert resume().final_stage == C.S3_INTEGRATE
+    assert spy.dispatched.count(old) == spy.dispatched.count(other) == 1
+    assert [tag for tag, _, _ in spy.clean].count(lease["run_tag"]) == 2
+    assert not WS.node_leases(h.case_dir)
+
+
 @pytest.mark.parametrize("failed", ["r1_a1_t01", "r1_a1_t02"])
 def test_s2_cancel_mid_batch_keeps_finished_task_and_isolates_retry(
     tmp_path: Path, failed: str
@@ -726,6 +881,120 @@ def test_s3_sweep_deployment_and_formal_denominator(tmp_path: Path, source: str)
             C.S4_FORMAL if source == "changed_before_launch" else C.S3_INTEGRATE
         )
         assert read_json(h.case_dir / "loop_state.json")["s2_mode"] == C.S2_MODE_DEBUG_FIX
+
+
+@pytest.mark.parametrize("source", ["forced", "unknown", "mixed", "length", "natural", "ordinary"])
+def test_offline_tau_evidence_controls_s3_dispatch(tmp_path: Path, source: str) -> None:
+    async def merge(req, orig):
+        result = await orig(req)
+        if not req["task_id"].endswith("_s3_merge"):
+            return result
+        bundle = attempt / "s3_bundle"
+        manifest = bundle / "handoff_manifest.json"
+        if source != "ordinary":
+            write_json(manifest, read_json(manifest) | {"change_type": "speculative"})
+        out = bundle / "full_accuracy.jsonl"
+        rows = read_jsonl(out)
+        for i, row in enumerate(rows):
+            row["accepted_tokens_per_step"] = [2, 3]
+            if source in {"forced", "ordinary"} or (source == "mixed" and i == 0):
+                row.update(ignore_eos=True, finish_reason="length")
+            elif source == "unknown":
+                del row["ignore_eos"]
+            elif source == "length":
+                row["finish_reason"] = "length"
+        raw = tmp_path / "raw.jsonl"
+        raw.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        args = ["--ignore-eos", "false"] if source == "forced" else []
+        openai_accuracy_harness.main(
+            [
+                "--mode",
+                "full",
+                "--measure-tau",
+                *args,
+                "--subset-lock",
+                str(h.case_dir / "accuracy_subset_lock.json"),
+                "--baseline-jsonl",
+                str(h.case_dir / "accuracy/frozen_base.jsonl"),
+                "--candidates-jsonl",
+                str(raw),
+                "--out-jsonl",
+                str(out),
+                "--out-summary",
+                str(summary),
+            ]
+        )
+        return result
+
+    h, _, _, hooks, spy = _setup(tmp_path, source, wrap=merge)
+    attempt = h.case_dir / "rounds/r1/attempt_1"
+    summary = tmp_path / "summary.json"
+    asyncio.run(
+        daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=3)
+    )
+    accepted = source in {"natural", "ordinary"}
+    assert ("r1_a1_s3_abba" in spy.dispatched) is accepted
+    assert read_json(summary)["natural_tau_mean"] == (2.5 if source == "natural" else None)
+    if not accepted:
+        failure = read_json(attempt / "failure_receipt.json")
+        assert failure["triggered_gate_id"] == C.G14_ACCURACY_OR_TAU_FAILED
+        assert len(spy.formal) == len(read_jsonl(h.case_dir / "e2e_ledger.jsonl")) == 1
+
+
+@pytest.mark.parametrize("source", ["metrics", "log", "sweep", "timed", "commit", "concurrency"])
+def test_s3_uses_observed_trial_conditions(tmp_path: Path, source: str) -> None:
+    sample = Path(__file__).parent / "fixtures/real_exports/sample_run_01/client_raw"
+    export = "profile_export_aiperf.json"
+
+    async def measure(req, orig):
+        result = await orig(req)
+        if not req["task_id"].endswith("_s3_abba"):
+            return result
+        doc = read_json(verdict)
+        for i, trial in enumerate(doc["trials"]):
+            if trial["arm"] != "B" and source not in {"sweep", "timed"}:
+                continue
+            raw = verdict.parent / trial["client_raw_dir"]
+            data = read_json(raw / export)
+            if source == "log":
+                lines = (sample / "logs/aiperf.log").read_text().splitlines()
+                (raw / "logs/warmup.log").write_text("\n".join(s for s in lines if "warmup" in s))
+            elif source == "timed":
+                data["input_config"]["phases"].insert(0, {"kind": "warmup", "duration": 5})
+                data["warmup_metrics"] = {"completed_request_count": i + 1}
+            elif source == "commit":
+                data["metadata"].update(commit_sha=trial["commit_sha"], commit_c="0" * 40)
+            elif source == "concurrency":
+                c = trial["concurrency"]
+                data["concurrency"] = c
+                data["input_config"]["phases"][0]["concurrency"] = c // 2
+                cmd = data["run_info"]["cli_command"]
+                data["run_info"]["cli_command"] = cmd.replace(
+                    f"--concurrency {c}", f"--concurrency={c // 2}"
+                )
+            else:
+                data["warmup_metrics"] = read_json(sample / export)["warmup_metrics"]
+            write_json(raw / export, data)
+            trial["raw_sha256"] = sha256_file(raw / export)
+        write_json(verdict, doc)
+        return result
+
+    plan = _SWEEP_PLAN if source == "sweep" else None
+    h, _, _, hooks, spy = _setup(tmp_path, source, plan=plan, wrap=measure)
+    attempt = h.case_dir / "rounds/r1/attempt_1"
+    verdict = attempt / "s3_bundle/abba_verdict.json"
+    asyncio.run(
+        daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=3)
+    )
+    assert spy.dispatched.count("r1_a1_s3_narrow_sweep") == int(source == "sweep")
+    if source == "timed":
+        assert read_json(h.case_dir / "loop_state.json")["stage"] == C.S4_FORMAL
+    else:
+        failure = read_json(attempt / "failure_receipt.json")
+        assert failure["triggered_gate_id"] == _G15
+        field = source if source in {"commit", "concurrency"} else "warmup_request_count"
+        assert field in failure["error_summary"]
+        assert len(spy.formal) == len(read_jsonl(h.case_dir / "e2e_ledger.jsonl")) == 1
 
 
 @pytest.mark.parametrize("mutation", ["swap_b1_b2", "rewrite_raw_and_sha"])

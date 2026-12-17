@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
 import inspect
 import json
 import math
@@ -15,14 +16,15 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
 from rsi import contracts as C
 from rsi import paths, verifier
+from rsi.adapters.aiperf import is_number
 from rsi.agent_runner import _coerce_result, _maybe_await, _repo_root_default
-from rsi.state_store import atomic_write_json, load_node_leases
+from rsi.state_store import _sha256_file, atomic_write_json, load_node_leases
 
 ClusterExecFn = Callable[
     ..., C.CleanupReceipt | dict[str, Any] | Awaitable[C.CleanupReceipt | dict[str, Any]]
@@ -796,14 +798,49 @@ async def finish_node_lease(
 
 
 def counter_evidence(path: Path, role: str, report: Any) -> dict[str, Any] | None:
+    def observed(value: Any) -> bool:
+        if isinstance(value, dict):
+            return any(map(observed, value.values()))
+        if isinstance(value, list):
+            return any(map(observed, value))
+        # Zero is a measurement. A false flag alone is not a finding.
+        return value is True or is_number(value) or (isinstance(value, str) and bool(value.strip()))
+
     ce = report.get("counter_evidence") if isinstance(report, dict) else None
     if (
-        role in C.COUNTER_EVIDENCE_ROLES
+        isinstance(role, str)
+        and role in C.COUNTER_EVIDENCE_ROLES
         and isinstance(ce, dict)
-        and (ce.get("has_regression_or_anomaly") or ce.get("observations"))
+        and observed(ce)
     ):
         return {**ce, "task_id": path.parent.name, "role": role, "result_path": str(path)}
     return None
+
+
+def wave_run_tag(case_dir: Path, round_dir: Path, tid: str) -> str:
+    return f"{case_dir.name}_{round_dir.parent.name}_{round_dir.name}_{tid}"
+
+
+@contextlib.contextmanager
+def lock_wave_tasks(case_dir: Path, tasks: list[dict[str, Any]]) -> Iterator[dict[str, int]]:
+    """Keep each worktree exclusive from before recovery through delivery verification."""
+    directory = case_dir / "dispatches"
+    if directory.is_symlink():
+        raise C.GateError(C.G04_PATH_BOUNDS_OR_SYMLINK, f"Invalid dispatch path: {directory}")
+    directory.mkdir(exist_ok=True)
+    with contextlib.ExitStack() as stack:
+        acquired = {}
+        for task in tasks:
+            tid = C.validate_task_id(task["task_id"])
+            fd = os.open(directory / f"{tid}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            # Close, never LOCK_UN: the CLI inherits this open file description across daemon exit.
+            stack.callback(os.close, fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            acquired[tid] = fd
+        yield acquired
 
 
 async def execute_wave(
@@ -813,7 +850,7 @@ async def execute_wave(
     node_pools: list[C.NodePool],
     *,
     invoke_fn: Callable[..., Any],
-    on_outcome: Callable[[str, str], None] | None = None,
+    on_outcome: Callable[[str, dict[str, Any]], None] | None = None,
     quarantined_nodes: set[str] | None = None,
     heartbeat_timeout_s: float | None = None,
     poll_interval_s: float = 0.25,
@@ -828,7 +865,7 @@ async def execute_wave(
 ) -> C.WaveReport:
     """Concurrently execute scheduled tasks with exclusive node leases, keepalive heartbeats, and cleanup."""
     cdir, rdir = Path(case_dir).resolve(), Path(round_dir).resolve()
-    cid, q_set = cdir.name, (quarantined_nodes if quarantined_nodes is not None else set())
+    q_set = quarantined_nodes if quarantined_nodes is not None else set()
     espec = spec if isinstance(spec, dict) else (_rjson_dict(cdir / "case_spec.json") or {})
     els = loop_state if isinstance(loop_state, dict) else None
     els = els if els is not None else (_rjson_dict(cdir / "loop_state.json") or {})
@@ -854,7 +891,7 @@ async def execute_wave(
         ldir, raw_d = tdir / "engine_logs", tdir / "client_raw"
         ldir.mkdir(parents=True, exist_ok=True)
         raw_d.mkdir(parents=True, exist_ok=True)
-        rtag = f"{cid}_{rdir.parent.name}_{rdir.name}_{tid}"
+        rtag = wave_run_tag(cdir, rdir, tid)
         wt: Path | None = None
         if worktree_map and tid in worktree_map:
             wt = Path(worktree_map[tid]).resolve()
@@ -916,21 +953,21 @@ async def execute_wave(
         wd = _rjson_dict(wp)
         if ce := counter_evidence(wp, role, wd):
             rep.counter_evidences.append(ce)
+        record: dict[str, Any] = {"nodes": pool.nodes}
         if tid in to_ids:
             outcome = "timed_out"
         else:
-            if role == C.ROLE_WORKER:
-                ok = (
-                    ok
-                    and verifier.verify_bundle(
-                        tdir,
-                        espec,
-                        els,
-                        mode="module_bench",
-                        case_dir=cdir,
-                        leased_nodes=pool.nodes,
-                    ).passed
+            if ok and role == C.ROLE_WORKER:
+                result = verifier.verify_bundle(
+                    tdir, espec, els, mode="module_bench", case_dir=cdir, leased_nodes=pool.nodes
                 )
+                ok = result.passed
+                if ok:
+                    record.update(
+                        base_commit_sha=base_commit,
+                        result_commit_sha=result.commit_c,
+                        launch_delta_sha256=_sha256_file(tdir / "launch_delta.json"),
+                    )
             elif role == C.ROLE_PROFILER:
                 ok = ok and _verify_profiler_deliverable(
                     tdir, wd, case_dir=cdir, round_dir=rdir, repo_root=repo_root
@@ -940,7 +977,7 @@ async def execute_wave(
             outcome = "succeeded" if ok else "failed"
         getattr(rep, outcome).append(tid)
         if on_outcome is not None:
-            on_outcome(tid, outcome)
+            on_outcome(tid, record | {"status": outcome})
 
     stop_wd = asyncio.Event()
 

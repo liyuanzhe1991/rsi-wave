@@ -2356,45 +2356,6 @@ class FakeClusterHarness:
             return float(self.round_throughputs[idx])
         return round(self.y0_throughput + 20.0 * max(round_id, 1), 3)
 
-    def _collect_prior_counter_evidences(
-        self, case_dir: Path, round_id: int, attempt_id: int
-    ) -> list[dict[str, Any]]:
-        found: list[dict[str, Any]] = []
-        candidate_dirs: list[Path] = []
-        if attempt_id > 1:
-            candidate_dirs.append(
-                case_dir / "rounds" / f"r{round_id}" / f"attempt_{attempt_id - 1}"
-            )
-        if round_id > 1:
-            prev_root = case_dir / "rounds" / f"r{round_id - 1}"
-            if prev_root.exists():
-                attempts = sorted(prev_root.glob("attempt_*"))
-                if attempts:
-                    candidate_dirs.append(attempts[-1])
-        for prev_dir in candidate_dirs:
-            mod_root = prev_dir / "module_runs"
-            if not mod_root.exists():
-                continue
-            for task_dir in sorted(mod_root.iterdir()):
-                wr = self._read_json_if_exists(task_dir / "worker_result.json")
-                if not isinstance(wr, dict):
-                    continue
-                role = str(wr.get("role") or ROLE_WORKER)
-                ce = wr.get("counter_evidence")
-                if (
-                    role in COUNTER_EVIDENCE_ROLES
-                    and isinstance(ce, dict)
-                    and (ce.get("has_regression_or_anomaly") or ce.get("observations"))
-                ):
-                    found.append(
-                        {
-                            "source_path": str(task_dir / "worker_result.json"),
-                            "role": role,
-                            "counter_evidence": ce,
-                        }
-                    )
-        return found
-
     def _daemon_cluster_exec(
         self,
         *,
@@ -2792,7 +2753,10 @@ class FakeClusterHarness:
     ) -> dict[str, Any]:
         spec = self._read_json_if_exists(case_dir / "case_spec.json", {}) or {}
         loop_state = self._read_json_if_exists(case_dir / "loop_state.json", {}) or {}
-        round_id, attempt_id = self._parse_round_attempt(task_id)
+        if stage == S2_OPTIMIZE and role in (ROLE_WORKER, ROLE_PROFILER):
+            round_id, attempt_id = loop_state["current_round"], loop_state["current_attempt"]
+        else:
+            round_id, attempt_id = self._parse_round_attempt(task_id)
         round_dir = case_dir / "rounds" / f"r{round_id}" / f"attempt_{attempt_id}"
 
         # --- S1_PREPARE tasks ---
@@ -3040,21 +3004,16 @@ class FakeClusterHarness:
         # --- IO_SCRIBE (S2 round context brief & S3/S4 failure scribe) ---
         if role == ROLE_IO_SCRIBE:
             brief_path = output_paths[0] if output_paths else (round_dir / "round_context_brief.md")
-            counter_evs = self._collect_prior_counter_evidences(case_dir, round_id, attempt_id)
             lines = [
                 f"# Round Context Brief (io_scribe) r{round_id}/attempt_{attempt_id}",
                 "",
                 f"- task_id: `{task_id}`",
                 f"- stage: `{stage}`",
             ]
-            if counter_evs:
-                lines.append("")
-                lines.append("## Counter Evidence")
-                for item in counter_evs:
-                    lines.append(
-                        f"- `{item['source_path']}` (role={item['role']}): "
-                        f"{json.dumps(item['counter_evidence'], ensure_ascii=False)}"
-                    )
+            for path in self._parse_envelope_input_paths(prompt_text, envelope_path) or []:
+                if path.name == "worker_result.json":
+                    evidence = read_json(path).get("counter_evidence")
+                    lines.append(f"- `{path}`: {json.dumps(evidence, ensure_ascii=False)}")
             if prompt_text:
                 lines.append("")
                 lines.append("## Distilled Excerpt")
@@ -3205,11 +3164,12 @@ class FakeClusterHarness:
                 f"[{task_id}] ACTIVATION_HIT=128 FALLBACK_TRIGGERED=0\n",
                 encoding="utf-8",
             )
+            devices = len(env["RSI_ALLOWED_NODES"].split(",")) * self.devices_per_node
             cand_tps = self._throughput_for_round(round_id)
             write_aiperf_export(
                 task_run_dir / "client_raw",
                 tok_s_per_unit=cand_tps,
-                physical_device_count=self.devices_per_node,
+                physical_device_count=devices,
                 concurrency=16,
                 duration_s=60.0,
                 benchmark_id=f"mod_{task_id}",
@@ -3261,7 +3221,7 @@ class FakeClusterHarness:
                     "performance_summary": {
                         "baseline_tok_s_per_unit": self.y0_throughput,
                         "candidate_tok_s_per_unit": cand_tps,
-                        "physical_device_count": self.devices_per_node,
+                        "physical_device_count": devices,
                         "gain_pct": round(
                             ((cand_tps - self.y0_throughput) / max(self.y0_throughput, 1e-6))
                             * 100.0,

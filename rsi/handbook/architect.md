@@ -46,7 +46,14 @@
 先对照当前公开目标和上一轮的事实（`e2e_ledger.jsonl`、`best_champion`、`working_trunk`、`shelved_hypotheses.json`、原始反证与 `s2_wave_feedback.json`）：哪些假设被证据改变了，什么仍然未知？
 
 1. **基座与轮次意图**：自主选定本轮 `base_trunk`（爬坡斜率清晰且天花板更高时沿 `working_trunk` 推进；路线确认触顶或遇硬壁垒时回退 `best_champion`）与 `round_intent`（`architecture_bringup` 点亮首个可运行版本或新架构通路；`perf_optimization` 性能爬坡）。若原装不可运行且尚无 `accuracy/frozen_base.jsonl`，首轮须走 `architecture_bringup`，依据 `accuracy_subset_lock.json` 标准答案与复读底线先建立首个可运行版本。决定本轮最值得做的是验证新路线、补齐实现、用 `profiler` 校准关键参数，还是消除主瓶颈，并写明预期结果与相反结果各自会如何改变后续选择。
-2. **任务拆分与接口冻结**：用最少的工作区分关键解释。强耦合、不能单独验证的改动（如收发两端或紧耦合上下游改造）合在同一张 `worker` 卡并分配完整节点；能独立得出结论的大对比分卡或按信息价值分轮，不串在同一张卡里。预算或节点不足时优先安排能改变判断的观测，不要求一次穷尽。
+2. **任务拆分与排序**：先确定本轮要打通的能力或主要瓶颈。不能独立验收的强耦合改动合在同一张 `worker` 卡上；其余任务按以下顺序写入 `wave_manifest.json` 的 `tasks[]`，不另设优先级字段：
+   - **P0 正确性、阻塞与必要功能**：缺少它就无法运行、合流或可信验收。
+   - **P1 关键架构验证**：只有不同结果会改变后续投入时才优先实测，在卡上写明两种结果各自对应的行动。已有证据足够时直接复算。
+   - **P2 主要性能瓶颈**：在精度和 SLA 达标的前提下，提高当前架构的每卡有效吞吐。
+   - **P3 次要瓶颈与通用优化**：收益有依据，可与主线并行。
+   - **P4 探索性预研**：有潜力，但暂不影响主线决策。
+
+   同级优先解除依赖，或以更少时间和设备成本获得更大整机收益。不必凑齐五类。调度器按数组顺序尝试分配，资源冲突时先为关键任务安排足够的节点和所需拓扑；资源充足时独立任务可跨级并行。会推迟本轮合流的预研应缩小范围或留到后续 Wave。
 3. **每张任务卡必备契约**：写清目标与待验证假设、可改文件边界、预冻结公共接口签名、`launch_delta.json` 无冲突键位、设备内存叠加预算、节点数 `node_count_requested`、验收证据与按需引用的相关领域知识库（`kb_domains` / `kb_ids` 与工具文档路径）。
    - `pixelwise_exact`：凡无法严格证明与基座逐元素逐比特一致的改动（含浮点顺序变化、融合、近似/稀疏、滑窗、通信归约顺序变更、采样或投机验证），须标 `pixelwise_exact: false`；涉及投机采样或早退改动时标 `requires_natural_tau: true`。
    - `activation_proof`：采用统一四字段结构 `{"proof_type": "metric_counter|log_marker|profiler_symbol", "locator": "...", "expected_predicate": "...", "forbidden_fallbacks": [...]}`。

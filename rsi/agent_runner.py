@@ -579,6 +579,7 @@ async def _default_devin_backend(request: dict[str, Any]) -> C.SessionResult:
             env=penv,
             stdout_path=stdout_log,
             stderr_path=stderr_log,
+            pass_fds=request.get("pass_fds", ()),
             timeout_s=timeout_s,
         )
     except FileNotFoundError as exc:
@@ -669,7 +670,7 @@ async def handle_empty_tool_exit(
     dur = init.duration_s
     outs: Sequence[str] = session_ctx.get("output_paths") or ()
     vcmd: str | None = session_ctx.get("verify_cmd")
-    base_ks = ("case_dir", "repo_root", "worktree", "envelope_path")
+    base_ks = ("case_dir", "repo_root", "worktree", "envelope_path", "pass_fds")
     env_p = Path(session_ctx["envelope_path"]) if session_ctx.get("envelope_path") else None
     orig_env = env_p.read_text("utf-8") if (env_p and env_p.is_file()) else ""
     for att in range(1, max_followups + 1):
@@ -743,6 +744,7 @@ async def invoke_agent(
     verify_cmd: str | None = None,
     resume_scope_matches: bool = True,
     allow_same_task_followup: bool = False,
+    pass_fds: tuple[int, ...] = (),
     repo_root: Path | None = None,
 ) -> C.SessionResult:
     """Invoke a specialized RSI agent with strict memory isolation and 10 RSI_* env vars."""
@@ -788,6 +790,7 @@ async def invoke_agent(
         "tier": tier,
         "task_id": task_id,
         "envelope_path": env_p,
+        "pass_fds": pass_fds,
         "prompt_text": ptxt,
         "resume_id": eres,
         "env": rsi_env,

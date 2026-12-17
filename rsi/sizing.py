@@ -132,7 +132,7 @@ def _module_report(ctx: Any, directory: Path, task_id: str, role: str) -> tuple[
         frozen = SS.frozen_attempt(ctx.ls, *ids)
         if (
             "planned_wave_manifest_sha256" in frozen
-            and frozen.get("module_outcomes", {}).get(task_id) != "succeeded"
+            and SS.module_outcome(frozen, task_id).get("status") != "succeeded"
         ):
             return None
     task_dir = directory / "module_runs" / task_id
