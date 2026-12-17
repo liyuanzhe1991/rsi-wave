@@ -848,6 +848,13 @@ def test_s3_allows_short_dev_window_while_enforcing_contract_workload(
             610.0,
             "datasets",
         ),
+        (
+            "adjacent_integer_seeds",
+            {"workload": {"random_seed": 2**53}},
+            {"random_seed": 2**53 + 1},
+            610.0,
+            "random_seed",
+        ),
         ("streaming_mismatch", {"streaming": False}, SAMPLE_WORKLOAD, 610.0, "streaming"),
         (
             "token_count_source_mismatch",

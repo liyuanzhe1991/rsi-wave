@@ -1144,7 +1144,9 @@ def test_l4_aiperf_workload_missing_evidence_and_cli_shlex(tmp_path: Path) -> No
         ),
         (
             "run_info_vs_cli_seed",
-            lambda d: d["run_info"].__setitem__("random_seed", 999),
+            lambda d: d["run_info"].__setitem__(
+                "random_seed", d["input_config"]["datasets"][0]["random_seed"] + 1
+            ),
         ),
         (
             "ep_extra_vs_cli_extra",

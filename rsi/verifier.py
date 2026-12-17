@@ -1056,20 +1056,11 @@ _POOL_KEY_ALIAS = {
 }
 
 
-def _pool_vals_equal(a: Any, b: Any) -> bool:
-    if isinstance(a, bool) is not isinstance(b, bool):
-        return False
-    if isinstance(a, Mapping) and isinstance(b, Mapping):
-        return set(a.keys()) == set(b.keys()) and all(_pool_vals_equal(a[k], b[k]) for k in a)
-    return a == b
-
-
 def _norm_pool_val(val: Any, *, conflicts: list[str] | None = None, prefix: str = "") -> Any:
-    if isinstance(val, bool):
+    if isinstance(val, int):
         return val
-    if _num(val):
-        f = float(val)
-        return int(f) if f.is_integer() else f
+    if isinstance(val, float) and val.is_integer():
+        return int(val)
     if isinstance(val, str):
         s = val.strip()
         if re.fullmatch(r"[-+]?\d+", s):
@@ -1097,7 +1088,7 @@ def _norm_pool_map(
         sub_pfx = f"{prefix}.{nk}" if prefix else nk
         nv = _norm_pool_val(val, conflicts=conflicts, prefix=sub_pfx)
         if nk in out:
-            if not _pool_vals_equal(out[nk], nv) and conflicts is not None:
+            if not C.json_equal(out[nk], nv) and conflicts is not None:
                 prev_k = seen_raw_key[nk]
                 conflicts.append(
                     f"conflicting synonym keys for {sub_pfx!r}: "
@@ -1156,7 +1147,7 @@ def _extract_all_pool_candidates(
         for k, val in cmap.items():
             if k in seen_keys:
                 prev_lbl, prev_val = seen_keys[k]
-                if not _pool_vals_equal(prev_val, val):
+                if not C.json_equal(prev_val, val):
                     conflicts.append(
                         f"conflicting pool_config key {k!r}: "
                         f"{prev_lbl}={prev_val!r} vs {label}={val!r}"
@@ -1166,7 +1157,7 @@ def _extract_all_pool_candidates(
         if explicit:
             if first_explicit is None:
                 first_explicit = (label, cmap)
-            elif not _pool_vals_equal(first_explicit[1], cmap):
+            elif not C.json_equal(first_explicit[1], cmap):
                 conflicts.append(
                     f"conflicting explicit pool_config objects: "
                     f"{first_explicit[0]}={first_explicit[1]!r} vs {label}={cmap!r}"
@@ -1195,9 +1186,9 @@ def _pool_mismatch(
     if not locked_norm or not obs_norm:
         return False
     for k, lv in locked_norm.items():
-        if k in obs_norm and not _pool_vals_equal(obs_norm[k], lv):
+        if k in obs_norm and not C.json_equal(obs_norm[k], lv):
             return True
-    return explicit and not _pool_vals_equal(obs_norm, locked_norm)
+    return explicit and not C.json_equal(obs_norm, locked_norm)
 
 
 def _check_pool_dict(
@@ -1364,30 +1355,17 @@ def _resolve_locked_pool(*sources: Any) -> dict[str, Any] | None:
 
 
 def _canon_json_val(val: Any, label: str) -> Any:
-    if val is None or isinstance(val, (bool, str)):
+    if val is None or isinstance(val, (int, str)):
         return val
-    if isinstance(val, (int, float)):
-        if not math.isfinite(float(val)):
+    if isinstance(val, float):
+        if not math.isfinite(val):
             raise ValueError(f"{label} must be finite, got {val!r}")
-        fv = float(val)
-        return int(fv) if fv.is_integer() else fv
+        return int(val) if val.is_integer() else val
     if isinstance(val, Mapping):
         return {str(k): _canon_json_val(v, f"{label}.{k}") for k, v in val.items()}
     if isinstance(val, (list, tuple)):
         return [_canon_json_val(v, f"{label}[{i}]") for i, v in enumerate(val)]
     raise ValueError(f"{label} unsupported JSON value type {type(val).__name__}")
-
-
-def _json_vals_equal(a: Any, b: Any) -> bool:
-    if isinstance(a, bool) is not isinstance(b, bool):
-        return False
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool):
-        return math.isclose(float(a), float(b), rel_tol=1e-9, abs_tol=1e-9)
-    if isinstance(a, Mapping) and isinstance(b, Mapping):
-        return set(a.keys()) == set(b.keys()) and all(_json_vals_equal(a[k], b[k]) for k in a)
-    if isinstance(a, list) and isinstance(b, list):
-        return len(a) == len(b) and all(_json_vals_equal(x, y) for x, y in zip(a, b, strict=True))
-    return bool(a == b)
 
 
 def _norm_workload_map(
@@ -1474,7 +1452,7 @@ def _diff_workload_maps(ref: Mapping[str, Any], cur: Mapping[str, Any]) -> list[
             diffs.append(f"missing {k!r} (expected {ref[k]!r})")
         elif k not in ref:
             diffs.append(f"unexpected {k!r}={cur[k]!r}")
-        elif not _json_vals_equal(ref[k], cur[k]):
+        elif not C.json_equal(ref[k], cur[k]):
             diffs.append(f"{k!r}={cur[k]!r} != {ref[k]!r}")
     return diffs
 
@@ -1504,7 +1482,7 @@ def _verify_export_workload(
             errs.append(
                 f"{label} export.workload missing contracted key {k!r} (expected {exp_val!r})"
             )
-        elif not _json_vals_equal(actual[k], exp_val):
+        elif not C.json_equal(actual[k], exp_val):
             errs.append(f"{label} export.workload[{k!r}]={actual[k]!r} != contract {exp_val!r}")
     return actual, errs
 
@@ -2574,7 +2552,7 @@ def reconcile_sizing_in_s3(
         return _invalid(cerr or "invalid abba_result")
     if c_star_entry["concurrency"] != rec_c:
         return _invalid(f"abba_result.concurrency={c_star_entry['concurrency']!r} != C*={rec_c}")
-    if not _pool_vals_equal(c_star_entry["pool_config"], rec_pool):
+    if not C.json_equal(c_star_entry["pool_config"], rec_pool):
         return _invalid(
             f"abba_result.pool_config={c_star_entry['pool_config']!r} != "
             f"recommended pool_config={rec_pool!r}"
@@ -2893,7 +2871,7 @@ def _verify_frozen_attempt_contract(
         if in_mem is not None:
             disk_obj = _load_obj_strict(fpath, fpath.name)
             try:
-                same = _json_vals_equal(
+                same = C.json_equal(
                     _canon_json_val(in_mem, fpath.name),
                     _canon_json_val(disk_obj, fpath.name),
                 )
@@ -2954,9 +2932,7 @@ def _evaluate_s3_selection_impl(
     )
     if frozen_res is not None:
         point = frozen_res[1].get("locked_operating_point")
-        if point is not None and not _pool_vals_equal(
-            point, manifest.get("locked_operating_point")
-        ):
+        if point is not None and not C.json_equal(point, manifest.get("locked_operating_point")):
             raise C.GateError(
                 _G15, "handoff_manifest locked_operating_point changed after selection"
             )
@@ -3069,7 +3045,7 @@ def _evaluate_s3_selection_impl(
         t_pool = _normalize_pool_strict(tr.get("pool_config"), f"{lbl}.pool_config")
         t_key = _op_point_key(tc, t_pool)
         if arm in {"A", "B"}:
-            if tc != c_star or not _pool_vals_equal(t_pool, rec_pool):
+            if tc != c_star or not C.json_equal(t_pool, rec_pool):
                 raise C.GateError(
                     _G15,
                     f"{lbl} arm={arm!r} operating point ({tc}, {t_pool!r}) != "
@@ -3525,7 +3501,7 @@ def measurement_matches(key: str, reported: Any, verified: Any) -> bool:
     if isinstance(verified, float):
         abs_tol = 1e-3 if key.endswith("_pct") else 1e-4
         return _num(reported) and math.isclose(reported, verified, rel_tol=1e-4, abs_tol=abs_tol)
-    return type(reported) is type(verified) and _json_vals_equal(reported, verified)
+    return type(reported) is type(verified) and C.json_equal(reported, verified)
 
 
 def _verify_s3_derived_verdict(
@@ -3550,7 +3526,7 @@ def _verify_s3_derived_verdict(
     except C.GateError as exc:
         v.append(exc.detail)
     else:
-        if not _pool_vals_equal(locked_pool, rec["selected_pool_config"]):
+        if not C.json_equal(locked_pool, rec["selected_pool_config"]):
             v.append(
                 f"handoff_manifest locked pool_config={locked_pool!r} != "
                 f"selected={rec['selected_pool_config']!r}"
@@ -3593,11 +3569,11 @@ def _verify_s3_derived_verdict(
         except C.GateError as exc:
             v.append(exc.detail)
         else:
-            ok_sel = _pool_vals_equal(norm_p, rec["selected_pool_config"])
+            ok_sel = C.json_equal(norm_p, rec["selected_pool_config"])
             ok_rec = (
                 allow_rec
                 and "selected_pool_config" in abba
-                and _pool_vals_equal(norm_p, rec["recommended_pool_config"])
+                and C.json_equal(norm_p, rec["recommended_pool_config"])
             )
             if not (ok_sel or ok_rec):
                 v.append(f"abba_verdict.{pkey}={norm_p!r} != {rec['selected_pool_config']!r}")
@@ -3832,7 +3808,7 @@ def verify_formal_measurement_only(
             _chk_eq(doc.get("run_id"), expected_run_id, "formal run_id mismatch", v)
             _chk_eq(doc.get("commit_c"), commit_c, "formal commit_c mismatch", v)
             pool = _resolve_locked_pool(doc)
-            if pool is not None and not _pool_vals_equal(pool, point.get("pool_config")):
+            if pool is not None and not C.json_equal(pool, point.get("pool_config")):
                 v.append("formal pool_config differs from S3 locked_operating_point")
     return _bres(v, _G15, commit_c, exp_dev, fres.metrics)
 

@@ -806,26 +806,12 @@ def _canon_val(val: Any, path: str, *, drop_none: bool) -> Any:
     )
 
 
-def _vals_equal(a: Any, b: Any) -> bool:
-    if isinstance(a, bool) or isinstance(b, bool):
-        return type(a) is type(b) and a == b
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        return math.isclose(float(a), float(b), rel_tol=1e-6, abs_tol=1e-9)
-    if type(a) is not type(b):
-        return False
-    if isinstance(a, dict):
-        return a.keys() == b.keys() and all(_vals_equal(a[k], b[k]) for k in a)
-    if isinstance(a, list):
-        return len(a) == len(b) and all(_vals_equal(x, y) for x, y in zip(a, b, strict=True))
-    return bool(a == b)
-
-
 def _merge_val(key: str, sources: list[tuple[str, Any]]) -> Any | None:
     if not sources:
         return None
     s0, v0 = sources[0]
     for s, v in sources[1:]:
-        if not _vals_equal(v0, v):
+        if not C.json_equal(v0, v):
             raise C.AdapterSchemaError(
                 SCHEMA_CONFLICTING_WORKLOAD,
                 f"Conflicting workload {key!r}: {s0}={v0!r} vs {s}={v!r}",
@@ -974,7 +960,7 @@ def _parse_cli_workload(cli_cmd: Any) -> tuple[dict[str, list[tuple[str, Any]]],
                     items.append(tokens[i])
                 for item in items:
                     for ek, ev in _parse_cli_extra(item).items():
-                        if ek in cli_extra and not _vals_equal(cli_extra[ek], ev):
+                        if ek in cli_extra and not C.json_equal(cli_extra[ek], ev):
                             raise C.AdapterSchemaError(
                                 SCHEMA_CONFLICTING_WORKLOAD,
                                 f"Conflicting cli --extra-inputs {ek!r}: "
@@ -1044,7 +1030,7 @@ def _extract_phases(
                 if fkey == "grace_period" and cval == "inf" and fkey not in pp:
                     pp[fkey] = "inf"
                     continue
-                if fkey not in pp or not _vals_equal(pp[fkey], cval):
+                if fkey not in pp or not C.json_equal(pp[fkey], cval):
                     raise C.AdapterSchemaError(
                         SCHEMA_CONFLICTING_WORKLOAD,
                         f"Conflicting workload 'phases[{pi}].{fkey}': "
@@ -1199,7 +1185,7 @@ def _extract_workload(
     if isinstance(raw_extra, dict):
         canon_extra = _canon_val(raw_extra, "input_config.endpoint.extra", drop_none=False)
         for ek, ev in cli_extra.items():
-            if ek not in canon_extra or not _vals_equal(canon_extra[ek], ev):
+            if ek not in canon_extra or not C.json_equal(canon_extra[ek], ev):
                 raise C.AdapterSchemaError(
                     SCHEMA_CONFLICTING_WORKLOAD,
                     f"Conflicting workload 'extra_inputs[{ek!r}]': "

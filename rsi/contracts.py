@@ -7,7 +7,7 @@ import contextlib
 import os
 import re
 import signal
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -143,6 +143,15 @@ HANDOFF_SCRIPTS = (
 )
 HANDOFF_FILES = ("handoff_manifest.json", *(name for _, _, name in HANDOFF_SCRIPTS))
 FORMAL_FILES = ("meta_and_git.json", "run_invocation.json", "pre_score_cache_zero.json")
+
+
+def json_equal(a: Any, b: Any) -> bool:
+    """Compare configuration values exactly: 1 and 1.0 agree, but true and 1 do not."""
+    if isinstance(a, Mapping) and isinstance(b, Mapping):
+        return a.keys() == b.keys() and all(json_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(json_equal(x, y) for x, y in zip(a, b, strict=True))
+    return isinstance(a, bool) == isinstance(b, bool) and a == b
 
 
 def validate_task_id(task_id: str) -> str:
