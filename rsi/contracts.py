@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import re
 import signal
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
@@ -67,6 +68,7 @@ CROSS_ROUND_MEMORY_ROLES: frozenset[str] = frozenset({ROLE_ARCHITECT, ROLE_SIZIN
 NO_CLUSTER_ROLES: frozenset[str] = frozenset(
     {ROLE_ARCHITECT, ROLE_SIZING, ROLE_AUDITOR, ROLE_IO_SCRIBE}
 )
+MODULE_PASS_STATUSES = frozenset({"PASS", "PASSED", "SUCCEEDED", "COMPLETED"})
 COUNTER_EVIDENCE_ROLES: frozenset[str] = frozenset({ROLE_PROFILER, ROLE_WORKER, ROLE_E2E})
 
 # 3. Canonical 10 Environment Variables
@@ -134,6 +136,25 @@ ALL_GATE_IDS: tuple[str, ...] = tuple(GATE_EXIT_CODES.keys())
 
 INLINE_CONTEXT_MAX_BYTES = 16 * 1024
 SCHEMA_UNIT_MISSING = "SCHEMA_UNIT_MISSING"
+DEFAULT_SIZING_ABBA_ERROR_TOLERANCE_PCT = 10.0
+HANDOFF_SCRIPTS = (
+    ("launch_script", "engine_launch", "engine_launch.sh"),
+    ("bench_script", "client_bench", "client_bench.sh"),
+)
+HANDOFF_FILES = ("handoff_manifest.json", *(name for _, _, name in HANDOFF_SCRIPTS))
+FORMAL_FILES = ("meta_and_git.json", "run_invocation.json", "pre_score_cache_zero.json")
+
+
+def validate_task_id(task_id: str) -> str:
+    """Task IDs are shared by dispatch, worktrees and evidence directories."""
+    if (
+        not isinstance(task_id, str)
+        or task_id == "."
+        or ".." in task_id
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", task_id)
+    ):
+        raise ValueError(f"Invalid task_id: {task_id!r}")
+    return task_id
 
 
 class GateError(RuntimeError):
@@ -295,6 +316,7 @@ class NormalizedBenchExport(SerializableMixin):
     error_rate: float
     client_bottleneck_suspected: bool
     unit_map: dict[str, str] = field(default_factory=dict)
+    workload: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -337,7 +359,8 @@ class DaemonExitStatus(SerializableMixin):
     working_trunk: dict[str, Any] | None = None
 
 
-# 5. Single-Source Deliverable Schemas (15 Core JSON Artifacts)
+# Shared identity is mandatory even for a negative or incomplete module report.
+_MODULE_IDENTITY = ["case_id", "task_id", "round", "attempt", "status"]
 DELIVERABLE_SCHEMAS: dict[str, dict[str, Any]] = {
     "case_spec.json": {
         "required": ["schema_version", "framework_version", "case_id", "target", "benchmark"],
@@ -346,7 +369,13 @@ DELIVERABLE_SCHEMAS: dict[str, dict[str, Any]] = {
             "framework_version": "str ('v3')",
             "case_id": "str",
             "target": "dict (engine_repo_url, base_commit, node_count, devices_per_node, physical_device_count, allowed_nodes)",
-            "benchmark": "dict (tool, scenario, formal_window_spec, sla_tiers)",
+            "benchmark": (
+                "dict (tool, scenario, formal_window_spec [optional concurrency_levels: "
+                "non-empty list[int >0], workload: non-empty dict (e.g. datasets, endpoint_type, "
+                "fixed_schedule, extra_inputs, random_seed), streaming: bool, "
+                "token_count_source: 'server'|'client'], sla_tiers)"
+            ),
+            "acceptance_policy": "dict (optional; sizing_abba_error_tolerance_pct: finite float >= 0, default frozen at S0)",
         },
     },
     "cluster_model_recon.json": {
@@ -371,25 +400,21 @@ DELIVERABLE_SCHEMAS: dict[str, dict[str, Any]] = {
     "workload_replay.json": {
         "required": [
             "schema_version",
-            "source_trace_sha256",
-            "detected_time_unit",
-            "normalized_duration_s",
-            "block_size",
             "total_requests",
             "input_len_quantiles",
             "output_len_quantiles",
-            "infinite_cache_reuse_upper_bound",
         ],
         "types": {
             "schema_version": "str ('rsi.workload_replay.v1')",
-            "source_trace_sha256": "str (64-hex)",
-            "detected_time_unit": "str ('s'|'ms'|'us'|'ns')",
-            "normalized_duration_s": "float (>0)",
-            "block_size": "int (>0)",
             "total_requests": "int (>0)",
             "input_len_quantiles": "dict (p50, p90, p99, max)",
             "output_len_quantiles": "dict (p50, p90, p99, max)",
-            "infinite_cache_reuse_upper_bound": "float (0..1, offline upper bound)",
+            "source_trace_sha256": "str (64-hex, optional; required when replaying a reference trace)",
+            "detected_time_unit": "str ('s'|'ms'|'us'|'ns', optional; trace replay)",
+            "normalized_duration_s": "float (>0, optional; trace replay)",
+            "block_size": "int (>0, optional; trace replay)",
+            "infinite_cache_reuse_upper_bound": "float (0..1, optional; offline upper bound when trace available)",
+            "generation_rule": "dict (optional; contract generation rule when no reference trace)",
         },
     },
     "accuracy_subset_lock.json": {
@@ -424,6 +449,13 @@ DELIVERABLE_SCHEMAS: dict[str, dict[str, Any]] = {
             "reason": "str",
         },
     },
+    "y0_escalation_decision.json": {
+        "required": ["y0_status", "reason"],
+        "types": {
+            "y0_status": "str ('NOT_RUNNABLE'|'FAILED')",
+            "reason": "str (evidence-backed rationale citing raw failure artifacts)",
+        },
+    },
     "wave_manifest.json": {
         "required": [
             "case_id",
@@ -441,8 +473,11 @@ DELIVERABLE_SCHEMAS: dict[str, dict[str, Any]] = {
             "s2_mode": "str ('DEV_OPT'|'DEBUG_FIX')",
             "round_intent": "str ('architecture_bringup'|'perf_optimization')",
             "base_trunk": "dict (commit: 40-hex)",
-            "approved_task_ids": "list[str] (optional, explicit S3 whitelist)",
-            "tasks": "list[dict] (task_id, role, status, node_count_requested, pixelwise_exact, activation_proof)",
+            "tasks": (
+                "list[dict] (task_id, role ['worker'|'profiler'], status, node_count_requested, "
+                "pixelwise_exact and activation_proof for workers; per-task status is sole approval source, "
+                "no top-level writable approval/exclusion lists)"
+            ),
         },
     },
     "shelved_hypotheses.json": {
@@ -454,46 +489,31 @@ DELIVERABLE_SCHEMAS: dict[str, dict[str, Any]] = {
         },
     },
     "worker_result.json": {
-        "required": [
-            "case_id",
-            "task_id",
-            "round",
-            "attempt",
-            "status",
-            "performance_summary",
-        ],
+        "required": _MODULE_IDENTITY,
+        "optional_by_role": {
+            "worker": ["performance_summary", "counter_evidence"],
+            "profiler": ["evidence_paths", "counter_evidence"],
+        },
         "required_by_role": {
             "worker": [
-                "case_id",
-                "task_id",
-                "round",
-                "attempt",
+                *_MODULE_IDENTITY,
                 "base_commit_sha",
                 "result_commit_sha",
-                "status",
                 "pixelwise_exact",
                 "activation_verified",
                 "activation_proof",
-                "performance_summary",
-                "counter_evidence",
             ],
-            "profiler": [
-                "case_id",
-                "task_id",
-                "round",
-                "attempt",
-                "status",
-                "performance_summary",
-            ],
+            "profiler": [*_MODULE_IDENTITY, "performance_summary"],
         },
         "role_notes": {
             "worker": (
-                "role=='worker' requires base_commit_sha, result_commit_sha, pixelwise_exact, "
-                "activation_verified, activation_proof, counter_evidence, and launch_delta.json"
+                "PASS needs the implementation, activation evidence and launch_delta.json; "
+                "support performance claims with raw measurements. For FAIL, report the "
+                "failure and counter_evidence, never invent commits or throughput."
             ),
             "profiler": (
-                "role=='profiler' targeted measurement requires case_id, task_id, round, attempt, "
-                "status, performance_summary (does not require result_commit_sha or launch_delta.json)"
+                "Report measured metrics in native units with the original evidence. "
+                "For FAIL, explain the missing observation; do not invent measurements."
             ),
         },
         "types": {
@@ -501,28 +521,18 @@ DELIVERABLE_SCHEMAS: dict[str, dict[str, Any]] = {
             "task_id": "str",
             "round": "int (>=1)",
             "attempt": "int (>=1)",
-            "base_commit_sha": "str (40-hex; required for role=='worker')",
-            "result_commit_sha": (
-                "str (40-hex; required for role=='worker'; not required for role=='profiler')"
-            ),
+            "base_commit_sha": "str (40-hex)",
+            "result_commit_sha": "str (40-hex)",
             "status": "str ('PASS'|'FAIL')",
-            "pixelwise_exact": "bool (required for role=='worker')",
-            "activation_verified": "bool (required for role=='worker')",
-            "activation_proof": (
-                "dict (proof_type, locator, expected_predicate, forbidden_fallbacks; "
-                "required for role=='worker')"
-            ),
+            "pixelwise_exact": "bool",
+            "activation_verified": "bool",
+            "activation_proof": "dict (proof_type, locator, expected_predicate, forbidden_fallbacks)",
             "performance_summary": (
                 "dict (non-empty measured metrics, e.g. concurrency, measured_tok_s_per_unit; "
-                "required for role=='worker' and role=='profiler')"
+                "required for performance claims and profiler measurements)"
             ),
-            "counter_evidence": (
-                "dict | None (required for role=='worker'; optional for role=='profiler')"
-            ),
-            "evidence_paths": (
-                "list[str] (optional for role=='profiler'; declared files must exist and be "
-                "non-empty; launch_delta.json not required for role=='profiler')"
-            ),
+            "counter_evidence": "dict (failure evidence; otherwise optional)",
+            "evidence_paths": "list[str] (optional; reference existing non-empty evidence)",
         },
     },
     "launch_delta.json": {
@@ -556,52 +566,72 @@ DELIVERABLE_SCHEMAS: dict[str, dict[str, Any]] = {
             "schema_version": "str ('rsi.sizing_model_state.v1')",
             "case_id": "str",
             "model_version": "int (>=1)",
-            "calibration_residuals": "list[dict]",
-            "pending_calibrations": "list[dict] (optional)",
+            "calibration_residuals": "list[dict] (use [] or verified round/attempt references; Python fills ordered facts)",
+            "pending_calibrations": "list[dict] (optional; worker/profiler hints, not an approval input)",
             "updated_at": "str (ISO-8601 UTC)",
         },
     },
     "sizing_recommendation.json": {
         "required": ["recommended_operating_point", "narrow_sweep_grid"],
         "types": {
-            "recommended_operating_point": "dict (concurrency_c_star: int, predicted_tok_s_per_unit: float, pool_config: dict)",
-            "narrow_sweep_grid": "list[int | dict]",
+            "recommended_operating_point": (
+                "dict (concurrency_c_star: int >0, predicted_tok_s_per_unit: finite float >0, "
+                "pool_config: dict)"
+            ),
+            "narrow_sweep_grid": (
+                "list[int | dict (concurrency: int >0, pool_config: dict)] (empty list allowed)"
+            ),
         },
     },
     "handoff_manifest.json": {
-        "required": ["commit_sha", "locked_operating_point", "sha256_checksums"],
+        "required": ["commit_sha", "sha256_checksums"],
         "types": {
             "commit_sha": "str (40-hex)",
             "nodes": "list[str] (optional, deployed subset of allowed_nodes)",
             "used_gpus": "int (optional >0, required when deployment uses fewer GPUs than full leased nodes; includes P, D, and idle ranks)",
             "merged_task_ids": "list[str] (required in S3)",
-            "locked_operating_point": "dict (candidate_concurrency: int, pool_config: dict)",
-            "sha256_checksums": "dict (engine_launch.sh, client_bench.sh -> 64-hex)",
+            "locked_operating_point": "dict (candidate_concurrency: int, pool_config: dict; required for runnable Y0; in S3 only Python writes this after selection)",
+            "scripts": "dict (optional: engine_launch, client_bench; bundle-relative paths)",
+            "sha256_checksums": "dict (bundle-relative launch and bench script paths -> 64-hex)",
             "y0_status": "str (S1: 'RUNNABLE'|'NOT_RUNNABLE')",
             "boot_fix_applied": "dict (S1: applied: bool, reason: str)",
         },
     },
     "abba_verdict.json": {
-        "required": [
+        "required": ["trials"],
+        "derived_fields": [
             "passed",
             "abba_verified",
             "selection_method",
             "concurrency",
             "selected_concurrency",
             "measured_tok_s_per_unit",
+            "observed_at_c_star_tok_s_per_unit",
+            "signed_error_pct",
             "metrics",
             "pool_config",
+            "probed_points",
+            "remaining_grid",
         ],
         "types": {
-            "passed": "bool",
-            "abba_verified": "bool",
-            "selection_method": "str ('abba_direct'|'narrow_sweep')",
-            "concurrency": "int (>0)",
-            "selected_concurrency": "int (>0)",
-            "measured_tok_s_per_unit": "float (>0)",
-            "metrics": "dict[str, float] (SLA latency/error metrics)",
-            "pool_config": "dict",
-            "narrow_sweep_results": "list[dict] (optional)",
+            "trials": (
+                "list[dict] (ordered E2E-submitted trials; each requires arm ['A'|'B'|'sweep'], "
+                "unique run_id, commit_sha [40-hex], concurrency [int >0], pool_config [dict], "
+                "physical_device_count [int >0], client_raw_dir [rel path under client_raw/], "
+                "raw_sha256 [64-hex], workload_sha256 [64-hex]; E2E must NOT fill selection "
+                "or approval derived fields)"
+            ),
+            "passed": "bool (Python-derived selection validity)",
+            "abba_verified": "bool (Python-derived: True iff valid two-arm A/B/B/A comparison ran)",
+            "selection_method": "str ('abba_direct'|'narrow_sweep', Python-derived)",
+            "selected_concurrency": "int (>0, Python-derived)",
+            "measured_tok_s_per_unit": "float (>0, Python-derived C* observation, not sweep winner)",
+            "observed_at_c_star_tok_s_per_unit": "float (>0, Python-derived C* candidate observation)",
+            "signed_error_pct": "float (Python-derived C* residual)",
+            "metrics": "dict[str, float] (Python-derived SLA metrics)",
+            "pool_config": "dict (Python-derived selected pool config)",
+            "probed_points": "list[dict] (Python-derived verified measured points)",
+            "remaining_grid": "list[dict] (Python-derived unmeasured legal grid points)",
         },
     },
     "failure_receipt.json": {
@@ -615,7 +645,7 @@ DELIVERABLE_SCHEMAS: dict[str, dict[str, Any]] = {
         ],
         "types": {
             "failed_stage": "str",
-            "triggered_gate_id": "str (G01..G16)",
+            "triggered_gate_id": "str (from dispatch; G01..G16 or NONE)",
             "failure_category": "str",
             "error_summary": "str",
             "suspected_task_ids": "list[str]",
@@ -643,7 +673,8 @@ DELIVERABLE_SCHEMAS: dict[str, dict[str, Any]] = {
             "commit_c": "str (40-hex)",
             "run_dir": "str",
             "notes_sha256": "str (64-hex)",
-            "files_sha256": "dict[str, str]",
+            "files_sha256": "dict[str, str] (paths relative to run_dir)",
+            "handoff_manifest_sha256": "str (S4: 64-hex digest of this attempt's S3 manifest)",
             "token_sha256": "str (64-hex)",
             "signed_at": "str (ISO-8601 UTC)",
         },

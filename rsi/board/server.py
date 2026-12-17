@@ -147,15 +147,14 @@ def _build_s3_recon(adir: Path | None) -> dict[str, Any]:
     abba = _rjson(adir / "s3_bundle/abba_verdict.json")
     hm = _rjson(adir / "s3_bundle/handoff_manifest.json")
     if isinstance(sr, dict) and isinstance(rop := sr.get("recommended_operating_point"), dict):
-        c0 = _inum(rop.get("concurrency_c_star") or rop.get("concurrency"))
-        res["recommended_concurrency"] = res["selected_concurrency"] = c0
+        res["recommended_concurrency"] = _inum(
+            rop.get("concurrency_c_star") or rop.get("concurrency")
+        )
         res["predicted_tok_s_per_unit"] = round(_num(rop.get("predicted_tok_s_per_unit")), 4)
     if isinstance(abba, dict):
-        res["abba_verified"] = bool(abba.get("abba_verified", abba.get("passed", False)))
+        res["abba_verified"] = abba.get("abba_verified") is True
         res["sweep_triggered"] = bool(abba.get("sweep_triggered", False))
-        res["selected_concurrency"] = _inum(
-            abba.get("selected_concurrency"), res["selected_concurrency"]
-        )
+        res["selected_concurrency"] = _inum(abba.get("selected_concurrency"))
         res["sizing_error_pct"] = round(_num(abba.get("sizing_error_pct")), 3)
         res["measured_tok_s_per_unit"] = round(_num(abba.get("measured_tok_s_per_unit")), 4)
         res["selection_method"] = str(abba.get("selection_method") or "")

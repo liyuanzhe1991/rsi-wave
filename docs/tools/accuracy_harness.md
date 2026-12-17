@@ -33,7 +33,7 @@
 
 ## 3. `NOT_RUNNABLE` 首轮客观标准答案（Gold Labels）无环验收机制
 
-当原装基线在当前目标物理环境下确认不可运行（`loop_state.y0_status == "NOT_RUNNABLE"`，记 `Y0 = 0`）时，系统尚未拥有 `accuracy/frozen_base.jsonl`。为防止“没有基线就无法验精度”的死锁，执行以下无环验收协议：
+当原装基线在当前目标物理环境下确认不可运行（`loop_state.y0_status == "NOT_RUNNABLE"`，不以 `0` 冒充测得零吞吐）时，系统尚未拥有 `accuracy/frozen_base.jsonl`。为防止“没有基线就无法验精度”的死锁，执行以下无环验收协议：
 
 1. **首轮无基线直验客观标准答案**：
    - 在 `S1_PREPARE` 阶段，`accuracy_subset_lock.json` 已预先锁定包含客观标准答案（`expected_answer`，即 Gold Labels）的评测集。

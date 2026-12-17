@@ -7,16 +7,18 @@ import fcntl
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
 import tempfile
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, NoReturn
 
 from rsi import contracts as C
-from rsi.paths import _res, get_seal_dir, resolve_case_path
+from rsi.paths import _res, attempt_key, get_seal_dir, resolve_case_path
 
 _G01, _G02 = C.G01_CASE_SPEC_INVALID, C.G02_CONTRACT_TAMPER_BLOCKED
 _G04, _G07, _G16 = C.G04_PATH_BOUNDS_OR_SYMLINK, C.G07_ARCH_NOTE_ISOLATION, C.G16_AUDITOR_REJECTED
@@ -86,6 +88,30 @@ def _is_pos(v: Any) -> bool:
     return isinstance(v, int) and not isinstance(v, bool) and v > 0
 
 
+def _validate_workload_spec(wl: Any) -> None:
+    if not isinstance(wl, dict) or not wl:
+        _fail(_G01, "benchmark.formal_window_spec.workload must be a non-empty object")
+    for k, v in wl.items():
+        if not isinstance(k, str) or not k.strip() or v is None:
+            _fail(_G01, f"benchmark.formal_window_spec.workload has invalid entry {k!r}")
+        if isinstance(v, str) and not _is_str(v):
+            _fail(_G01, f"benchmark.formal_window_spec.workload.{k} must be a non-empty string")
+    if "datasets" in wl and (not isinstance(wl["datasets"], list) or not wl["datasets"]):
+        _fail(_G01, "benchmark.formal_window_spec.workload.datasets must be a non-empty list")
+    if "endpoint_type" in wl and not _is_str(wl["endpoint_type"]):
+        _fail(
+            _G01, "benchmark.formal_window_spec.workload.endpoint_type must be a non-empty string"
+        )
+    if "fixed_schedule" in wl and not isinstance(wl["fixed_schedule"], bool):
+        _fail(_G01, "benchmark.formal_window_spec.workload.fixed_schedule must be a boolean")
+    if "extra_inputs" in wl and not isinstance(wl["extra_inputs"], dict):
+        _fail(_G01, "benchmark.formal_window_spec.workload.extra_inputs must be an object")
+    if "random_seed" in wl and (
+        isinstance(wl["random_seed"], bool) or not isinstance(wl["random_seed"], int)
+    ):
+        _fail(_G01, "benchmark.formal_window_spec.workload.random_seed must be an integer")
+
+
 def load_case_spec(case_dir: Path) -> dict[str, Any]:
     """Load and validate ``case_spec.json`` against RSI v3 contract invariants (raises G01)."""
     p = Path(case_dir)
@@ -122,6 +148,28 @@ def load_case_spec(case_dir: Path) -> dict[str, Any]:
     elif not (isinstance(sla, dict) and sla):
         _fail(_G01, "Missing or invalid 'sla_tiers'")
 
+    if (fws := bm.get("formal_window_spec")) is not None:
+        if not isinstance(fws, dict):
+            _fail(_G01, "'benchmark.formal_window_spec' must be an object")
+        if "concurrency_levels" in fws:
+            cl = fws["concurrency_levels"]
+            if not isinstance(cl, list) or not cl or not all(_is_pos(x) for x in cl):
+                _fail(
+                    _G01,
+                    "benchmark.formal_window_spec.concurrency_levels must be a non-empty list of positive integers",
+                )
+        if "workload" in fws:
+            _validate_workload_spec(fws["workload"])
+        if "streaming" in fws and not isinstance(fws["streaming"], bool):
+            _fail(_G01, "benchmark.formal_window_spec.streaming must be a boolean")
+        if "token_count_source" in fws:
+            tcs = fws["token_count_source"]
+            if not isinstance(tcs, str) or tcs not in ("server", "client"):
+                _fail(
+                    _G01,
+                    "benchmark.formal_window_spec.token_count_source must be 'server' or 'client'",
+                )
+
     has_topo, secs = False, [("", spec)]
     for nm in ("target", "cluster", "hardware", "accuracy_policy", "acceptance_policy"):
         if (sv := spec.get(nm)) is not None:
@@ -129,6 +177,20 @@ def load_case_spec(case_dir: Path) -> dict[str, Any]:
                 _fail(_G01, f"'{nm}' must be an object")
             if nm in ("target", "cluster", "hardware"):
                 secs.append((f"{nm}.", sv))
+    if isinstance(ap := spec.get("acceptance_policy"), dict) and (
+        "sizing_abba_error_tolerance_pct" in ap
+    ):
+        tol = ap["sizing_abba_error_tolerance_pct"]
+        if (
+            isinstance(tol, bool)
+            or not isinstance(tol, (int, float))
+            or not math.isfinite(float(tol))
+            or float(tol) < 0.0
+        ):
+            _fail(
+                _G01,
+                "acceptance_policy.sizing_abba_error_tolerance_pct must be a finite non-negative number",
+            )
     for pref, sec in secs:
         for nk in ("nodes", "allowed_nodes"):
             if (rn := sec.get(nk)) is not None:
@@ -244,6 +306,61 @@ def verify_hmac_seal(case_dir: Path, seal_root: Path, case_instance_id: str) -> 
         if not hmac.compare_digest(act := _sha256_file(fp), exp):
             _fail(_G02, f"SHA-256 mismatch for {rel}", file=rel, expected=exp, actual=act)
     return doc
+
+
+def stop_reason(case_dir: Path) -> str | None:
+    try:
+        doc = json.loads((case_dir / "stop_state.json").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if isinstance(doc, dict) and doc.get("stopped") is True:
+        return str(doc.get("reason") or "stopped by user")
+    return None
+
+
+def frozen_attempt(state: Mapping[str, Any], round_id: int, attempt_id: int) -> dict[str, Any]:
+    """Absent evidence is distinct from a malformed frozen state. Never reset the latter."""
+    entries = state.get("frozen_attempt_contracts", {})
+    key = attempt_key(round_id, attempt_id)
+    if not isinstance(entries, Mapping) or not isinstance(entry := entries.get(key, {}), dict):
+        raise C.GateError(
+            C.G15_FORMAL_CONTRACT_VIOLATION, f"Invalid frozen_attempt_contracts[{key!r}]"
+        )
+    return entry
+
+
+def load_node_leases(case_dir: Path) -> dict[str, dict[str, str]]:
+    """Strictly load ``<case_dir>/node_leases.json``."""
+    lp = _res(case_dir) / "node_leases.json"
+    if lp.is_symlink():
+        raise C.GateError(C.G08_NODE_LEASE_VIOLATION, "node_leases.json must not be a symlink")
+    if not lp.is_file():
+        raise C.GateError(C.G08_NODE_LEASE_VIOLATION, f"Missing node_leases.json in {case_dir}")
+    raw = _read_json(lp, C.G08_NODE_LEASE_VIOLATION, "node_leases.json")
+    if not isinstance(raw, dict):
+        raise C.GateError(C.G08_NODE_LEASE_VIOLATION, "node_leases.json root must be a JSON object")
+    for key, entry in raw.items():
+        if not isinstance(key, str) or not (nid := key.strip()) or not isinstance(entry, dict):
+            raise C.GateError(C.G08_NODE_LEASE_VIOLATION, f"Malformed lease entry for key {key!r}")
+        enid, st, tid, rtag = (entry.get(f) for f in ("node_id", "status", "task_id", "run_tag"))
+        if not isinstance(enid, str) or enid.strip() != nid:
+            raise C.GateError(
+                C.G08_NODE_LEASE_VIOLATION,
+                f"Lease entry for {nid!r} has missing or mismatched node_id",
+            )
+        if not isinstance(st, str) or st.strip() != "LEASED":
+            raise C.GateError(
+                C.G08_NODE_LEASE_VIOLATION, f"Lease entry for {nid!r} must have status='LEASED'"
+            )
+        if not isinstance(tid, str) or not tid.strip():
+            raise C.GateError(
+                C.G08_NODE_LEASE_VIOLATION, f"Lease entry for {nid!r} is missing task_id"
+            )
+        if not isinstance(rtag, str) or not rtag.strip():
+            raise C.GateError(
+                C.G08_NODE_LEASE_VIOLATION, f"Lease entry for {nid!r} is missing run_tag"
+            )
+    return {n.strip(): {**r, "task_id": r["task_id"].strip()} for n, r in raw.items()}
 
 
 def append_ledger_entry(

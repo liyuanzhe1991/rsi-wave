@@ -48,6 +48,13 @@ _NEUTRALITY_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
     (
+        "fixed_operating_point",
+        re.compile(
+            r'"(?:concurrency(?:_c_star)?|candidate_concurrency|physical_device_count|'
+            r'used_gpus|node_count_requested|narrow_sweep_grid)"\s*:\s*(?:\[\s*)?[1-9]\d*\b'
+        ),
+    ),
+    (
         "gpu_gate_bias_prefix",
         re.compile(r"\bGPU_[A-Z0-9_]+\b"),
     ),
@@ -149,6 +156,10 @@ def test_l1_zero_hardcoding_scan(tmp_path: Path) -> None:
         "Use sglang on RTX PRO 6000D.\n", encoding="utf-8"
     )
 
+    (dirty_repo / "rsi" / "handbook").mkdir()
+    (dirty_repo / "rsi" / "handbook" / "bad_example.md").write_text(
+        '{"narrow_sweep_grid": [3, 7], "physical_device_count": 5}\n', encoding="utf-8"
+    )
     detected = scan_neutrality_violations(dirty_repo)
     joined = "\n".join(detected)
     for expected_cat in (
@@ -157,6 +168,7 @@ def test_l1_zero_hardcoding_scan(tmp_path: Path) -> None:
         "model_name",
         "inference_engine",
         "gpu_gate_bias_prefix",
+        "fixed_operating_point",
     ):
         assert f"[{expected_cat}]" in joined, (
             f"Scanner failed to catch injected category {expected_cat}: {detected}"
@@ -459,8 +471,9 @@ def test_all_roles_kb_and_path_mounting_and_shelved_decoupling(tmp_path: Path) -
     1. Every dispatched prompt mounts existing, non-empty, domain-matched KB & tool_docs paths
        (and never mounts cluster tool_docs on NO_CLUSTER_ROLES or wrong-domain KB files).
     2. Every input_path exists on disk and every output_path stays strictly inside case_dir.
-    3. `verifier.resolve_approved_task_ids` uses `wave_manifest` as sole source of truth and
-       never lets `shelved_hypotheses.json` override an explicit `APPROVED_FOR_S3` task.
+    3. `verifier.resolve_approved_task_ids(wave_manifest)` purely reads per-task `status`
+       (`APPROVED_FOR_S3` / `SHELVED`), allows an empty approved set, and raises `GateError(G15)`
+       on legacy writable lists, unreviewed statuses, profiler approval, or duplicate task IDs.
     4. `hooks_guard` allows local server `--host 0.0.0.0` while blocking unauthorized remote `--nodes`."""
     import asyncio
     import re
@@ -509,9 +522,9 @@ def test_all_roles_kb_and_path_mounting_and_shelved_decoupling(tmp_path: Path) -
     }
     expected_doc_names: dict[str, set[str]] = {
         C.ROLE_ARCHITECT: set(),
-        C.ROLE_SIZING: set(),
+        C.ROLE_SIZING: {"trace_replay.md"},
         C.ROLE_AUDITOR: {"aiperf.md", "accuracy_harness.md"},
-        C.ROLE_PROFILER: {"cluster_exec.md", "trace_replay.md"},
+        C.ROLE_PROFILER: {"cluster_exec.md"},
         C.ROLE_E2E: {"cluster_exec.md", "accuracy_harness.md", "aiperf.md"},
         C.ROLE_WORKER: {"cluster_exec.md", "accuracy_harness.md", "aiperf.md"},
         C.ROLE_IO_SCRIBE: set(),
@@ -531,7 +544,10 @@ def test_all_roles_kb_and_path_mounting_and_shelved_decoupling(tmp_path: Path) -
                 p.write_text("ok\n", "utf-8")
         return C.SessionResult(f"sid-{req['task_id']}", "COMPLETED", 0, 1, True)
 
-    hooks = daemon.DaemonHooks(backend_runner=_rec_backend)
+    hooks = daemon.DaemonHooks(
+        backend_runner=_rec_backend,
+        cluster_exec_fn=lambda **req: C.CleanupReceipt(True, req["nodes"], []),
+    )
     in_file = case_dir / "case_spec.json"
     stages_for_role = [
         (C.ROLE_PROFILER, C.S1_PREPARE, "t_prof_s1"),
@@ -549,7 +565,8 @@ def test_all_roles_kb_and_path_mounting_and_shelved_decoupling(tmp_path: Path) -
     for role, stg, tid in stages_for_role:
         ctx = daemon._Ctx(case_dir, repo_root, seal_root, hooks, stg, ls, nodes=["gpu1"])
         out_p = case_dir / "rounds" / f"{tid}_out.json"
-        asyncio.run(ctx.run(role, tid, [in_file], [out_p]))
+        section = {"t_arch_s1": "design", "t_arch_s2": "plan"}.get(tid)
+        asyncio.run(ctx.run(role, tid, [in_file], [out_p], architect_section=section))
 
     assert len(captured) == len(stages_for_role)
     sec_re = re.compile(r"^###?\s+(.+)$", re.MULTILINE)
@@ -603,36 +620,99 @@ def test_all_roles_kb_and_path_mounting_and_shelved_decoupling(tmp_path: Path) -
         if role in C.NO_CLUSTER_ROLES:
             assert "cluster_exec.md" not in doc_names
 
-    # Verify shelved_hypotheses.json decoupling: explicit APPROVED_FOR_S3 in wave_manifest is NEVER vetoed
+    # Verify pure single-source approval resolution from per-task wave_manifest.json status only
     wm = {
         "round": 1,
-        "approved_task_ids": ["r1_w1", "r1_w2"],
         "tasks": [
             {"task_id": "r1_w1", "role": "worker", "status": "APPROVED_FOR_S3"},
             {"task_id": "r1_w2", "role": "worker", "status": "APPROVED_FOR_S3"},
         ],
     }
-    shelved = {
-        "hypotheses": [
-            {"hypothesis_id": "hyp_gamma4_oom", "task_id": "r1_w1", "reason": "sub-variant OOM"},
-            {"hypothesis_id": "hyp_ep1_align", "task_id": "r1_w2", "reason": "sub-variant align"},
-        ]
-    }
-    assert verifier.resolve_approved_task_ids(wm, shelved, ["r1_w1", "r1_w2"], round_id=1) == [
-        "r1_w1",
-        "r1_w2",
-    ]
-    # Unreviewed PASSED status without explicit APPROVED_FOR_S3 / approved_task_ids MUST NOT be approved!
-    wm_passed_only = {
+    assert verifier.resolve_approved_task_ids(wm) == ["r1_w1", "r1_w2"]
+
+    # Legal empty approval set: all worker tasks explicitly reviewed as SHELVED
+    wm_all_shelved = {
         "round": 1,
-        "tasks": [{"task_id": "r1_w1", "role": "worker", "status": "PASSED"}],
+        "tasks": [{"task_id": "r1_w1", "role": "worker", "status": "SHELVED"}],
     }
-    assert verifier.resolve_approved_task_ids(wm_passed_only, shelved, ["r1_w1"], round_id=1) == []
+    assert verifier.resolve_approved_task_ids(wm_all_shelved) == []
+
+    # Invalid/unreviewed manifests, legacy writable approval/exclusion lists (even empty),
+    # profiler approvals, and duplicate task_ids MUST raise GateError(G15).
+    invalid_manifests: tuple[tuple[str, dict[str, Any]], ...] = (
+        (
+            "legacy_approved_list",
+            {
+                "round": 1,
+                "approved_task_ids": ["r1_w1"],
+                "tasks": [{"task_id": "r1_w1", "role": "worker", "status": "APPROVED_FOR_S3"}],
+            },
+        ),
+        (
+            "legacy_empty_approved_list",
+            {
+                "round": 1,
+                "approved_task_ids": [],
+                "tasks": [{"task_id": "r1_w1", "role": "worker", "status": "SHELVED"}],
+            },
+        ),
+        (
+            "legacy_drop_and_shelve_list",
+            {
+                "round": 1,
+                "drop_and_shelve_task_ids": [],
+                "tasks": [{"task_id": "r1_w1", "role": "worker", "status": "SHELVED"}],
+            },
+        ),
+        (
+            "unreviewed_passed_status",
+            {
+                "round": 1,
+                "tasks": [{"task_id": "r1_w1", "role": "worker", "status": "PASSED"}],
+            },
+        ),
+        (
+            "unreviewed_pending_status",
+            {
+                "round": 1,
+                "tasks": [{"task_id": "r1_w1", "role": "worker", "status": "PENDING"}],
+            },
+        ),
+        (
+            "profiler_cannot_be_approved",
+            {
+                "round": 1,
+                "tasks": [{"task_id": "r1_p1", "role": "profiler", "status": "APPROVED_FOR_S3"}],
+            },
+        ),
+        (
+            "duplicate_task_ids",
+            {
+                "round": 1,
+                "tasks": [
+                    {"task_id": "r1_w1", "role": "worker", "status": "APPROVED_FOR_S3"},
+                    {"task_id": "r1_w1", "role": "worker", "status": "SHELVED"},
+                ],
+            },
+        ),
+    )
+    for bad_label, bad_wm in invalid_manifests:
+        with pytest.raises(GateError) as exc_info:
+            verifier.resolve_approved_task_ids(bad_wm)
+        assert exc_info.value.gate_code == C.G15_FORMAL_CONTRACT_VIOLATION, bad_label
 
     # Verify hooks_guard `--host 0.0.0.0` (both local and unquoted inside `ssh gpu1 ...`) vs unauthorized target
+    state_store.atomic_write_json(
+        case_dir / "node_leases.json",
+        {
+            n: {"node_id": n, "status": "LEASED", "task_id": "s1_e2e_test", "run_tag": "rt1"}
+            for n in ("gpu1", "gpu2")
+        },
+    )
     ev_local_host = {
         "role": C.ROLE_E2E,
         "stage": C.S1_PREPARE,
+        "task_id": "s1_e2e_test",
         "tool_name": "exec",
         "tool_args": {"command": "python3 -m sglang.launch_server --host 0.0.0.0 --port 30000"},
         "case_dir": str(case_dir),
@@ -661,3 +741,387 @@ def test_all_roles_kb_and_path_mounting_and_shelved_decoupling(tmp_path: Path) -
         "command": "python3 tools/managed_cluster_exec.py --nodes gpu99 --cmd true"
     }
     assert hooks_guard.check_pre_tool_use(ev_bad_remote).allowed is False
+
+
+# ---------------------------------------------------------------------------
+# Architect Section Dispatch, Parser Edges, Schemas, G01 & Board No-Guess
+# ---------------------------------------------------------------------------
+def test_l1_architect_section_dispatch_and_isolation(tmp_path: Path) -> None:
+    """Real Architect envelopes inject Common + 1 task section only; other roles keep full nav."""
+    import asyncio
+
+    from rsi import agent_runner as AR
+    from rsi import contracts as C
+
+    hb_path = REAL_REPO_ROOT / "rsi" / "handbook" / "architect.md"
+    parsed = AR.parse_architect_handbook(hb_path.read_text(encoding="utf-8"))
+    assert set(parsed) == {"common", "design", "y0_escalation", "plan", "debug_fix", "review"}
+
+    case_dir = tmp_path / "cases" / "arch_iso"
+    case_dir.mkdir(parents=True)
+    s1, s2, do, df = C.S1_PREPARE, C.S2_OPTIMIZE, C.S2_MODE_DEV_OPT, C.S2_MODE_DEBUG_FIX
+    modes = ("design", "y0_escalation", "plan", "debug_fix", "review")
+    cases = (
+        ("s1_architect", s1, None, "design", "s1_architecture.md"),
+        ("s1_architect_y0_escalation", s1, None, "y0_escalation", "y0_escalation_decision.json"),
+        ("preview_plan", s2, do, "plan", "wave_manifest.json"),
+        ("r1_a2_architect_plan", s2, df, "debug_fix", "wave_manifest.json"),
+        ("r1_a1_decision", s2, do, "review", "wave_manifest.json"),
+        ("r1_a2_architect_review", s2, df, "review", "wave_manifest.json"),
+    )
+    common_t, common_b = parsed["common"]
+    for tid, stg, mode, exp_mode, out_name in cases:
+        ep = AR.build_dispatch_envelope(
+            case_dir,
+            task_id=tid,
+            role=C.ROLE_ARCHITECT,
+            tier=C.TIER_HEAVY,
+            stage=stg,
+            s2_mode=mode,
+            architect_section=exp_mode,
+            round_intent=C.INTENT_PERF_OPT if stg == s2 else None,
+            input_paths=[str(case_dir / "case_spec.json")],
+            kb_nav={},
+            tool_docs=[],
+            output_paths=[str(case_dir / out_name)],
+            repo_root=REAL_REPO_ROOT,
+        )
+        txt = ep.read_text(encoding="utf-8")
+        assert f"`{hb_path}`" in txt and "read before acting" not in txt
+        guidance = txt.split("### Active Role Guidance (Injected from Handbook)", 1)[1].split(
+            "### Required Input Files", 1
+        )[0]
+        h4s = [ln[5:] for ln in guidance.splitlines() if ln.startswith("#### ")]
+        exp_t, exp_b = parsed[exp_mode]
+        assert h4s == [common_t, exp_t], f"{tid}: expected Common + {exp_mode}, got {h4s}"
+        assert common_b in guidance and exp_b in guidance
+        for other in modes:
+            if other != exp_mode:
+                ot, ob = parsed[other]
+                assert f"#### {ot}" not in guidance and ob not in guidance, f"{tid} leaked {other}"
+        if out_name == "wave_manifest.json":
+            sb = txt.split("### Required Deliverable JSON Schemas", 1)[1].split("## 2.", 1)[0]
+            assert "`approved_task_ids`" not in sb and "`drop_and_shelve_task_ids`" not in sb
+
+    prof_ep = AR.build_dispatch_envelope(
+        case_dir,
+        task_id="s1_profiler",
+        role=C.ROLE_PROFILER,
+        tier=C.TIER_MEDIUM,
+        stage=s1,
+        s2_mode=None,
+        round_intent=None,
+        input_paths=[],
+        kb_nav={},
+        tool_docs=[],
+        output_paths=[str(case_dir / "cluster_model_recon.json")],
+        repo_root=REAL_REPO_ROOT,
+    )
+    prof_txt = prof_ep.read_text(encoding="utf-8")
+    assert "### Active Role Guidance (Injected from Handbook)" not in prof_txt
+    assert f"`{REAL_REPO_ROOT / 'rsi/handbook/profiler.md'}`" in prof_txt
+
+    with pytest.raises(GateError) as g07_p:
+        AR.build_dispatch_envelope(
+            case_dir,
+            task_id="s2_w1",
+            role=C.ROLE_WORKER,
+            tier=C.TIER_MEDIUM,
+            stage=s2,
+            s2_mode=do,
+            round_intent=C.INTENT_PERF_OPT,
+            input_paths=["/tmp/architect_notes.md"],
+            kb_nav={},
+            tool_docs=[],
+            output_paths=[],
+            repo_root=REAL_REPO_ROOT,
+        )
+    assert g07_p.value.gate_code == C.G07_ARCH_NOTE_ISOLATION
+    for zm_role in C.ZERO_MEMORY_ROLES:
+        with pytest.raises(GateError) as g07_z:
+            asyncio.run(
+                AR.invoke_agent(
+                    case_dir=case_dir,
+                    role=zm_role,
+                    tier=C.ROLE_TIERS[zm_role],
+                    task_id=f"zm_{zm_role}",
+                    envelope_path=prof_ep,
+                    resume_id="stale-sid",
+                )
+            )
+        assert g07_z.value.gate_code == C.G07_ARCH_NOTE_ISOLATION
+
+
+def test_l1_architect_handbook_parser_edges(tmp_path: Path) -> None:
+    """Parser ignores fenced headings, demotes inner headings, and rejects missing/dup/empty."""
+    from rsi import agent_runner as AR
+    from rsi import contracts as C
+
+    base = (
+        "## Common · c\nc body\n#### Inner\nnote\n"
+        "## Design\nd body\n### Y0_ESCALATION\ny body\n"
+        "## Plan\np body\n```md\n## Fake\n### DEBUG_FIX\n```\n### DEBUG_FIX\nf body\n"
+        "## Review\nr body\n"
+    )
+    secs = AR.parse_architect_handbook(base)
+    assert "###### Inner" in secs["common"][1]
+    assert "## Fake" in secs["plan"][1] and secs["debug_fix"][1] == "f body"
+
+    bad_cases = (
+        ("missing_h2", base.replace("## Review\nr body\n", "")),
+        ("unexpected_h2", base + "## Extra\nx\n"),
+        ("dup_h2", base + "## Plan\np2\n"),
+        ("missing_debug_fix", base.replace("### DEBUG_FIX\nf body\n", "")),
+        ("missing_y0", base.replace("### Y0_ESCALATION\ny body\n", "")),
+        (
+            "dup_debug_fix",
+            base.replace("### DEBUG_FIX\nf body\n", "### DEBUG_FIX\nf1\n### DEBUG_FIX\nf2\n"),
+        ),
+        (
+            "dup_y0",
+            base.replace(
+                "### Y0_ESCALATION\ny body\n", "### Y0_ESCALATION\ny1\n### Y0_ESCALATION\ny2\n"
+            ),
+        ),
+        ("empty_section", base.replace("c body\n#### Inner\nnote\n", "\n")),
+    )
+    case_dir = tmp_path / "cases" / "bad_hb"
+    case_dir.mkdir(parents=True)
+    for label, md in bad_cases:
+        with pytest.raises(ValueError, match=r"(?i)architect handbook"):
+            AR.parse_architect_handbook(md)
+        bad_repo = tmp_path / f"repo_{label}"
+        (bad_repo / "rsi" / "handbook").mkdir(parents=True)
+        (bad_repo / "rsi" / "handbook" / "architect.md").write_text(md, encoding="utf-8")
+        with pytest.raises(ValueError):
+            AR.build_dispatch_envelope(
+                case_dir,
+                task_id="r1_a1_architect_plan",
+                architect_section="plan",
+                role=C.ROLE_ARCHITECT,
+                tier=C.TIER_HEAVY,
+                stage=C.S2_OPTIMIZE,
+                s2_mode=C.S2_MODE_DEV_OPT,
+                round_intent=C.INTENT_PERF_OPT,
+                input_paths=[],
+                kb_nav={},
+                tool_docs=[],
+                output_paths=[],
+                repo_root=bad_repo,
+            )
+
+
+def test_l1_schemas_and_normalized_export_workload(capsys: pytest.CaptureFixture[str]) -> None:
+    """Single-source DELIVERABLE_SCHEMAS, CLI --schema, and NormalizedBenchExport.workload."""
+    from dataclasses import fields
+
+    from rsi import __main__ as cli
+    from rsi import contracts as C
+
+    assert C.DEFAULT_SIZING_ABBA_ERROR_TOLERANCE_PCT == 10.0
+    assert [f.name for f in fields(C.NormalizedBenchExport)][-1] == "workload"
+    exp = C.NormalizedBenchExport(
+        tool_version="0.13",
+        raw_sha256="a" * 64,
+        duration_s=60.0,
+        concurrency=8,
+        warmup_request_count=0,
+        submission_valid=True,
+        is_complete=True,
+        was_cancelled=False,
+        cancelled_request_count=0,
+        in_flight_at_exit=0,
+        total_tok_s=800.0,
+        tok_s_per_unit=100.0,
+        ttft_ms=100.0,
+        tpot_ms=10.0,
+        itl_ms=10.0,
+        error_rate=0.0,
+        client_bottleneck_suspected=False,
+    )
+    assert exp.workload == {} and exp.to_dict()["workload"] == {}
+
+    wm = C.DELIVERABLE_SCHEMAS["wave_manifest.json"]
+    for legacy_k in ("approved_task_ids", "drop_and_shelve_task_ids"):
+        assert legacy_k not in wm["required"] and legacy_k not in wm["types"]
+    av = C.DELIVERABLE_SCHEMAS["abba_verdict.json"]
+    assert av["required"] == ["trials"]
+    assert {"passed", "abba_verified", "selected_concurrency", "remaining_grid"} <= set(
+        av["derived_fields"]
+    )
+    assert "source_trace_sha256" not in C.DELIVERABLE_SCHEMAS["workload_replay.json"]["required"]
+    assert C.DELIVERABLE_SCHEMAS["y0_escalation_decision.json"]["required"] == [
+        "y0_status",
+        "reason",
+    ]
+
+    assert cli.main(["init", "--schema"]) == 0
+    props = json.loads(capsys.readouterr().out)["properties"]
+    tol_p = props["acceptance_policy"]["properties"]["sizing_abba_error_tolerance_pct"]
+    assert tol_p == {"type": "number", "minimum": 0, "default": 10.0}
+    fws_p = props["benchmark"]["properties"]["formal_window_spec"]["properties"]
+    assert fws_p["concurrency_levels"] == {
+        "type": "array",
+        "minItems": 1,
+        "items": {"type": "integer", "minimum": 1},
+    }
+    wl_s = fws_p["workload"]
+    assert wl_s["type"] == "object" and wl_s["minProperties"] == 1 and "default" not in wl_s
+    assert {"datasets", "endpoint_type", "fixed_schedule", "extra_inputs", "random_seed"} <= set(
+        wl_s["properties"]
+    )
+    assert fws_p["streaming"] == {"type": "boolean"}
+    assert fws_p["token_count_source"] == {"type": "string", "enum": ["server", "client"]}
+
+    assert cli.main(["verify-bundle", "--schema", "--mode", "s3_gate"]) == 0
+    assert json.loads(capsys.readouterr().out)["abba_verdict_schema"]["required"] == ["trials"]
+
+
+def test_l1_case_spec_window_and_tolerance_g01(tmp_path: Path) -> None:
+    """load_case_spec aligns concurrency_levels, workload, streaming, token_count_source & tol."""
+    from rsi import state_store
+
+    def _load(label: str, spec: dict[str, Any], raw: str | None = None) -> dict[str, Any]:
+        cdir = tmp_path / label
+        cdir.mkdir(parents=True)
+        (cdir / "case_spec.json").write_text(raw or json.dumps(spec), encoding="utf-8")
+        return state_store.load_case_spec(cdir)
+
+    # Undeclared legacy contract loads cleanly with zero synthesized defaults.
+    legacy = build_case_spec(case_id="ok_legacy")
+    legacy.pop("acceptance_policy", None)
+    legacy["benchmark"]["formal_window_spec"].pop("concurrency_levels", None)
+    fws_leg = _load("ok_legacy", legacy)["benchmark"]["formal_window_spec"]
+    for k in ("concurrency_levels", "workload", "streaming", "token_count_source"):
+        assert k not in fws_leg
+
+    # Valid declared optional fields.
+    full = build_case_spec(case_id="ok_full", concurrency_levels=[1, 8, 32])
+    full["acceptance_policy"]["sizing_abba_error_tolerance_pct"] = 0
+    full["benchmark"]["formal_window_spec"].update(
+        {
+            "workload": {
+                "datasets": [{"name": "main", "dataset": "ds_v1"}],
+                "endpoint_type": "chat",
+                "fixed_schedule": False,
+                "extra_inputs": {"ignore_eos": True},
+                "random_seed": 20260707,
+                "timing_mode": "replay",
+            },
+            "streaming": True,
+            "token_count_source": "server",
+        }
+    )
+    fws_ok = _load("ok_full", full)["benchmark"]["formal_window_spec"]
+    assert fws_ok["streaming"] is True and fws_ok["token_count_source"] == "server"
+
+    alt = build_case_spec(case_id="ok_alt", concurrency_levels=[4])
+    alt["acceptance_policy"]["sizing_abba_error_tolerance_pct"] = 12.5
+    alt["benchmark"]["formal_window_spec"].update(
+        {"workload": {"random_seed": 0}, "streaming": False, "token_count_source": "client"}
+    )
+    assert _load("ok_alt", alt)["benchmark"]["formal_window_spec"]["token_count_source"] == "client"
+
+    def _tol(v: Any):
+        return lambda d: d["acceptance_policy"].__setitem__("sizing_abba_error_tolerance_pct", v)
+
+    def _fws(k: str, v: Any):
+        return lambda d: d["benchmark"]["formal_window_spec"].__setitem__(k, v)
+
+    bad_mutators = (
+        ("tol_neg", _tol(-0.1)),
+        ("tol_bool", _tol(True)),
+        ("tol_str", _tol("10.0")),
+        ("tol_null", _tol(None)),
+        ("fws_str", lambda d: d["benchmark"].__setitem__("formal_window_spec", "bad")),
+        ("cl_empty", _fws("concurrency_levels", [])),
+        ("cl_null", _fws("concurrency_levels", None)),
+        ("cl_scalar", _fws("concurrency_levels", 16)),
+        ("cl_zero", _fws("concurrency_levels", [8, 0])),
+        ("cl_neg", _fws("concurrency_levels", [-4])),
+        ("cl_bool", _fws("concurrency_levels", [True])),
+        ("cl_float", _fws("concurrency_levels", [8.0])),
+        ("cl_str", _fws("concurrency_levels", ["8"])),
+        ("wl_empty", _fws("workload", {})),
+        ("wl_null", _fws("workload", None)),
+        ("wl_list", _fws("workload", ["chat"])),
+        ("wl_blank_key", _fws("workload", {" ": "x"})),
+        ("wl_null_val", _fws("workload", {"endpoint_type": None})),
+        ("wl_placeholder", _fws("workload", {"endpoint_type": "TBD"})),
+        ("wl_empty_ds", _fws("workload", {"datasets": []})),
+        ("wl_bad_ep", _fws("workload", {"endpoint_type": 1})),
+        ("wl_bad_fixed", _fws("workload", {"fixed_schedule": "true"})),
+        ("wl_bad_extra", _fws("workload", {"extra_inputs": "k:v"})),
+        ("wl_bool_seed", _fws("workload", {"random_seed": True})),
+        ("wl_str_seed", _fws("workload", {"random_seed": "42"})),
+        ("stream_null", _fws("streaming", None)),
+        ("stream_int", _fws("streaming", 1)),
+        ("stream_str", _fws("streaming", "true")),
+        ("tcs_null", _fws("token_count_source", None)),
+        ("tcs_upper", _fws("token_count_source", "SERVER")),
+        ("tcs_other", _fws("token_count_source", "both")),
+        ("tcs_bool", _fws("token_count_source", True)),
+    )
+    for label, mutate in bad_mutators:
+        sp = build_case_spec(case_id=f"bad_{label}")
+        mutate(sp)
+        with pytest.raises(GateError) as exc:
+            _load(f"bad_{label}", sp)
+        assert exc.value.gate_code == G01_CASE_SPEC_INVALID and exc.value.exit_code == 10, label
+
+    for label, lit in (("nan", "NaN"), ("inf", "Infinity"), ("ninf", "-Infinity")):
+        sp = build_case_spec(case_id=f"bad_{label}")
+        sp["acceptance_policy"]["sizing_abba_error_tolerance_pct"] = "__NF__"
+        raw = json.dumps(sp).replace('"__NF__"', lit)
+        with pytest.raises(GateError) as exc:
+            _load(f"bad_{label}", sp, raw=raw)
+        assert exc.value.gate_code == G01_CASE_SPEC_INVALID and exc.value.exit_code == 10, label
+
+
+def test_l1_board_s3_recon_no_unmeasured_or_passed_guesses(tmp_path: Path) -> None:
+    """Board S3 recon never promotes C* to selected_concurrency or abba.passed to abba_verified."""
+    from rsi.board import server as board_srv
+
+    rec = {
+        "recommended_operating_point": {"concurrency_c_star": 16, "predicted_tok_s_per_unit": 90}
+    }
+    hm_sw = {
+        "locked_operating_point": {"candidate_concurrency": 20, "selection_method": "narrow_sweep"}
+    }
+    cases = (
+        ("rec_only", rec, None, None, (16, 0, False, False)),
+        ("passed_only", rec, {"passed": True}, None, (16, 0, False, False)),
+        (
+            "cand_only",
+            rec,
+            {"passed": True, "abba_verified": False, "selected_concurrency": 16},
+            None,
+            (16, 16, False, False),
+        ),
+        (
+            "confirmed",
+            rec,
+            {"passed": True, "abba_verified": True, "selected_concurrency": 24},
+            None,
+            (16, 24, True, False),
+        ),
+        ("locked_sw", rec, None, hm_sw, (16, 20, False, True)),
+    )
+    for label, sr, abba, hm, expected in cases:
+        adir = tmp_path / label
+        s3 = adir / "s3_bundle"
+        s3.mkdir(parents=True)
+        if sr is not None:
+            (adir / "sizing_recommendation.json").write_text(json.dumps(sr), encoding="utf-8")
+        if abba is not None:
+            (s3 / "abba_verdict.json").write_text(json.dumps(abba), encoding="utf-8")
+        if hm is not None:
+            (s3 / "handoff_manifest.json").write_text(json.dumps(hm), encoding="utf-8")
+        g = board_srv._build_s3_recon(adir)
+        got = (
+            g["recommended_concurrency"],
+            g["selected_concurrency"],
+            g["abba_verified"],
+            g["sweep_triggered"],
+        )
+        assert got == expected, label

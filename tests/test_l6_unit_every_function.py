@@ -25,6 +25,7 @@ import io
 import json
 import math
 import os
+import shlex
 import signal
 import socket
 import subprocess
@@ -60,7 +61,7 @@ from tests.conftest import (
     write_formal_run_bundle,
     write_jsonl,
 )
-from tests.fake_cluster_harness import FakeClusterHarness, read_json, read_jsonl
+from tests.fake_cluster_harness import FakeClusterHarness, read_json, read_jsonl, write_s3_trial
 from tools import managed_cluster_exec as mce
 from tools import openai_accuracy_harness as oah
 from tools import replay_aiperf_trace as rat
@@ -838,7 +839,7 @@ class TestCliMainUnit:
         assert cli.main(["verify-bundle", "--mode", "formal_e2e"]) == 2
         assert json.loads(capsys.readouterr().out)["ok"] is False
 
-        _, _, cdir, _ = _init_sealed_case(tmp_path, monkeypatch, capsys, case_id="c_vb")
+        _, seal, cdir, inst = _init_sealed_case(tmp_path, monkeypatch, capsys, case_id="c_vb")
 
         # Seed small subset_lock and frozen_base for module_bench + s3_gate accuracy checks
         lock = build_subset_lock(full_count=8, min_count=4, long_ctx_count=2)
@@ -865,11 +866,6 @@ class TestCliMainUnit:
                     "locator": "engine_logs/engine.log::ACTIVATED_KERNEL_FAST=1",
                     "expected_predicate": ">= 1",
                     "forbidden_fallbacks": ["FALLBACK_TRIGGERED"],
-                },
-                "performance_summary": {
-                    "baseline_tok_s_per_unit": 100.0,
-                    "candidate_tok_s_per_unit": 115.0,
-                    "gain_pct": 15.0,
                 },
             },
         )
@@ -902,9 +898,64 @@ class TestCliMainUnit:
         assert mb_fail["ok"] is False
         assert mb_fail["gate_code"] == C.G13_ACTIVATION_PROOF_UNMET
 
-        # 2) s3_gate pass & fail
-        s3_dir = cdir / "rounds" / "r1" / "attempt_1" / "s3_bundle"
-        s3_dir.mkdir(parents=True)
+        # 2) s3_gate pass & fail (real aiperf trials via write_s3_trial, no hand-filled verdict bypass)
+        vb_pool = {"tp": 8, "dp": 2}
+        (mb_dir / "engine_logs" / "engine.log").write_text(
+            "ACTIVATED_KERNEL_FAST=1\n", encoding="utf-8"
+        )
+        ls_vb = json.loads((cdir / "loop_state.json").read_text("utf-8"))
+        ls_vb["working_trunk"] = {
+            "commit": DEFAULT_BASE_COMMIT,
+            "bundle_path": "y0_bundle",
+            "operating_point": {"candidate_concurrency": 16, "pool_config": vb_pool},
+            "tok_s_per_unit": 100.0,
+        }
+        SS.atomic_write_json(cdir / "loop_state.json", ls_vb)
+        SS.seal_case(cdir, seal, inst)
+
+        att1_dir = cdir / "rounds" / "r1" / "attempt_1"
+        _write_json(
+            att1_dir / "wave_manifest.json",
+            {
+                "case_id": "c_vb",
+                "round": 1,
+                "attempt": 1,
+                "s2_mode": C.S2_MODE_DEV_OPT,
+                "round_intent": C.INTENT_PERF_OPT,
+                "base_trunk": {"commit": DEFAULT_BASE_COMMIT},
+                "tasks": [
+                    {
+                        "task_id": "t1",
+                        "role": "worker",
+                        "status": "APPROVED_FOR_S3",
+                        "node_count_requested": 1,
+                        "pixelwise_exact": False,
+                        "activation_proof": {
+                            "proof_type": "log_marker",
+                            "locator": "engine_logs/engine.log::ACTIVATED_KERNEL_FAST=1",
+                            "expected_predicate": ">= 1",
+                            "forbidden_fallbacks": ["FALLBACK_TRIGGERED"],
+                        },
+                    }
+                ],
+            },
+        )
+        _write_json(
+            att1_dir / "sizing_recommendation.json",
+            {
+                "recommended_operating_point": {
+                    "concurrency_c_star": 16,
+                    "predicted_tok_s_per_unit": 120.0,
+                    "pool_config": vb_pool,
+                },
+                "narrow_sweep_grid": [8, 16],
+            },
+        )
+        s3_dir = att1_dir / "s3_bundle"
+        (s3_dir / "engine_logs").mkdir(parents=True)
+        (s3_dir / "engine_logs" / "engine.log").write_text(
+            "ACTIVATED_KERNEL_FAST=1\n", encoding="utf-8"
+        )
         eng_sh = s3_dir / "engine_launch.sh"
         cli_sh = s3_dir / "client_bench.sh"
         eng_sh.write_text("#!/bin/sh\necho engine\n", encoding="utf-8")
@@ -914,31 +965,55 @@ class TestCliMainUnit:
             {
                 "schema_version": "rsi.handoff_manifest.v1",
                 "commit_sha": DEFAULT_CAND_COMMIT,
+                "merged_task_ids": ["t1"],
                 "sha256_checksums": {
                     "engine_launch.sh": SS._sha256_file(eng_sh),
                     "client_bench.sh": SS._sha256_file(cli_sh),
                 },
                 "locked_operating_point": {
                     "candidate_concurrency": 16,
+                    "pool_config": vb_pool,
                     "selection_method": "abba_direct",
                 },
             },
         )
-        _write_json(
-            s3_dir / "abba_verdict.json",
-            {
-                "passed": True,
-                "verdict": "PASS",
-                "selection_method": "abba_direct",
-                "measured_concurrency": 16,
-                "selected_concurrency": 16,
-                "recommended_concurrency": 16,
-                "candidate_tok_s_per_unit": 122.0,
-                "ttft_ms": 200.0,
-                "tpot_ms": 14.0,
-                "sla_met": True,
-            },
-        )
+        s3_trials = [
+            write_s3_trial(
+                s3_dir,
+                arm=arm,
+                run_id=rid,
+                commit_sha=sha,
+                concurrency=16,
+                pool_config=vb_pool,
+                physical_device_count=16,
+                tok_s_per_unit=tps,
+                ttft_ms=200.0,
+                tpot_ms=14.0,
+                duration_s=610.0,
+                scenario="long_context_chat",
+            )
+            for arm, rid, sha, tps in (
+                ("A", "vb_a1", DEFAULT_BASE_COMMIT, 100.0),
+                ("B", "vb_b1", DEFAULT_CAND_COMMIT, 122.0),
+                ("B", "vb_b2", DEFAULT_CAND_COMMIT, 122.0),
+                ("A", "vb_a2", DEFAULT_BASE_COMMIT, 100.0),
+            )
+        ]
+        real_verdict = {
+            "schema_version": "rsi.abba_verdict.v1",
+            "trials": s3_trials,
+            "passed": True,
+            "abba_verified": True,
+            "selection_method": "abba_direct",
+            "concurrency": 16,
+            "selected_concurrency": 16,
+            "measured_tok_s_per_unit": 122.0,
+            "observed_at_c_star_tok_s_per_unit": 122.0,
+            "signed_error_pct": round((122.0 - 120.0) / 120.0 * 100.0, 4),
+            "pool_config": vb_pool,
+            "metrics": {"ttft_ms": 200.0, "tpot_ms": 14.0, "error_rate": 0.0},
+        }
+        _write_json(s3_dir / "abba_verdict.json", real_verdict)
         write_jsonl(s3_dir / "full_accuracy.jsonl", make_accuracy_records(lock))
         assert (
             cli.main(["verify-bundle", "--case", "c_vb", "--mode", "s3_gate", "--dir", str(s3_dir)])
@@ -948,7 +1023,30 @@ class TestCliMainUnit:
         assert s3_out["ok"] is True
         assert s3_out["data"]["commit_c"] == DEFAULT_CAND_COMMIT
 
-        # Break script checksum -> s3_gate fails with G15 (rc=13)
+        # Hand-filled verdict without real `trials` MUST fail s3_gate with G15 (rc=13)
+        _write_json(
+            s3_dir / "abba_verdict.json",
+            {
+                "passed": True,
+                "abba_verified": True,
+                "selection_method": "abba_direct",
+                "concurrency": 16,
+                "selected_concurrency": 16,
+                "measured_tok_s_per_unit": 122.0,
+                "metrics": {"ttft_ms": 200.0, "tpot_ms": 14.0},
+                "pool_config": vb_pool,
+            },
+        )
+        assert (
+            cli.main(["verify-bundle", "--case", "c_vb", "--mode", "s3_gate", "--dir", str(s3_dir)])
+            == 13
+        )
+        s3_notrials = json.loads(capsys.readouterr().out)
+        assert s3_notrials["ok"] is False
+        assert s3_notrials["gate_code"] == C.G15_FORMAL_CONTRACT_VIOLATION
+
+        # Restore real verdict, break script checksum -> s3_gate fails with G15 (rc=13)
+        _write_json(s3_dir / "abba_verdict.json", real_verdict)
         eng_sh.write_text("#!/bin/sh\necho tampered\n", encoding="utf-8")
         assert (
             cli.main(["verify-bundle", "--case", "c_vb", "--mode", "s3_gate", "--dir", str(s3_dir)])
@@ -982,6 +1080,69 @@ class TestCliMainUnit:
         fe_fail = json.loads(capsys.readouterr().out)
         assert fe_fail["ok"] is False
         assert fe_fail["gate_code"] == C.G15_FORMAL_CONTRACT_VIOLATION
+
+    @pytest.mark.parametrize("formal", [False, True], ids=["boot_fix", "s4"])
+    def test_audit_sign_binds_declared_script_paths(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        formal: bool,
+    ) -> None:
+        _, seal, case, inst = _init_sealed_case(
+            tmp_path, monkeypatch, capsys, case_id="audit_paths"
+        )
+        attempt = case / "rounds/r1/attempt_1"
+        bundle = attempt / "s3_bundle" if formal else case / "y0_bundle"
+        run = write_formal_run_bundle(attempt / "s4_run", case_id=case.name) if formal else bundle
+        scripts = {"engine_launch": "bin/start.sh", "client_bench": "bin/bench.sh"}
+        (bundle / "bin").mkdir(parents=True)
+        for name in scripts.values():
+            (bundle / name).write_text("exit 0\n")
+        checksums = {name: SS._sha256_file(bundle / name) for name in scripts.values()}
+        handoff = {
+            "commit_sha": DEFAULT_CAND_COMMIT,
+            "scripts": scripts,
+            "sha256_checksums": checksums,
+        }
+        manifest = bundle / "handoff_manifest.json"
+        notes = case / "review.md"
+        notes.write_text("Checked the declared scripts.")
+        token = SS.issue_or_consume_audit_token(
+            seal, inst, action="issue", run_dir=str(run), commit_c=DEFAULT_CAND_COMMIT
+        )
+        monkeypatch.setenv(C.ENV_ROLE, C.ROLE_AUDITOR)
+        args = [
+            "audit-sign",
+            "--case",
+            case.name,
+            "--run-dir",
+            str(run),
+            "--notes",
+            str(notes),
+            "--verdict",
+            "PASS",
+            "--audit-token",
+            token,
+        ]
+        _write_json(manifest, {"commit_sha": DEFAULT_CAND_COMMIT, "scripts": scripts})
+        assert cli.main(args) == 14
+        _write_json(manifest, handoff | {"launch_script": "other.sh"})
+        assert cli.main(args) == 14
+        _write_json(manifest, handoff)
+        assert cli.main(args) == 0
+        signed = read_json(run / "audit_receipt.json")
+        if formal:
+            assert signed["handoff_manifest_sha256"] == SS._sha256_file(manifest)
+        else:
+            assert checksums.items() <= signed["files_sha256"].items()
+        assert V.verify_audit_and_commit_binding(run, require_receipt=True).passed
+        launch = scripts["engine_launch"]
+        (bundle / launch).write_text("exit 1\n")
+        assert not V.verify_audit_and_commit_binding(run, require_receipt=True).passed
+        checksums[launch] = SS._sha256_file(bundle / launch)
+        _write_json(manifest, handoff)
+        assert not V.verify_audit_and_commit_binding(run, require_receipt=True).passed
 
     def test_cmd_audit_sign_files_sha256_anti_replay_and_errors(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
@@ -1415,24 +1576,41 @@ class TestBoardServerUnit:
         )
         _write_json(
             adir / "sizing_recommendation.json",
-            {"recommended_operating_point": {"concurrency_c_star": 16}},
+            {
+                "recommended_operating_point": {
+                    "concurrency_c_star": 16,
+                    "predicted_tok_s_per_unit": 120.2,
+                    "pool_config": {"tp": 8, "dp": 2},
+                },
+                "narrow_sweep_grid": [16, 24],
+            },
         )
         _write_json(
             adir / "s3_bundle" / "abba_verdict.json",
             {
+                "schema_version": "rsi.abba_verdict.v1",
                 "passed": True,
+                "abba_verified": True,
+                "selection_method": "narrow_sweep",
                 "sweep_triggered": True,
+                "concurrency": 16,
                 "selected_concurrency": 24,
+                "measured_tok_s_per_unit": 120.5,
+                "observed_at_c_star_tok_s_per_unit": 110.0,
                 "sizing_error_pct": 8.5,
+                "signed_error_pct": -8.5,
+                "pool_config": {"tp": 8, "dp": 2},
                 "probed_points": [
                     {
                         "concurrency": 16,
+                        "pool_config": {"tp": 8, "dp": 2},
                         "tok_s_per_unit": 110.0,
                         "sla_met": True,
                         "point_role": "abba",
                     },
                     {
                         "concurrency": 24,
+                        "pool_config": {"tp": 8, "dp": 2},
                         "tok_s_per_unit": 120.5,
                         "sla_met": True,
                         "point_role": "narrow_sweep",
@@ -1485,6 +1663,23 @@ class TestBoardServerUnit:
         fb_recon = board_srv._build_s3_recon(adir_fb)
         assert fb_recon["selected_concurrency"] == 48
         assert fb_recon["sweep_triggered"] is True
+
+        # Candidate-only selection (`passed=True`, `abba_verified=False`) MUST NOT be reported as abba_verified=True!
+        adir_cand_only = tmp_path / "attempt_cand_only"
+        _write_json(
+            adir_cand_only / "s3_bundle" / "abba_verdict.json",
+            {
+                "passed": True,
+                "abba_verified": False,
+                "selection_method": "abba_direct",
+                "concurrency": 16,
+                "selected_concurrency": 16,
+                "measured_tok_s_per_unit": 130.0,
+            },
+        )
+        cand_only_recon = board_srv._build_s3_recon(adir_cand_only)
+        assert cand_only_recon["abba_verified"] is False
+        assert cand_only_recon["selected_concurrency"] == 16
 
         # build_board_state writes atomically to disk
         written = board_srv.build_board_state(cdir)
@@ -3859,7 +4054,9 @@ class TestDaemonRemainingUnit:
         assert daemon._ledger_has_y0(cdir) is True
 
         lp.write_text("{corrupt-line\n", encoding="utf-8")
-        assert daemon._ledger_has_y0(cdir) is False
+        with pytest.raises(C.GateError) as err:
+            daemon._ledger_has_y0(cdir)
+        assert err.value.gate_code == C.G02_CONTRACT_TAMPER_BLOCKED
 
         # _tail_elog_stderr
         elog = tmp_path / "engine_logs"
@@ -4004,6 +4201,12 @@ class TestDaemonRemainingUnit:
         assert esc_seen["resume_id"] == s1_arch_rec.session_id
         assert "unsupported model arch op (attempt 1)" in esc_seen["prompt_text"]
         assert "unsupported model arch op (attempt 2)" in esc_seen["prompt_text"]
+        # Section-scoped Architect dispatch: Y0 escalation receives Common + Y0_ESCALATION only
+        assert "Common" in esc_seen["prompt_text"]
+        assert "Y0_ESCALATION" in esc_seen["prompt_text"]
+        assert "#### Plan" not in esc_seen["prompt_text"]
+        assert "#### Review" not in esc_seen["prompt_text"]
+        assert "#### DEBUG_FIX" not in esc_seen["prompt_text"]
 
         ls2 = read_json(h2.case_dir / "loop_state.json")
         assert ls2["stage"] == C.S2_OPTIMIZE
@@ -4064,12 +4267,12 @@ class TestDaemonRemainingUnit:
                 hooks=hooks,
             )
         )
+        assert s2_out.approved_task_ids
         s3_out = asyncio.run(
             daemon.run_s3_integrate_and_select(
                 harness.case_dir,
                 1,
                 1,
-                s2_out,
                 repo_root=harness.repo_root,
                 seal_root=harness.seal_root,
                 hooks=hooks,
@@ -4150,6 +4353,8 @@ class TestRound4MutationsAndInvariants:
     """Explicit discriminative tests killing _add_p, _verify_s3_pool_config, and _rank mutations."""
 
     def test_s3_gate_kills_add_p_and_pool_config_and_rank_mutations(self, tmp_path: Path) -> None:
+        import shutil
+
         from rsi import verifier as V
         from tests.conftest import build_case_spec, build_loop_state, build_subset_lock
         from tests.fake_cluster_harness import write_aiperf_export
@@ -4161,12 +4366,23 @@ class TestRound4MutationsAndInvariants:
         (mod_dir / "engine_logs").mkdir(parents=True)
         (s3_dir / "engine_logs").mkdir(parents=True)
 
-        sha = "a" * 40
+        base_sha = "0" * 40
+        cand_sha = "a" * 40
+        pool_win = {"tp": 4, "dp": 4}
+        pool_other = {"tp": 8, "dp": 2}
         spec = build_case_spec(
             case_id="mut_case",
+            concurrency_levels=[8, 12, 16],
             sla_tiers=[{"metric": "ttft_ms", "op": "lte", "threshold": 1000.0, "unit": "ms"}],
+            sizing_abba_error_tolerance_pct=10.0,
         )
         ls = build_loop_state(case_id="mut_case")
+        ls["working_trunk"] = {
+            "commit": base_sha,
+            "bundle_path": "y0_bundle",
+            "operating_point": {"candidate_concurrency": 16, "pool_config": pool_win},
+            "tok_s_per_unit": 100.0,
+        }
         lock = build_subset_lock(full_count=8, min_count=4, long_ctx_count=2)
         SS.atomic_write_json(case_dir / "accuracy_subset_lock.json", lock)
         acc_rows = [
@@ -4186,9 +4402,23 @@ class TestRound4MutationsAndInvariants:
         # Worker passed cleanly
         (mod_dir / "engine_logs" / "w.log").write_text("NEW_KERNEL_HIT=10\n", encoding="utf-8")
         write_aiperf_export(
-            mod_dir / "client_raw", tok_s_per_unit=140.0, physical_device_count=16, concurrency=12
+            mod_dir / "client_raw",
+            tok_s_per_unit=140.0,
+            physical_device_count=8,
+            concurrency=12,
+            scenario="long_context_chat",
         )
-        SS.atomic_write_json(mod_dir / "launch_delta.json", {"env_vars": {}})
+        SS.atomic_write_json(
+            mod_dir / "launch_delta.json",
+            {
+                "schema_version": "rsi.launch_delta.v1",
+                "task_id": "t_01",
+                "env_add_or_override": {},
+                "env_remove": [],
+                "cli_args_add": [],
+                "cli_args_remove": [],
+            },
+        )
         proof = {
             "proof_type": "log_marker",
             "locator": "NEW_KERNEL_HIT",
@@ -4202,12 +4432,18 @@ class TestRound4MutationsAndInvariants:
                 "task_id": "t_01",
                 "round": 1,
                 "attempt": 1,
-                "base_commit_sha": sha,
-                "result_commit_sha": sha,
+                "base_commit_sha": base_sha,
+                "result_commit_sha": cand_sha,
                 "status": "PASS",
                 "pixelwise_exact": True,
                 "activation_verified": True,
                 "activation_proof": proof,
+                "performance_summary": {
+                    "concurrency": 12,
+                    "candidate_tok_s_per_unit": 140.0,
+                    "measured_tok_s_per_unit": 140.0,
+                },
+                "counter_evidence": None,
             },
         )
         SS.atomic_write_json(
@@ -4218,8 +4454,7 @@ class TestRound4MutationsAndInvariants:
                 "attempt": 1,
                 "s2_mode": "DEV_OPT",
                 "round_intent": "perf_optimization",
-                "base_trunk": {"commit": sha},
-                "approved_task_ids": ["t_01"],
+                "base_trunk": {"commit": base_sha},
                 "tasks": [
                     {
                         "task_id": "t_01",
@@ -4229,6 +4464,21 @@ class TestRound4MutationsAndInvariants:
                         "pixelwise_exact": True,
                         "activation_proof": proof,
                     }
+                ],
+            },
+        )
+        SS.atomic_write_json(
+            att_dir / "sizing_recommendation.json",
+            {
+                "recommended_operating_point": {
+                    "concurrency_c_star": 16,
+                    "predicted_tok_s_per_unit": 200.0,
+                    "pool_config": pool_win,
+                },
+                "narrow_sweep_grid": [
+                    {"concurrency": 12, "pool_config": pool_other},
+                    {"concurrency": 12, "pool_config": pool_win},
+                    {"concurrency": 16, "pool_config": pool_win},
                 ],
             },
         )
@@ -4243,42 +4493,74 @@ class TestRound4MutationsAndInvariants:
 
         (s3_dir / "engine_logs" / "abba.log").write_text("NEW_KERNEL_HIT=5\n", encoding="utf-8")
 
-        # Mutation Check 1 (_verify_s3_pool_config): BOTH rows pass SLA (400ms & 450ms <= 1000ms),
-        # abba_verdict selected TP4/DP8, handoff_manifest locks TP8/DP4 -> ONLY _verify_s3_pool_config catches it!
+        def _abba_c16_miss(prefix: str) -> list[dict[str, Any]]:
+            return [
+                write_s3_trial(
+                    s3_dir,
+                    arm=arm,
+                    run_id=f"{prefix}_{rid}",
+                    commit_sha=sha,
+                    concurrency=16,
+                    pool_config=pool_win,
+                    physical_device_count=16,
+                    tok_s_per_unit=tps,
+                    ttft_ms=400.0,
+                    tpot_ms=14.0,
+                    duration_s=610.0,
+                    scenario="long_context_chat",
+                )
+                for arm, rid, sha, tps in (
+                    ("A", "a1", base_sha, 100.0),
+                    ("B", "b1", cand_sha, 120.0),
+                    ("B", "b2", cand_sha, 120.0),
+                    ("A", "a2", base_sha, 100.0),
+                )
+            ]
+
+        # Mutation Check 1 (_verify_s3_pool_config): BOTH C=12 sweep points pass SLA (450ms & 400ms <= 1000ms),
+        # real trials select C=12 TP4/DP4 (165.0 > 155.0), handoff_manifest locks TP8/DP2 -> G15 catches mismatch!
+        trials_m1 = _abba_c16_miss("m1") + [
+            write_s3_trial(
+                s3_dir,
+                arm="sweep",
+                run_id="m1_sw_other",
+                commit_sha=cand_sha,
+                concurrency=12,
+                pool_config=pool_other,
+                physical_device_count=16,
+                tok_s_per_unit=155.0,
+                ttft_ms=450.0,
+                tpot_ms=14.0,
+                duration_s=610.0,
+                scenario="long_context_chat",
+            ),
+            write_s3_trial(
+                s3_dir,
+                arm="sweep",
+                run_id="m1_sw_win",
+                commit_sha=cand_sha,
+                concurrency=12,
+                pool_config=pool_win,
+                physical_device_count=16,
+                tok_s_per_unit=165.0,
+                ttft_ms=400.0,
+                tpot_ms=14.0,
+                duration_s=610.0,
+                scenario="long_context_chat",
+            ),
+        ]
         SS.atomic_write_json(
             s3_dir / "abba_verdict.json",
-            {
-                "passed": True,
-                "abba_verified": True,
-                "selection_method": "narrow_sweep",
-                "selected_concurrency": 12,
-                "pool_config": {"tp": 4, "dp": 8},
-                "measured_tok_s_per_unit": 165.0,
-                "metrics": {"ttft_ms": 400.0},
-                "probed_points": [
-                    {
-                        "concurrency": 12,
-                        "pool_config": {"tp": 8, "dp": 4},
-                        "tok_s_per_unit": 155.0,
-                        "metrics": {"ttft_ms": 450.0},
-                    },
-                    {
-                        "concurrency": 12,
-                        "pool_config": {"tp": 4, "dp": 8},
-                        "tok_s_per_unit": 165.0,
-                        "metrics": {"ttft_ms": 400.0},
-                    },
-                ],
-            },
+            {"schema_version": "rsi.abba_verdict.v1", "trials": trials_m1},
         )
         SS.atomic_write_json(
             s3_dir / "handoff_manifest.json",
             {
-                "commit_sha": sha,
+                "commit_sha": cand_sha,
                 "merged_task_ids": ["t_01"],
                 "locked_operating_point": {
                     "candidate_concurrency": 12,
-                    "pool_config": {"tp": 8, "dp": 4},
+                    "pool_config": pool_other,
                 },
                 "sha256_checksums": sums,
             },
@@ -4287,42 +4569,51 @@ class TestRound4MutationsAndInvariants:
         assert r_bad_pool.passed is False
         assert r_bad_pool.gate_code == C.G15_FORMAL_CONTRACT_VIOLATION
 
-        # Mutation Check 2 (_rank): SAME concurrency=12 AND SAME pool_config=TP4/DP8,
-        # Row 0 violates SLA (2500ms > 1000ms) FIRST, Row 1 passes SLA (400ms) SECOND -> kills constant _rank!
+        # Mutation Check 2 (SLA-compliant ranking): First sweep trial violates SLA (2500ms > 1000ms) with higher
+        # throughput (200.0), second passes SLA (400ms, 165.0) -> SLA-compliant TP4/DP4 wins!
+        shutil.rmtree(s3_dir / "client_raw")
+        trials_m2 = _abba_c16_miss("m2") + [
+            write_s3_trial(
+                s3_dir,
+                arm="sweep",
+                run_id="m2_sw_viol",
+                commit_sha=cand_sha,
+                concurrency=12,
+                pool_config=pool_other,
+                physical_device_count=16,
+                tok_s_per_unit=200.0,
+                ttft_ms=2500.0,
+                tpot_ms=14.0,
+                duration_s=610.0,
+                scenario="long_context_chat",
+            ),
+            write_s3_trial(
+                s3_dir,
+                arm="sweep",
+                run_id="m2_sw_ok",
+                commit_sha=cand_sha,
+                concurrency=12,
+                pool_config=pool_win,
+                physical_device_count=16,
+                tok_s_per_unit=165.0,
+                ttft_ms=400.0,
+                tpot_ms=14.0,
+                duration_s=610.0,
+                scenario="long_context_chat",
+            ),
+        ]
         SS.atomic_write_json(
             s3_dir / "abba_verdict.json",
-            {
-                "passed": True,
-                "abba_verified": True,
-                "selection_method": "narrow_sweep",
-                "selected_concurrency": 12,
-                "pool_config": {"tp": 4, "dp": 8},
-                "measured_tok_s_per_unit": 165.0,
-                "metrics": {"ttft_ms": 400.0},
-                "probed_points": [
-                    {
-                        "concurrency": 12,
-                        "pool_config": {"tp": 4, "dp": 8},
-                        "tok_s_per_unit": 200.0,
-                        "metrics": {"ttft_ms": 2500.0},
-                    },
-                    {
-                        "concurrency": 12,
-                        "pool_config": {"tp": 4, "dp": 8},
-                        "tok_s_per_unit": 165.0,
-                        "metrics": {"ttft_ms": 400.0},
-                    },
-                ],
-            },
+            {"schema_version": "rsi.abba_verdict.v1", "trials": trials_m2},
         )
         SS.atomic_write_json(
             s3_dir / "handoff_manifest.json",
             {
-                "commit_sha": sha,
+                "commit_sha": cand_sha,
                 "merged_task_ids": ["t_01"],
                 "locked_operating_point": {
                     "candidate_concurrency": 12,
-                    "pool_config": {"tp": 4, "dp": 8},
+                    "pool_config": pool_win,
                 },
                 "sha256_checksums": sums,
             },
@@ -4330,7 +4621,7 @@ class TestRound4MutationsAndInvariants:
         r_ok = V.verify_bundle(s3_dir, spec, ls, mode="s3_gate", case_dir=case_dir)
         assert r_ok.passed is True, r_ok.violations
 
-        # Mutation Check 2 (_add_p): FALLBACK_TRIGGERED=1 appearing ONLY in s3_bundle/engine_logs MUST FAIL G13!
+        # Mutation Check 3 (_add_p): FALLBACK_TRIGGERED=1 appearing ONLY in s3_bundle/engine_logs MUST FAIL G13!
         (s3_dir / "engine_logs" / "abba.log").write_text(
             "NEW_KERNEL_HIT=5 FALLBACK_TRIGGERED=1\n", encoding="utf-8"
         )
@@ -5604,6 +5895,7 @@ class TestRound5And6Regressions:
         init_i = daemon.run_s0_freeze(h_inv.case_dir, h_inv.build_seed_spec_file(), h_inv.seal_root)
         hk_i = h_inv.make_daemon_hooks()
         inv_client_runs = 0
+        esc_prompt_seen: dict[str, str] = {}
 
         def _invoked_incomplete(**kw: Any) -> dict[str, Any]:
             nonlocal inv_client_runs
@@ -5613,8 +5905,33 @@ class TestRound5And6Regressions:
             (rdir / "client_raw" / "partial_req.jsonl").write_text('{"req": 1}\n', "utf-8")
             raise RuntimeError("client exited mid-stream")
 
+        def _arch_escalation_failed(req: dict[str, Any]) -> dict[str, Any]:
+            # Stock engine already booted & formal client started before exiting mid-stream;
+            # under Y0_ESCALATION semantics report FAILED rather than fabricating NOT_RUNNABLE.
+            esc_prompt_seen["prompt_text"] = str(req.get("prompt_text") or "")
+            esc_path = next(
+                (
+                    Path(p)
+                    for p in req.get("output_paths", [])
+                    if Path(p).name == "y0_escalation_decision.json"
+                ),
+                h_inv.case_dir / "y0_escalation_decision.json",
+            )
+            SS.atomic_write_json(
+                esc_path,
+                {
+                    "y0_status": "FAILED",
+                    "reason": (
+                        "Formal client already started and exited mid-stream "
+                        "(y0_run/client_raw/partial_req.jsonl); stock engine is runnable."
+                    ),
+                },
+            )
+            return {"tool_calls_count": 2, "artifacts_ready": True}
+
+        h_inv.set_task_handler("s1_architect_y0_escalation", _arch_escalation_failed)
         hk_i.formal_exec_fn = _invoked_incomplete
-        with pytest.raises(RuntimeError):
+        with pytest.raises(RuntimeError, match="client invocation"):
             asyncio.run(
                 daemon.run_s1_prepare(
                     h_inv.case_dir,
@@ -5626,6 +5943,14 @@ class TestRound5And6Regressions:
                 )
             )
         assert inv_client_runs == 1
+        assert not any(r.task_id == "s1_e2e_y0_fix" for r in h_inv.invocations)
+        assert any(r.task_id == "s1_architect_y0_escalation" for r in h_inv.invocations)
+        assert "after formal client invocation in attempt 1" in esc_prompt_seen.get(
+            "prompt_text", ""
+        )
+        assert read_json(h_inv.case_dir / "loop_state.json").get("y0_status") != C.Y0_NOT_RUNNABLE
+        assert not (h_inv.case_dir / "y0_run" / "y0_record.json").exists()
+        assert daemon._ledger_has_y0(h_inv.case_dir) is False
 
     def test_round8_all_four_real_paths_and_live_telemetry(
         self, tmp_path: Path, repo_root: Path
@@ -5742,15 +6067,19 @@ class TestRound5And6Regressions:
         assert rcpt_neg.clean_nodes == []
         assert q_neg == {"node-A", "node-B"}
 
-        # 4. S1 parallel re-entry + live RUNNING/node_leases/trace_tokens/board extras verification!
+        # 4. S1 parallel re-entry + live RUNNING/node_leases handoff/trace_tokens/board extras verification!
         h_p = FakeClusterHarness(tmp_path / "s1_par", case_id="s1_par")
         init_p = daemon.run_s0_freeze(h_p.case_dir, h_p.build_seed_spec_file(), h_p.seal_root)
         hk_p = h_p.make_daemon_hooks()
         in_flight_snapshots: list[dict[str, Any]] = []
+        profiler_leases_snapshots: list[dict[str, Any]] = []
+        y0_formal_leases_snapshots: list[dict[str, Any]] = []
         arch_attempts = 0
         e2e_attempts = 0
         orig_runner = hk_p.backend_runner
+        orig_formal_s1 = hk_p.formal_exec_fn
         assert orig_runner is not None
+        assert orig_formal_s1 is not None
 
         def _custom_arch(req: dict[str, Any]) -> dict[str, Any]:
             nonlocal arch_attempts
@@ -5771,7 +6100,10 @@ class TestRound5And6Regressions:
 
         async def _spy_runner(req: dict[str, Any]) -> Any:
             nonlocal e2e_attempts
-            if req.get("task_id") == "s1_e2e_y0":
+            tid_req = req.get("task_id")
+            if tid_req == "s1_profiler":
+                profiler_leases_snapshots.append(read_json(h_p.case_dir / "node_leases.json"))
+            if tid_req == "s1_e2e_y0":
                 e2e_attempts += 1
                 in_flight_snapshots.append(
                     {
@@ -5781,8 +6113,14 @@ class TestRound5And6Regressions:
                 )
             return await AR._maybe_await(orig_runner(req))
 
+        def _spy_formal_s1(**kw: Any) -> dict[str, Any]:
+            if Path(kw["run_dir"]).name == "y0_run":
+                y0_formal_leases_snapshots.append(read_json(h_p.case_dir / "node_leases.json"))
+            return orig_formal_s1(**kw)
+
         h_p.set_task_handler("s1_architect", _custom_arch)
         hk_p.backend_runner = _spy_runner
+        hk_p.formal_exec_fn = _spy_formal_s1
         with pytest.raises(RuntimeError):
             asyncio.run(
                 daemon.run_s1_prepare(
@@ -5799,9 +6137,19 @@ class TestRound5And6Regressions:
             s.get("task_id") == "s1_e2e_y0" and s.get("status") == "RUNNING"
             for s in in_flight_snapshots[0]["sessions"]
         )
-        assert in_flight_snapshots[0]["leases"]  # Active node lease recorded while running!
+        # S1 node_leases ownership: s1_profiler holds leased nodes during recon, then hands off to s1_e2e_y0
+        assert profiler_leases_snapshots and profiler_leases_snapshots[0]
+        assert all(
+            v.get("status") == "LEASED" and v.get("task_id") == "s1_profiler"
+            for v in profiler_leases_snapshots[0].values()
+        )
+        assert y0_formal_leases_snapshots and y0_formal_leases_snapshots[0]
+        assert all(
+            v.get("status") == "LEASED" and v.get("task_id") == "s1_e2e_y0"
+            for v in y0_formal_leases_snapshots[0].values()
+        )
 
-        # Re-enter S1: completed s1_profiler & s1_e2e_y0 MUST BE SKIPPED, failed s1_architect MUST RE-RUN!
+        # Re-enter S1: completed s1_profiler, s1_sizing & s1_e2e_y0 MUST BE SKIPPED, failed s1_architect MUST RE-RUN!
         ls_re = read_json(h_p.case_dir / "loop_state.json")
         out_re = asyncio.run(
             daemon.run_s1_prepare(
@@ -5816,11 +6164,13 @@ class TestRound5And6Regressions:
         assert out_re.y0_status == C.Y0_READY
         assert arch_attempts == 2
         assert e2e_attempts == 1  # NOT re-dispatched!
-        assert (h_p.case_dir / "sizing_model_state.json").is_file()
+        # T16: S1 Sizing delivers workload_replay.json offline without requiring sizing_model_state.json
+        assert (h_p.case_dir / "workload_replay.json").is_file()
+        assert not (h_p.case_dir / "sizing_model_state.json").exists()
         s1_sz_calls = [r for r in h_p.invocations if r.task_id == "s1_sizing"]
         assert len(s1_sz_calls) == 1
         s1_sz_prompt = (h_p.case_dir / "dispatches" / "s1_sizing_prompt.md").read_text("utf-8")
-        assert "without waiting for Y0" in s1_sz_prompt
+        assert "workload_replay.json" in s1_sz_prompt
         assert "y0_record.json" not in s1_sz_prompt
         final_sessions = read_json(h_p.case_dir / "agent_sessions.json")
         arch_s = [s for s in final_sessions if s.get("task_id") == "s1_architect"][-1]
@@ -5842,6 +6192,7 @@ class TestRound5And6Regressions:
                 hooks=hk_p,
             )
         )
+        assert s2_out.approved_task_ids
         s2_sz_prompt = (h_p.case_dir / "dispatches" / "r1_a1_sizing_online_prompt.md").read_text(
             "utf-8"
         )
@@ -5851,7 +6202,6 @@ class TestRound5And6Regressions:
                 h_p.case_dir,
                 1,
                 1,
-                s2_out,
                 repo_root=h_p.repo_root,
                 seal_root=h_p.seal_root,
                 hooks=hk_p,
@@ -5915,3 +6265,100 @@ class TestRound5And6Regressions:
         assert exc_info.value.gate_code == C.G15_FORMAL_CONTRACT_VIOLATION
         assert s4_runs == 1
         assert read_json(s4_meta_p)["commit_c"] == orig_commit_c
+
+
+@pytest.mark.parametrize(
+    ("mode", "action", "dirty", "pulled_op", "expected_order"),
+    [
+        ("spec_only", "cleanup_and_probe", True, "pull", ["pull", "cleanup", "probe"]),
+        ("spec_only", "probe_only", False, None, ["probe", "active"]),
+        ("cfg_only", "cleanup_and_probe", True, "pull_cfg", ["pull_cfg", "cleanup", "probe"]),
+        ("spec_over_cfg", "cleanup_and_probe", True, "pull", ["pull", "cleanup", "probe"]),
+    ],
+)
+def test_verify_node_clean_cluster_exec_option_paths(
+    tmp_path: Path,
+    mode: str,
+    action: str,
+    dirty: bool,
+    pulled_op: str | None,
+    expected_order: list[str],
+) -> None:
+    """Default subprocess path runs contract log_pull before cleanup, keeps probe_only read-only,
+    and preserves --config fallback and case_spec override priority."""
+    real_repo = Path(__file__).resolve().parent.parent
+    node_dir = tmp_path / "fake_nodes" / "fake-n0"
+    node_dir.mkdir(parents=True)
+    (node_dir / "engine.log").write_text(f"marker-{mode}\n", encoding="utf-8")
+    if dirty:
+        (node_dir / "dirty.flag").write_text("1\n", encoding="utf-8")
+    order_log = tmp_path / "order.log"
+    op_script = tmp_path / "node_op.py"
+    op_script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\nfrom pathlib import Path\n"
+        f"nd, order = Path({str(node_dir)!r}), Path({str(order_log)!r})\n"
+        "op = sys.argv[1]\n"
+        "if op in ('pull', 'pull_cfg'):\n"
+        "    src = nd / 'engine.log'\n"
+        "    if not src.is_file():\n        sys.exit(2)\n"
+        "    (Path(sys.argv[3]) / f'{sys.argv[2]}.{op}.log').write_text(src.read_text('utf-8'), 'utf-8')\n"
+        "elif op == 'cleanup':\n"
+        "    for f in ('engine.log', 'dirty.flag'):\n        (nd / f).unlink(missing_ok=True)\n"
+        "elif op == 'probe':\n"
+        "    mem = 1024 if (nd / 'dirty.flag').exists() else 0\n"
+        "    print(json.dumps([{'device_index': 0, 'mem_used_mib': mem, 'active_pids': [], 'health_ok': True}]))\n"
+        "elif op == 'active':\n"
+        "    print(json.dumps({'run_active': False}))\n"
+        "order.open('a', encoding='utf-8').write(f'{op}\\n')\n",
+        encoding="utf-8",
+    )
+    cmd = f"{shlex.quote(sys.executable)} {shlex.quote(str(op_script))}"
+    cfg_p = tmp_path / "cluster_exec.json"
+    _write_json(
+        cfg_p,
+        {
+            "log_pull_cmd_template": f"{cmd} pull_cfg {{run_tag}} {{log_dir}}",
+            "cleanup_cmd_template": f"{cmd} cleanup",
+            "device_probe_cmd": f"{cmd} probe",
+        },
+    )
+    if mode == "spec_only":
+        cluster = {
+            "log_pull_cmd_template": f"{cmd} pull {{run_tag}} {{log_dir}}",
+            "cleanup_cmd_template": f"{cmd} cleanup",
+            "device_idle_probe_cmd": f"{cmd} probe",
+            "active_probe_cmd": f"{cmd} active",
+        }
+    elif mode == "cfg_only":
+        cluster = {"exec_config_path": str(cfg_p)}
+    else:
+        cluster = {
+            "exec_config_path": str(cfg_p),
+            "log_pull_cmd_template": f"{cmd} pull {{run_tag}} {{log_dir}}",
+        }
+    spec = {**build_case_spec(case_id="c_lp", node_count=1, devices_per_node=1), "cluster": cluster}
+    elog = tmp_path / "elog"
+    quarantined: set[str] = set()
+    rcpt = asyncio.run(
+        WS.verify_node_clean_or_quarantine(
+            ["fake-n0"],
+            case_id="c_lp",
+            run_tag="rt",
+            engine_log_dir=elog,
+            quarantined_nodes=quarantined,
+            spec=spec,
+            repo_root=real_repo,
+            action=action,
+        )
+    )
+    assert rcpt.clean_nodes == ["fake-n0"] and not rcpt.newly_quarantined and not quarantined
+    assert rcpt.gate_code is None
+    assert order_log.read_text("utf-8").splitlines() == expected_order
+    if pulled_op is not None:
+        assert rcpt.logs_pulled is True
+        assert (elog / f"rt.{pulled_op}.log").read_text("utf-8") == f"marker-{mode}\n"
+        assert not (node_dir / "engine.log").exists() and not (node_dir / "dirty.flag").exists()
+    else:
+        assert (node_dir / "engine.log").read_text("utf-8") == f"marker-{mode}\n"
+        assert not list(elog.glob("*.log"))

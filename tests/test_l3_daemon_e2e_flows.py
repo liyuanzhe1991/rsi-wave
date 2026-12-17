@@ -8,6 +8,7 @@ purely locally inside `FakeClusterHarness` (zero cluster / SSH / network access)
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ from rsi.contracts import (
     G16_AUDITOR_REJECTED,
     GATE_EXIT_CODES,
     INTENT_BRINGUP,
+    ROLE_ARCHITECT,
     ROLE_AUDITOR,
     ROLE_E2E,
     ROLE_IO_SCRIBE,
@@ -46,9 +48,90 @@ from tests.fake_cluster_harness import (
     read_json,
     read_jsonl,
     sha256_file,
+    write_accuracy_jsonl,
     write_aiperf_export,
     write_json,
 )
+
+
+class _SimulatedInterrupt(BaseException):
+    """In-process interruption sentinel bypassing `except Exception` without touching OS processes."""
+
+
+def _expected_gold_accuracy(case_dir: Path, jsonl_path: Path) -> float:
+    """Recompute exact accuracy from `accuracy_subset_lock.json` gold labels vs a JSONL file."""
+    lock = read_json(case_dir / "accuracy_subset_lock.json")
+    gold = {str(k): str(v) for k, v in lock["gold_labels"].items()}
+    rows = read_jsonl(jsonl_path)
+    assert rows, f"Expected non-empty accuracy JSONL at {jsonl_path}"
+    hits = sum(1 for row in rows if str(row["predicted_answer"]) == gold[str(row["question_id"])])
+    return hits / len(rows)
+
+
+def _required_input_paths(envelope_path: Path | None) -> set[Path]:
+    """Parse exact backticked paths from the `### Required Input Files` section of a dispatch."""
+    assert envelope_path is not None and envelope_path.is_file()
+    txt = envelope_path.read_text(encoding="utf-8")
+    block = txt.split("### Required Input Files\n", 1)[1].split(
+        "\n### What to Deliver & Exact Output Paths", 1
+    )[0]
+    return {Path(p).resolve() for p in re.findall(r"`(/[^`\n]+)`", block)}
+
+
+def _tree_sha256(root: Path) -> dict[str, str]:
+    """Snapshot relative path -> SHA-256 for every file under `root`."""
+    hashes = {
+        str(p.relative_to(root)): sha256_file(p) for p in sorted(root.rglob("*")) if p.is_file()
+    }
+    assert hashes, f"Expected non-empty file tree under {root}"
+    return hashes
+
+
+def _restart_s4_daemon(harness: FakeClusterHarness, hooks: Any) -> None:
+    """Restart daemon after an S4 interruption: reconcile first, then settle S4 if still in S4."""
+    asyncio.run(
+        daemon.run_case_daemon(
+            harness.case_dir,
+            harness.repo_root,
+            harness.seal_root,
+            hooks=hooks,
+            max_steps=0,
+        )
+    )
+    if read_json(harness.case_dir / "loop_state.json")["stage"] == S4_FORMAL:
+        asyncio.run(
+            daemon.run_case_daemon(
+                harness.case_dir,
+                harness.repo_root,
+                harness.seal_root,
+                hooks=hooks,
+                max_steps=1,
+            )
+        )
+
+
+def _wrap_y0_non_unit_accuracy(
+    harness: FakeClusterHarness, hooks: Any, *, correct_ratio: float
+) -> None:
+    """Rewrite `accuracy/frozen_base.jsonl` via `write_accuracy_jsonl` with non-1.0 accuracy."""
+    orig_runner = hooks.backend_runner
+
+    async def _runner(request: dict[str, Any]) -> Any:
+        res = await orig_runner(request)
+        if request.get("task_id") in {"s1_e2e_y0", "s1_e2e_boot_fix"} and res.status == "COMPLETED":
+            lock_p = harness.case_dir / "accuracy_subset_lock.json"
+            fb_p = harness.case_dir / "accuracy" / "frozen_base.jsonl"
+            if lock_p.is_file() and fb_p.is_file():
+                subset_lock = read_json(lock_p)
+                write_accuracy_jsonl(
+                    fb_p,
+                    subset_lock,
+                    subset_ids=subset_lock["full_subset_ids"],
+                    correct_ratio=correct_ratio,
+                )
+        return res
+
+    hooks.backend_runner = _runner
 
 
 def _init_harness_case(
@@ -71,6 +154,27 @@ def test_l3_s1_y0_six_step_by_e2e(tmp_path: Path) -> None:
     """TC-25: S1_PREPARE produces y0_bundle + 6-step y0_run, appends ledger, advances to S2."""
     harness, spec, loop_state, hooks = _init_harness_case(tmp_path, "case_tc25")
     harness.y0_throughput = 112.5
+    _wrap_y0_non_unit_accuracy(harness, hooks, correct_ratio=0.85)
+
+    y0_entry_snapshots: list[dict[str, Any]] = []
+    orig_formal_exec = hooks.formal_exec_fn
+    assert orig_formal_exec is not None
+
+    def _inspect_y0_entry(**kw: Any) -> Any:
+        if Path(kw["run_dir"]).name == "y0_run":
+            leases_p = harness.case_dir / "node_leases.json"
+            y0_entry_snapshots.append(
+                {
+                    "nodes": list(kw["nodes"]),
+                    "run_id": str(kw["run_id"]),
+                    "run_tag": str(kw["run_tag"]),
+                    "env": dict(kw["env"]),
+                    "leases": read_json(leases_p) if leases_p.is_file() else {},
+                }
+            )
+        return orig_formal_exec(**kw)
+
+    hooks.formal_exec_fn = _inspect_y0_entry
 
     outcome = asyncio.run(
         daemon.run_s1_prepare(
@@ -86,6 +190,23 @@ def test_l3_s1_y0_six_step_by_e2e(tmp_path: Path) -> None:
     assert outcome.y0_status == Y0_READY
     assert outcome.y0_record_path.exists()
     assert outcome.frozen_base_path is not None and outcome.frozen_base_path.exists()
+
+    # Normal Y0 formal_exec_fn entry: RSI_TASK_ID matches each leased node's task_id;
+    # RSI_RUN_ID is the formal run_id, separated from task_id and equal to lease run_tag.
+    assert len(y0_entry_snapshots) == 1
+    snap = y0_entry_snapshots[0]
+    assert snap["nodes"], "Expected non-empty node list for normal Y0 formal execution"
+    entry_env = snap["env"]
+    entry_leases = snap["leases"]
+    assert entry_env["RSI_RUN_ID"] == snap["run_id"]
+    for node_id in snap["nodes"]:
+        lease = entry_leases.get(node_id)
+        assert isinstance(lease, dict) and lease.get("status") == "LEASED", (
+            f"Missing active node lease for {node_id}: {entry_leases}"
+        )
+        assert entry_env["RSI_TASK_ID"] == lease["task_id"]
+        assert entry_env["RSI_RUN_ID"] == lease["run_tag"]
+    assert entry_env["RSI_TASK_ID"] != entry_env["RSI_RUN_ID"]
 
     # y0_bundle artifacts + SHA-256 verification
     y0_bundle = harness.case_dir / "y0_bundle"
@@ -110,10 +231,16 @@ def test_l3_s1_y0_six_step_by_e2e(tmp_path: Path) -> None:
     inv = read_json(y0_run / "run_invocation.json")
     assert inv["env"]["RSI_DISABLE_CLIENT_WARMUP"] == "1"
 
-    # Honest baseline ledger entry
+    # Honest baseline ledger entry with actual gold-label accuracy (not hardcoded 1.0)
+    expected_acc = _expected_gold_accuracy(harness.case_dir, outcome.frozen_base_path)
+    assert expected_acc == pytest.approx(0.85, abs=1e-6)
     ledger = read_jsonl(harness.case_dir / "e2e_ledger.jsonl")
     assert len(ledger) == 1
     assert ledger[0]["entry_type"] == "Y0_BASELINE"
+    assert ledger[0]["round"] == 0
+    assert ledger[0]["attempt"] == 1
+    assert ledger[0]["accuracy_score"] == pytest.approx(expected_acc, abs=1e-6)
+    assert ledger[0]["audit_verdict"] == "Y0_EXEMPT"
     assert ledger[0]["tok_s_per_unit"] == pytest.approx(112.5, rel=1e-4)
     assert ledger[0]["sla_satisfied"] is True
 
@@ -129,6 +256,12 @@ def test_l3_s1_y0_six_step_by_e2e(tmp_path: Path) -> None:
     state_store.verify_hmac_seal(harness.case_dir, harness.seal_root, ls["case_instance_id"])
     assert all(node.is_clean() for node in harness.nodes.values())
     assert len(harness.pulled_logs_before_cleanup) >= 1
+
+    # S1 three-way deliveries exist with strict ownership and NO fitted sizing model in S1
+    assert (harness.case_dir / "cluster_model_recon.json").is_file()
+    assert (harness.case_dir / "workload_replay.json").is_file()
+    assert (harness.case_dir / "s1_architecture.md").is_file()
+    assert not (harness.case_dir / "sizing_model_state.json").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -248,12 +381,12 @@ def test_l3_s1_unimplemented_model_defers_base_to_bringup(tmp_path: Path) -> Non
     assert mod_res.accuracy_ok is True
 
     # S3_INTEGRATE passes G14 via gold labels + zlib cap (zero circular deadlock!)
+    # Without a runnable working_trunk baseline, S3 submits B-only real trials (abba_verified=False, passed=True)
     s3_out = asyncio.run(
         daemon.run_s3_integrate_and_select(
             harness.case_dir,
             1,
             1,
-            s2_out,
             repo_root=harness.repo_root,
             seal_root=harness.seal_root,
             hooks=hooks,
@@ -262,6 +395,11 @@ def test_l3_s1_unimplemented_model_defers_base_to_bringup(tmp_path: Path) -> Non
     assert s3_out.ok is True
     assert s3_out.s3_bundle_dir is not None
     assert not frozen_base.exists()  # Not locked until S4 auditor PASS
+    abba_bringup = read_json(s3_out.s3_bundle_dir / "abba_verdict.json")
+    assert abba_bringup["passed"] is True
+    assert abba_bringup["abba_verified"] is False
+    assert abba_bringup["trials"]
+    assert all(tr["arm"] == "B" for tr in abba_bringup["trials"])
 
     # S4_FORMAL passes auditor -> formally locks cases/<case_id>/accuracy/frozen_base.jsonl
     s4_out = asyncio.run(
@@ -284,6 +422,17 @@ def test_l3_s1_unimplemented_model_defers_base_to_bringup(tmp_path: Path) -> Non
     ls_final = read_json(harness.case_dir / "loop_state.json")
     assert ls_final["y0_status"] == Y0_READY
     assert ls_final["best_champion"]["tok_s_per_unit"] == pytest.approx(85.0, rel=1e-4)
+    # Historical bringup still uses gold, not its own subsequently promoted reference.
+    replay = verifier.verify_bundle(
+        s3_out.s3_bundle_dir, spec, ls_final, mode="s3_gate", case_dir=harness.case_dir
+    )
+    assert replay.passed, replay.violations
+    assert (
+        verifier.verify_accuracy_gates(
+            task_dir, spec, ls_final, mode="module_bench", case_dir=harness.case_dir
+        ).eval_mode
+        == "gold_labels_not_runnable"
+    )
     assert ls_final["working_trunk"]["tok_s_per_unit"] == pytest.approx(85.0, rel=1e-4)
 
 
@@ -359,7 +508,6 @@ def test_l3_cross_generation_dual_pointer_evolution(tmp_path: Path) -> None:
                 harness.case_dir,
                 r_idx,
                 1,
-                s2_out,
                 repo_root=harness.repo_root,
                 seal_root=harness.seal_root,
                 hooks=hooks,
@@ -460,14 +608,14 @@ def test_l3_mismatched_concurrency_anti_cheat_comparison(tmp_path: Path) -> None
 # TC-30: S3 Sizing C* Direct Adoption via ABBA (Zero Extra Higher-C Probing)
 # ---------------------------------------------------------------------------
 def test_l3_s3_sizing_abba_direct_adoption(tmp_path: Path) -> None:
-    """TC-30: When sizing C*=16 passes ABBA and meets SLA, adopt C16 directly without sweeping higher C."""
+    """TC-30: When sizing C*=16 passes real ABBA exports and meets SLA, adopt C16 directly with zero Sweep."""
     harness, spec, loop_state, hooks = _init_harness_case(tmp_path, "case_tc30")
     harness.sizing_plans = [
         {
             "c_star": 16,
             "predicted_tok_s_per_unit": 150.0,
             "abba_observed_tps": 151.5,
-            "abba_sla_met": True,
+            "abba_export_kwargs": {"ttft_ms": 320.0, "itl_ms": 12.0, "tpot_ms": 12.0},
             "narrow_sweep_grid": [8, 12, 16, 20, 24],
         }
     ]
@@ -482,7 +630,7 @@ def test_l3_s3_sizing_abba_direct_adoption(tmp_path: Path) -> None:
             hooks=hooks,
         )
     )
-    s2_out = asyncio.run(
+    asyncio.run(
         daemon.run_s2_wave(
             harness.case_dir,
             1,
@@ -493,12 +641,61 @@ def test_l3_s3_sizing_abba_direct_adoption(tmp_path: Path) -> None:
             hooks=hooks,
         )
     )
+
+    # Verify real S1, Plan, and Review Architect dispatches share one session and list exact raw inputs
+    # without depending on sizing_model_state.json (structural path/session assertions only).
+    arch_s1 = next(r for r in harness.invocations if r.task_id == "s1_architect")
+    arch_plan = next(r for r in harness.invocations if r.task_id == "r1_a1_architect_plan")
+    arch_rev = next(r for r in harness.invocations if r.task_id == "r1_a1_architect_review")
+    assert arch_s1.role == ROLE_ARCHITECT
+    assert arch_plan.role == ROLE_ARCHITECT
+    assert arch_rev.role == ROLE_ARCHITECT
+    assert arch_s1.session_id
+    assert arch_s1.resume_id is None
+    assert arch_plan.resume_id == arch_s1.session_id
+    assert arch_plan.session_id == arch_s1.session_id
+    assert arch_rev.resume_id == arch_s1.session_id
+    assert arch_rev.session_id == arch_s1.session_id
+    assert (
+        read_json(harness.case_dir / "loop_state.json")["active_agent_sessions"][
+            "architect_session_id"
+        ]
+        == arch_s1.session_id
+    )
+
+    s1_req = _required_input_paths(arch_s1.envelope_path)
+    plan_req = _required_input_paths(arch_plan.envelope_path)
+    rev_req = _required_input_paths(arch_rev.envelope_path)
+    r1_dir = harness.case_dir / "rounds" / "r1" / "attempt_1"
+    worker_results = sorted(
+        p.resolve() for p in (r1_dir / "module_runs").glob("*/worker_result.json") if p.is_file()
+    )
+    assert worker_results
+    assert {
+        (harness.case_dir / "case_spec.json").resolve(),
+        (harness.case_dir / "cluster_model_recon.json").resolve(),
+        (harness.case_dir / "workload_replay.json").resolve(),
+    } <= s1_req
+    assert {
+        (harness.case_dir / "case_spec.json").resolve(),
+        (harness.case_dir / "s1_architecture.md").resolve(),
+        (harness.case_dir / "e2e_ledger.jsonl").resolve(),
+    } <= plan_req
+    assert {
+        (harness.case_dir / "case_spec.json").resolve(),
+        (harness.case_dir / "s1_architecture.md").resolve(),
+        (harness.case_dir / "e2e_ledger.jsonl").resolve(),
+        (r1_dir / "wave_manifest.json").resolve(),
+        *worker_results,
+    } <= rev_req
+    for req_set in (s1_req, plan_req, rev_req):
+        assert not any(p.name == "sizing_model_state.json" for p in req_set)
+
     s3_out = asyncio.run(
         daemon.run_s3_integrate_and_select(
             harness.case_dir,
             1,
             1,
-            s2_out,
             repo_root=harness.repo_root,
             seal_root=harness.seal_root,
             hooks=hooks,
@@ -515,13 +712,30 @@ def test_l3_s3_sizing_abba_direct_adoption(tmp_path: Path) -> None:
     assert not any(r.task_id.endswith("_s3_narrow_sweep") for r in harness.invocations)
     assert not any(r.role == ROLE_AUDITOR and r.stage == S3_INTEGRATE for r in harness.invocations)
 
-    abba = read_json(
-        harness.case_dir / "rounds" / "r1" / "attempt_1" / "s3_bundle" / "abba_verdict.json"
-    )
+    s3_dir = harness.case_dir / "rounds" / "r1" / "attempt_1" / "s3_bundle"
+    abba = read_json(s3_dir / "abba_verdict.json")
     assert abba["selection_method"] == "abba_direct"
     assert abba["sweep_triggered"] is False
     assert abba["selected_concurrency"] == 16
     assert abba["passed"] is True
+    assert abba["abba_verified"] is True
+    assert abba["signed_error_pct"] == pytest.approx(1.0, abs=0.05)
+
+    # Verify ordered independent A B B A trial exports with distinct benchmark_ids
+    trials = abba["trials"]
+    assert [tr["arm"] for tr in trials] == ["A", "B", "B", "A"]
+    assert len({tr["run_id"] for tr in trials}) == 4
+    assert len({tr["client_raw_dir"] for tr in trials}) == 4
+    bench_ids = {
+        read_json(s3_dir / tr["client_raw_dir"] / "profile_export_aiperf.json")["benchmark_id"]
+        for tr in trials
+    }
+    assert len(bench_ids) == 4
+
+    # S3 never writes calibration residuals into sizing_model_state.json
+    root_model_path = harness.case_dir / "sizing_model_state.json"
+    if root_model_path.exists():
+        assert not (read_json(root_model_path).get("calibration_residuals") or [])
 
     board = read_json(harness.case_dir / "board_state.json")
     s3_rec = board["s3_sizing_reconciliation"]
@@ -533,24 +747,44 @@ def test_l3_s3_sizing_abba_direct_adoption(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# TC-31: S3 Sizing Miscalibration / SLA Miss Fallback to Narrow Sweep
+# TC-31: S3 Sizing Miscalibration / SLA Miss Fallback to Narrow Sweep + Next-Round S2 Calibration
 # ---------------------------------------------------------------------------
 def test_l3_s3_sizing_miscalibration_fallback_to_sweep(tmp_path: Path) -> None:
-    """TC-31: Exception 9 triggers narrow Sweep when C* misses SLA/prediction, locks valid point, logs residual."""
+    """TC-31: Split S3 residual verification (no model write in S3) from next-round S2 calibration."""
     harness, spec, loop_state, hooks = _init_harness_case(tmp_path, "case_tc31")
+    harness.round_throughputs = [149.0, 155.0]
     harness.sizing_plans = [
         {
             "c_star": 24,
             "predicted_tok_s_per_unit": 185.0,
             "abba_observed_tps": 132.0,
-            "abba_sla_met": False,
+            "abba_export_kwargs": {"ttft_ms": 3500.0, "itl_ms": 80.0, "tpot_ms": 80.0},
             "narrow_sweep_grid": [12, 16, 20],
             "sweep_points": [
-                {"concurrency": 12, "tok_s_per_unit": 128.0, "sla_met": True},
-                {"concurrency": 16, "tok_s_per_unit": 149.0, "sla_met": True},
-                {"concurrency": 20, "tok_s_per_unit": 160.0, "sla_met": False},
+                {
+                    "concurrency": 12,
+                    "tok_s_per_unit": 128.0,
+                    "export_kwargs": {"ttft_ms": 280.0, "itl_ms": 10.0, "tpot_ms": 10.0},
+                },
+                {
+                    "concurrency": 16,
+                    "tok_s_per_unit": 149.0,
+                    "export_kwargs": {"ttft_ms": 320.0, "itl_ms": 12.0, "tpot_ms": 12.0},
+                },
+                {
+                    "concurrency": 20,
+                    "tok_s_per_unit": 160.0,
+                    "export_kwargs": {"ttft_ms": 3100.0, "itl_ms": 72.0, "tpot_ms": 72.0},
+                },
             ],
-        }
+        },
+        {
+            "c_star": 16,
+            "predicted_tok_s_per_unit": 155.0,
+            "abba_observed_tps": 155.0,
+            "abba_export_kwargs": {"ttft_ms": 320.0, "itl_ms": 12.0, "tpot_ms": 12.0},
+            "narrow_sweep_grid": [12, 16, 20],
+        },
     ]
 
     asyncio.run(
@@ -563,7 +797,7 @@ def test_l3_s3_sizing_miscalibration_fallback_to_sweep(tmp_path: Path) -> None:
             hooks=hooks,
         )
     )
-    s2_out = asyncio.run(
+    asyncio.run(
         daemon.run_s2_wave(
             harness.case_dir,
             1,
@@ -579,13 +813,13 @@ def test_l3_s3_sizing_miscalibration_fallback_to_sweep(tmp_path: Path) -> None:
             harness.case_dir,
             1,
             1,
-            s2_out,
             repo_root=harness.repo_root,
             seal_root=harness.seal_root,
             hooks=hooks,
         )
     )
 
+    # Observation 1: S3 verifies real ABBA + missing-point Sweep trials and records residual in abba_verdict.json
     assert s3_out.ok is True
     assert s3_out.locked_operating_point is not None
     assert s3_out.locked_operating_point["selection_method"] == "narrow_sweep"
@@ -596,18 +830,67 @@ def test_l3_s3_sizing_miscalibration_fallback_to_sweep(tmp_path: Path) -> None:
     assert any(r.task_id == "r1_a1_s3_narrow_sweep" for r in harness.invocations)
     assert harness.s3_probed_concurrencies == [24, 12, 16, 20]
 
-    # Calibration residual persisted to sizing_model_state.json for simulator recalibration
-    sizing_state = read_json(harness.case_dir / "sizing_model_state.json")
-    residuals = sizing_state.get("calibration_residuals") or []
-    assert len(residuals) == 1
-    assert residuals[0]["recommended_concurrency"] == 24
-    assert residuals[0]["selected_concurrency"] == 16
-    assert residuals[0]["selection_method"] == "narrow_sweep"
-    assert residuals[0]["sizing_error_pct"] > 10.0
+    s3_dir = harness.case_dir / "rounds" / "r1" / "attempt_1" / "s3_bundle"
+    abba = read_json(s3_dir / "abba_verdict.json")
+    assert [tr["arm"] for tr in abba["trials"]] == ["A", "B", "B", "A", "sweep", "sweep", "sweep"]
+    assert abba["recommended_concurrency"] == 24
+    assert abba["selected_concurrency"] == 16
+    assert abba["selection_method"] == "narrow_sweep"
+    assert abba["sweep_triggered"] is True
+    assert abba["passed"] is True
+    assert abba["abba_verified"] is True
+    assert abba["observed_at_c_star_tok_s_per_unit"] == pytest.approx(132.0, rel=1e-3)
+    assert abba["signed_error_pct"] == pytest.approx((132.0 - 185.0) / 185.0 * 100.0, abs=0.1)
+    assert abba["sizing_error_pct"] > 10.0
+
+    # S3 MUST NOT write calibration residuals to sizing_model_state.json; calibration happens in next-round S2
+    root_model_path = harness.case_dir / "sizing_model_state.json"
+    if root_model_path.exists():
+        assert not (read_json(root_model_path).get("calibration_residuals") or [])
 
     board = read_json(harness.case_dir / "board_state.json")
     assert board["s3_sizing_reconciliation"]["sweep_triggered"] is True
     assert board["s3_sizing_reconciliation"]["selected_concurrency"] == 16
+
+    # Observation 2: Complete Round 1 S4 (verifying actual S4 config uses C=16) and advance into Round 2 S2/S3
+    s4_r1 = asyncio.run(
+        daemon.run_formal_bench(
+            harness.case_dir,
+            1,
+            1,
+            s3_out.s3_bundle_dir,
+            repo_root=harness.repo_root,
+            seal_root=harness.seal_root,
+            hooks=hooks,
+        )
+    )
+    assert s4_r1.audit_verdict == "PASS"
+    r1_s4_exec = [r for r in harness.s4_formal_runs if not r["is_y0"] and r["round"] == 1]
+    assert len(r1_s4_exec) == 1
+    assert r1_s4_exec[0]["concurrency"] == 16
+
+    asyncio.run(
+        daemon.run_case_daemon(
+            harness.case_dir,
+            harness.repo_root,
+            harness.seal_root,
+            hooks=hooks,
+            max_steps=2,  # Round 2 S2 -> Round 2 S3 (publishes Round 2 sizing_model_state.json)
+        )
+    )
+    sizing_state = read_json(root_model_path)
+    residuals = sizing_state.get("calibration_residuals") or []
+    assert len(residuals) == 1
+    assert residuals[0]["round"] == 1
+    assert residuals[0]["recommended_concurrency"] == 24
+    # Same-point back-substitution ALWAYS uses recommended point C*=24 (132.0), never Sweep winner C=16 (149.0)
+    assert residuals[0]["observed_at_c_star_tok_s_per_unit"] == pytest.approx(132.0, rel=1e-3)
+    assert residuals[0]["selected_concurrency"] == 16
+    assert residuals[0]["selection_method"] == "narrow_sweep"
+    assert residuals[0]["sizing_error_pct"] > 10.0
+    trial_ids = [trial["run_id"] for trial in abba["trials"]]
+    assert len(set(trial_ids)) == 7
+    assert residuals[0]["trial_run_ids"] == trial_ids
 
 
 # ---------------------------------------------------------------------------
@@ -645,7 +928,7 @@ def test_l3_counter_evidence_and_brief_routing(tmp_path: Path) -> None:
     )
 
     # Round 1: worker emits ce_r1 with tiny logs (< 16KB)
-    s2_r1 = asyncio.run(
+    asyncio.run(
         daemon.run_s2_wave(
             harness.case_dir,
             1,
@@ -661,7 +944,6 @@ def test_l3_counter_evidence_and_brief_routing(tmp_path: Path) -> None:
             harness.case_dir,
             1,
             1,
-            s2_r1,
             repo_root=harness.repo_root,
             seal_root=harness.seal_root,
             hooks=hooks,
@@ -785,7 +1067,7 @@ def test_l3_s3_smoke_fail_routes_to_debug_fix_and_recovers(tmp_path: Path) -> No
             hooks=hooks,
         )
     )
-    s2_a1 = asyncio.run(
+    asyncio.run(
         daemon.run_s2_wave(
             harness.case_dir,
             1,
@@ -801,7 +1083,6 @@ def test_l3_s3_smoke_fail_routes_to_debug_fix_and_recovers(tmp_path: Path) -> No
             harness.case_dir,
             1,
             1,
-            s2_a1,
             repo_root=harness.repo_root,
             seal_root=harness.seal_root,
             hooks=hooks,
@@ -814,9 +1095,8 @@ def test_l3_s3_smoke_fail_routes_to_debug_fix_and_recovers(tmp_path: Path) -> No
         r.task_id == "r1_a1_failure_scribe" and r.role == ROLE_IO_SCRIBE
         for r in harness.invocations
     )
-    assert any(
-        r.task_id == "r1_a1_failure_receipt" and r.role == ROLE_E2E for r in harness.invocations
-    )
+    sessions = {r.task_id: r for r in harness.invocations if r.role == ROLE_E2E}
+    assert sessions["r1_a1_failure_receipt"].resume_id == sessions["r1_a1_s3_merge"].session_id
 
     receipt = read_json(s3_a1.failure_receipt_path)
     assert receipt["failed_stage"] == S3_INTEGRATE
@@ -831,7 +1111,7 @@ def test_l3_s3_smoke_fail_routes_to_debug_fix_and_recovers(tmp_path: Path) -> No
     assert ls_mid["active_failure_receipt"]["gate_code"] == G13_ACTIVATION_PROOF_UNMET
 
     # Repair attempt 2 in DEBUG_FIX -> S3 succeeds and produces clean s3_bundle/
-    s2_a2 = asyncio.run(
+    asyncio.run(
         daemon.run_s2_wave(
             harness.case_dir,
             1,
@@ -847,7 +1127,6 @@ def test_l3_s3_smoke_fail_routes_to_debug_fix_and_recovers(tmp_path: Path) -> No
             harness.case_dir,
             1,
             2,
-            s2_a2,
             repo_root=harness.repo_root,
             seal_root=harness.seal_root,
             hooks=hooks,
@@ -889,7 +1168,7 @@ def test_l3_s4_crash_and_auditor_reject_route_to_debug_fix(
     )
 
     # Case 1: S4 formal benchmark process crashes
-    s2_a1 = asyncio.run(
+    asyncio.run(
         daemon.run_s2_wave(
             harness.case_dir,
             1,
@@ -905,7 +1184,6 @@ def test_l3_s4_crash_and_auditor_reject_route_to_debug_fix(
             harness.case_dir,
             1,
             1,
-            s2_a1,
             repo_root=harness.repo_root,
             seal_root=harness.seal_root,
             hooks=hooks,
@@ -973,7 +1251,7 @@ def test_l3_s4_crash_and_auditor_reject_route_to_debug_fix(
     harness.auditor_verdicts = ["REJECT"]
     harness.custom_auditor_sign_fn = _real_cli_auditor_reject
 
-    s2_a2 = asyncio.run(
+    asyncio.run(
         daemon.run_s2_wave(
             harness.case_dir,
             1,
@@ -989,7 +1267,6 @@ def test_l3_s4_crash_and_auditor_reject_route_to_debug_fix(
             harness.case_dir,
             1,
             2,
-            s2_a2,
             repo_root=harness.repo_root,
             seal_root=harness.seal_root,
             hooks=hooks,
@@ -1020,6 +1297,12 @@ def test_l3_s4_crash_and_auditor_reject_route_to_debug_fix(
     )
     assert audit_receipt["verdict"] == "REJECT"
     assert audit_receipt["token_sha256"]
+    assert audit_receipt["handoff_manifest_sha256"] == sha256_file(
+        s3_a2.s3_bundle_dir / "handoff_manifest.json"
+    )
+    failures = [r for r in harness.invocations if r.task_id.endswith("_failure_receipt")]
+    assert len(failures) == 2
+    assert all(not r.resume_id and not r.allowed_nodes for r in failures)
 
     fr_reject = read_json(harness.case_dir / "rounds" / "r1" / "attempt_2" / "failure_receipt.json")
     assert fr_reject["failed_stage"] == S4_FORMAL
@@ -1035,6 +1318,226 @@ def test_l3_s4_crash_and_auditor_reject_route_to_debug_fix(
     ledger = read_jsonl(harness.case_dir / "e2e_ledger.jsonl")
     assert ledger[-1]["entry_type"] == "S4_FORMAL_REJECTED"
     assert ledger[-1]["audit_verdict"] == "REJECT"
+
+    # Cases 3 & 4: S4 REJECT & PASS interrupted right after _aledger write, before state advance.
+    harness.custom_auditor_sign_fn = None
+    monkeypatch.delenv("RSI_ROLE", raising=False)
+    harness.round_throughputs = [160.0]
+
+    s4_exec_counts: dict[Path, int] = {}
+    orig_formal_exec = hooks.formal_exec_fn
+    assert orig_formal_exec is not None
+
+    def _counting_formal_exec(**kw: Any) -> Any:
+        rdir = Path(kw["run_dir"]).resolve()
+        s4_exec_counts[rdir] = s4_exec_counts.get(rdir, 0) + 1
+        return orig_formal_exec(**kw)
+
+    hooks.formal_exec_fn = _counting_formal_exec
+
+    for attempt_id, verdict, expected_et in (
+        (3, "REJECT", "S4_FORMAL_REJECTED"),
+        (4, "PASS", "S4_FORMAL_PASS"),
+    ):
+        ls_pre = read_json(harness.case_dir / "loop_state.json")
+        wt_before = ls_pre["working_trunk"]
+        champ_before = ls_pre["best_champion"]
+        harness.auditor_verdicts = [verdict]
+
+        asyncio.run(
+            daemon.run_s2_wave(
+                harness.case_dir,
+                1,
+                attempt_id,
+                s2_mode=S2_MODE_DEBUG_FIX,
+                repo_root=harness.repo_root,
+                seal_root=harness.seal_root,
+                hooks=hooks,
+            )
+        )
+        s3_att = asyncio.run(
+            daemon.run_s3_integrate_and_select(
+                harness.case_dir,
+                1,
+                attempt_id,
+                repo_root=harness.repo_root,
+                seal_root=harness.seal_root,
+                hooks=hooks,
+            )
+        )
+        assert s3_att.ok is True and s3_att.s3_bundle_dir is not None
+        s3_commit = read_json(s3_att.s3_bundle_dir / "handoff_manifest.json")["commit_sha"]
+
+        orig_aledger = daemon._aledger
+        interrupted = False
+
+        def _fail_after_ledger(
+            cdir: Path,
+            sroot: Path,
+            inst: str,
+            entry: dict[str, Any],
+            *,
+            _orig: Any = orig_aledger,
+            _et: str = expected_et,
+        ) -> str:
+            nonlocal interrupted
+            digest = _orig(cdir, sroot, inst, entry)
+            if not interrupted and entry.get("entry_type") == _et:
+                interrupted = True
+                raise _SimulatedInterrupt(f"interrupted after {_et} _aledger write")
+            return digest
+
+        with monkeypatch.context() as mp:
+            mp.setattr(daemon, "_aledger", _fail_after_ledger)
+            with pytest.raises(_SimulatedInterrupt):
+                asyncio.run(
+                    daemon.run_formal_bench(
+                        harness.case_dir,
+                        1,
+                        attempt_id,
+                        s3_att.s3_bundle_dir,
+                        repo_root=harness.repo_root,
+                        seal_root=harness.seal_root,
+                        hooks=hooks,
+                    )
+                )
+        assert interrupted is True
+
+        s4_run_dir = (
+            harness.case_dir / "rounds" / "r1" / f"attempt_{attempt_id}" / "s4_run"
+        ).resolve()
+        auditor_tid = f"r1_a{attempt_id}_auditor"
+        assert s4_exec_counts[s4_run_dir] == 1
+        assert (
+            sum(
+                1
+                for r in harness.invocations
+                if r.task_id == auditor_tid and r.role == ROLE_AUDITOR
+            )
+            == 1
+        )
+        ls_mid = read_json(harness.case_dir / "loop_state.json")
+        assert ls_mid["stage"] == S4_FORMAL
+        assert ls_mid["formal_run_in_flight"] is not None
+        raw_hashes_before = _tree_sha256(s4_run_dir / "client_raw")
+        ledger_bytes_before = (harness.case_dir / "e2e_ledger.jsonl").read_bytes()
+        assert read_jsonl(harness.case_dir / "e2e_ledger.jsonl")[-1]["entry_type"] == expected_et
+
+        _restart_s4_daemon(harness, hooks)
+
+        assert s4_exec_counts[s4_run_dir] == 1
+        assert (
+            sum(
+                1
+                for r in harness.invocations
+                if r.task_id == auditor_tid and r.role == ROLE_AUDITOR
+            )
+            == 1
+        )
+        assert _tree_sha256(s4_run_dir / "client_raw") == raw_hashes_before
+        assert (harness.case_dir / "e2e_ledger.jsonl").read_bytes() == ledger_bytes_before
+
+        ls_after = read_json(harness.case_dir / "loop_state.json")
+        assert ls_after["formal_run_in_flight"] is None
+        assert ls_after["stage"] == S2_OPTIMIZE
+        state_store.verify_hmac_seal(
+            harness.case_dir, harness.seal_root, ls_after["case_instance_id"]
+        )
+        if verdict == "REJECT":
+            assert ls_after["s2_mode"] == S2_MODE_DEBUG_FIX
+            assert ls_after["current_round"] == 1
+            assert ls_after["current_attempt"] == attempt_id + 1
+            assert ls_after["working_trunk"] == wt_before
+            assert ls_after["best_champion"] == champ_before
+            assert ls_after["active_failure_receipt"]["present"] is True
+            assert ls_after["active_failure_receipt"]["gate_code"] == G16_AUDITOR_REJECTED
+            assert (
+                harness.case_dir
+                / "rounds"
+                / "r1"
+                / f"attempt_{attempt_id}"
+                / "failure_receipt.json"
+            ).is_file()
+        else:
+            assert ls_after["s2_mode"] == S2_MODE_DEV_OPT
+            assert ls_after["current_round"] == 2
+            assert ls_after["current_attempt"] == 1
+            assert ls_after["working_trunk"]["commit"] == s3_commit
+            assert ls_after["working_trunk"]["tok_s_per_unit"] == pytest.approx(160.0, rel=1e-4)
+            assert ls_after["best_champion"]["commit"] == s3_commit
+            assert ls_after["best_champion"]["tok_s_per_unit"] == pytest.approx(160.0, rel=1e-4)
+            assert ls_after["active_failure_receipt"]["present"] is False
+
+
+@pytest.mark.parametrize(
+    ("artifact", "after_audit"),
+    [
+        ("sizing_recommendation.json", False),
+        ("abba_verdict.json", False),
+        ("client_raw", False),
+        ("full_accuracy.jsonl", False),
+        ("engine_launch.sh", False),
+        ("client_raw", True),
+        ("full_accuracy.jsonl", True),
+        ("engine_launch.sh", True),
+    ],
+)
+def test_s4_requires_original_selection(tmp_path: Path, artifact: str, after_audit: bool) -> None:
+    """A still-parseable substitution cannot launch S4 or reach the ledger after audit."""
+    h, _, _, hooks = _init_harness_case(tmp_path, "frozen_s4")
+    case = h.case_dir
+    attempt = case / "rounds/r1/attempt_1"
+    bundle = attempt / "s3_bundle"
+
+    def advance(steps: int) -> str:
+        return asyncio.run(
+            daemon.run_case_daemon(case, h.repo_root, h.seal_root, hooks=hooks, max_steps=steps)
+        ).final_stage
+
+    assert advance(3) == S4_FORMAL
+    before = read_json(case / "loop_state.json")
+    ledger = (case / "e2e_ledger.jsonl").read_bytes()
+    original = hooks.backend_runner
+
+    def replace_evidence() -> None:
+        path = bundle / artifact
+        if artifact == "sizing_recommendation.json":
+            (attempt / artifact).rename(attempt / "missing.json")
+        elif artifact == "abba_verdict.json":
+            verdict = read_json(path)
+            trials = verdict["trials"]
+            trials[1], trials[2] = trials[2], trials[1]
+            write_json(path, verdict)
+        elif artifact == "engine_launch.sh":
+            path.write_text(path.read_text() + "\n# replaced\n")
+            manifest = read_json(bundle / "handoff_manifest.json")
+            manifest["sha256_checksums"][artifact] = sha256_file(path)
+            write_json(bundle / "handoff_manifest.json", manifest)
+        else:
+            if artifact == "client_raw":
+                path = next(path.rglob("profile_export_aiperf.json"))
+            path.write_bytes(path.read_bytes() + b"\n")
+
+    async def sign_then_replace(req: dict[str, Any]) -> Any:
+        result = await original(req)
+        if req["role"] == ROLE_AUDITOR:
+            assert (attempt / "s4_run/audit_receipt.json").is_file()
+            replace_evidence()
+        return result
+
+    if after_audit:
+        hooks.backend_runner = sign_then_replace
+    else:
+        replace_evidence()
+    with pytest.raises(GateError) as err:
+        advance(1)
+    assert err.value.gate_code == G15_FORMAL_CONTRACT_VIOLATION
+    assert sum(not run["is_y0"] for run in h.s4_formal_runs) == int(after_audit)
+    assert sum(inv.role == ROLE_AUDITOR for inv in h.invocations) == int(after_audit)
+    assert (case / "e2e_ledger.jsonl").read_bytes() == ledger
+    after = read_json(case / "loop_state.json")
+    for key in ("stage", "working_trunk", "best_champion"):
+        assert after[key] == before[key]
 
 
 # ---------------------------------------------------------------------------
@@ -1147,6 +1650,90 @@ def test_l3_formal_run_interrupted_30s_recovery_and_ledger(tmp_path: Path) -> No
     assert ls_b["stage"] == S2_OPTIMIZE
     assert ls_b["s2_mode"] == S2_MODE_DEBUG_FIX
     assert ls_b["current_attempt"] == 2
+
+    # Subcase C: Interrupted Y0 with complete raw export (normal & boot_fix) recovers actual gold
+    # accuracy (non-1.0), round=0, attempt=1, and never downgrades boot_fix to Y0_EXEMPT.
+    for tag, boot_fix, ratio in (("plain", False, 0.85), ("boot_fix", True, 0.80)):
+        harness_c, spec_c, loop_c, hooks_c = _init_harness_case(
+            tmp_path / f"case_c_{tag}", f"case_tc35c_{tag}"
+        )
+        if boot_fix:
+            harness_c.boot_crash_mode = "boot_fix"
+        _wrap_y0_non_unit_accuracy(harness_c, hooks_c, correct_ratio=ratio)
+
+        y0_formal_calls = 0
+        orig_y0_exec = hooks_c.formal_exec_fn
+        assert orig_y0_exec is not None
+
+        def _interrupt_after_y0_raw(
+            *,
+            _orig: Any = orig_y0_exec,
+            **kw: Any,
+        ) -> Any:
+            nonlocal y0_formal_calls
+            y0_formal_calls += 1
+            _orig(**kw)
+            raise _SimulatedInterrupt("interrupted after complete Y0 raw export")
+
+        hooks_c.formal_exec_fn = _interrupt_after_y0_raw
+        with pytest.raises(_SimulatedInterrupt):
+            asyncio.run(
+                daemon.run_s1_prepare(
+                    harness_c.case_dir,
+                    spec_c,
+                    loop_c,
+                    repo_root=harness_c.repo_root,
+                    seal_root=harness_c.seal_root,
+                    hooks=hooks_c,
+                )
+            )
+
+        assert y0_formal_calls == 1
+        assert read_jsonl(harness_c.case_dir / "e2e_ledger.jsonl") == []
+        ls_mid = read_json(harness_c.case_dir / "loop_state.json")
+        assert isinstance(ls_mid.get("formal_run_in_flight"), dict)
+        assert ls_mid["formal_run_in_flight"]["kind"] == "y0"
+
+        def _forbid_rerun(**_kw: Any) -> Any:
+            raise AssertionError("Y0 recovery must reuse complete raw export without re-running")
+
+        hooks_c.formal_exec_fn = _forbid_rerun
+        res_c = asyncio.run(
+            daemon._reconcile_interrupted_formal_run(
+                harness_c.case_dir,
+                spec_c,
+                ls_mid,
+                repo_root=harness_c.repo_root,
+                seal_root=harness_c.seal_root,
+                hooks=hooks_c,
+                probe_timeout_s=5.0,
+            )
+        )
+        assert res_c == "RECOVERED_FROM_RAW"
+        assert y0_formal_calls == 1
+
+        fb_p = harness_c.case_dir / "accuracy" / "frozen_base.jsonl"
+        expected_acc = _expected_gold_accuracy(harness_c.case_dir, fb_p)
+        assert expected_acc == pytest.approx(ratio, abs=1e-6)
+
+        ledger_c = read_jsonl(harness_c.case_dir / "e2e_ledger.jsonl")
+        assert len(ledger_c) == 1
+        assert ledger_c[0]["entry_type"] == "Y0_BASELINE"
+        assert ledger_c[0]["round"] == 0
+        assert ledger_c[0]["attempt"] == 1
+        assert ledger_c[0]["accuracy_score"] == pytest.approx(expected_acc, abs=1e-6)
+        if boot_fix:
+            assert ledger_c[0]["audit_verdict"] == "PASS"
+            assert ledger_c[0]["audit_verdict"] != "Y0_EXEMPT"
+            assert ledger_c[0]["audit_receipt_sha256"] == sha256_file(
+                harness_c.case_dir / "y0_bundle" / "audit_receipt.json"
+            )
+        else:
+            assert ledger_c[0]["audit_verdict"] == "Y0_EXEMPT"
+
+        ls_c = read_json(harness_c.case_dir / "loop_state.json")
+        assert ls_c["formal_run_in_flight"] is None
+        assert ls_c["y0_status"] == Y0_READY
 
 
 # ---------------------------------------------------------------------------
@@ -1275,9 +1862,20 @@ def test_l3_never_auto_triggers_rsi_stop_across_all_faults(tmp_path: Path) -> No
             "c_star": 24,
             "predicted_tok_s_per_unit": 190.0,
             "abba_observed_tps": 120.0,
-            "abba_sla_met": False,  # Exception 9 (S3 narrow sweep fallback)
+            "abba_export_kwargs": {"ttft_ms": 3500.0, "itl_ms": 80.0, "tpot_ms": 80.0},
             "narrow_sweep_grid": [12, 16],
-            "sweep_points": [{"concurrency": 16, "tok_s_per_unit": 135.0, "sla_met": True}],
+            "sweep_points": [
+                {
+                    "concurrency": 12,
+                    "tok_s_per_unit": 125.0,
+                    "export_kwargs": {"ttft_ms": 280.0, "itl_ms": 11.0, "tpot_ms": 11.0},
+                },
+                {
+                    "concurrency": 16,
+                    "tok_s_per_unit": 135.0,
+                    "export_kwargs": {"ttft_ms": 320.0, "itl_ms": 12.0, "tpot_ms": 12.0},
+                },
+            ],
         }
     ]
     harness.s4_crash_once = True  # Exception 10a (S4 crash -> DEBUG_FIX)

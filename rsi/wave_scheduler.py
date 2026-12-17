@@ -19,19 +19,19 @@ from pathlib import Path
 from typing import Any
 
 from rsi import contracts as C
-from rsi import verifier
-from rsi.agent_runner import _maybe_await, _repo_root_default, _validate_task_id
+from rsi import paths, verifier
+from rsi.agent_runner import _maybe_await, _repo_root_default
+from rsi.state_store import atomic_write_json, load_node_leases
 
 ClusterExecFn = Callable[
     ..., C.CleanupReceipt | dict[str, Any] | Awaitable[C.CleanupReceipt | dict[str, Any]]
 ]
 
-_WORKER_PASS = frozenset({"PASS", "PASSED", "SUCCEEDED", "COMPLETED"})
-_PROFILER_FAIL = frozenset({"FAIL", "FAILED", "ERROR", "CRASHED", "ABORTED"})
 _PROFILER_METRIC_KEYS = ("performance_summary", "measurements", "metrics")
 _PROFILER_PATH_KEYS = ("evidence_paths", "raw_export_paths", "artifact_paths")
 _BAD_STATUS = frozenset({"QUARANTINED", "UNHEALTHY", "DOWN", "OFFLINE"})
 _PROBE_KEYS = ("device_idle_probe_cmd", "idle_probe_cmd", "device_probe_cmd")
+_CONTROL_PLANE_STRIP_ENV = frozenset({C.ENV_ROLE, C.ENV_TASK_ID, C.ENV_TIER})
 DEFAULT_CLEANUP_TIMEOUT_S = 60.0
 
 
@@ -55,6 +55,12 @@ def _git(repo: Path, *args: str, timeout: float = 120.0) -> subprocess.Completed
         text=True,
         timeout=timeout,
     )
+
+
+def _control_plane_env(**extra: str) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in _CONTROL_PLANE_STRIP_ENV}
+    env.update(extra)
+    return env
 
 
 _terminate_process_group = C._terminate_process_group
@@ -107,7 +113,7 @@ def build_node_pools(
                 avail.append({"node_id": nid, "devices_per_node": dpn, "topology_tags": tags})
     pools = []
     for idx, task in enumerate(active_tasks):
-        tid = _validate_task_id(str(task["task_id"]))
+        tid = C.validate_task_id(task["task_id"])
         req = int(task.get("node_count_requested", task.get("nodes_required", 1)))
         if req < 1:
             raise ValueError(f"Task {tid!r} has invalid node_count_requested={req}; must be >= 1")
@@ -129,12 +135,11 @@ def prepare_task_worktree(
     case_dir: Path, engine_repo: Path, *, task_id: str, base_commit: str
 ) -> Path:
     """Create a clean isolated git worktree `cases/<case_id>/wt_<task_id>` at `base_commit`."""
-    safe_task = _validate_task_id(task_id)
     cdir, repo = Path(case_dir).resolve(), Path(engine_repo).resolve()
     safe_case = re.sub(r"[^A-Za-z0-9._-]+|\.\.+", "_", cdir.name).strip(".") or "case"
     if safe_case.endswith(".lock"):
         safe_case = f"{safe_case[:-5]}_lock"
-    wt = cdir / f"wt_{safe_task}"
+    wt = paths.task_worktree(cdir, task_id)
     if not repo.exists():
         raise FileNotFoundError(f"engine_repo does not exist: {repo}")
     v = _git(repo, "rev-parse", "--verify", f"{base_commit}^{{commit}}")
@@ -146,10 +151,10 @@ def prepare_task_worktree(
         if rm.returncode != 0 and wt.exists():
             shutil.rmtree(wt)
     _git(repo, "worktree", "prune")
-    branch = f"rsi-wt/{safe_case}/{safe_task}"
+    branch = f"rsi-wt/{safe_case}/{task_id}"
     add = _git(repo, "worktree", "add", "-B", branch, str(wt), base_commit)
     if add.returncode != 0:
-        raise RuntimeError(f"git worktree add failed for {safe_task}: {add.stderr.strip()}")
+        raise RuntimeError(f"git worktree add failed for {task_id}: {add.stderr.strip()}")
     st = _git(wt, "status", "--porcelain")
     if st.returncode != 0 or st.stdout.strip():
         raise RuntimeError(f"Newly created worktree {wt} is not clean: {st.stdout.strip()}")
@@ -196,6 +201,7 @@ def reap_stalled_workers(
                     check=False,
                     capture_output=True,
                     text=True,
+                    env=_control_plane_env(),
                     timeout=eff_cleanup_to + 15.0,
                 )
     return stalled
@@ -391,19 +397,36 @@ def _resolve_cluster_exec_options(
     jump_cmd_template: str | None = None,
     idle_probe_cmd: str | None = None,
     cleanup_cmd_template: str | None = None,
-) -> tuple[Path | None, str | None, str | None, str | None, bool]:
+    action: str = "cleanup_and_probe",
+) -> tuple[list[str], bool]:
     rs, rc = _resolve_spec_and_case_dir(spec=spec, case_dir=case_dir, engine_log_dir=engine_log_dir)
     cc = c if (isinstance(rs, dict) and isinstance(c := rs.get("cluster"), dict)) else {}
     tc = t if (isinstance(rs, dict) and isinstance(t := rs.get("target"), dict)) else {}
-    cfg_p = exec_config_path
+    cfg_p = Path(exec_config_path) if exec_config_path is not None else None
     if cfg_p is None and (raw := _fstr(cc, ("exec_config_path", "config_path"))):
         cand = Path(raw).expanduser()
         cfg_p = (rc / cand).resolve() if (not cand.is_absolute() and rc is not None) else cand
-    jt = jump_cmd_template or _fstr(cc, ("jump_cmd_template",)) or _fstr(tc, ("jump_cmd_template",))
-    pc = idle_probe_cmd or _fstr(cc, _PROBE_KEYS)
-    ct = cleanup_cmd_template or _fstr(cc, ("cleanup_cmd_template",))
+    jt = (
+        (jump_cmd_template or "").strip()
+        or _fstr(cc, ("jump_cmd_template",))
+        or _fstr(tc, ("jump_cmd_template",))
+    )
+    pc = (idle_probe_cmd or "").strip() or _fstr(cc, _PROBE_KEYS)
+    opts: list[tuple[str, str | None]] = [
+        ("--config", str(cfg_p) if cfg_p is not None else None),
+        ("--jump-cmd-template", jt),
+        ("--idle-probe-cmd", pc),
+    ]
+    if action == "probe_only":
+        opts.append(("--active-probe-cmd", _fstr(cc, ("active_probe_cmd", "run_active_probe_cmd"))))
+    else:
+        ct = (cleanup_cmd_template or "").strip() or _fstr(cc, ("cleanup_cmd_template",))
+        lp = _fstr(cc, ("log_pull_cmd_template",))
+        opts.extend([("--cleanup-cmd-template", ct), ("--log-pull-cmd-template", lp)])
+    opt_argv = [tok for fl, val in opts if val for tok in (fl, val)]
     cdoc = _rjson_dict(cfg_p) if cfg_p is not None else None
-    return cfg_p, jt, pc, ct, bool(pc) or (cdoc is not None and bool(_fstr(cdoc, _PROBE_KEYS)))
+    has_p = bool(pc) or (cdoc is not None and bool(_fstr(cdoc, _PROBE_KEYS)))
+    return opt_argv, has_p
 
 
 async def verify_node_clean_or_quarantine(
@@ -444,7 +467,7 @@ async def verify_node_clean_or_quarantine(
     okw = {"spec": spec, "case_dir": case_dir, "engine_log_dir": ldir}
     okw |= {"exec_config_path": exec_config_path, "jump_cmd_template": jump_cmd_template}
     okw |= {"idle_probe_cmd": idle_probe_cmd, "cleanup_cmd_template": cleanup_cmd_template}
-    cfg_p, jt, pc, ct, has_p = _resolve_cluster_exec_options(**okw)
+    opt_argv, has_p = _resolve_cluster_exec_options(**okw, action=action)
     eff_to = max(1.0, float(timeout_s))
     mode_flag = "--probe-only" if action == "probe_only" else "--cleanup-only"
     argv = [sys.executable, str(tool), mode_flag, "--nodes", ",".join(nodes)]
@@ -452,21 +475,13 @@ async def verify_node_clean_or_quarantine(
     argv += ["--engine-log-dir", str(ldir), "--out-json", str(rcpt_p)]
     if dpn is not None and dpn > 0:
         argv.extend(["--devices-per-node", str(dpn)])
-    if action == "probe_only":
-        rs, _ = _resolve_spec_and_case_dir(spec=spec, case_dir=case_dir, engine_log_dir=ldir)
-        cc = (
-            rs.get("cluster")
-            if isinstance(rs, dict) and isinstance(rs.get("cluster"), dict)
-            else {}
-        )
-        if ap := _fstr(cc, ("active_probe_cmd", "run_active_probe_cmd")):
-            argv.extend(["--active-probe-cmd", ap])
-    opts = (("--config", str(cfg_p) if cfg_p else None), ("--jump-cmd-template", jt))
-    for fl, val in (*opts, ("--idle-probe-cmd", pc), ("--cleanup-cmd-template", ct)):
-        if val:
-            argv.extend([fl, val])
-    env = {**os.environ, "RSI_CASE_ID": case_id, "RSI_ALLOWED_NODES": ",".join(nodes)}
-    env |= {"RSI_RUN_ID": run_tag, "RSI_ENGINE_LOG_DIR": str(ldir)}
+    argv.extend(opt_argv)
+    env = _control_plane_env(
+        RSI_CASE_ID=case_id,
+        RSI_ALLOWED_NODES=",".join(nodes),
+        RSI_RUN_ID=run_tag,
+        RSI_ENGINE_LOG_DIR=str(ldir),
+    )
     empty = {"logs_pulled": False, "postrun_devices": []}
     if rcpt_p.exists() or rcpt_p.is_symlink():
         with contextlib.suppress(OSError):
@@ -532,23 +547,22 @@ async def cleanup_wave_nodes(nodes: list[str], **kwargs: Any) -> C.CleanupReceip
     return await verify_node_clean_or_quarantine(nodes, **kwargs)
 
 
-def _is_raw_artifact_file(path: Path, root: Path) -> bool:
-    if path.is_symlink() or not path.is_file():
-        return False
+def raw_artifact_size(path: Path, root: Path) -> int:
+    """Count evidence bytes, not control-plane receipts, for profiling and log summaries."""
     if path.name == "exec_receipt.json" or path.name.startswith("exec_receipt.json."):
-        return False
+        return 0
     try:
-        if not path.resolve(strict=False).is_relative_to(root):
-            return False
-        return path.stat().st_size > 0
+        if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root):
+            return 0
+        return path.stat().st_size
     except OSError:
-        return False
+        return 0
 
 
 def _dir_has_nonempty_raw_file(directory: Path, root: Path) -> bool:
     if not directory.is_dir() or directory.is_symlink():
         return False
-    return any(_is_raw_artifact_file(p, root) for p in directory.rglob("*"))
+    return any(raw_artifact_size(p, root) for p in directory.rglob("*"))
 
 
 def _collect_declared_paths(value: Any) -> list[str] | None:
@@ -656,17 +670,8 @@ def _verify_profiler_deliverable(
     if not isinstance(worker_data, dict) or not worker_data:
         return False
     t_real = Path(task_dir).resolve(strict=False)
-    expected_tid = t_real.name
-    raw_tid = worker_data.get("task_id")
-    if not isinstance(raw_tid, str) or not expected_tid.strip() or raw_tid != expected_tid:
-        return False
-    c_real = Path(case_dir).resolve(strict=False) if case_dir is not None else None
-    if "case_id" in worker_data and c_real is not None:
-        raw_cid = worker_data["case_id"]
-        if not isinstance(raw_cid, str) or not c_real.name.strip() or raw_cid != c_real.name:
-            return False
-    wst = str(worker_data.get("status", "")).strip().upper()
-    if wst not in _WORKER_PASS:
+    c_real = Path(case_dir).resolve(strict=False)
+    if not verifier.module_report_matches(worker_data, t_real, c_real, C.ROLE_PROFILER):
         return False
     if not any(
         isinstance(worker_data.get(k), dict) and bool(worker_data[k]) for k in _PROFILER_METRIC_KEYS
@@ -713,6 +718,72 @@ def _verify_profiler_deliverable(
     return True
 
 
+def claim_node_leases(case_dir: Path, task_id: str, run_tag: str, nodes: Sequence[str]) -> None:
+    if not nodes:
+        return
+    path = case_dir / "node_leases.json"
+    leases = load_node_leases(case_dir) if path.exists() else {}
+    for node in nodes:
+        lease = {"node_id": node, "status": "LEASED", "task_id": task_id, "run_tag": run_tag}
+        if node in leases and leases[node] != lease:
+            raise C.GateError(C.G08_NODE_LEASE_VIOLATION, f"Node {node} is already leased")
+        leases[node] = lease
+    atomic_write_json(path, leases)
+
+
+async def finish_node_lease(
+    case_dir: Path,
+    task_id: str,
+    run_tag: str,
+    *,
+    quarantined_nodes: set[str],
+    handoff: Callable[[], tuple[str, str] | None] | None = None,
+    **options: Any,
+) -> C.CleanupReceipt:
+    """Keep ownership through log collection and idle checks, including during cancellation."""
+    path = case_dir / "node_leases.json"
+    leases = load_node_leases(case_dir) if path.exists() else {}
+    owned = [
+        n for n, rec in leases.items() if (rec["task_id"], rec["run_tag"]) == (task_id, run_tag)
+    ]
+    if not owned:
+        return C.CleanupReceipt(True, [], [], None)
+    cleanup = asyncio.create_task(
+        verify_node_clean_or_quarantine(
+            owned,
+            case_id=case_dir.name,
+            case_dir=case_dir,
+            run_tag=run_tag,
+            quarantined_nodes=quarantined_nodes,
+            **options,
+        )
+    )
+    target = None
+    receipt = None
+    try:
+        try:
+            receipt = await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            receipt = await cleanup
+            raise
+        if handoff is not None:
+            target = handoff()
+        return receipt
+    finally:
+        # Other disjoint owners may have finished while the probe was running.
+        current = load_node_leases(case_dir)
+        clean = set(receipt.clean_nodes) - quarantined_nodes if receipt else set()
+        quarantined_nodes.update(set(owned) - clean)
+        for node in owned:
+            if current.get(node) != leases[node]:
+                continue
+            if target and node in clean:
+                current[node].update(task_id=target[0], run_tag=target[1])
+            else:
+                del current[node]
+        atomic_write_json(path, current)
+
+
 async def execute_wave(
     case_dir: Path,
     round_dir: Path,
@@ -749,7 +820,7 @@ async def execute_wave(
     inv_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in inv_ps.values())
 
     async def _run_one(task: dict[str, Any], pool: C.NodePool) -> None:
-        tid = _validate_task_id(str(task["task_id"]))
+        tid = C.validate_task_id(task["task_id"])
         role, tdir = str(task.get("role") or C.ROLE_WORKER), rdir / "module_runs" / tid
         ldir, raw_d = tdir / "engine_logs", tdir / "client_raw"
         ldir.mkdir(parents=True, exist_ok=True)
@@ -761,9 +832,10 @@ async def execute_wave(
             wt = Path(worktree_map[tid]).resolve()
         elif engine_repo is not None and base_commit and role != C.ROLE_PROFILER:
             wt = prepare_task_worktree(cdir, engine_repo, task_id=tid, base_commit=base_commit)
-        elif (cwt := cdir / f"wt_{tid}").exists():
+        elif (cwt := paths.task_worktree(cdir, tid)).exists():
             wt = cwt
         now = time.monotonic()
+        claim_node_leases(cdir, tid, rtag, pool.nodes)
         leases[tid] = C.LeaseState(tid, list(pool.nodes), rtag, now, now, worktree=wt)
 
         def _touch() -> None:
@@ -806,10 +878,16 @@ async def execute_wave(
                 with contextlib.suppress(asyncio.CancelledError):
                     await hb_t
             leases.pop(tid, None)
-            clkw = {"case_id": cid, "run_tag": rtag, "engine_log_dir": ldir}
-            clkw |= {"quarantined_nodes": q_set, "cluster_exec_fn": cluster_exec_fn}
-            clkw |= {"spec": espec, "case_dir": cdir, "repo_root": repo_root}
-            rcpt = await asyncio.shield(verify_node_clean_or_quarantine(list(pool.nodes), **clkw))
+            rcpt = await finish_node_lease(
+                cdir,
+                tid,
+                rtag,
+                engine_log_dir=ldir,
+                quarantined_nodes=q_set,
+                cluster_exec_fn=cluster_exec_fn,
+                spec=espec,
+                repo_root=repo_root,
+            )
             for bad in rcpt.newly_quarantined:
                 if bad not in q_seen:
                     q_seen.add(bad)
@@ -832,13 +910,13 @@ async def execute_wave(
             vb = verifier.verify_bundle(
                 tdir, espec, els, mode="module_bench", case_dir=cdir, leased_nodes=pool.nodes
             )
-            ok = sok and wd is not None and wst in _WORKER_PASS and vb.passed
+            ok = sok and vb.passed
         elif role == C.ROLE_PROFILER:
             ok = sok and _verify_profiler_deliverable(
                 tdir, wd, case_dir=cdir, round_dir=rdir, repo_root=repo_root
             )
         else:
-            ok = sok and (wd is None or wst in _WORKER_PASS)
+            ok = sok and (wd is None or wst in C.MODULE_PASS_STATUSES)
         (rep.succeeded if ok else rep.failed).append(tid)
 
     stop_wd = asyncio.Event()

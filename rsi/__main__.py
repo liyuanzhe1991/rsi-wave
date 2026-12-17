@@ -15,6 +15,7 @@ from typing import Any
 
 from rsi import contracts as C
 from rsi import state_store as S
+from rsi import verifier as V
 from rsi.board import build_board_state, serve_boards
 from rsi.paths import DEFAULT_SEAL_ROOT, _res, resolve_case_path
 
@@ -22,9 +23,7 @@ _G01, _G02 = C.G01_CASE_SPEC_INVALID, C.G02_CONTRACT_TAMPER_BLOCKED
 _G03, _G04 = C.G03_CASE_STOPPED_BY_USER, C.G04_PATH_BOUNDS_OR_SYMLINK
 _G05, _G07 = C.G05_PROTECTED_FILE_WRITE, C.G07_ARCH_NOTE_ISOLATION
 _G10, _G16 = C.G10_SUBAGENT_NESTING_BLOCKED, C.G16_AUDITOR_REJECTED
-_CASE_ID_RE, _COMMIT_SHA_RE = re.compile(r"^[A-Za-z0-9_-]+$"), re.compile(r"^[0-9a-fA-F]{40}$")
-_AUDIT_KEYS = ("meta_and_git.json", "run_invocation.json", "pre_score_cache_zero.json")
-_AUDIT_KEYS += ("handoff_manifest.json", "engine_launch.sh", "client_bench.sh")
+_CASE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 def _repo_root() -> Path:
@@ -90,12 +89,40 @@ def _case_spec_schema() -> dict[str, Any]:
     tp |= {"devices_per_node": i1, "physical_device_count": i1}
     tp |= {"allowed_nodes": {"type": "array", "items": s}}
     tp["memory_bandwidth_gb_s"] = {"type": "number", "exclusiveMinimum": 0}
-    fwp = {"duration_or_request_count": i1, "input_distribution": obj}
-    fwp["concurrency_levels"] = {"type": "array", "items": i1}
+    b = {"type": "boolean"}
+    wl_p: dict[str, Any] = {
+        "datasets": {"type": "array", "minItems": 1},
+        "endpoint_type": s,
+        "fixed_schedule": b,
+        "extra_inputs": obj,
+        "random_seed": {"type": "integer"},
+    }
+    fwp: dict[str, Any] = {
+        "duration_or_request_count": i1,
+        "input_distribution": obj,
+        "concurrency_levels": {"type": "array", "minItems": 1, "items": i1},
+        "workload": {**obj, "minProperties": 1, "properties": wl_p},
+        "streaming": b,
+        "token_count_source": {**s, "enum": ["server", "client"]},
+    }
     sla_it = {**obj, "required": ["metric", "op", "threshold", "unit"], "properties": sla_p}
     bp = {"tool": s, "scenario": s, "formal_window_spec": {**obj, "properties": fwp}}
     bp["sla_tiers"] = {"type": "array", "minItems": 1, "items": sla_it}
-    pr: dict[str, Any] = {"case_instance_id": s, "accuracy_policy": obj, "acceptance_policy": obj}
+    acc_pol = {
+        **obj,
+        "properties": {
+            "sizing_abba_error_tolerance_pct": {
+                "type": "number",
+                "minimum": 0,
+                "default": C.DEFAULT_SIZING_ABBA_ERROR_TOLERANCE_PCT,
+            }
+        },
+    }
+    pr: dict[str, Any] = {
+        "case_instance_id": s,
+        "accuracy_policy": obj,
+        "acceptance_policy": acc_pol,
+    }
     pr |= {
         "schema_version": {**s, "const": "rsi.case_spec.v1"},
         "created_at": {**s, "format": "date-time"},
@@ -112,74 +139,43 @@ def _case_spec_schema() -> dict[str, Any]:
 
 
 def _verify_bundle_schemas() -> dict[str, Any]:
-    deliverables = getattr(C, "DELIVERABLE_SCHEMAS", None)
-    deliv_map = dict(deliverables) if isinstance(deliverables, dict) else {}
-
-    wr = ["case_id", "task_id", "round", "attempt", "base_commit_sha", "result_commit_sha"]
-    wr += ["status", "activation_verified", "activation_proof", "performance_summary"]
-    wr.append("counter_evidence")
-    ap = {"required": ["proof_type", "locator", "expected_predicate", "forbidden_fallbacks"]}
-    wrs = deliv_map.get(
-        "worker_result.json",
-        deliv_map.get(
-            "worker_result",
-            {"schema_version": "rsi.worker_result.v1", "required": wr, "activation_proof": ap},
-        ),
-    )
-    mb_f = ["worker_result.json", "launch_delta.json", "client_raw/", "engine_logs/"]
-    mb_c = ["accuracy_min.jsonl (required when pixelwise_exact=false)"]
-    mb: dict[str, Any] = {
-        "required_files": mb_f,
-        "conditional_files": mb_c,
-        "worker_result_schema": wrs,
+    schemas = C.DELIVERABLE_SCHEMAS
+    mb = {
+        "required_files": ["worker_result.json", "launch_delta.json", "engine_logs/"],
+        "conditional_files": [
+            "client_raw/ (required for throughput or gain claims)",
+            "accuracy_min.jsonl (required when pixelwise_exact=false)",
+        ],
+        "worker_result_schema": schemas["worker_result.json"],
+        "launch_delta_schema": schemas["launch_delta.json"],
     }
-    if (ld := deliv_map.get("launch_delta.json") or deliv_map.get("launch_delta")) is not None:
-        mb["launch_delta_schema"] = ld
+    s3 = {
+        "required_files": [
+            "handoff_manifest.json",
+            "full_accuracy.jsonl",
+            "abba_verdict.json",
+            "client_raw/",
+        ],
+        "script_defaults": {key: default for _, key, default in C.HANDOFF_SCRIPTS},
+        "handoff_manifest_schema": schemas["handoff_manifest.json"],
+        "abba_verdict_schema": schemas["abba_verdict.json"],
+    }
 
-    s3_f = [
-        "handoff_manifest.json",
-        "engine_launch.sh",
-        "client_bench.sh",
-        "full_accuracy.jsonl",
-        "abba_verdict.json",
-    ]
-    hms = deliv_map.get(
-        "handoff_manifest.json",
-        deliv_map.get("handoff_manifest", "rsi.handoff_manifest.v1"),
-    )
-    s3: dict[str, Any] = {"required_files": s3_f, "handoff_manifest_schema": hms}
-    if (av := deliv_map.get("abba_verdict.json") or deliv_map.get("abba_verdict")) is not None:
-        s3["abba_verdict_schema"] = av
-
-    e2e = [
-        "run_invocation.json",
-        "meta_and_git.json",
-        "pre_score_cache_zero.json",
-        "client_raw/",
-        "engine_logs/",
-    ]
+    e2e = [*C.FORMAL_FILES, "client_raw/", "engine_logs/"]
     c1 = "is_complete && !was_cancelled && cancelled_request_count == 0 && in_flight_at_exit == 0"
     inv = [
         "RSI_DISABLE_CLIENT_WARMUP == '1'",
         "warmup_request_count == 0",
         c1,
         "submission_valid == true",
-        "physical_device_count denominator from case_spec.json",
+        "physical_device_count counts all deployed devices, not the case capacity",
     ]
-    fe: dict[str, Any] = {"required_files": e2e, "invariants": inv}
-    for key, field_name in (
-        ("run_invocation", "run_invocation_schema"),
-        ("meta_and_git", "meta_and_git_schema"),
-        ("pre_score_cache_zero", "pre_score_cache_zero_schema"),
-        ("audit_receipt", "audit_receipt_schema"),
-    ):
-        if (val := deliv_map.get(f"{key}.json") or deliv_map.get(key)) is not None:
-            fe[field_name] = val
-
-    out: dict[str, Any] = {"module_bench": mb, "s3_gate": s3, "formal_e2e": fe}
-    if deliv_map:
-        out["deliverables"] = deliv_map
-    return out
+    fe = {
+        "required_files": e2e,
+        "invariants": inv,
+        "audit_receipt_schema": schemas["audit_receipt.json"],
+    }
+    return {"module_bench": mb, "s3_gate": s3, "formal_e2e": fe, "deliverables": schemas}
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
@@ -337,9 +333,8 @@ def _cmd_verify_bundle(args: argparse.Namespace) -> int:
     _, repo, cdir = _open_case(args.case)
     rdir = resolve_case_path(cdir, repo, args.dir, must_exist=True, expect_dir=True)
     spec, (ls, _) = S.load_case_spec(cdir), _load_loop_and_instance(cdir)
-    from rsi.verifier import verify_bundle
 
-    res = verify_bundle(rdir, spec, ls, mode=args.mode, case_dir=cdir)
+    res = V.verify_bundle(rdir, spec, ls, mode=args.mode, case_dir=cdir)
     data = {"mode": args.mode, "commit_c": res.commit_c, "metrics": res.metrics}
     data |= {"physical_device_count": res.physical_device_count, "violations": res.violations}
     data |= {"activation_verified": res.activation_ok, "accuracy_passed": res.accuracy_ok}
@@ -361,26 +356,9 @@ def _cmd_audit_sign(args: argparse.Namespace) -> int:
     if rec_p.exists() or rec_p.is_symlink():
         raise C.GateError(_G16, f"audit_receipt.json already exists at {rec_p}")
 
-    commit_c, src_name = "", ""
-    srcs = [("meta_and_git.json", ("commit_sha", "commit_c"))]
-    srcs.append(("handoff_manifest.json", ("commit_sha", "commit_c", "base_commit")))
-    for fn, keys in srcs:
-        if (sp := rdir / fn).is_file():
-            src_name = fn
-            try:
-                doc = json.loads(sp.read_text("utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
-                raise C.GateError(_G16, f"Invalid {fn}: {exc}") from exc
-            if isinstance(doc, dict):
-                commit_c = str(next((doc.get(k) for k in keys if doc.get(k)), "")).strip()
-            break
-    if not src_name:
-        raise C.GateError(_G16, f"Missing meta_and_git.json and handoff_manifest.json in {rdir}")
-    if not _COMMIT_SHA_RE.fullmatch(commit_c):
-        raise C.GateError(_G16, f"Invalid 40-char commit_c in {src_name}: {commit_c!r}")
-
+    commit_c, cands, handoff_sha = V.audit_sources(rdir)
     files_sha: dict[str, str] = {}
-    cands, craw = [rdir / fn for fn in _AUDIT_KEYS], rdir / "client_raw"
+    craw = rdir / "client_raw"
     if craw.is_symlink():
         raise C.GateError(_G16, "Audited artifact directory must not be symlink: client_raw")
     if craw.is_dir():
@@ -399,6 +377,8 @@ def _cmd_audit_sign(args: argparse.Namespace) -> int:
     notes_txt, case_r, vd = notes_p.read_text("utf-8"), cdir.resolve(strict=False), args.verdict
     n_sha = hashlib.sha256(notes_txt.encode()).hexdigest()
     rec: dict[str, Any] = {"schema_version": "rsi.audit_receipt.v1", "case_id": cid}
+    if handoff_sha is not None:
+        rec["handoff_manifest_sha256"] = handoff_sha
     rec |= {"case_instance_id": inst, "verdict": vd, "commit_c": commit_c.lower()}
     rec |= {"run_dir": rdir.relative_to(case_r).as_posix(), "notes_sha256": n_sha}
     rec |= {"notes_excerpt": notes_txt[:1024], "files_sha256": files_sha}

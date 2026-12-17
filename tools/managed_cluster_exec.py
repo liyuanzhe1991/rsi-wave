@@ -39,6 +39,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TypeVar
 
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from rsi import contracts as _C
+from rsi import hooks_guard as _HG
+
 EXIT_G01, EXIT_G08, EXIT_G11, EXIT_G12 = 10, 12, 12, 13
 DEFAULT_AUX_TIMEOUT_S = 60.0
 T = TypeVar("T")
@@ -443,20 +450,50 @@ def main(argv: list[str] | None = None) -> int:
     cfg: dict[str, Any] = json.loads(args.config.read_text(encoding="utf-8")) if args.config else {}
     allowed = [x.strip() for x in os.environ.get("RSI_ALLOWED_NODES", "").split(",") if x.strip()]
     nodes = [x.strip() for x in args.nodes.split(",") if x.strip()] if args.nodes else list(allowed)
-    disallowed = [n for n in nodes if allowed and n not in set(allowed)]
     modes = sum(map(bool, (args.probe_only, args.cleanup_only, args.cmd, args.script)))
     if not run_tag:
         return _fail("G01_CASE_SPEC_INVALID", "Missing --run-tag or RSI_RUN_ID.", EXIT_G01)
-    if not nodes or disallowed:
-        err = "No target nodes." if not nodes else f"Nodes {disallowed} outside {allowed}."
-        return _fail("G08_NODE_LEASE_VIOLATION", err, EXIT_G08)
-    if modes != 1:
-        return _fail("G01_CASE_SPEC_INVALID", "Invalid mode/--cmd/--script combo.", EXIT_G01)
+    if not nodes:
+        return _fail("G08_NODE_LEASE_VIOLATION", "No target nodes.", EXIT_G08)
 
     log_dir_env = os.environ.get("RSI_ENGINE_LOG_DIR")
     log_dir = Path(args.log_dir or log_dir_env or (Path.cwd() / "engine_logs")).resolve()
     out_json = (args.out_json or (log_dir / "exec_receipt.json")).resolve()
     case_id = str(args.case_id or os.environ.get("RSI_CASE_ID", "")).strip()
+
+    role = os.environ.get(_C.ENV_ROLE, "").strip()
+    task_id = os.environ.get(_C.ENV_TASK_ID, "").strip() or None
+    worktree = os.environ.get(_C.ENV_WORKTREE, "").strip() or None
+    log_paths: tuple[Path | str | None, ...] = (
+        args.log_dir,
+        log_dir_env,
+        os.environ.get(_C.ENV_CLIENT_RAW_DIR, "").strip() or None,
+        args.out_json.parent if args.out_json is not None else None,
+    )
+    case_dir = _HG.resolve_case_dir(
+        case_id=case_id or None,
+        repo_root=_REPO_ROOT,
+        worktree=worktree,
+        log_paths=log_paths,
+    )
+    stage = _HG.read_case_stage(case_dir)
+    scope_nodes = list(nodes)
+    if args.cmd:
+        for seg in _HG._split_segments(args.cmd):
+            _, seg_nodes = _HG._extract_nodes(seg)
+            scope_nodes.extend(n for n in seg_nodes if n not in scope_nodes)
+    scope = _HG.check_remote_exec_scope(
+        scope_nodes,
+        stage=stage,
+        role=role,
+        allowed_nodes=allowed,
+        task_id=task_id,
+        case_dir=case_dir,
+    )
+    if not scope.allowed:
+        return _fail(scope.gate_code or "G08_NODE_LEASE_VIOLATION", scope.message, EXIT_G08)
+    if modes != 1:
+        return _fail("G01_CASE_SPEC_INVALID", "Invalid mode/--cmd/--script combo.", EXIT_G01)
     c_env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
     env = {**os.environ, **{str(k): str(v) for k, v in c_env.items()}}
     env.update({"RSI_RUN_ID": run_tag, "RSI_ENGINE_LOG_DIR": str(log_dir)})

@@ -24,7 +24,6 @@ BackendRunner = Callable[
     C.SessionResult | dict[str, Any] | Awaitable[C.SessionResult | dict[str, Any]],
 ]
 
-_SAFE_TID = re.compile(r"^[A-Za-z0-9._-]+$")
 _VALID_ST = ("COMPLETED", "FAILED", "EMPTY_EXIT_EXHAUSTED", "ABORTED")
 _DEVIN_BINS = (
     Path("/Applications/Devin.app/Contents/Resources/app/extensions/windsurf/devin/bin/devin"),
@@ -32,7 +31,7 @@ _DEVIN_BINS = (
 )
 _H_BOUND = (
     "- Hard Boundaries: No sub-agent nesting (G10); no protected state writes (G05); "
-    "no kernel/seal reads (G06); no destructive cleanup (G11); never stop case."
+    "no private seal access (G06); no destructive cleanup (G11); never stop case."
 )
 _S_HINT = (
     "- Use `python3 -m rsi verify-bundle --schema` or `python3 -m rsi init --schema` "
@@ -46,12 +45,6 @@ _A_EXIT = (
 
 def _repo_root_default() -> Path:
     return Path(__file__).resolve().parent.parent
-
-
-def _validate_task_id(task_id: str) -> str:
-    if not task_id or any(s in task_id for s in ("/", "\\", "..")) or not _SAFE_TID.match(task_id):
-        raise ValueError(f"Invalid task_id: {task_id!r}")
-    return task_id
 
 
 def _validate_rt(role: str, tier: str) -> None:
@@ -72,7 +65,7 @@ def _infer_repo(case_dir: Path, repo_root: Path | None = None) -> Path:
     return res.parent.parent if res.parent.name == "cases" else _repo_root_default()
 
 
-def _format_deliverable_schemas(output_paths: Sequence[str]) -> str:
+def _format_deliverable_schemas(output_paths: Sequence[str], role: str) -> str:
     seen: set[str] = set()
     lines: list[str] = []
     for raw in output_paths:
@@ -83,10 +76,18 @@ def _format_deliverable_schemas(output_paths: Sequence[str]) -> str:
         schema = C.DELIVERABLE_SCHEMAS[name]
         required = schema.get("required") or ()
         types = schema.get("types") or {}
+        derived = schema.get("derived_fields", ())
         req_md = ", ".join(f"`{k}`" for k in required)
         lines.append(f"- **`{name}`** required fields: {req_md}")
+        by_role = schema.get("required_by_role", {})
+        if role in by_role:
+            extra = [f"`{k}`" for k in by_role[role] if k not in required]
+            lines.append(
+                f"  - Additional PASS fields: {', '.join(extra)}. {schema['role_notes'][role]}"
+            )
         if types:
-            type_md = "; ".join(f"`{k}` ({v})" for k, v in types.items())
+            fields = [*by_role[role], *schema["optional_by_role"][role]] if by_role else types
+            type_md = "; ".join(f"`{k}` ({types[k]})" for k in fields if k not in derived)
             lines.append(f"  - Field types: {type_md}")
     return "\n".join(lines)
 
@@ -106,7 +107,7 @@ def build_agent_env(
 ) -> dict[str, str]:
     """Construct the exact 10 canonical RSI_* environment variables."""
     _validate_rt(role, tier)
-    _validate_task_id(task_id)
+    C.validate_task_id(task_id)
     nc = (
         ""
         if role in C.NO_CLUSTER_ROLES
@@ -131,92 +132,110 @@ def build_agent_env(
     return env
 
 
+_ARCHITECT_REQUIRED_H2 = ("Common", "Design", "Plan", "Review")
+_ARCHITECT_H3_SPLIT: dict[tuple[str, str], str] = {
+    ("Design", "Y0_ESCALATION"): "y0_escalation",
+    ("Plan", "DEBUG_FIX"): "debug_fix",
+}
+_MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(\S.*)$")
+
+
+def parse_architect_handbook(text: str) -> dict[str, tuple[str, str]]:
+    """Parse `rsi/handbook/architect.md` into task-scoped `(title, body)` sections in one pass."""
+    titles: dict[str, str] = {}
+    buckets: dict[str, list[str]] = {}
+    seen_h2: set[str] = set()
+    cur_h2: str | None = None
+    cur_sec: str | None = None
+    in_fence = False
+
+    for ln in text.splitlines():
+        if ln.lstrip().startswith("```"):
+            in_fence = not in_fence
+            if cur_sec is not None:
+                buckets[cur_sec].append(ln)
+            continue
+        if not in_fence and (m := _MD_HEADING_RE.match(ln)):
+            lvl, rest = len(m.group(1)), m.group(2).strip()
+            key = rest.split(None, 1)[0]
+            if lvl == 2:
+                if key not in _ARCHITECT_REQUIRED_H2:
+                    raise ValueError(f"architect handbook has unexpected H2 section: ## {key}")
+                if key in seen_h2:
+                    raise ValueError(f"Duplicate architect handbook H2 section: ## {key}")
+                seen_h2.add(key)
+                cur_h2, cur_sec = key, key.lower()
+                titles[cur_sec] = rest
+                buckets[cur_sec] = []
+                continue
+            if lvl == 3 and cur_h2 is not None:
+                if sub := _ARCHITECT_H3_SPLIT.get((cur_h2, key)):
+                    if sub in titles:
+                        raise ValueError(f"Duplicate architect handbook subsection: ### {key}")
+                    cur_sec = sub
+                    titles[sub] = rest
+                    buckets[sub] = []
+                    continue
+                cur_sec = cur_h2.lower()
+            if cur_sec is not None:
+                buckets[cur_sec].append(f"{'#' * min(6, lvl + 2)} {rest}")
+                continue
+        if cur_sec is not None:
+            buckets[cur_sec].append(ln)
+
+    if missing_h2 := [k for k in _ARCHITECT_REQUIRED_H2 if k not in seen_h2]:
+        raise ValueError(f"architect handbook missing required H2 section(s): {missing_h2}")
+    for (parent, h3_key), sub in _ARCHITECT_H3_SPLIT.items():
+        if sub not in titles:
+            raise ValueError(
+                f"architect handbook missing required subsection: ### {h3_key} (in ## {parent})"
+            )
+    sections = {k: (titles[k], "\n".join(buckets[k]).strip()) for k in titles}
+    for sec_key, (_, body) in sections.items():
+        if not body:
+            raise ValueError(f"architect handbook section {sec_key!r} must not be empty")
+    return sections
+
+
 def _default_task_objective(
     stage: str,
     role: str,
     task_id: str,
     s2_mode: str | None = None,
-    round_intent: str | None = None,
 ) -> str:
-    tid_l = task_id.lower()
     if role == C.ROLE_PROFILER:
         if stage == C.S1_PREPARE:
             return (
-                "Probe assigned cluster hardware topology and replay workload traces to deliver "
-                "cluster_model_recon.json (with non-empty 'nodes') and workload_replay.json."
+                "Probe assigned cluster hardware and model topology to deliver "
+                "cluster_model_recon.json (with non-empty 'nodes'); do not perform workload replay."
             )
         return (
-            f"Execute cluster profiling task `{task_id}` in `{stage}` and record structured "
-            "measurements and counter-evidence in worker_result.json."
-        )
-    if role == C.ROLE_ARCHITECT:
-        if stage == C.S1_PREPARE and "escalation" in tid_l:
-            return (
-                "Review S1 Y0 failure evidence and decide in y0_escalation_decision.json whether "
-                "to transition to Y0_NOT_RUNNABLE bringup or report an unrecoverable error."
-            )
-        if stage == C.S1_PREPARE:
-            return (
-                "Synthesize hardware recon and workload replay into s1_architecture.md and "
-                "initialize shelved_hypotheses.json."
-            )
-        if "review" in tid_l:
-            return (
-                f"Review verified S2 wave outcomes for `{task_id}`, select APPROVED_FOR_S3 tasks "
-                "in wave_manifest.json, and update shelved_hypotheses.json."
-            )
-        mode_s = s2_mode or C.S2_MODE_DEV_OPT
-        intent_s = round_intent or C.INTENT_PERF_OPT
-        return (
-            f"Plan the `{mode_s}` wave (`{intent_s}`) in wave_manifest.json based on latest "
-            "ledger history, sizing state, and prior evidence."
+            f"Execute read-only cluster profiling task `{task_id}` in `{stage}` and record "
+            "structured measurements, native units, and counter-evidence in worker_result.json "
+            "(never merged into S3)."
         )
     if role == C.ROLE_SIZING:
         if stage == C.S1_PREPARE:
             return (
-                "Initialize the analytical sizing model in sizing_model_state.json "
-                "from contract, S1 recon, and workload replay without waiting for Y0."
+                "Analyze contract and accessible dataset/trace offline to deliver "
+                "workload_replay.json (using contract generation rules and observed distributions "
+                "when no reference trace exists); do not fit performance models in S1."
             )
         if stage == C.S2_OPTIMIZE:
             return (
-                "Update sizing_model_state.json online from ledger baseline/history, "
-                "verified S2 module benchmark points, and prior calibration residuals."
+                "Tune sizing_model_state.json online in parallel with S2 development from "
+                "verified inputs (contract, recon, workload distribution, ledger, verified module "
+                "benchmarks, and prior S3 residuals) and provide optional pending_calibrations "
+                "hints without blocking development or review."
             )
         if stage == C.S3_INTEGRATE:
             return (
-                "Recommend target operating point C* and narrow_sweep_grid in "
-                "sizing_recommendation.json for S3 ABBA/Sweep selection."
+                "Predict recommended_operating_point (concurrency_c_star, positive finite "
+                "predicted_tok_s_per_unit, pool_config) and legal narrow_sweep_grid (empty list "
+                "allowed) for the merged candidate in sizing_recommendation.json prior to S3 "
+                "ABBA/Sweep; do not write sizing_model_state.json in S3."
             )
         return f"Update analytical sizing deliverables for `{task_id}` in `{stage}`."
-    if role == C.ROLE_E2E:
-        if stage == C.S1_PREPARE and ("boot_fix" in tid_l or "y0_fix" in tid_l):
-            return (
-                f"Repair S1 baseline issues for `{task_id}` to deliver valid y0_bundle scripts, "
-                "handoff_manifest.json, accuracy_subset_lock.json, and accuracy/frozen_base.jsonl "
-                "(or confirm NOT_RUNNABLE)."
-            )
-        if stage == C.S1_PREPARE:
-            return (
-                "Probe baseline engine startup, lock accuracy_subset_lock.json, and deliver "
-                "y0_bundle plus accuracy/frozen_base.jsonl when runnable."
-            )
-        if stage == C.S3_INTEGRATE:
-            if "merge" in tid_l:
-                return (
-                    "Merge approved S2 tasks into a single commit_c, verify activation and full "
-                    "accuracy, and deliver s3_bundle scripts and handoff_manifest.json."
-                )
-            if "abba" in tid_l:
-                return (
-                    "Run ABBA verification at recommended C* and write abba_verdict.json plus "
-                    "updated handoff_manifest.json."
-                )
-            if "sweep" in tid_l:
-                return (
-                    "Run narrow concurrency sweep around C* and record all probed points in "
-                    "abba_verdict.json and handoff_manifest.json."
-                )
-        return f"Execute end-to-end task `{task_id}` in `{stage}` and deliver required outputs."
     if role == C.ROLE_WORKER:
         mode_s = s2_mode or C.S2_MODE_DEV_OPT
         return (
@@ -252,6 +271,8 @@ def build_dispatch_envelope(
     verify_cmd: str | None = None,
     inline_context: str | None = None,
     task_objective: str | None = None,
+    architect_section: Literal["design", "y0_escalation", "plan", "debug_fix", "review"]
+    | None = None,
     repo_root: Path | None = None,
     worktree: Path | None = None,
     allowed_nodes: Sequence[str] = (),
@@ -261,8 +282,6 @@ def build_dispatch_envelope(
     disable_client_warmup: bool = False,
 ) -> Path:
     """Generate the standard zero-blind-search dispatch envelope with a 7-element first screen."""
-    _validate_rt(role, tier)
-    _validate_task_id(task_id)
     if role != C.ROLE_ARCHITECT:
         for cand in (*input_paths, *output_paths, *tool_docs):
             if "architect_notes.md" in str(cand).replace("\\", "/").lower():
@@ -289,7 +308,7 @@ def build_dispatch_envelope(
     cp = (
         nc
         if role in C.NO_CLUSTER_ROLES
-        else f"EXCLUSIVE_NODE_LEASE ({rsi_env[C.ENV_ALLOWED_NODES] or '<none>'})"
+        else "Only operate on allowed nodes currently leased to RSI_TASK_ID in node_leases.json."
     )
     ic_blk = ""
     if inline_context:
@@ -313,15 +332,34 @@ def build_dispatch_envelope(
     kb_md = "\n".join(kbl or ["- _(use `python3 -m rsi kb find` if needed)_"])
     docs_md = "\n".join([f"- `{d}`" for d in tool_docs] or ["- _(none)_"])
     outs_md = "\n".join([f"- `{o}`" for o in output_paths] or ["- _(none specified)_"])
-    schemas_md = _format_deliverable_schemas(output_paths) or (
+    schemas_md = _format_deliverable_schemas(output_paths, role) or (
         "- _(no fixed JSON schema for listed outputs; inspect via CLI `--schema` if needed)_"
     )
     hb = rroot / "rsi/handbook" / f"{role}.md"
-    obj = (
-        task_objective.strip()
-        if isinstance(task_objective, str) and task_objective.strip()
-        else _default_task_objective(stage, role, task_id, s2_mode, round_intent)
-    )
+    if not hb.is_file():
+        hb = _repo_root_default() / "rsi/handbook" / hb.name
+    if role == C.ROLE_ARCHITECT:
+        sections = parse_architect_handbook(hb.read_text(encoding="utf-8"))
+        common_t, common_b = sections.pop("common")
+        if architect_section not in sections:
+            raise ValueError(
+                f"Architect dispatch requires a task section, got {architect_section!r}"
+            )
+        hb_line = (
+            "- Role Handbook Source "
+            f"(active sections injected below; consult full file on demand only): `{hb}`"
+        )
+        task_t, task_b = sections[architect_section]
+        task_objective = task_t
+        guidance_blk = (
+            "### Active Role Guidance (Injected from Handbook)\n\n"
+            f"#### {common_t}\n\n{common_b}\n\n"
+            f"#### {task_t}\n\n{task_b}\n\n"
+        )
+    else:
+        hb_line = f"- Role Handbook (sole authoritative guide — read before acting): `{hb}`"
+        guidance_blk = ""
+    obj = (task_objective or "").strip() or _default_task_objective(stage, role, task_id, s2_mode)
     st_ln = (
         f"- `stage`: `{stage}` | `s2_mode`: `{s2_mode or 'null'}` "
         f"| `round_intent`: `{round_intent or 'null'}`"
@@ -332,11 +370,12 @@ def build_dispatch_envelope(
             "## 1. Mission Brief (First-Screen Summary)\n\n"
             "### Who You Are (Role & Tier)\n"
             f"- Role: `{role}` | Tier: `{tier}` | Task ID: `{task_id}`\n"
-            f"- Role Handbook (sole authoritative guide — read before acting): `{hb}`\n\n"
+            f"{hb_line}\n\n"
             "### Current Stage & Mode\n"
             f"{st_ln}\n\n"
             "### Concrete Task Objective\n"
             f"- {obj}\n\n"
+            f"{guidance_blk}"
             "### Required Input Files\n"
             f"{ins_md}\n\n"
             "### What to Deliver & Exact Output Paths\n"
@@ -425,7 +464,7 @@ def _resolve_model(tier: str) -> str | None:
 
 def _write_hook_cfg(case_dir: Path, task_id: str, repo_root: Path) -> Path:
     """Write PreToolUse guard config into out-of-worktree `case_dir/dispatches/` (never wt_*)."""
-    cfg = case_dir / "dispatches" / f"{_validate_task_id(task_id)}_devin_config.json"
+    cfg = case_dir / "dispatches" / f"{C.validate_task_id(task_id)}_devin_config.json"
     if cfg.parent.is_symlink() or cfg.is_symlink():
         msg = f"Refusing to write PreToolUse hook config through symlink: {cfg}"
         raise C.GateError(C.G04_PATH_BOUNDS_OR_SYMLINK, msg)
@@ -448,7 +487,7 @@ def _merge_followup_prompt(
         merged = f"{orig.rstrip()}\n\n---\n\n## Follow-Up Retry (Attempt {attempt})\n\n{followup_prompt}\n"
     else:
         merged = f"{followup_prompt}\n"
-    target = case_dir / "dispatches" / f"{_validate_task_id(task_id)}_followup_{attempt}.md"
+    target = case_dir / "dispatches" / f"{C.validate_task_id(task_id)}_followup_{attempt}.md"
     return state_store._atomic_write_bytes(target, merged.encode("utf-8"))
 
 
@@ -484,7 +523,7 @@ async def _default_devin_backend(request: dict[str, Any]) -> C.SessionResult:
             else None
         )
     )
-    tid = _validate_task_id(str(request.get("task_id") or "task"))
+    tid = C.validate_task_id(str(request.get("task_id") or "task"))
     rwt = request.get("worktree") or (request.get("env") or {}).get(C.ENV_WORKTREE) or ""
     cwd = Path(rwt).expanduser().resolve() if (rwt and role != C.ROLE_IO_SCRIBE) else cdir
     cwd.mkdir(parents=True, exist_ok=True)
@@ -708,7 +747,7 @@ async def invoke_agent(
 ) -> C.SessionResult:
     """Invoke a specialized RSI agent with strict memory isolation and 10 RSI_* env vars."""
     _validate_rt(role, tier)
-    _validate_task_id(task_id)
+    C.validate_task_id(task_id)
     if (
         role in C.ZERO_MEMORY_ROLES
         and resume_id

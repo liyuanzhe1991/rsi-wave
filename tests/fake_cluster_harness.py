@@ -6,7 +6,10 @@ running full multi-round S0->S1->S2->S3->S4 simulations in milliseconds.
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -20,6 +23,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from rsi import state_store
+from rsi.adapters.aiperf import parse_aiperf_export
 from rsi.contracts import (
     ALL_ENV_VARS,
     COUNTER_EVIDENCE_ROLES,
@@ -160,6 +164,7 @@ def make_case_spec(
     zero_cache_required: bool = True,
     user_confirmed_short_drill: bool = False,
     min_objective_score: float = 0.70,
+    sizing_abba_error_tolerance_pct: float | None = 10.0,
 ) -> dict[str, Any]:
     """Construct a complete, zero-hardcoding v3 `case_spec.json`."""
     phys_devices = node_count * devices_per_node
@@ -168,6 +173,26 @@ def make_case_spec(
         if allowed_nodes is not None
         else [f"node-{i + 1:02d}" for i in range(node_count)]
     )
+    formal_window_spec: dict[str, Any] = {
+        "duration_or_request_count": duration_s,
+        "min_duration_s": duration_s,
+        "input_distribution": {"mean_isl": 2048, "mean_osl": 512},
+    }
+    if concurrency_levels is None:
+        formal_window_spec["concurrency_levels"] = [8, 12, 16, 20, 24]
+    elif len(concurrency_levels) > 0:
+        formal_window_spec["concurrency_levels"] = [int(c) for c in concurrency_levels]
+
+    acceptance_policy: dict[str, Any] = {
+        "module_min_gain_pct": 0.0,
+        "s3_min_gain_pct": 0.0,
+        "s3_min_sigma": 2.0,
+    }
+    if sizing_abba_error_tolerance_pct is not None:
+        acceptance_policy["sizing_abba_error_tolerance_pct"] = float(
+            sizing_abba_error_tolerance_pct
+        )
+
     return {
         "schema_version": "rsi.case_spec.v1",
         "framework_version": "v3",
@@ -190,12 +215,7 @@ def make_case_spec(
             "scenario": "synthetic-replay-v1",
             "zero_cache_required": zero_cache_required,
             "user_confirmed_short_drill": user_confirmed_short_drill,
-            "formal_window_spec": {
-                "duration_or_request_count": duration_s,
-                "min_duration_s": duration_s,
-                "concurrency_levels": list(concurrency_levels or [8, 16, 24]),
-                "input_distribution": {"mean_isl": 2048, "mean_osl": 512},
-            },
+            "formal_window_spec": formal_window_spec,
             "sla_tiers": list(
                 sla_tiers
                 or [
@@ -215,11 +235,7 @@ def make_case_spec(
             "min_decode_tokens": 2,
             "max_zlib_total_ratio": 0.01,
         },
-        "acceptance_policy": {
-            "module_min_gain_pct": 0.0,
-            "s3_min_gain_pct": 0.0,
-            "s3_min_sigma": 2.0,
-        },
+        "acceptance_policy": acceptance_policy,
     }
 
 
@@ -411,6 +427,8 @@ def write_aiperf_export(
     envelope: Literal["flat_summary", "nested_metrics"] = "flat_summary",
     omit_unit_for: str | None = None,
     client_bottleneck_suspected: bool = False,
+    benchmark_id: str | None = None,
+    scenario: str = "synthetic-replay-v1",
 ) -> Path:
     """Synthesize a canonical `aiperf` 0.13.0 export + `logs/aiperf.log` under `client_raw_dir`."""
     client_raw_dir.mkdir(parents=True, exist_ok=True)
@@ -438,7 +456,7 @@ def write_aiperf_export(
     cli_warmup_flag = f"--warmup-request-count {warmup_request_count}"
     cli_override_flag = "" if submission_valid else "--unsafe-override"
     cli_cmd = (
-        f"aiperf profile --scenario 'synthetic-replay-v1' --benchmark-duration {int(duration_s)} "
+        f"aiperf profile --scenario '{scenario}' --benchmark-duration {int(duration_s)} "
         f"--concurrency {concurrency} {cli_warmup_flag} {cli_override_flag} "
         "--streaming --use-server-token-count --artifact-dir '/out/client_raw'"
     ).strip()
@@ -472,10 +490,21 @@ def write_aiperf_export(
         "request_error_rate": {"unit": "%", "avg": error_rate * 100.0},
     }
 
+    top_bench_id = (
+        benchmark_id
+        if benchmark_id is not None
+        else sha1_tag(f"bench:{total_tok_s}:{concurrency}:{duration_s}")[:12]
+    )
+    run_bench_id = (
+        benchmark_id
+        if benchmark_id is not None
+        else sha1_tag(f"run:{concurrency}:{duration_s}")[:12]
+    )
+
     base_envelope: dict[str, Any] = {
         "schema_version": "1.4",
         "aiperf_version": "0.13.0",
-        "benchmark_id": sha1_tag(f"bench:{total_tok_s}:{concurrency}:{duration_s}")[:12],
+        "benchmark_id": top_bench_id,
         "was_cancelled": was_cancelled,
         "is_complete": is_complete,
         "cancelled_request_count": cancelled_request_count,
@@ -498,15 +527,15 @@ def write_aiperf_export(
                 }
             ],
             "unsafe_override": not submission_valid,
-            "scenario": "synthetic-replay-v1",
+            "scenario": scenario,
             "warmup_request_count": warmup_request_count,
         },
         "run_info": {
-            "benchmark_id": sha1_tag(f"run:{concurrency}:{duration_s}")[:12],
+            "benchmark_id": run_bench_id,
             "cli_command": cli_cmd,
         },
         "metadata": {
-            "scenario": "synthetic-replay-v1",
+            "scenario": scenario,
             "submission_valid": submission_valid,
             "submission_invalid_reasons": [] if submission_valid else ["unsafe_override"],
             "physical_device_count": physical_device_count,
@@ -545,6 +574,68 @@ def write_aiperf_export(
     ]
     (logs_dir / "aiperf.log").write_text("\n".join(log_lines) + "\n", encoding="utf-8")
     return export_path
+
+
+DEFAULT_S3_WORKLOAD_SHA256 = sha256_bytes(b"workload:synthetic-replay-v1")
+
+
+def write_s3_trial(
+    bundle_dir: Path,
+    *,
+    arm: Literal["A", "B", "sweep"],
+    run_id: str,
+    commit_sha: str,
+    concurrency: int,
+    pool_config: dict[str, Any],
+    physical_device_count: int,
+    tok_s_per_unit: float,
+    **export_kwargs: Any,
+) -> dict[str, Any]:
+    """Write an independent real `aiperf` export under `bundle_dir/client_raw/<run_id>` and return its trial record.
+
+    Guarantees a distinct `benchmark_id` per trial (unless overridden via `export_kwargs`) and
+    computes `raw_sha256` by parsing the written directory through the real `parse_aiperf_export`
+    adapter rather than synthesizing digests or derived verdict flags.
+    """
+    bdir = Path(bundle_dir)
+    kwargs = dict(export_kwargs)
+    workload_sha = kwargs.pop("workload_sha256", None)
+    raw_dir_name = kwargs.pop("client_raw_dir_name", None)
+    scenario = str(kwargs.get("scenario") or "synthetic-replay-v1")
+    if workload_sha is None:
+        workload_sha = (
+            DEFAULT_S3_WORKLOAD_SHA256
+            if scenario == "synthetic-replay-v1"
+            else sha256_bytes(f"workload:{scenario}".encode())
+        )
+
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", str(raw_dir_name or run_id)).strip("._") or "trial"
+    rel_dir = f"client_raw/{safe_name}"
+    trial_dir = bdir / rel_dir
+
+    if "benchmark_id" not in kwargs or kwargs["benchmark_id"] is None:
+        kwargs["benchmark_id"] = f"bench_{arm}_{run_id}"
+    if "total_tok_s" not in kwargs:
+        kwargs["tok_s_per_unit"] = float(tok_s_per_unit)
+
+    write_aiperf_export(
+        trial_dir,
+        physical_device_count=int(physical_device_count),
+        concurrency=int(concurrency),
+        **kwargs,
+    )
+    parsed = parse_aiperf_export(trial_dir, physical_device_count=int(physical_device_count))
+    return {
+        "arm": str(arm),
+        "run_id": str(run_id),
+        "commit_sha": str(commit_sha),
+        "concurrency": int(concurrency),
+        "pool_config": copy.deepcopy(dict(pool_config)),
+        "physical_device_count": int(physical_device_count),
+        "client_raw_dir": rel_dir,
+        "raw_sha256": parsed.raw_sha256,
+        "workload_sha256": str(workload_sha),
+    }
 
 
 def write_handoff_bundle(
@@ -775,6 +866,9 @@ class FakeClusterHarness:
         self.invocations: list[AgentInvocationRecord] = []
         self.cli_history: list[list[str]] = []
         self.s3_probed_concurrencies: list[int] = []
+        self.s3_trial_records: list[dict[str, Any]] = []
+        self.s4_formal_runs: list[dict[str, Any]] = []
+        self.task_events: list[dict[str, Any]] = []
         self.pulled_logs_before_cleanup: list[str] = []
 
         self.boot_crash_mode: Literal["none", "boot_fix", "not_runnable"] = "none"
@@ -789,12 +883,17 @@ class FakeClusterHarness:
         self._active_sizing_plan: dict[str, Any] | None = None
         self.counter_evidences: list[dict[str, Any]] = []
         self.worker_task_role: str = ROLE_WORKER
+        self.shelve_task_ids: set[str] = set()
         self.custom_auditor_sign_fn: Callable[..., Any] | None = None
         self.wait_reattached_calls: list[str] = []
         self.empty_tool_exits_by_key: dict[str, int] = {}
         self._empty_exit_seen: dict[str, int] = {}
         self._role_handlers: dict[str, Callable[..., Any]] = {}
         self._task_handlers: dict[str, Callable[..., Any]] = {}
+        self._task_barriers: dict[
+            str, tuple[asyncio.Event, asyncio.Event, Callable[[dict[str, Any]], Any] | None]
+        ] = {}
+        self._task_event_seq: int = 0
         self._session_counter: int = 0
         self._round_eval_counter: int = 0
 
@@ -1000,6 +1099,46 @@ class FakeClusterHarness:
 
     def set_task_handler(self, task_id: str, handler: Callable[..., Any]) -> None:
         self._task_handlers[task_id] = handler
+
+    def set_task_barrier(
+        self,
+        task_id: str,
+        *,
+        on_start: Callable[[dict[str, Any]], Any] | None = None,
+    ) -> tuple[asyncio.Event, asyncio.Event]:
+        """Install an asyncio event barrier for `task_id` returning `(started, release)`."""
+        started = asyncio.Event()
+        release = asyncio.Event()
+        self._task_barriers[task_id] = (started, release, on_start)
+        return started, release
+
+    def release_all_barriers(self) -> None:
+        """Unblock every installed task barrier (safe to call from test `finally` blocks)."""
+        for _, release, _ in list(self._task_barriers.values()):
+            release.set()
+
+    def _record_task_event(
+        self,
+        event: str,
+        *,
+        task_id: str,
+        role: str,
+        stage: str,
+        session_id: str,
+        resume_id: str | None,
+    ) -> None:
+        self._task_event_seq += 1
+        self.task_events.append(
+            {
+                "seq": self._task_event_seq,
+                "event": event,
+                "task_id": task_id,
+                "role": role,
+                "stage": stage,
+                "session_id": session_id,
+                "resume_id": resume_id,
+            }
+        )
 
     def inject_empty_tool_exits(self, key: str, count: int) -> None:
         """Cause `count` initial calls for `key` (task_id or role) to exit 0 with tool_calls=[]."""
@@ -1342,37 +1481,394 @@ class FakeClusterHarness:
             return self._default_io_scribe(case_dir, extra)
         return {"tool_calls_count": 1}
 
+    def _default_pool_config(self) -> dict[str, Any]:
+        return {"tp": int(self.devices_per_node), "dp": len(self.nodes)}
+
+    def _canonical_pool_config(self, raw: Any) -> dict[str, Any]:
+        if isinstance(raw, dict) and raw:
+            return copy.deepcopy(dict(raw))
+        return self._default_pool_config()
+
+    @staticmethod
+    def _point_key(concurrency: int, pool_config: dict[str, Any]) -> tuple[int, str]:
+        return (int(concurrency), json.dumps(pool_config, sort_keys=True, separators=(",", ":")))
+
+    def _normalize_sweep_grid(
+        self,
+        raw_grid: Sequence[Any],
+        default_pool: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        pts: list[dict[str, Any]] = []
+        seen: set[tuple[int, str]] = set()
+        for item in raw_grid:
+            if isinstance(item, dict):
+                c = int(item["concurrency"])
+                pc = self._canonical_pool_config(item.get("pool_config") or default_pool)
+            else:
+                c = int(item)
+                pc = copy.deepcopy(default_pool)
+            key = self._point_key(c, pc)
+            if key not in seen:
+                seen.add(key)
+                pts.append({"concurrency": c, "pool_config": pc})
+        return pts
+
+    @staticmethod
+    def _build_workload_replay_doc() -> dict[str, Any]:
+        return {
+            "schema_version": "rsi.workload_replay.v1",
+            "source_trace_sha256": sha256_bytes(b"synthetic-trace"),
+            "detected_time_unit": "ms",
+            "normalized_duration_s": 600.0,
+            "block_size": 16,
+            "total_requests": 128,
+            "input_len_quantiles": {"p50": 1024, "p90": 4096, "p99": 16384, "max": 32768},
+            "output_len_quantiles": {"p50": 256, "p90": 1024, "p99": 2048, "max": 4096},
+            "uncached_miss_len_quantiles": {
+                "p50": 512,
+                "p90": 2048,
+                "p99": 8192,
+                "max": 16384,
+            },
+            "block_aligned_prefix_hit_upper_bound": 0.72,
+            "infinite_cache_reuse_upper_bound": 0.75,
+            "boundary_notes": "Offline infinite-cache upper bound; live hit rate is strictly lower.",
+        }
+
+    @staticmethod
+    def _export_kwargs_for_point(
+        cfg: dict[str, Any],
+        *,
+        sla_keys: tuple[str, ...] = ("sla_met",),
+        export_kwargs_key: str = "export_kwargs",
+    ) -> dict[str, Any]:
+        kw = dict(cfg.get(export_kwargs_key) or {})
+        sla_flag: bool | None = None
+        for sk in sla_keys:
+            if sk in cfg and cfg[sk] is not None:
+                sla_flag = bool(cfg[sk])
+                break
+        if sla_flag is False:
+            kw.setdefault("ttft_ms", 3500.0)
+            kw.setdefault("itl_ms", 80.0)
+            kw.setdefault("tpot_ms", 80.0)
+            kw.setdefault("error_rate", 0.0)
+        else:
+            kw.setdefault("ttft_ms", 320.0)
+            kw.setdefault("itl_ms", 12.0)
+            kw.setdefault("tpot_ms", 12.0)
+            kw.setdefault("error_rate", 0.0)
+        return kw
+
+    @staticmethod
+    def _parse_envelope_input_paths(
+        prompt_text: str, envelope_path: Path | None
+    ) -> list[Path] | None:
+        """Extract `### Required Input Files` entries from a dispatch envelope."""
+        text = prompt_text
+        if not text and envelope_path is not None and envelope_path.is_file():
+            text = envelope_path.read_text(encoding="utf-8")
+        if "### Required Input Files" not in text:
+            return None
+        section = text.split("### Required Input Files", 1)[1].split("\n### ", 1)[0]
+        paths: list[Path] = []
+        for line in section.splitlines():
+            m = re.match(r"^\s*-\s+`([^`]+)`\s*$", line)
+            if m:
+                paths.append(Path(m.group(1)))
+        return paths
+
+    def _build_s2_attempt_sizing_model(
+        self,
+        case_dir: Path,
+        round_id: int,
+        attempt_id: int,
+        *,
+        task_id: str | None = None,
+        dispatch_inputs: Sequence[Path] | None = None,
+    ) -> dict[str, Any]:
+        """Build a minimal candidate `sizing_model_state.json` from dispatch inputs only.
+
+        Never scans historical round directories, never re-parses S3 raw exports, and
+        never derives calibration residuals or synthetic `adopted_trial_ids`; production
+        `rsi.sizing.RoundSizing` verifies prior S3 artifacts and populates canonical
+        `calibration_residuals` on atomic publish.
+        """
+        existing_ver = 0
+        root_model_path = (case_dir / "sizing_model_state.json").resolve(strict=False)
+        can_read_root = dispatch_inputs is None or any(
+            Path(p).resolve(strict=False) == root_model_path for p in dispatch_inputs
+        )
+        if can_read_root:
+            root_state = self._read_json_if_exists(root_model_path)
+            if isinstance(root_state, dict):
+                raw_ver = root_state.get("model_version")
+                if isinstance(raw_ver, int) and not isinstance(raw_ver, bool) and raw_ver > 0:
+                    existing_ver = raw_ver
+        return {
+            "schema_version": "rsi.sizing_model_state.v1",
+            "case_id": case_dir.name,
+            "model_version": existing_ver + 1,
+            "round": round_id,
+            "attempt": attempt_id,
+            "last_online_round": round_id,
+            "source_task_id": task_id or f"r{round_id}_a{attempt_id}_sizing_online",
+            "calibration_residuals": [],
+            "updated_at": utc_now_iso(),
+        }
+
+    def _emit_s3_abba_verdict(
+        self,
+        *,
+        case_dir: Path,
+        round_dir: Path,
+        round_id: int,
+        attempt_id: int,
+        commit_c: str,
+        plan: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Write independent real ABBA (or B-only when no control trunk exists) trial exports.
+
+        E2E submits only ordered `trials` in `abba_verdict.json` (never derived verdict booleans),
+        unless a negative test explicitly injects `plan['forged_verdict_fields']`.
+        """
+        s3_dir = round_dir / "s3_bundle"
+        s3_dir.mkdir(parents=True, exist_ok=True)
+        sizing_rec = self._read_json_if_exists(round_dir / "sizing_recommendation.json", {}) or {}
+        rop = sizing_rec.get("recommended_operating_point") or {}
+        loop_state = self._read_json_if_exists(case_dir / "loop_state.json", {}) or {}
+
+        c_star = int(rop.get("concurrency_c_star", plan.get("c_star", 16)))
+        pool_cfg = self._canonical_pool_config(rop.get("pool_config") or plan.get("pool_config"))
+        pred_tps = float(rop.get("predicted_tok_s_per_unit", self._throughput_for_round(round_id)))
+        observed_tps = float(
+            plan.get("abba_observed_tps", plan.get("observed_c_star_tps", pred_tps))
+        )
+
+        wt = loop_state.get("working_trunk")
+        control_commit = (
+            str(wt.get("commit")).strip()
+            if isinstance(wt, dict) and str(wt.get("commit") or "").strip()
+            else ""
+        )
+        b_export_kw = self._export_kwargs_for_point(
+            plan,
+            sla_keys=("abba_sla_met", "abba_sla_ok"),
+            export_kwargs_key="abba_export_kwargs",
+        )
+        a_export_kw = dict(plan.get("abba_a_export_kwargs") or {})
+        a_export_kw.setdefault("ttft_ms", 320.0)
+        a_export_kw.setdefault("itl_ms", 12.0)
+        a_export_kw.setdefault("tpot_ms", 12.0)
+        a_export_kw.setdefault("error_rate", 0.0)
+
+        trials: list[dict[str, Any]] = []
+        if control_commit:
+            base_tps = float(
+                plan.get(
+                    "abba_baseline_tps",
+                    (wt.get("tok_s_per_unit") if isinstance(wt, dict) else None)
+                    or self.y0_throughput,
+                )
+            )
+            a_vals = list(plan.get("abba_a_trials") or [base_tps, base_tps])
+            b_vals = list(plan.get("abba_b_trials") or [observed_tps, observed_tps])
+            if len(a_vals) < 2:
+                a_vals = [a_vals[0], a_vals[0]]
+            if len(b_vals) < 2:
+                b_vals = [b_vals[0], b_vals[0]]
+            schedule: list[tuple[Literal["A", "B"], str, str, float, dict[str, Any]]] = [
+                (
+                    "A",
+                    f"r{round_id}_a{attempt_id}_abba_a1",
+                    control_commit,
+                    float(a_vals[0]),
+                    a_export_kw,
+                ),
+                (
+                    "B",
+                    f"r{round_id}_a{attempt_id}_abba_b1",
+                    commit_c,
+                    float(b_vals[0]),
+                    b_export_kw,
+                ),
+                (
+                    "B",
+                    f"r{round_id}_a{attempt_id}_abba_b2",
+                    commit_c,
+                    float(b_vals[1]),
+                    b_export_kw,
+                ),
+                (
+                    "A",
+                    f"r{round_id}_a{attempt_id}_abba_a2",
+                    control_commit,
+                    float(a_vals[1]),
+                    a_export_kw,
+                ),
+            ]
+        else:
+            b_vals = list(plan.get("abba_b_trials") or [observed_tps])
+            schedule = [
+                (
+                    "B",
+                    f"r{round_id}_a{attempt_id}_abba_b{idx + 1}",
+                    commit_c,
+                    float(val),
+                    b_export_kw,
+                )
+                for idx, val in enumerate(b_vals)
+            ]
+
+        for arm, run_id, sha, tps, exp_kw in schedule:
+            tr = write_s3_trial(
+                s3_dir,
+                arm=arm,
+                run_id=run_id,
+                commit_sha=sha,
+                concurrency=c_star,
+                pool_config=pool_cfg,
+                physical_device_count=self.physical_device_count,
+                tok_s_per_unit=tps,
+                **exp_kw,
+            )
+            trials.append(tr)
+            self.s3_trial_records.append({"round": round_id, "attempt": attempt_id, **tr})
+
+        self.s3_probed_concurrencies.append(c_star)
+
+        verdict_doc: dict[str, Any] = {
+            "schema_version": "rsi.abba_verdict.v1",
+            "trials": trials,
+        }
+        forged = plan.get("forged_verdict_fields")
+        if isinstance(forged, dict):
+            verdict_doc.update(copy.deepcopy(forged))
+        write_json(s3_dir / "abba_verdict.json", verdict_doc)
+        return trials
+
+    def _append_s3_sweep_verdict(
+        self,
+        *,
+        round_dir: Path,
+        round_id: int,
+        attempt_id: int,
+        commit_c: str,
+        plan: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Append independent real `sweep` trials strictly for missing points, preserving ABBA trials."""
+        s3_dir = round_dir / "s3_bundle"
+        abba = self._read_json_if_exists(s3_dir / "abba_verdict.json", {}) or {}
+        sizing_rec = self._read_json_if_exists(round_dir / "sizing_recommendation.json", {}) or {}
+        rop = sizing_rec.get("recommended_operating_point") or {}
+        default_pool = self._canonical_pool_config(
+            rop.get("pool_config") or plan.get("pool_config")
+        )
+
+        existing_trials: list[dict[str, Any]] = [
+            copy.deepcopy(t) for t in (abba.get("trials") or []) if isinstance(t, dict)
+        ]
+
+        # Determine missing points: prefer Python-computed `remaining_grid` if already present
+        raw_remaining = abba.get("remaining_grid")
+        if isinstance(raw_remaining, list) and len(raw_remaining) > 0:
+            missing_points = self._normalize_sweep_grid(raw_remaining, default_pool)
+        else:
+            raw_grid = sizing_rec.get("narrow_sweep_grid")
+            if not isinstance(raw_grid, list):
+                raw_grid = list(plan.get("narrow_sweep_grid", []))
+            grid_points = self._normalize_sweep_grid(raw_grid, default_pool)
+            measured_keys = {
+                self._point_key(
+                    int(tr["concurrency"]),
+                    self._canonical_pool_config(tr.get("pool_config") or default_pool),
+                )
+                for tr in existing_trials
+                if str(tr.get("arm") or "") in {"B", "sweep"}
+                and str(tr.get("commit_sha") or "").lower() == commit_c.lower()
+                and tr.get("concurrency") is not None
+            }
+            missing_points = [
+                pt
+                for pt in grid_points
+                if self._point_key(pt["concurrency"], pt["pool_config"]) not in measured_keys
+            ]
+
+        plan_pts_by_key: dict[tuple[int, str], dict[str, Any]] = {}
+        plan_pts_by_c: dict[int, dict[str, Any]] = {}
+        for pt in plan.get("sweep_points") or []:
+            if not isinstance(pt, dict) or pt.get("concurrency") is None:
+                continue
+            pt_c = int(pt["concurrency"])
+            pt_pool = self._canonical_pool_config(pt.get("pool_config") or default_pool)
+            plan_pts_by_key[self._point_key(pt_c, pt_pool)] = dict(pt)
+            plan_pts_by_c.setdefault(pt_c, dict(pt))
+
+        new_trials: list[dict[str, Any]] = []
+        for idx, pt in enumerate(missing_points):
+            c = int(pt["concurrency"])
+            pc = self._canonical_pool_config(pt.get("pool_config") or default_pool)
+            spec_pt = (
+                plan_pts_by_key.get(self._point_key(c, pc))
+                or plan_pts_by_c.get(c)
+                or {
+                    "concurrency": c,
+                    "tok_s_per_unit": round(self._throughput_for_round(round_id) * 0.9, 3),
+                    "sla_met": True,
+                }
+            )
+            pt_tps = float(spec_pt.get("tok_s_per_unit", self._throughput_for_round(round_id)))
+            pt_exp_kw = self._export_kwargs_for_point(
+                spec_pt,
+                sla_keys=("sla_met",),
+                export_kwargs_key="export_kwargs",
+            )
+            run_id = f"r{round_id}_a{attempt_id}_sweep_{idx + 1}_c{c}"
+            tr = write_s3_trial(
+                s3_dir,
+                arm="sweep",
+                run_id=run_id,
+                commit_sha=commit_c,
+                concurrency=c,
+                pool_config=pc,
+                physical_device_count=self.physical_device_count,
+                tok_s_per_unit=pt_tps,
+                **pt_exp_kw,
+            )
+            new_trials.append(tr)
+            self.s3_trial_records.append({"round": round_id, "attempt": attempt_id, **tr})
+            self.s3_probed_concurrencies.append(c)
+
+        updated_trials = existing_trials + new_trials
+        verdict_doc: dict[str, Any] = {
+            "schema_version": "rsi.abba_verdict.v1",
+            "trials": updated_trials,
+        }
+        forged = plan.get("forged_sweep_verdict_fields")
+        if isinstance(forged, dict):
+            verdict_doc.update(copy.deepcopy(forged))
+        write_json(s3_dir / "abba_verdict.json", verdict_doc)
+        return new_trials
+
     def _default_profiler(self, case_dir: Path, stage: str, ctx: dict[str, Any]) -> dict[str, Any]:
         if stage == S1_PREPARE:
+            # S1 profiler delivers ONLY cluster_model_recon.json (workload_replay.json belongs to s1_sizing)
             write_json(case_dir / "cluster_model_recon.json", self.cluster_recon())
-            write_json(
-                case_dir / "workload_replay.json",
-                {
-                    "schema_version": "rsi.workload_replay.v1",
-                    "source_trace_sha256": sha256_bytes(b"synthetic-trace"),
-                    "detected_time_unit": "ms",
-                    "normalized_duration_s": 600.0,
-                    "block_size": 16,
-                    "total_requests": 128,
-                    "input_len_quantiles": {"p50": 1024, "p90": 4096, "p99": 16384, "max": 32768},
-                    "output_len_quantiles": {"p50": 256, "p90": 1024, "p99": 2048, "max": 4096},
-                    "uncached_miss_len_quantiles": {
-                        "p50": 512,
-                        "p90": 2048,
-                        "p99": 8192,
-                        "max": 16384,
-                    },
-                    "block_aligned_prefix_hit_upper_bound": 0.72,
-                    "infinite_cache_reuse_upper_bound": 0.75,
-                    "boundary_notes": "Offline infinite-cache upper bound; live hit rate is strictly lower.",
-                },
-            )
             return {"tool_calls_count": 2}
 
-        # S2 specialized profiler run (can emit counter_evidence)
+        # S2 specialized read-only profiler run (never merges code commits; can emit counter_evidence)
         task_dir: Path | None = ctx["extra"].get("task_run_dir")
         if task_dir is not None:
             task_dir.mkdir(parents=True, exist_ok=True)
+            (task_dir / "engine_logs").mkdir(parents=True, exist_ok=True)
+            (task_dir / "profiler").mkdir(parents=True, exist_ok=True)
+            (task_dir / "engine_logs" / "engine.log").write_text(
+                f"[{ctx['task_id']}] profiler observation complete\n", encoding="utf-8"
+            )
+            write_json(
+                task_dir / "profiler" / "profile_summary.json",
+                {"task_id": ctx["task_id"], "read_only_observation": True},
+            )
             ce = (
                 self.counter_evidences.pop(0)
                 if self.counter_evidences
@@ -1388,10 +1884,10 @@ class FakeClusterHarness:
                     "schema_version": "rsi.worker_result.v1",
                     "case_id": case_dir.name,
                     "task_id": ctx["task_id"],
+                    "role": ROLE_PROFILER,
                     "round": int(ctx["extra"].get("round_id", 1)),
                     "attempt": int(ctx["extra"].get("attempt_id", 1)),
                     "base_commit_sha": self.base_commit,
-                    "result_commit_sha": self.base_commit,
                     "status": "PASS",
                     "activation_verified": True,
                     "activation_proof": dict(_DEFAULT_ACTIVATION_PROOF),
@@ -1406,8 +1902,7 @@ class FakeClusterHarness:
                     "accuracy_min_summary": None,
                     "counter_evidence": ce,
                     "artifact_paths": {
-                        "launch_delta": "launch_delta.json",
-                        "client_raw_dir": "client_raw/",
+                        "profiler_summary": "profiler/profile_summary.json",
                         "engine_logs_dir": "engine_logs/",
                     },
                 },
@@ -1421,7 +1916,14 @@ class FakeClusterHarness:
                 "# S1 Architecture Model\n\n- [PHY_BOUND] synthetic roofline established.\n",
                 encoding="utf-8",
             )
-            write_json(case_dir / "shelved_hypotheses.json", {"schema_version": "v1", "items": []})
+            write_json(
+                case_dir / "shelved_hypotheses.json",
+                {
+                    "schema_version": "rsi.shelved_hypotheses.v1",
+                    "case_id": case_dir.name,
+                    "hypotheses": [],
+                },
+            )
             return {"tool_calls_count": 3}
 
         round_id = int(extra.get("round_id", 1))
@@ -1463,6 +1965,7 @@ class FakeClusterHarness:
             "tasks": [
                 {
                     "task_id": task_id,
+                    "role": self.worker_task_role,
                     "title": f"Round {round_id} optimization task",
                     "hypothesis": "Improve scheduling and kernel utilization under SLA.",
                     "kb_domains": ["decode"],
@@ -1471,7 +1974,7 @@ class FakeClusterHarness:
                     "acceptance_criteria": "activation_proof hit & accuracy gate pass",
                     "pixelwise_exact": pixelwise_exact,
                     "node_count_requested": 1,
-                    "status": "APPROVED_FOR_S3",
+                    "status": "PENDING",
                 }
             ],
         }
@@ -1512,6 +2015,7 @@ class FakeClusterHarness:
             physical_device_count=self.devices_per_node,
             concurrency=16,
             duration_s=60.0,
+            benchmark_id=f"mod_{task_id}",
         )
         write_json(
             task_dir / "launch_delta.json",
@@ -1592,31 +2096,36 @@ class FakeClusterHarness:
 
     def _default_sizing(self, case_dir: Path, stage: str, ctx: dict[str, Any]) -> dict[str, Any]:
         extra = ctx["extra"]
-        state_path = case_dir / "sizing_model_state.json"
-        existing = read_json(state_path) if state_path.exists() else {}
-        history = list(existing.get("calibration_residuals", []))
-        write_json(
-            state_path,
-            {
-                "schema_version": "rsi.sizing_model_state.v1",
-                "case_id": case_dir.name,
-                "model_version": int(existing.get("model_version", 0)) + 1,
-                "calibration_residuals": history,
-                "updated_at": utc_now_iso(),
-            },
-        )
+        if stage == S1_PREPARE:
+            # S1 sizing delivers ONLY offline workload_replay.json; no sizing_model_state.json
+            write_json(case_dir / "workload_replay.json", self._build_workload_replay_doc())
+            return {"tool_calls_count": 2, "artifacts_ready": True}
+
+        round_id = int(extra.get("round_id", 1))
+        attempt_id = int(extra.get("attempt_id", 1))
+        round_dir = case_dir / "rounds" / f"r{round_id}" / f"attempt_{attempt_id}"
+
+        if stage == S2_OPTIMIZE:
+            # S2 sizing writes ONLY to the attempt directory (never case root directly)
+            out_path = (
+                Path(extra["output_path"])
+                if extra.get("output_path")
+                else (round_dir / "sizing_model_state.json")
+            )
+            model_doc = self._build_s2_attempt_sizing_model(case_dir, round_id, attempt_id)
+            write_json(out_path, model_doc)
+            return {"tool_calls_count": 2, "artifacts_ready": True}
+
         if stage == S3_INTEGRATE:
-            round_id = int(extra.get("round_id", 1))
-            attempt_id = int(extra.get("attempt_id", 1))
-            round_dir = case_dir / "rounds" / f"r{round_id}" / f"attempt_{attempt_id}"
+            # S3 sizing writes ONLY sizing_recommendation.json; never writes sizing_model_state.json
             plan = self.sizing_plans[0] if self.sizing_plans else {}
             c_star = int(plan.get("c_star", 16))
             pred_tps = float(plan.get("predicted_tok_s_per_unit", 140.0))
-            grid = list(
-                plan.get(
-                    "narrow_sweep_grid",
-                    [{"concurrency": max(4, c_star // 2)}, {"concurrency": c_star}],
-                )
+            pool_cfg = self._canonical_pool_config(plan.get("pool_config"))
+            raw_grid = (
+                list(plan["narrow_sweep_grid"])
+                if "narrow_sweep_grid" in plan
+                else [{"concurrency": max(4, c_star // 2)}, {"concurrency": c_star}]
             )
             write_json(
                 round_dir / "sizing_recommendation.json",
@@ -1627,16 +2136,16 @@ class FakeClusterHarness:
                     "attempt": attempt_id,
                     "model_confidence": 0.9,
                     "recommended_operating_point": {
-                        "pool_config": {"tp": 8, "dp": len(self.nodes)},
+                        "pool_config": pool_cfg,
                         "concurrency_c_star": c_star,
                         "engine_tuning_params": {},
                         "predicted_tok_s_per_unit": pred_tps,
                         "predicted_metrics": {"ttft_ms": 400.0, "itl_ms": 12.0},
                     },
-                    "narrow_sweep_grid": grid,
+                    "narrow_sweep_grid": raw_grid,
                 },
             )
-        return {"tool_calls_count": 2}
+        return {"tool_calls_count": 2, "artifacts_ready": True}
 
     def _default_e2e(self, case_dir: Path, stage: str, ctx: dict[str, Any]) -> dict[str, Any]:
         extra = ctx["extra"]
@@ -1727,81 +2236,12 @@ class FakeClusterHarness:
             rec = read_json(rec_path) if rec_path.exists() else {}
             rec_pt = rec.get("recommended_operating_point", {})
             c_star = int(rec_pt.get("concurrency_c_star", 16))
-            pred_tps = float(rec_pt.get("predicted_tok_s_per_unit", 140.0))
+            pool_cfg = self._canonical_pool_config(rec_pt.get("pool_config"))
 
             plan = self.sizing_plans.pop(0) if self.sizing_plans else {}
-            abba_sla_ok = bool(plan.get("abba_sla_ok", True))
-            abba_accurate = bool(plan.get("abba_accurate", True))
-            observed_c_star_tps = float(plan.get("observed_c_star_tps", pred_tps))
-            self.s3_probed_concurrencies.append(c_star)
-
-            probed_points: list[dict[str, Any]] = [
-                {
-                    "concurrency": c_star,
-                    "tok_s_per_unit": observed_c_star_tps,
-                    "sla_met": abba_sla_ok,
-                    "point_role": "abba",
-                }
-            ]
-
-            if abba_sla_ok and abba_accurate:
-                selected_c = c_star
-                selection_method: Literal["abba_direct", "narrow_sweep"] = "abba_direct"
-                sweep_triggered = False
-                selected_tps = observed_c_star_tps
-            else:
-                sweep_triggered = True
-                selection_method = "narrow_sweep"
-                selected_c = int(plan.get("sweep_selected_concurrency", max(4, c_star // 2)))
-                selected_tps = float(plan.get("sweep_selected_tps", observed_c_star_tps * 0.95))
-                self.s3_probed_concurrencies.append(selected_c)
-                probed_points.append(
-                    {
-                        "concurrency": selected_c,
-                        "tok_s_per_unit": selected_tps,
-                        "sla_met": True,
-                        "point_role": "narrow_sweep",
-                    }
-                )
-                # Record model deviation back into sizing_model_state.json
-                state_path = case_dir / "sizing_model_state.json"
-                st = read_json(state_path) if state_path.exists() else {"calibration_residuals": []}
-                err_pct = ((observed_c_star_tps - pred_tps) / pred_tps) * 100.0 if pred_tps else 0.0
-                st.setdefault("calibration_residuals", []).append(
-                    {
-                        "round": round_id,
-                        "attempt": attempt_id,
-                        "recommended_concurrency": c_star,
-                        "predicted_tok_s_per_unit": pred_tps,
-                        "observed_tok_s_per_unit": observed_c_star_tps,
-                        "error_pct": round(err_pct, 2),
-                        "sla_violated_at_c_star": not abba_sla_ok,
-                        "fallback_selected_concurrency": selected_c,
-                    }
-                )
-                write_json(state_path, st)
-
             (s3_dir / "engine_logs").mkdir(parents=True, exist_ok=True)
             (s3_dir / "engine_logs" / "engine.log").write_text(
                 "ACTIVATION_HIT=128 FALLBACK_TRIGGERED=0\n", encoding="utf-8"
-            )
-            write_json(
-                s3_dir / "abba_verdict.json",
-                {
-                    "schema_version": "rsi.abba_verdict.v1",
-                    "recommended_concurrency": c_star,
-                    "selected_concurrency": selected_c,
-                    "selection_method": selection_method,
-                    "abba_verified": True,
-                    "sweep_triggered": sweep_triggered,
-                    "sla_met": True,
-                    "candidate_tok_s_per_unit": selected_tps,
-                    "probed_points": probed_points,
-                    "sizing_error_pct": round(
-                        ((observed_c_star_tps - pred_tps) / pred_tps) * 100.0 if pred_tps else 0.0,
-                        2,
-                    ),
-                },
             )
             write_handoff_bundle(
                 s3_dir,
@@ -1811,16 +2251,31 @@ class FakeClusterHarness:
                 attempt_id=attempt_id,
                 commit_sha=commit_c,
                 merged_task_ids=[f"r{round_id}_a{attempt_id}_t01"],
-                candidate_concurrency=selected_c,
+                candidate_concurrency=c_star,
                 baseline_concurrency=16,
-                selection_method=selection_method,
+                pool_config=pool_cfg,
+                selection_method="abba_direct",
                 activation_proofs=[dict(_DEFAULT_ACTIVATION_PROOF)],
             )
+            self._emit_s3_abba_verdict(
+                case_dir=case_dir,
+                round_dir=round_dir,
+                round_id=round_id,
+                attempt_id=attempt_id,
+                commit_c=commit_c,
+                plan=plan,
+            )
+            if plan.get("sweep_points"):
+                self._append_s3_sweep_verdict(
+                    round_dir=round_dir,
+                    round_id=round_id,
+                    attempt_id=attempt_id,
+                    commit_c=commit_c,
+                    plan=plan,
+                )
             return {
                 "tool_calls_count": 5,
                 "commit_c": commit_c,
-                "selected_concurrency": selected_c,
-                "selection_method": selection_method,
             }
 
         # Failure receipt writing
@@ -1984,7 +2439,10 @@ class FakeClusterHarness:
         _ = (launch_script, bench_script, nodes, physical_device_count)
         spec = self._read_json_if_exists(case_dir / "case_spec.json", {}) or {}
         locked_op = manifest.get("locked_operating_point") or {}
-        concurrency = int(locked_op.get("candidate_concurrency") or 16)
+        concurrency = int(
+            locked_op.get("candidate_concurrency") or locked_op.get("concurrency") or 16
+        )
+        pool_config = self._canonical_pool_config(locked_op.get("pool_config"))
 
         is_y0 = run_dir.name == "y0_run"
         if is_y0:
@@ -1997,6 +2455,21 @@ class FakeClusterHarness:
             if self.s4_crash_once:
                 self.s4_crash_once = False
                 should_crash = True
+
+        self.s4_formal_runs.append(
+            {
+                "run_id": run_id,
+                "run_tag": run_tag,
+                "is_y0": is_y0,
+                "round": int(manifest.get("round") or 0),
+                "attempt": int(manifest.get("attempt") or 1),
+                "commit_c": commit_c,
+                "concurrency": concurrency,
+                "pool_config": copy.deepcopy(pool_config),
+                "locked_operating_point": copy.deepcopy(dict(locked_op)),
+                "tok_s_per_unit": tps,
+            }
+        )
 
         res = self.run_formal_six_step_sim(
             bundle_dir,
@@ -2039,8 +2512,8 @@ class FakeClusterHarness:
             return {"alive": True, "healthy": not proc.crashed, "wait_fn": _wait_fn}
         return {"alive": False, "healthy": False}
 
-    def _daemon_backend_runner(self, request: dict[str, Any]) -> SessionResult:
-        """Injected `agent_runner.BackendRunner` servicing all 7 roles for real `rsi.daemon`."""
+    async def _daemon_backend_runner(self, request: dict[str, Any]) -> SessionResult:
+        """Injected async `agent_runner.BackendRunner` servicing all 7 roles for real `rsi.daemon`."""
         case_dir = Path(request["case_dir"])
         role = str(request["role"])
         tier = str(request["tier"])
@@ -2066,47 +2539,157 @@ class FakeClusterHarness:
         worktree = Path(worktree_raw) if worktree_raw else None
         session_id = self._next_session_id(role, task_id, resume_id)
 
-        # Support synthetic empty-tool-call exit 0 testing (TC-36)
-        empty_key = task_id if task_id in self.empty_tool_exits_by_key else role
-        remaining_empty = self.empty_tool_exits_by_key.get(empty_key, 0)
-        seen_empty = self._empty_exit_seen.get(empty_key, 0)
-        if seen_empty < remaining_empty:
-            self._empty_exit_seen[empty_key] = seen_empty + 1
-            self.invocations.append(
-                AgentInvocationRecord(
-                    role=role,
-                    tier=tier,
+        self._record_task_event(
+            "started",
+            task_id=task_id,
+            role=role,
+            stage=stage,
+            session_id=session_id,
+            resume_id=resume_id,
+        )
+
+        try:
+            barrier = self._task_barriers.get(task_id)
+            if barrier is not None:
+                started_ev, release_ev, on_start = barrier
+                if on_start is not None:
+                    cb_res = on_start(request)
+                    if inspect.isawaitable(cb_res):
+                        await cb_res
+                started_ev.set()
+                await release_ev.wait()
+
+            # Support synthetic empty-tool-call exit 0 testing (TC-36)
+            empty_key = task_id if task_id in self.empty_tool_exits_by_key else role
+            remaining_empty = self.empty_tool_exits_by_key.get(empty_key, 0)
+            seen_empty = self._empty_exit_seen.get(empty_key, 0)
+            if seen_empty < remaining_empty:
+                self._empty_exit_seen[empty_key] = seen_empty + 1
+                self.invocations.append(
+                    AgentInvocationRecord(
+                        role=role,
+                        tier=tier,
+                        task_id=task_id,
+                        stage=stage,
+                        resume_id=resume_id,
+                        session_id=session_id,
+                        allowed_nodes=allowed_nodes,
+                        worktree=worktree,
+                        envelope_path=envelope_path,
+                        inline_context=prompt_text,
+                        env=env,
+                        tool_calls_count=0,
+                        status="COMPLETED",
+                        artifacts_ready=False,
+                        is_resume_followup=followup_attempt > 0,
+                        prompt_text=prompt_text,
+                        followup_attempt=followup_attempt,
+                    )
+                )
+                self._record_task_event(
+                    "finished",
                     task_id=task_id,
+                    role=role,
                     stage=stage,
+                    session_id=session_id,
                     resume_id=resume_id,
+                )
+                return SessionResult(
+                    session_id=session_id,
+                    status="COMPLETED",
+                    exit_code=0,
+                    tool_calls_count=0,
+                    artifacts_ready=False,
+                    error=None,
+                    duration_s=0.01,
+                )
+
+            # Custom override hooks take precedence when registered by a test (sync or async)
+            if task_id in self._task_handlers:
+                raw_custom = self._task_handlers[task_id](request)
+                custom_res = await raw_custom if inspect.isawaitable(raw_custom) else raw_custom
+                self._record_task_event(
+                    "delivered",
+                    task_id=task_id,
+                    role=role,
+                    stage=stage,
+                    session_id=session_id,
+                    resume_id=resume_id,
+                )
+                res = self._record_daemon_invocation(
+                    request=request,
+                    stage=stage,
                     session_id=session_id,
                     allowed_nodes=allowed_nodes,
                     worktree=worktree,
                     envelope_path=envelope_path,
-                    inline_context=prompt_text,
-                    env=env,
-                    tool_calls_count=0,
-                    status="COMPLETED",
-                    artifacts_ready=False,
-                    is_resume_followup=followup_attempt > 0,
                     prompt_text=prompt_text,
                     followup_attempt=followup_attempt,
+                    raw_outcome=custom_res,
+                    output_paths=output_paths,
                 )
-            )
-            return SessionResult(
-                session_id=session_id,
-                status="COMPLETED",
-                exit_code=0,
-                tool_calls_count=0,
-                artifacts_ready=False,
-                error=None,
-                duration_s=0.01,
-            )
+                self._record_task_event(
+                    "finished",
+                    task_id=task_id,
+                    role=role,
+                    stage=stage,
+                    session_id=res.session_id,
+                    resume_id=resume_id,
+                )
+                return res
+            if role in self._role_handlers:
+                raw_custom = self._role_handlers[role](request)
+                custom_res = await raw_custom if inspect.isawaitable(raw_custom) else raw_custom
+                self._record_task_event(
+                    "delivered",
+                    task_id=task_id,
+                    role=role,
+                    stage=stage,
+                    session_id=session_id,
+                    resume_id=resume_id,
+                )
+                res = self._record_daemon_invocation(
+                    request=request,
+                    stage=stage,
+                    session_id=session_id,
+                    allowed_nodes=allowed_nodes,
+                    worktree=worktree,
+                    envelope_path=envelope_path,
+                    prompt_text=prompt_text,
+                    followup_attempt=followup_attempt,
+                    raw_outcome=custom_res,
+                    output_paths=output_paths,
+                )
+                self._record_task_event(
+                    "finished",
+                    task_id=task_id,
+                    role=role,
+                    stage=stage,
+                    session_id=res.session_id,
+                    resume_id=resume_id,
+                )
+                return res
 
-        # Custom override hooks take precedence when registered by a test
-        if task_id in self._task_handlers:
-            custom_res = self._task_handlers[task_id](request)
-            return self._record_daemon_invocation(
+            outcome = self._dispatch_default_daemon_task(
+                case_dir=case_dir,
+                role=role,
+                task_id=task_id,
+                stage=stage,
+                env=env,
+                worktree=worktree,
+                output_paths=output_paths,
+                prompt_text=prompt_text,
+                envelope_path=envelope_path,
+            )
+            self._record_task_event(
+                "delivered",
+                task_id=task_id,
+                role=role,
+                stage=stage,
+                session_id=session_id,
+                resume_id=resume_id,
+            )
+            res = self._record_daemon_invocation(
                 request=request,
                 stage=stage,
                 session_id=session_id,
@@ -2115,47 +2698,38 @@ class FakeClusterHarness:
                 envelope_path=envelope_path,
                 prompt_text=prompt_text,
                 followup_attempt=followup_attempt,
-                raw_outcome=custom_res,
+                raw_outcome=outcome,
                 output_paths=output_paths,
             )
-        if role in self._role_handlers:
-            custom_res = self._role_handlers[role](request)
-            return self._record_daemon_invocation(
-                request=request,
+            self._record_task_event(
+                "finished",
+                task_id=task_id,
+                role=role,
+                stage=stage,
+                session_id=res.session_id,
+                resume_id=resume_id,
+            )
+            return res
+        except asyncio.CancelledError:
+            self._record_task_event(
+                "cancelled",
+                task_id=task_id,
+                role=role,
                 stage=stage,
                 session_id=session_id,
-                allowed_nodes=allowed_nodes,
-                worktree=worktree,
-                envelope_path=envelope_path,
-                prompt_text=prompt_text,
-                followup_attempt=followup_attempt,
-                raw_outcome=custom_res,
-                output_paths=output_paths,
+                resume_id=resume_id,
             )
-
-        outcome = self._dispatch_default_daemon_task(
-            case_dir=case_dir,
-            role=role,
-            task_id=task_id,
-            stage=stage,
-            env=env,
-            worktree=worktree,
-            output_paths=output_paths,
-            prompt_text=prompt_text,
-            envelope_path=envelope_path,
-        )
-        return self._record_daemon_invocation(
-            request=request,
-            stage=stage,
-            session_id=session_id,
-            allowed_nodes=allowed_nodes,
-            worktree=worktree,
-            envelope_path=envelope_path,
-            prompt_text=prompt_text,
-            followup_attempt=followup_attempt,
-            raw_outcome=outcome,
-            output_paths=output_paths,
-        )
+            raise
+        except Exception:
+            self._record_task_event(
+                "failed",
+                task_id=task_id,
+                role=role,
+                stage=stage,
+                session_id=session_id,
+                resume_id=resume_id,
+            )
+            raise
 
     def _record_daemon_invocation(
         self,
@@ -2238,6 +2812,20 @@ class FakeClusterHarness:
 
         if task_id == "s1_architect":
             return self._default_architect(case_dir, S1_PREPARE, {"extra": {}, "task_id": task_id})
+
+        if task_id == "s1_architect_y0_escalation":
+            esc_path = next(
+                (p for p in output_paths if p.name == "y0_escalation_decision.json"),
+                case_dir / "y0_bundle" / "y0_escalation_decision.json",
+            )
+            write_json(
+                esc_path,
+                {
+                    "y0_status": Y0_NOT_RUNNABLE,
+                    "reason": "Escalated stock Y0 failure confirmed not runnable; proceed via bringup.",
+                },
+            )
+            return {"tool_calls_count": 2, "artifacts_ready": True}
 
         if task_id == "s1_e2e_y0":
             y0_dir = case_dir / "y0_bundle"
@@ -2424,18 +3012,18 @@ class FakeClusterHarness:
                     commit_c=commit_c,
                     token=audit_token,
                 )
-            files_sha256: dict[str, str] = {}
-            for fn in (
-                "meta_and_git.json",
-                "run_invocation.json",
-                "pre_score_cache_zero.json",
-                "handoff_manifest.json",
-                "engine_launch.sh",
-                "client_bench.sh",
-            ):
-                fp = run_dir / fn
-                if fp.is_file():
-                    files_sha256[fn] = sha256_file(fp)
+            files_sha256 = {}
+            for fn in ("meta_and_git.json", "run_invocation.json", "pre_score_cache_zero.json"):
+                if (run_dir / fn).is_file():
+                    files_sha256[fn] = sha256_file(run_dir / fn)
+            binding = {}
+            if run_dir.name == "s4_run":
+                binding["handoff_manifest_sha256"] = sha256_file(
+                    run_dir.parent / "s3_bundle/handoff_manifest.json"
+                )
+            else:
+                for fn in ("handoff_manifest.json", *manifest["sha256_checksums"]):
+                    files_sha256[fn] = sha256_file(run_dir / fn)
             if (run_dir / "client_raw").is_dir():
                 for fp in sorted((run_dir / "client_raw").rglob("*")):
                     if fp.is_file():
@@ -2450,6 +3038,7 @@ class FakeClusterHarness:
                     "run_dir": str(run_dir.relative_to(case_dir)),
                     "commit_c": commit_c.lower(),
                     "verdict": verdict,
+                    **binding,
                     "files_sha256": files_sha256,
                     "token_sha256": token_hash,
                     "notes_excerpt": f"Zero-memory independent audit verdict: {verdict}",
@@ -2571,6 +3160,46 @@ class FakeClusterHarness:
             pixelwise_exact = bool(task_entry.get("pixelwise_exact", True))
             proof_spec = task_entry.get("activation_proof") or dict(_DEFAULT_ACTIVATION_PROOF)
 
+            ce_payload: dict[str, Any] | None = None
+            if self.counter_evidences and role in COUNTER_EVIDENCE_ROLES:
+                ce_payload = self.counter_evidences.pop(0)
+
+            if role == ROLE_PROFILER:
+                # Profiler is read-only observation: never creates new engine code commits or merges
+                (task_run_dir / "profiler").mkdir(parents=True, exist_ok=True)
+                (engine_logs_dir / "engine.log").write_text(
+                    f"[{task_id}] PROFILER_OBSERVATION_COMPLETE\n",
+                    encoding="utf-8",
+                )
+                write_json(
+                    task_run_dir / "profiler" / "profile_summary.json",
+                    {
+                        "task_id": task_id,
+                        "round": round_id,
+                        "attempt": attempt_id,
+                        "read_only_observation": True,
+                    },
+                )
+                write_json(
+                    task_run_dir / "worker_result.json",
+                    {
+                        "schema_version": "rsi.worker_result.v1",
+                        "case_id": case_dir.name,
+                        "task_id": task_id,
+                        "role": ROLE_PROFILER,
+                        "round": round_id,
+                        "attempt": attempt_id,
+                        "status": "PASSED",
+                        "observations": ["[MEASURED] read-only profiler trace captured"],
+                        "counter_evidence": ce_payload,
+                        "artifact_paths": {
+                            "profiler_summary": "profiler/profile_summary.json",
+                            "engine_logs_dir": "engine_logs/",
+                        },
+                    },
+                )
+                return {"tool_calls_count": 3, "artifacts_ready": True}
+
             commit_repo = (
                 worktree
                 if (worktree is not None and (worktree / ".git").exists())
@@ -2586,6 +3215,15 @@ class FakeClusterHarness:
             (engine_logs_dir / "engine.log").write_text(
                 f"[{task_id}] ACTIVATION_HIT=128 FALLBACK_TRIGGERED=0\n",
                 encoding="utf-8",
+            )
+            cand_tps = self._throughput_for_round(round_id)
+            write_aiperf_export(
+                task_run_dir / "client_raw",
+                tok_s_per_unit=cand_tps,
+                physical_device_count=self.devices_per_node,
+                concurrency=16,
+                duration_s=60.0,
+                benchmark_id=f"mod_{task_id}",
             )
             write_json(
                 task_run_dir / "launch_delta.json",
@@ -2614,16 +3252,15 @@ class FakeClusterHarness:
                     "subset_size": len(min_ids),
                 }
 
-            ce_payload: dict[str, Any] | None = None
-            if self.counter_evidences and role in COUNTER_EVIDENCE_ROLES:
-                ce_payload = self.counter_evidences.pop(0)
-
             write_json(
                 task_run_dir / "worker_result.json",
                 {
                     "schema_version": "rsi.worker_result.v1",
+                    "case_id": case_dir.name,
                     "task_id": task_id,
                     "role": role,
+                    "round": round_id,
+                    "attempt": attempt_id,
                     "status": "PASSED",
                     "result_commit_sha": commit_sha,
                     "pixelwise_exact": pixelwise_exact,
@@ -2634,38 +3271,66 @@ class FakeClusterHarness:
                     "accuracy_min_summary": acc_min_summary,
                     "performance_summary": {
                         "baseline_tok_s_per_unit": self.y0_throughput,
-                        "candidate_tok_s_per_unit": self._throughput_for_round(round_id),
-                        "gain_pct": 10.0,
+                        "candidate_tok_s_per_unit": cand_tps,
+                        "physical_device_count": self.devices_per_node,
+                        "gain_pct": round(
+                            ((cand_tps - self.y0_throughput) / max(self.y0_throughput, 1e-6))
+                            * 100.0,
+                            3,
+                        ),
                     },
                     "counter_evidence": ce_payload,
                 },
             )
             return {"tool_calls_count": 4, "artifacts_ready": True}
 
-        # --- S2_OPTIMIZE: sizing_online ---
+        # --- S2_OPTIMIZE: sizing_online (writes ONLY to attempt dir, NEVER case root) ---
         if task_id.endswith("_sizing_online"):
-            state_path = case_dir / "sizing_model_state.json"
-            state = self._read_json_if_exists(state_path) or {
-                "schema_version": "rsi.sizing_model_state.v1",
-                "case_id": case_dir.name,
-                "calibration_residuals": [],
-            }
-            state["last_online_round"] = round_id
-            state["updated_at"] = utc_now_iso()
-            write_json(state_path, state)
+            attempt_model_path = (
+                output_paths[0] if output_paths else (round_dir / "sizing_model_state.json")
+            )
+            # Guard: never allow default harness to write directly to case root
+            if attempt_model_path.resolve() == (case_dir / "sizing_model_state.json").resolve():
+                attempt_model_path = round_dir / "sizing_model_state.json"
+            dispatch_inputs = self._parse_envelope_input_paths(prompt_text, envelope_path)
+            model_doc = self._build_s2_attempt_sizing_model(
+                case_dir,
+                round_id,
+                attempt_id,
+                task_id=task_id,
+                dispatch_inputs=dispatch_inputs,
+            )
+            write_json(attempt_model_path, model_doc)
             return {"tool_calls_count": 2, "artifacts_ready": True}
 
-        # --- S2_OPTIMIZE: architect_review ---
+        # --- S2_OPTIMIZE: architect_review (strict per-task status; no top-level lists; profiler never merges) ---
         if task_id.endswith("_architect_review"):
             wm_path = round_dir / "wave_manifest.json"
             wm = self._read_json_if_exists(wm_path, {}) or {}
+            for legacy_key in (
+                "approved_task_ids",
+                "excluded_task_ids",
+                "dropped_branches",
+                "drop_and_shelve_task_ids",
+                "shelved_task_ids",
+            ):
+                wm.pop(legacy_key, None)
             for task in wm.get("tasks") or []:
                 tid = str(task.get("task_id", ""))
+                t_role = str(task.get("role") or ROLE_WORKER).strip().lower()
                 wr = self._read_json_if_exists(
                     round_dir / "module_runs" / tid / "worker_result.json"
                 )
-                if isinstance(wr, dict) and str(wr.get("status", "")).upper() in {"PASS", "PASSED"}:
+                delivered_ok = isinstance(wr, dict) and str(wr.get("status", "")).upper() in {
+                    "PASS",
+                    "PASSED",
+                }
+                if t_role == ROLE_PROFILER:
+                    task["status"] = "COMPLETED" if delivered_ok else "FAILED"
+                elif delivered_ok and tid not in self.shelve_task_ids:
                     task["status"] = "APPROVED_FOR_S3"
+                else:
+                    task["status"] = "SHELVED"
             write_json(wm_path, wm)
             return {"tool_calls_count": 2, "artifacts_ready": True}
 
@@ -2678,7 +3343,8 @@ class FakeClusterHarness:
             approved_ids = [
                 str(t["task_id"])
                 for t in (wm.get("tasks") or [])
-                if str(t.get("status", "")).upper() in {"APPROVED_FOR_S3", "PASSED"}
+                if str(t.get("role") or ROLE_WORKER).strip().lower() != ROLE_PROFILER
+                and str(t.get("status", "")).strip().upper() == "APPROVED_FOR_S3"
             ]
             commit_c = commit_local_git_patch(
                 self.engine_repo,
@@ -2729,12 +3395,13 @@ class FakeClusterHarness:
                 merged_task_ids=approved_ids or [f"r{round_id}_a{attempt_id}_t01"],
                 candidate_concurrency=16,
                 baseline_concurrency=16,
+                pool_config=self._default_pool_config(),
                 selection_method="abba_direct",
                 activation_proofs=[dict(_DEFAULT_ACTIVATION_PROOF)],
             )
             return {"tool_calls_count": 4, "artifacts_ready": True}
 
-        # --- S3_INTEGRATE: sizing_s3 ---
+        # --- S3_INTEGRATE: sizing_s3 (writes ONLY sizing_recommendation.json; never writes model) ---
         if task_id.endswith("_sizing_s3"):
             plan = (
                 self.sizing_plans.pop(0)
@@ -2751,6 +3418,12 @@ class FakeClusterHarness:
             pred_tps = float(
                 plan.get("predicted_tok_s_per_unit", self._throughput_for_round(round_id))
             )
+            pool_cfg = self._canonical_pool_config(plan.get("pool_config"))
+            narrow_grid = (
+                copy.deepcopy(list(plan["narrow_sweep_grid"]))
+                if "narrow_sweep_grid" in plan
+                else [8, 12, 16, 20, 24]
+            )
             rec_path = (
                 output_paths[0] if output_paths else (round_dir / "sizing_recommendation.json")
             )
@@ -2758,135 +3431,49 @@ class FakeClusterHarness:
                 rec_path,
                 {
                     "schema_version": "rsi.sizing_recommendation.v1",
+                    "case_id": case_dir.name,
                     "round": round_id,
                     "attempt": attempt_id,
                     "recommended_operating_point": {
                         "concurrency_c_star": c_star,
                         "predicted_tok_s_per_unit": pred_tps,
-                        "pool_config": {"tp": 8, "dp": 4},
+                        "pool_config": pool_cfg,
                     },
-                    "narrow_sweep_grid": list(plan.get("narrow_sweep_grid", [8, 12, 16, 20, 24])),
+                    "narrow_sweep_grid": narrow_grid,
                     "created_at": utc_now_iso(),
                 },
             )
             return {"tool_calls_count": 2, "artifacts_ready": True}
 
-        # --- S3_INTEGRATE: s3_abba ---
+        # --- S3_INTEGRATE: s3_abba (real independent trial exports; E2E writes ONLY trials) ---
         if task_id.endswith("_s3_abba"):
             s3_dir = round_dir / "s3_bundle"
-            sizing_rec = (
-                self._read_json_if_exists(round_dir / "sizing_recommendation.json", {}) or {}
-            )
-            rop = sizing_rec.get("recommended_operating_point") or {}
+            hm = self._read_json_if_exists(s3_dir / "handoff_manifest.json", {}) or {}
+            commit_c = str(hm.get("commit_sha") or hm.get("commit_c") or self.base_commit)
             plan = self._active_sizing_plan or {}
-            c_star = int(rop.get("concurrency_c_star", plan.get("c_star", 16)))
-            pred_tps = float(
-                rop.get("predicted_tok_s_per_unit", self._throughput_for_round(round_id))
+            self._emit_s3_abba_verdict(
+                case_dir=case_dir,
+                round_dir=round_dir,
+                round_id=round_id,
+                attempt_id=attempt_id,
+                commit_c=commit_c,
+                plan=plan,
             )
-            observed_tps = float(plan.get("abba_observed_tps", pred_tps))
-            sla_met = bool(plan.get("abba_sla_met", True))
-            pred_accurate = plan.get("abba_prediction_accurate")
-
-            self.s3_probed_concurrencies.append(c_star)
-
-            err_pct = (
-                round(abs(observed_tps - pred_tps) / pred_tps * 100.0, 4) if pred_tps > 0 else 0.0
-            )
-            point_metrics = (
-                {"ttft_ms": 320.0, "itl_ms": 12.0, "tpot_ms": 12.0, "error_rate": 0.0}
-                if sla_met
-                else {"ttft_ms": 3500.0, "itl_ms": 80.0, "tpot_ms": 80.0, "error_rate": 0.0}
-            )
-            verdict_doc: dict[str, Any] = {
-                "schema_version": "rsi.abba_verdict.v1",
-                "recommended_concurrency": c_star,
-                "concurrency": c_star,
-                "selected_concurrency": c_star,
-                "selection_method": "abba_direct",
-                "abba_verified": sla_met and (pred_accurate is not False),
-                "passed": sla_met and (pred_accurate is not False),
-                "sweep_triggered": False,
-                "sla_met": sla_met,
-                "sla_satisfied": sla_met,
-                "measured_tok_s_per_unit": observed_tps,
-                "candidate_tok_s_per_unit": observed_tps,
-                "metrics": point_metrics,
-                "sizing_error_pct": err_pct,
-                "probed_points": [
-                    {
-                        "concurrency": c_star,
-                        "tok_s_per_unit": observed_tps,
-                        "sla_met": sla_met,
-                        "metrics": point_metrics,
-                        "point_role": "abba",
-                    }
-                ],
-            }
-            if pred_accurate is not None:
-                verdict_doc["prediction_accurate"] = bool(pred_accurate)
-
-            write_json(s3_dir / "abba_verdict.json", verdict_doc)
             return {"tool_calls_count": 3, "artifacts_ready": True}
 
-        # --- S3_INTEGRATE: s3_narrow_sweep (Exception 9 fallback) ---
+        # --- S3_INTEGRATE: s3_narrow_sweep (preserves ABBA trials; probes ONLY missing points) ---
         if task_id.endswith("_s3_narrow_sweep"):
             s3_dir = round_dir / "s3_bundle"
-            abba = self._read_json_if_exists(s3_dir / "abba_verdict.json", {}) or {}
+            hm = self._read_json_if_exists(s3_dir / "handoff_manifest.json", {}) or {}
+            commit_c = str(hm.get("commit_sha") or hm.get("commit_c") or self.base_commit)
             plan = self._active_sizing_plan or {}
-            c_star = int(abba.get("recommended_concurrency", plan.get("c_star", 16)))
-            sweep_points = list(
-                plan.get(
-                    "sweep_points",
-                    [
-                        {
-                            "concurrency": max(4, c_star - 4),
-                            "tok_s_per_unit": self._throughput_for_round(round_id),
-                            "sla_met": True,
-                        },
-                        {
-                            "concurrency": max(2, c_star - 8),
-                            "tok_s_per_unit": self._throughput_for_round(round_id) * 0.85,
-                            "sla_met": True,
-                        },
-                    ],
-                )
+            self._append_s3_sweep_verdict(
+                round_dir=round_dir,
+                round_id=round_id,
+                attempt_id=attempt_id,
+                commit_c=commit_c,
+                plan=plan,
             )
-            normalized_sweep_pts: list[dict[str, Any]] = []
-            for pt in sweep_points:
-                pt_copy = dict(pt)
-                if "metrics" not in pt_copy:
-                    pt_sla = bool(pt_copy.get("sla_met", True))
-                    pt_copy["metrics"] = (
-                        {"ttft_ms": 320.0, "itl_ms": 12.0, "tpot_ms": 12.0, "error_rate": 0.0}
-                        if pt_sla
-                        else {"ttft_ms": 3500.0, "itl_ms": 80.0, "tpot_ms": 80.0, "error_rate": 0.0}
-                    )
-                normalized_sweep_pts.append(pt_copy)
-                self.s3_probed_concurrencies.append(int(pt_copy["concurrency"]))
-            sweep_points = normalized_sweep_pts
-
-            abba["narrow_sweep_results"] = sweep_points
-            abba["probed_points"] = [
-                {
-                    "concurrency": c_star,
-                    "tok_s_per_unit": float(abba.get("measured_tok_s_per_unit", 0.0)),
-                    "sla_met": bool(abba.get("sla_met", False)),
-                    "point_role": "c_star",
-                },
-                *[
-                    {
-                        "concurrency": int(pt["concurrency"]),
-                        "tok_s_per_unit": float(pt["tok_s_per_unit"]),
-                        "sla_met": bool(pt.get("sla_met", False)),
-                        "point_role": "narrow_sweep",
-                    }
-                    for pt in sweep_points
-                ],
-            ]
-            abba["sweep_triggered"] = True
-            abba["abba_verified"] = True
-            abba["passed"] = True
-            write_json(s3_dir / "abba_verdict.json", abba)
             return {"tool_calls_count": 3, "artifacts_ready": True}
 
         # --- S3/S4 failure_receipt ---

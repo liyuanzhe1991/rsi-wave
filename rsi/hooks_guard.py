@@ -16,8 +16,14 @@ from pathlib import Path
 from typing import Any
 
 from rsi import contracts as C
-from rsi.paths import DEFAULT_SEAL_ROOT, _res, is_readonly_overflow_path, resolve_case_path
-from rsi.state_store import atomic_write_json
+from rsi.paths import (
+    DEFAULT_SEAL_ROOT,
+    _res,
+    get_seal_dir,
+    is_readonly_overflow_path,
+    resolve_case_path,
+)
+from rsi.state_store import atomic_write_json, load_node_leases
 
 _G04, _G05 = C.G04_PATH_BOUNDS_OR_SYMLINK, C.G05_PROTECTED_FILE_WRITE
 _G06, _G07 = C.G06_KERNEL_SOURCE_READ_BLOCKED, C.G07_ARCH_NOTE_ISOLATION
@@ -59,6 +65,7 @@ _PROT = {
     "loop_state.json",
     "e2e_ledger.jsonl",
     "audit_receipt.json",
+    "node_leases.json",
     ".hmac.key",
     "frozen_base.jsonl",
     "stop_state.json",
@@ -66,6 +73,8 @@ _PROT = {
     ".audit_tokens.json",
 }
 _DESTR = _PROT - {"stop_state.json", ".hmac.key"}
+_ROUND_PART_RE = re.compile(r"^r(\d+)$", re.IGNORECASE)
+_ATTEMPT_PART_RE = re.compile(r"^attempt_(\d+)$", re.IGNORECASE)
 _CODE_EXTS = {
     ".py",
     ".pyi",
@@ -374,20 +383,108 @@ def check_worktree_boundary(
     return _deny(_G09, f"Worker write {tr} outside {wr} and module_runs/{tid or '<task_id>'}")
 
 
+def _read_json_dict(path: Path) -> dict[str, Any] | None:
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def _is_case_root(cand: Path) -> bool:
+    return (cand / "loop_state.json").is_file() or (cand / "case_spec.json").is_file()
+
+
+def resolve_case_dir(
+    *,
+    case_dir: Path | str | None = None,
+    case_id: str | None = None,
+    repo_root: Path | str | None = None,
+    worktree: Path | str | None = None,
+    log_paths: Sequence[Path | str | None] = (),
+    cwd: Path | str | None = None,
+) -> Path | None:
+    """Locate the active case directory from explicit case_dir, worktree, log paths, cwd, or repo_root."""
+    if case_dir:
+        return _res(case_dir)
+    cid = str(case_id or "").strip()
+    wt = _res(worktree) if worktree else None
+    if wt and wt.name.startswith("wt_") and (not cid or wt.parent.name == cid):
+        return wt.parent
+    if not cid:
+        return None
+    cwd_r = _res(cwd) if cwd else Path.cwd().resolve(strict=False)
+    for raw in (wt, *log_paths, cwd_r):
+        if not raw:
+            continue
+        cur = _res(raw)
+        for anc in (cur, *cur.parents):
+            if anc.name == cid and _is_case_root(anc):
+                return anc
+    if repo_root and _is_case_root(cand := _res(repo_root) / "cases" / cid):
+        return cand
+    return None
+
+
+def read_case_stage(case_dir: Path | None) -> str:
+    """Return stage string from ``<case_dir>/loop_state.json`` if present."""
+    doc = _read_json_dict(_res(case_dir) / "loop_state.json") if case_dir else None
+    st = doc.get("stage") if doc else None
+    return st.strip() if isinstance(st, str) else ""
+
+
+def _uses_managed_cluster_exec(seg: list[str]) -> bool:
+    clean, _, _ = _strip_redirs(seg)
+    cmd, args = _unwrap_head(clean)
+    if not cmd:
+        return False
+    if cmd == "managed_cluster_exec.py":
+        return not any(t in {"-h", "--help"} for t in args)
+    is_py = cmd.startswith(("python", "pypy")) or cmd == "uv"
+    if is_py and any(Path(t).name.casefold() == "managed_cluster_exec.py" for t in args):
+        return not any(t in {"-h", "--help"} for t in args)
+    return any(_uses_managed_cluster_exec(sub) for sub in _nested_payload_segs(cmd, args))
+
+
 def check_remote_exec_scope(
-    target_nodes: list[str], *, stage: str, role: str, allowed_nodes: list[str]
+    target_nodes: list[str],
+    *,
+    stage: str,
+    role: str,
+    allowed_nodes: list[str],
+    task_id: str | None = None,
+    case_dir: Path | None = None,
 ) -> C.GuardDecision:
-    """Enforce cluster node lease and stage scope (G08)."""
+    """Enforce cluster node pool ceiling, stage scope, and S1 task lease ownership (G08)."""
     if stage == C.S0_CONTRACT:
         return _deny(_G08, "Cluster execution is forbidden during S0_CONTRACT")
     if role in C.NO_CLUSTER_ROLES:
         return _deny(_G08, f"Role {role!r} is forbidden from cluster execution")
-    req = [str(n).strip() for n in target_nodes if str(n).strip()]
+    req = list(dict.fromkeys(str(n).strip() for n in target_nodes if str(n).strip()))
     if not req:
         return _ALLOW
     leased = {str(n).strip() for n in allowed_nodes if str(n).strip()}
-    bad = sorted(set(req) - leased)
-    return _deny(_G08, f"Nodes {bad} outside leased {sorted(leased)}") if bad else _ALLOW
+    tid = str(task_id or "").strip()
+    is_sub = role in C.ROLES
+    if (leased or is_sub or tid) and (bad := sorted(set(req) - leased)):
+        return _deny(_G08, f"Nodes {bad} outside allowed {sorted(leased)}")
+    if stage == C.S1_PREPARE and (is_sub or tid):
+        if not tid:
+            return _deny(_G08, "Missing RSI_TASK_ID for S1 remote execution")
+        if case_dir is None:
+            return _deny(_G08, f"Cannot resolve case_dir for S1 task {tid!r}")
+        try:
+            owners = {n: row["task_id"] for n, row in load_node_leases(case_dir).items()}
+        except C.GateError as exc:
+            return _deny(_G08, exc.detail)
+        conflicts = {n: owners[n] for n in req if n in owners and owners[n] != tid}
+        if conflicts:
+            return _deny(_G08, f"Nodes {sorted(conflicts)} leased to {conflicts}, not {tid!r}")
+        if unleased := sorted(n for n in req if n not in owners):
+            return _deny(_G08, f"Nodes {unleased} are not leased to S1 task {tid!r}")
+    return _ALLOW
 
 
 def _check_kill_args(cmd: str, args: list[str]) -> C.GuardDecision:
@@ -473,6 +570,81 @@ def _parse_nodes(raw: Any) -> list[str]:
     return []
 
 
+def _load_sealed_paths(case_dir: Path, seal_root: Path) -> set[Path]:
+    """Return resolved case-local paths currently frozen in external ``.seal.json``."""
+    cr = _res(case_dir)
+    ls = _read_json_dict(cr / "loop_state.json")
+    inst = str(ls.get("case_instance_id") or "").strip() if ls else ""
+    if not inst:
+        return set()
+    try:
+        sdir = get_seal_dir(seal_root, inst, create=False)
+    except C.GateError:
+        return set()
+    doc = _read_json_dict(sdir / ".seal.json")
+    files = doc.get("files_sha256") if doc else None
+    if not isinstance(files, dict):
+        return set()
+    return {
+        cand
+        for rel in files
+        if isinstance(rel, str)
+        and rel.strip()
+        and "\x00" not in rel
+        and (cand := _res(cr / rel)).is_relative_to(cr)
+    }
+
+
+def _check_frozen_artifact_write(res: Path, *, ctx: dict[str, Any]) -> C.GuardDecision | None:
+    """Protect case-root sizing model and frozen approval/recommendation artifacts from subagents."""
+    cd = ctx["case_dir"]
+    if cd is None or not res.is_relative_to(cr := _res(cd)):
+        return None
+    role, stage, name_cf = ctx["role"], ctx["stage"], res.name.casefold()
+    if res in _load_sealed_paths(cr, ctx["seal_root"]):
+        return _deny(_G05, f"Direct write to sealed/frozen artifact {res.name!r} is forbidden")
+    if name_cf == "sizing_model_state.json":
+        if res.parent == cr:
+            return _deny(_G05, "Direct write to case-root sizing_model_state.json is forbidden")
+        if role != C.ROLE_SIZING:
+            return _deny(_G05, f"Role {role!r} cannot modify sizing_model_state.json")
+        return None
+    rules = {
+        "wave_manifest.json": (C.ROLE_ARCHITECT, C.S2_OPTIMIZE),
+        "sizing_recommendation.json": (C.ROLE_SIZING, C.S3_INTEGRATE),
+    }
+    if name_cf not in rules:
+        return None
+    req_role, req_stage = rules[name_cf]
+    if role != req_role:
+        return _deny(_G05, f"Role {role!r} cannot modify {res.name}")
+    if stage and stage != req_stage:
+        return _deny(_G05, f"{res.name} is frozen outside {req_stage} (stage={stage!r})")
+    parts = res.relative_to(cr).parts
+    ls = _read_json_dict(cr / "loop_state.json")
+    if (
+        len(parts) >= 4
+        and parts[0].casefold() == "rounds"
+        and (mr := _ROUND_PART_RE.fullmatch(parts[1]))
+        and (ma := _ATTEMPT_PART_RE.fullmatch(parts[2]))
+        and ls is not None
+        and isinstance(r := ls.get("current_round"), int)
+        and not isinstance(r, bool)
+        and isinstance(a := ls.get("current_attempt"), int)
+        and not isinstance(a, bool)
+        and r >= 1
+        and a >= 1
+        and (int(mr.group(1)), int(ma.group(1))) != (r, a)
+    ):
+        return _deny(_G05, f"Historical {res.name} is frozen (active=r{r}/attempt_{a})")
+    if (
+        name_cf == "sizing_recommendation.json"
+        and (res.parent / "s3_bundle" / "abba_verdict.json").exists()
+    ):
+        return _deny(_G05, "sizing_recommendation.json is frozen after abba_verdict.json exists")
+    return None
+
+
 def _check_path(raw: str, *, is_write: bool, ctx: dict[str, Any]) -> C.GuardDecision:
     if "\x00" in raw:
         return _deny(_G04, "NUL byte in path is forbidden")
@@ -518,6 +690,8 @@ def _check_path(raw: str, *, is_write: bool, ctx: dict[str, Any]) -> C.GuardDeci
             res, role=role, stage=stage
         ):
             return _deny(_G05, f"Direct write to protected file {res.name!r} is forbidden")
+        if fd := _check_frozen_artifact_write(res, ctx=ctx):
+            return fd
         if rr and (res.is_relative_to(_res(rr) / "rsi") or res.is_relative_to(_res(rr) / "tools")):
             return _deny(_G05, f"Direct write under rsi/ or tools/ is forbidden: {res}")
         for b in (cd, rr):
@@ -606,14 +780,15 @@ def _inspect_segments(
 
 def check_pre_tool_use(event: dict[str, Any]) -> C.GuardDecision:
     """Unified PreToolUse guard checking G04..G11 in deterministic order."""
-    role, stage = str(event.get("role") or "").strip(), str(event.get("stage") or "").strip()
+    cd = Path(event["case_dir"]) if event.get("case_dir") else None
+    role = str(event.get("role") or "").strip()
+    stage = str(event.get("stage") or "").strip() or read_case_stage(cd)
     tier = str(event.get("tier") or C.ROLE_TIERS.get(role, "")).strip()
     tid = str(event["task_id"]).strip() if event.get("task_id") else None
     tool = str(event.get("tool_name") or "").strip()
     tl = tool.lower()
     raw_ta = event.get("tool_args")
     targs = raw_ta if isinstance(raw_ta, dict) else {}
-    cd = Path(event["case_dir"]) if event.get("case_dir") else None
     rr = Path(event["repo_root"]) if event.get("repo_root") else None
     sr = Path(event["seal_root"]).expanduser() if event.get("seal_root") else DEFAULT_SEAL_ROOT
     wt = Path(event["worktree"]) if event.get("worktree") else None
@@ -658,7 +833,19 @@ def check_pre_tool_use(event: dict[str, Any]) -> C.GuardDecision:
             nodes = [*exp_nodes, *(n for _, ns in ext for n in ns)]
             if is_sub and (role == C.ROLE_IO_SCRIBE or tier == C.TIER_LIGHT):
                 return _deny(_G05, "Light/io_scribe role cannot connect to cluster nodes")
-            return check_remote_exec_scope(nodes, stage=stage, role=role, allowed_nodes=anodes)
+            if not nodes and any(_uses_managed_cluster_exec(seg) for seg in segs):
+                if anodes:
+                    nodes = list(anodes)
+                elif is_sub:
+                    return _deny(_G08, "managed_cluster_exec.py requires non-empty target nodes")
+            return check_remote_exec_scope(
+                nodes,
+                stage=stage,
+                role=role,
+                allowed_nodes=anodes,
+                task_id=tid,
+                case_dir=cd,
+            )
     return _ALLOW
 
 
@@ -731,27 +918,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     wt = Path(w).expanduser() if (w := ev(C.ENV_WORKTREE, "worktree")) else None
     rc = (args.case_dir or "").strip() or ev("RSI_CASE_DIR", "case_dir")
     rr_s = (args.repo_root or "").strip() or ev("RSI_REPO_ROOT", "repo_root")
-    rc_r, wt_r = (_res(rc) if rc else None), (_res(wt) if wt else None)
+    log_paths = (
+        os.environ.get(C.ENV_ENGINE_LOG_DIR, "").strip() or None,
+        os.environ.get(C.ENV_CLIENT_RAW_DIR, "").strip() or None,
+    )
+    cd = resolve_case_dir(
+        case_dir=rc or None,
+        case_id=cid or None,
+        repo_root=rr_s or None,
+        worktree=wt,
+        log_paths=log_paths,
+    )
     if rr_s:
         rr = _res(rr_s)
-    elif rc_r and rc_r.parent.name == "cases":
-        rr = rc_r.parent.parent
+    elif cd is not None and cd.parent.name == "cases":
+        rr = cd.parent.parent
     else:
-        is_wt = wt_r and wt_r.parent.parent.name == "cases"
-        rr = wt_r.parent.parent.parent if is_wt else Path(__file__).resolve().parent.parent
-
-    cd: Path | None = rc_r
-    if cd is None and wt_r and wt_r.name.startswith("wt_") and (not cid or wt_r.parent.name == cid):
-        cd = wt_r.parent
-    elif cd is None and cid:
+        rr = Path(__file__).resolve().parent.parent
+    if cd is None and cid:
         cand, cwd_r = rr / "cases" / cid, Path.cwd().resolve(strict=False)
         cd = cand if cand.is_dir() else (cwd_r if cwd_r.name == cid else cand)
 
-    stage = ev("RSI_STAGE", "stage")
-    if not stage and cd and (lp := cd / "loop_state.json").is_file():
-        with contextlib.suppress(OSError, json.JSONDecodeError):
-            if isinstance(st := json.loads(lp.read_text("utf-8")).get("stage"), str):
-                stage = st.strip()
+    stage = ev("RSI_STAGE", "stage") or read_case_stage(cd)
 
     raw_seal = ev("RSI_SEAL_ROOT", "seal_root")
     an_s = os.environ.get(C.ENV_ALLOWED_NODES, payload.get("allowed_nodes"))
