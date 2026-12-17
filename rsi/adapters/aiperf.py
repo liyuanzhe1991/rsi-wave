@@ -637,6 +637,10 @@ def _record_outcome_counts(records: list[dict[str, Any]]) -> tuple[int | None, i
     return (None, err_c) if err_c > 0 else (None, None)
 
 
+def is_warmup_phase(phase: Any) -> bool:
+    return isinstance(phase, dict) and (phase.get("kind") or phase.get("name")) == "warmup"
+
+
 def _extract_target_duration_s(
     raw: dict[str, Any], dict_layers: tuple[dict[str, Any], ...]
 ) -> float | None:
@@ -646,7 +650,7 @@ def _extract_target_duration_s(
         p.get("duration")
         for p in (ic.get("phases") or ())
         if isinstance(p, dict)
-        and "warmup" not in (p.get("kind"), p.get("name"))
+        and not is_warmup_phase(p)
         and p.get("type") != "request_count"
         and not is_number(p.get("request_count"))
     ]
@@ -666,7 +670,6 @@ def _extract_target_duration_s(
 def _extract_signals(
     flag_layers: tuple[dict[str, Any], ...],
     raw_records: list[dict[str, Any]],
-    input_cfg: dict[str, Any],
     phases: list[dict[str, Any]],
     log: dict[str, Any],
 ) -> tuple[int, int, bool, int | None, int | None, int | None, bool, bool]:
@@ -710,10 +713,8 @@ def _extract_signals(
                     None,
                 )
             warm = _hi(warm, c) or 0
-    for cfg in (input_cfg, as_dict(input_cfg.get("loadgen")), as_dict(input_cfg.get("benchmark"))):
-        warm = _max_k(cfg, ("warmup_request_count", "warmup_requests"), warm) or 0
     for p in phases:
-        if "warmup" in (p.get("kind"), p.get("name")):
+        if is_warmup_phase(p):
             warm = (
                 _max_k(p, ("request_count", "warmup_request_count", "warmup_requests"), warm) or 0
             )
@@ -857,12 +858,20 @@ def _parse_cli_opt(flag: str, raw: str) -> Any:
         if not s:
             raise C.AdapterSchemaError(SCHEMA_INVALID_WORKLOAD, f"Empty value for {flag}")
         return _norm_public_dataset(s) if flag == "--public-dataset" else s
-    if flag in {"--random-seed", "--request-count"}:
-        if not _RE_INT.match(s) or (flag == "--request-count" and int(s) <= 0):
+    if flag in {
+        "--random-seed",
+        "--request-count",
+        "--warmup-request-count",
+        "--num-warmup-sessions",
+    }:
+        minimum = 1 if flag == "--request-count" else 0
+        if not _RE_INT.match(s) or (flag != "--random-seed" and int(s) < minimum):
             raise C.AdapterSchemaError(SCHEMA_INVALID_WORKLOAD, f"Invalid {flag}: {raw!r}")
         return int(s)
     is_gp = flag == "--benchmark-grace-period"
-    val = _parse_dur(s, f"cli:{flag}", allow_inf=is_gp, allow_zero=is_gp, parse_str=True)
+    val = _parse_dur(
+        s, f"cli:{flag}", allow_inf=is_gp, allow_zero=flag != "--benchmark-duration", parse_str=True
+    )
     if val is None:
         raise C.AdapterSchemaError(SCHEMA_INVALID_WORKLOAD, f"Invalid {flag}: {raw!r}")
     return val
@@ -873,7 +882,14 @@ _CLI_BOOL: dict[str, tuple[str, Any, Any]] = {
     "--use-server-token-count": ("token_count_source", "server", "client"),
     "--fixed-schedule": ("fixed_schedule", True, False),
 }
+WINDOW_FIELDS = ("duration", "request_count", "grace_period")
+_WARMUP_LIMITS = {
+    "warmup_duration": "duration",
+    "warmup_request_count": "request_count",
+    "num_warmup_sessions": "num_sessions",
+}
 _CLI_VAL_KEYS: dict[str, str] = {
+    **{"--" + key.replace("_", "-"): key for key in _WARMUP_LIMITS},
     "--scenario": "scenario",
     "--endpoint-type": "endpoint_type",
     "--public-dataset": "public_dataset",
@@ -1005,66 +1021,62 @@ def _extract_phases(
             SCHEMA_INVALID_WORKLOAD,
             f"Invalid input_config.phases type: {type(raw_phases).__name__}",
         )
-    cli_p = {
-        k: _merge_val(f"phases.{k}", cli_src.get(f"phase_{k}", []))
-        for k in ("duration", "request_count", "grace_period")
-    }
-    if isinstance(raw_phases, list) and raw_phases:
-        norm_phases: list[dict[str, Any]] = []
-        for idx, item in enumerate(raw_phases):
-            if not isinstance(item, dict):
-                raise C.AdapterSchemaError(
-                    SCHEMA_INVALID_WORKLOAD,
-                    f"Invalid input_config.phases[{idx}] type: {type(item).__name__}",
-                )
-            norm_phases.append(_normalize_phase(item, idx))
-        prof_idx = [
-            i for i, p in enumerate(raw_phases) if "warmup" not in (p.get("kind"), p.get("name"))
-        ]
-        if len(prof_idx) == 1:
-            pi = prof_idx[0]
-            pp = norm_phases[pi]
-            for fkey, cval in cli_p.items():
-                if cval is None:
-                    continue
-                _merge_val(
-                    f"phases[{pi}].{fkey}",
-                    [("input_config", pp.setdefault(fkey, cval)), ("cli", cval)],
-                )
-            norm_phases[pi] = {k: pp[k] for k in sorted(pp)}
-        return [p for p in norm_phases if p]
+    phases = []
+    for idx, item in enumerate(raw_phases or []):
+        if not isinstance(item, dict):
+            raise C.AdapterSchemaError(
+                SCHEMA_INVALID_WORKLOAD,
+                f"Invalid input_config.phases[{idx}] type: {type(item).__name__}",
+            )
+        phases.append(_normalize_phase(item, idx))
 
-    fb: dict[str, list[tuple[str, Any]]] = {}
+    # Structured phases and flat options describe the same two windows. Never mix their budgets.
+    profile = {k: list(cli_src.get(f"phase_{k}", ())) for k in WINDOW_FIELDS}
+    warm = {limit: list(cli_src.get(key, ())) for key, limit in _WARMUP_LIMITS.items()}
+    scoring = [p for p in phases if not is_warmup_phase(p)]
     for lbl, sec in (
         ("input_config.loadgen", lg),
         ("input_config.benchmark", bm),
         ("input_config", ic),
     ):
+        for key, limit in _WARMUP_LIMITS.items():
+            if sec.get(key) is not None:
+                warm[limit].append((f"{lbl}.{key}", sec[key]))
+        if sec.get("warmup_requests") is not None:
+            warm["request_count"].append((f"{lbl}.warmup_requests", sec["warmup_requests"]))
+        if scoring:
+            continue
         for dk in ("benchmark_duration", "duration", *_TARGET_DUR):
             if (dv := _parse_dur(sec.get(dk), f"{lbl}.{dk}", allow_zero=False)) is not None:
-                fb.setdefault("duration", []).append((f"{lbl}.{dk}", dv))
+                profile["duration"].append((f"{lbl}.{dk}", dv))
         for gk in ("grace_period", "benchmark_grace_period"):
             if (gv := _parse_dur(sec.get(gk), f"{lbl}.{gk}", allow_inf=True)) is not None:
-                fb.setdefault("grace_period", []).append((f"{lbl}.{gk}", gv))
+                profile["grace_period"].append((f"{lbl}.{gk}", gv))
         for ik in ("request_count", "num_sessions"):
             if (iv := _as_exact_int(sec.get(ik))) is not None and iv > 0:
-                fb.setdefault(ik, []).append((f"{lbl}.{ik}", iv))
+                profile.setdefault(ik, []).append((f"{lbl}.{ik}", iv))
         for sk in ("timing_mode", "request_rate_mode", "arrival_pattern"):
             if isinstance(sv := sec.get(sk), str) and sv.strip():
-                fb.setdefault(sk, []).append((f"{lbl}.{sk}", sv.strip()))
+                profile.setdefault(sk, []).append((f"{lbl}.{sk}", sv.strip()))
         if is_number(rr := sec.get("request_rate")) and float(rr) > 0:
-            fb.setdefault("request_rate", []).append(
+            profile.setdefault("request_rate", []).append(
                 (f"{lbl}.request_rate", _canon_num(rr, f"{lbl}.request_rate"))
             )
-    for k, fl in (
-        ("duration", "--benchmark-duration"),
-        ("request_count", "--request-count"),
-        ("grace_period", "--benchmark-grace-period"),
-    ):
-        if (cv := cli_p[k]) is not None:
-            fb.setdefault(k, []).append((f"cli:{fl}", cv))
-    phase = {k: v for k in sorted(fb) if (v := _merge_val(f"phases.{k}", fb[k])) is not None}
-    return [phase] if phase else []
+    if not scoring:
+        phases.append({})
+    for is_warm, fields in ((False, profile), (True, warm)):
+        targets = [p for p in phases if is_warmup_phase(p) == is_warm]
+        for key, sources in fields.items():
+            value = _merge_val(f"phases.{key}", sources)
+            if value is None or (is_warm and value == 0):
+                continue
+            if is_warm and not targets:
+                targets.append({"kind": "warmup"})
+                phases.insert(0, targets[0])
+            if len(targets) == 1:
+                existing = targets[0].setdefault(key, value)
+                _merge_val(f"phases.{key}", [("phase", existing), ("options", value)])
+    return [p for p in phases if p]
 
 
 def _extract_workload(
@@ -1141,11 +1153,7 @@ def _extract_workload(
         ("input_config.loadgen", lg),
         ("input_config.benchmark", bm),
         ("input_config.timing", as_dict(ic.get("timing"))),
-        *(
-            (f"input_config.phases[{i}]", p)
-            for i, p in enumerate(phases)
-            if "warmup" not in (p.get("kind"), p.get("name"))
-        ),
+        *((f"input_config.phases[{i}]", p) for i, p in enumerate(phases) if not is_warmup_phase(p)),
     )
     _put(
         "fixed_schedule",
@@ -1253,7 +1261,7 @@ def parse_aiperf_export(
 
     # Stage 2.1: Eligibility flags, concurrency, and strictly measured duration_s.
     warmup, cancelled, was_canc, exit_if, sum_if, rec_if, rec_inc, rec_inv = _extract_signals(
-        flag_layers, raw_recs, ic, phases, log
+        flag_layers, raw_recs, workload.get("phases", []), log
     )
 
     def _bflag(key: str, default: bool) -> bool:
@@ -1262,6 +1270,7 @@ def parse_aiperf_export(
         return True if any(s.get(key) is True for s in flag_layers) else default
 
     is_complete = False if rec_inc else _bflag("is_complete", bool(log.get("is_complete")))
+    phases = [p for p in phases if not is_warmup_phase(p)]
     prof_ph = [p for p in phases if "profiling" in (p.get("kind"), p.get("name"))]
     lg, bm = as_dict(ic.get("loadgen")), as_dict(ic.get("benchmark"))
     c_srcs = (raw, *prof_ph, *phases, lg, bm, ic, *dict_layers[1:], meta)

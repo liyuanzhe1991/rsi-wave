@@ -57,6 +57,7 @@
    - 当 `loop_state.y0_status == "NOT_RUNNABLE"` 且尚未建立 `frozen_base.jsonl` 时，按 `accuracy_subset_lock.json` 客观标准答案（Gold Labels）、最小解码长度与 `zlib` 复读率上限验收；
    - 当 `frozen_base.jsonl` 已存在时，与 `accuracy/frozen_base.jsonl` 执行逐题配对验收（不通过触发 `G14_ACCURACY_OR_TAU_FAILED`）。
 4. **按冻结 `sizing_recommendation.json` 实测并只交独立原件与 `trials`**：
+   - 同次 S3 各臂和补测使用一致的负载与窗口配置。与正式窗口相比，开发窗可调整预热、时长、请求数和排空时限，不得更换数据集、生成参数或计分阶段的发压方式。每次都须完全排空，正式窗口仍按合同执行且禁止预热。
    - 待 `sizing` 针对本合流版本产出并经 Python 校验冻结 `sizing_recommendation.json` 后，按 `recommended_operating_point`（`concurrency_c_star` 与 `pool_config`）执行测量（**禁止擅自更换并发、放宽配置或默认向更高并发顺探**）；
    - **先确认是否有可用对照版本**：
      - 派单给出当轮冻结的对照提交时：严格按 **`A` → `B` → `B` → `A`** 交替顺序执行 4 次独立试次（`A` 为对照版本，`B` 为本次合流候选 `commit_c`）；

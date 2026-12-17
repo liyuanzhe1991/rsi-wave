@@ -19,6 +19,7 @@ import pytest
 
 from rsi import contracts as C
 from rsi import daemon, hooks_guard
+from rsi import wave_scheduler as WS
 from tests.fake_cluster_harness import (
     FakeClusterHarness,
     read_json,
@@ -245,6 +246,52 @@ def test_s1_parallel_cleanup_before_handoff_and_quarantine(tmp_path: Path) -> No
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize("owner", ["s1_profiler", "s1_e2e_y0"])
+def test_s1_resume_during_preparation_cleanup(tmp_path: Path, monkeypatch, owner: str) -> None:
+    transferred = asyncio.Event()
+
+    async def agent(req, orig):
+        if req["task_id"] == "s1_architect":
+            transferred.set()
+        if req["task_id"] == owner == "s1_e2e_y0":
+            await transferred.wait()
+        return await orig(req)
+
+    h, _, _, hooks, spy = _setup(tmp_path, "resume", wrap=agent)
+    finish = WS.finish_node_lease
+
+    async def interrupt(case_dir, tid, tag, **kw):
+        if tid == owner and tid in _leases(case_dir).values():
+            raise asyncio.CancelledError
+        return await finish(case_dir, tid, tag, **kw)
+
+    def advance():
+        run = daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=1)
+        return asyncio.run(asyncio.wait_for(run, timeout=_T)).final_stage
+
+    with monkeypatch.context() as patch:
+        patch.setattr(WS, "finish_node_lease", interrupt)
+        with pytest.raises(asyncio.CancelledError):
+            advance()
+    assert set(_leases(h.case_dir).values()) == {owner} and not spy.formal
+    assert advance() == C.S2_OPTIMIZE
+    assert spy.dispatched.count(owner) == 1 and not WS.node_leases(h.case_dir)
+    assert len(spy.formal) == len(read_jsonl(h.case_dir / "e2e_ledger.jsonl")) == 1
+    assert spy.formal[0][2].count(f"{h.case_id}_{owner}") == 1
+
+
+def test_s1_conflicting_formal_lease_stops_dependent_branches(tmp_path: Path) -> None:
+    h, _, _, hooks, spy = _setup(tmp_path, "conflict")
+    WS.claim_node_leases(h.case_dir, "s1_e2e_y0", f"{h.case_id}_y0_formal", _NODES)
+    before = WS.node_leases(h.case_dir)
+    run = daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=1)
+    with pytest.raises(C.GateError) as err:
+        asyncio.run(asyncio.wait_for(run, timeout=_T))
+    assert err.value.gate_code == _G08
+    assert WS.node_leases(h.case_dir) == before
+    assert not spy.clean and not spy.formal
+
+
 @pytest.mark.parametrize("still_active", [False, True])
 def test_s1_reprobe_checks_original_owner_before_y0(tmp_path: Path, still_active: bool) -> None:
     h, _, _, hooks, spy = _setup(tmp_path, "reprobe")
@@ -320,6 +367,19 @@ def test_s4_retry_only_before_client_invocation(tmp_path: Path) -> None:
     ]
 
 
+def _review_summary(req: dict[str, Any]) -> dict[str, Any]:
+    text = req["prompt_text"].split("Inline Context Summary", 1)[1]
+    return json.JSONDecoder().raw_decode(text.lstrip())[0]
+
+
+def _assert_worker_handoff(h, attempt, review, good, bad):
+    merged = read_json(attempt / "s3_bundle/handoff_manifest.json")["merged_task_ids"]
+    assert review["succeeded"] == merged == [good]
+    sizing = next(i for i in h.invocations if i.task_id == "r1_a1_sizing_s3")
+    assert f"{good}/worker_result.json" in sizing.prompt_text
+    assert f"{bad}/worker_result.json" not in sizing.prompt_text
+
+
 @pytest.mark.parametrize("fault", ["failed_worker", "review_exit", "review_change"])
 def test_s2_review_reentry_uses_issued_tasks_and_execution(tmp_path: Path, fault: str) -> None:
     tid = "r1_a1_t01"
@@ -328,9 +388,7 @@ def test_s2_review_reentry_uses_issued_tasks_and_execution(tmp_path: Path, fault
     async def run(req: dict[str, Any], orig: Callable[..., Any]) -> Any:
         review = req["task_id"] == "r1_a1_architect_review"
         if review:
-            prompt = req["prompt_text"].split("Inline Context Summary", 1)[1]
-            summary, _ = json.JSONDecoder().raw_decode(prompt.lstrip())
-            reviews.append((read_json(manifest), summary))
+            reviews.append((read_json(manifest), _review_summary(req)))
         res = await orig(req)
         if req["task_id"] == tid and fault == "failed_worker":
             return dataclasses.replace(res, exit_code=1)
@@ -381,6 +439,62 @@ def test_s2_review_reentry_uses_issued_tasks_and_execution(tmp_path: Path, fault
     assert len(read_jsonl(h.case_dir / "e2e_ledger.jsonl")) == len(spy.formal) == 1
 
 
+@pytest.mark.parametrize("failed", ["r1_a1_t01", "r1_a1_t02"])
+def test_s2_cancel_mid_batch_keeps_finished_task_and_isolates_retry(
+    tmp_path: Path, failed: str
+) -> None:
+    fast, slow = "r1_a1_t01", "r1_a1_t02"
+    delivered = asyncio.Event()
+    review = {}
+
+    async def agent(req, orig):
+        tid = req["task_id"]
+        if tid == slow == failed and delivered.is_set():
+            return C.SessionResult("read-only", "COMPLETED", 0, 1, False)
+        result = await orig(req)
+        if tid.endswith("_architect_plan"):
+            plan = read_json(manifest)
+            plan["tasks"].append(dict(plan["tasks"][0], task_id=slow))
+            write_json(manifest, plan)
+        elif tid == fast == failed:
+            return dataclasses.replace(result, exit_code=1)
+        elif tid == slow and not delivered.is_set():
+            delivered.set()
+            await asyncio.Event().wait()
+        elif tid.endswith("_architect_review"):
+            review.update(_review_summary(req))
+        return result
+
+    h, _, _, hooks, spy = _setup(tmp_path, "mid_batch", wrap=agent)
+    h.shelve_task_ids.add(failed)
+    attempt = h.case_dir / "rounds/r1/attempt_1"
+    manifest = attempt / "wave_manifest.json"
+    reports = {t: attempt / "module_runs" / t / "worker_result.json" for t in (fast, slow)}
+
+    async def run():
+        args = (h.case_dir, h.repo_root, h.seal_root)
+        batch = asyncio.create_task(daemon.run_case_daemon(*args, hooks=hooks, max_steps=2))
+        await delivered.wait()
+        while fast in _leases(h.case_dir).values():
+            await asyncio.sleep(0)
+        batch.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await batch
+        assert not WS.node_leases(h.case_dir)
+        before = {t: sha256_file(p) for t, p in reports.items()}
+        result = await daemon.run_case_daemon(*args, hooks=hooks, max_steps=2)
+        assert result.final_stage == C.S4_FORMAL
+        assert sha256_file(reports[fast]) == before[fast]
+        assert before[slow] in {
+            sha256_file(p) for p in attempt.rglob("worker_result.json") if p != reports[slow]
+        }
+
+    asyncio.run(asyncio.wait_for(run(), timeout=_T))
+    assert spy.dispatched.count(fast) == spy.dispatched.count("r1_a1_architect_plan") == 1
+    assert spy.dispatched.count(slow) == 2 and review["failed"] == [failed]
+    _assert_worker_handoff(h, attempt, review, slow if failed == fast else fast, failed)
+
+
 @pytest.mark.parametrize("fault", ["timed_out", "false_gain"])
 def test_s2_partial_success_after_review_exit(tmp_path: Path, fault: str) -> None:
     good, bad = "r1_a1_t01", "r1_a1_t02"
@@ -400,8 +514,7 @@ def test_s2_partial_success_after_review_exit(tmp_path: Path, fault: str) -> Non
             doc["performance_summary"]["gain_pct"] = -91.5
             write_json(report, doc)
         elif tid.endswith("_architect_review"):
-            text = req["prompt_text"].split("Inline Context Summary", 1)[1]
-            reviews.append(json.JSONDecoder().raw_decode(text.lstrip())[0])
+            reviews.append(_review_summary(req))
             if len(reviews) == 1:
                 return dataclasses.replace(result, exit_code=1)
         return result
@@ -424,12 +537,9 @@ def test_s2_partial_success_after_review_exit(tmp_path: Path, fault: str) -> Non
     assert result.final_stage == C.S4_FORMAL and _leases(h.case_dir) == {}
     assert spy.dispatched.count(good) == spy.dispatched.count(bad) == 1
     assert len(reviews) == 2 and reviews[0] == reviews[1]
-    assert reviews[0]["succeeded"] == [good]
     assert reviews[0]["timed_out" if fault == "timed_out" else "failed"] == [bad]
-    assert read_json(attempt / "s3_bundle/handoff_manifest.json")["merged_task_ids"] == [good]
-    sizing = next(inv for inv in h.invocations if inv.task_id == "r1_a1_sizing_s3")
-    assert f"{good}/worker_result.json" in sizing.prompt_text
-    assert str(report) not in sizing.prompt_text and sha256_file(report) == digest
+    assert sha256_file(report) == digest
+    _assert_worker_handoff(h, attempt, reviews[0], good, bad)
 
 
 @pytest.mark.parametrize("early_fail", [False, True])

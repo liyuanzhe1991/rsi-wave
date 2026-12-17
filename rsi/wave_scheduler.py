@@ -13,6 +13,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
@@ -20,7 +21,7 @@ from typing import Any
 
 from rsi import contracts as C
 from rsi import paths, verifier
-from rsi.agent_runner import _maybe_await, _repo_root_default
+from rsi.agent_runner import _coerce_result, _maybe_await, _repo_root_default
 from rsi.state_store import atomic_write_json, load_node_leases
 
 ClusterExecFn = Callable[
@@ -416,10 +417,9 @@ def _resolve_cluster_exec_options(
         ("--config", str(cfg_p) if cfg_p is not None else None),
         ("--jump-cmd-template", jt),
         ("--idle-probe-cmd", pc),
+        ("--active-probe-cmd", _fstr(cc, ("active_probe_cmd", "run_active_probe_cmd"))),
     ]
-    if action == "probe_only":
-        opts.append(("--active-probe-cmd", _fstr(cc, ("active_probe_cmd", "run_active_probe_cmd"))))
-    else:
+    if action != "probe_only":
         ct = (cleanup_cmd_template or "").strip() or _fstr(cc, ("cleanup_cmd_template",))
         lp = _fstr(cc, ("log_pull_cmd_template",))
         opts.extend([("--cleanup-cmd-template", ct), ("--log-pull-cmd-template", lp)])
@@ -813,6 +813,7 @@ async def execute_wave(
     node_pools: list[C.NodePool],
     *,
     invoke_fn: Callable[..., Any],
+    on_outcome: Callable[[str, str], None] | None = None,
     quarantined_nodes: set[str] | None = None,
     heartbeat_timeout_s: float | None = None,
     poll_interval_s: float = 0.25,
@@ -837,17 +838,22 @@ async def execute_wave(
     if not sched:
         return rep
     leases: dict[str, C.LeaseState] = {}
-    elogs, running, to_ids, q_seen = {}, {}, set(), set()
+    running, to_ids = {}, set()
     inv_ps = inspect.signature(invoke_fn).parameters
     inv_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in inv_ps.values())
 
     async def _run_one(task: dict[str, Any], pool: C.NodePool) -> None:
         tid = C.validate_task_id(task["task_id"])
         role, tdir = str(task.get("role") or C.ROLE_WORKER), rdir / "module_runs" / tid
+        # A redispatch gets a fresh worktree and fresh outputs, even if the old report said PASS.
+        if tdir.is_symlink() or tdir.parent.is_symlink():
+            raise C.GateError(C.G15_FORMAL_CONTRACT_VIOLATION, f"Invalid module path: {tdir}")
+        if tdir.exists():
+            archive = Path(tempfile.mkdtemp(prefix="module_runs.prev.", dir=rdir))
+            tdir.rename(archive / tid)
         ldir, raw_d = tdir / "engine_logs", tdir / "client_raw"
         ldir.mkdir(parents=True, exist_ok=True)
         raw_d.mkdir(parents=True, exist_ok=True)
-        elogs[tid] = ldir
         rtag = f"{cid}_{rdir.parent.name}_{rdir.name}_{tid}"
         wt: Path | None = None
         if worktree_map and tid in worktree_map:
@@ -875,31 +881,26 @@ async def execute_wave(
                     _touch()
 
             hb_t = asyncio.create_task(_pump(), name=f"hb-{tid}")
-        sess, raised = None, None
+        ok = False
         try:
             ckw = {"task": task, "pool": pool, "case_dir": cdir, "round_dir": rdir}
             ckw |= {"worktree": wt, "run_tag": rtag, "engine_log_dir": ldir}
             ckw |= {"client_raw_dir": raw_d, "heartbeat_fn": _touch}
             flt = ckw if inv_varkw else {k: v for k, v in ckw.items() if k in inv_ps}
             rr = await _maybe_await(invoke_fn(**flt) if flt else invoke_fn(task, pool))
-            if isinstance(rr, C.SessionResult):
-                sess = rr
-            elif isinstance(rr, dict):
-                sid, st = str(rr.get("session_id", "")), rr.get("status", "COMPLETED")
-                ec, tc = int(rr.get("exit_code", 0)), int(rr.get("tool_calls_count", 0))
-                ar, dur = bool(rr.get("artifacts_ready", True)), float(rr.get("duration_s", 0.0))
-                sess = C.SessionResult(sid, st, ec, tc, ar, rr.get("error"), dur)
+            sess = _coerce_result(rr, default_sid="", elapsed_s=0.0) if rr is not None else None
+            ok = sess is None or (sess.status == "COMPLETED" and sess.exit_code == 0)
         except asyncio.CancelledError:
             if tid not in to_ids:
                 raise
-        except Exception as exc:  # noqa: BLE001
-            raised = exc
+        except Exception:  # noqa: BLE001
+            ok = False
         finally:
+            leases.pop(tid, None)
             if hb_t is not None:
                 hb_t.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await hb_t
-            leases.pop(tid, None)
             rcpt = await finish_node_lease(
                 cdir,
                 tid,
@@ -910,34 +911,36 @@ async def execute_wave(
                 spec=espec,
                 repo_root=repo_root,
             )
-            for bad in rcpt.newly_quarantined:
-                if bad not in q_seen:
-                    q_seen.add(bad)
-                    rep.quarantined.append(bad)
+            rep.quarantined.extend(rcpt.newly_quarantined)
         wp = tdir / "worker_result.json"
         wd = _rjson_dict(wp)
         if ce := counter_evidence(wp, role, wd):
             rep.counter_evidences.append(ce)
         if tid in to_ids:
-            rep.timed_out.append(tid)
-            return
-        if raised is not None:
-            rep.failed.append(tid)
-            return
-        sok = sess is None or (sess.status == "COMPLETED" and sess.exit_code == 0)
-        wst = str(wd.get("status", "")).strip().upper() if wd is not None else ""
-        if role == C.ROLE_WORKER:
-            vb = verifier.verify_bundle(
-                tdir, espec, els, mode="module_bench", case_dir=cdir, leased_nodes=pool.nodes
-            )
-            ok = sok and vb.passed
-        elif role == C.ROLE_PROFILER:
-            ok = sok and _verify_profiler_deliverable(
-                tdir, wd, case_dir=cdir, round_dir=rdir, repo_root=repo_root
-            )
+            outcome = "timed_out"
         else:
-            ok = sok and (wd is None or wst in C.MODULE_PASS_STATUSES)
-        (rep.succeeded if ok else rep.failed).append(tid)
+            if role == C.ROLE_WORKER:
+                ok = (
+                    ok
+                    and verifier.verify_bundle(
+                        tdir,
+                        espec,
+                        els,
+                        mode="module_bench",
+                        case_dir=cdir,
+                        leased_nodes=pool.nodes,
+                    ).passed
+                )
+            elif role == C.ROLE_PROFILER:
+                ok = ok and _verify_profiler_deliverable(
+                    tdir, wd, case_dir=cdir, round_dir=rdir, repo_root=repo_root
+                )
+            else:
+                ok = False
+            outcome = "succeeded" if ok else "failed"
+        getattr(rep, outcome).append(tid)
+        if on_outcome is not None:
+            on_outcome(tid, outcome)
 
     stop_wd = asyncio.Event()
 
@@ -948,7 +951,6 @@ async def execute_wave(
                 await asyncio.wait_for(stop_wd.wait(), timeout=poll_interval_s)
                 break
             rkw = {"heartbeat_timeout_s": heartbeat_timeout_s, "cleanup_fn": lambda _l: None}
-            rkw |= {"engine_log_dirs": elogs, "repo_root": repo_root, "case_id": cid}
             for tid in reap_stalled_workers(leases, time.monotonic(), **rkw):
                 to_ids.add(tid)
                 if (tobj := running.get(tid)) is not None and not tobj.done():

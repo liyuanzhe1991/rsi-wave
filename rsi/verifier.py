@@ -19,8 +19,10 @@ from rsi import state_store as SS
 from rsi.adapters.aiperf import (
     RATIO_TO_FRAC,
     TIME_TO_MS,
+    WINDOW_FIELDS,
     _resolve_export_path,
     as_dict,
+    is_warmup_phase,
     parse_aiperf_export,
     toks,
     words,
@@ -1445,10 +1447,11 @@ def _workload_without_window(workload: Mapping[str, Any]) -> dict[str, Any]:
     result = dict(workload)
     if isinstance(phases := workload.get("phases"), list):
         result["phases"] = [
-            {k: v for k, v in phase.items() if k not in {"duration", "request_count"}}
+            {k: v for k, v in phase.items() if k not in WINDOW_FIELDS}
             if isinstance(phase, Mapping)
             else phase
             for phase in phases
+            if not is_warmup_phase(phase)
         ]
     return result
 
@@ -1588,6 +1591,9 @@ def verify_formal_contract(
     if next((x for x in zcs if isinstance(x, bool)), True) is not False:
         if export.warmup_request_count != 0:
             v.append(f"zero-cache violated: warmup_request_count={export.warmup_request_count}")
+        for phase in formal_wl.get("phases") or ():
+            if is_warmup_phase(phase) and (phase.get("duration") or phase.get("num_sessions")):
+                v.append(f"zero-cache violated: configured warmup phase {phase!r}")
         if isinstance(run_invocation, dict):
             env, rk = as_dict(run_invocation.get("env")), "RSI_DISABLE_CLIENT_WARMUP"
             if rk in env or rk in run_invocation:

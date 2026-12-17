@@ -694,6 +694,11 @@ def test_reconcile_sizing_invalid_evidence_never_triggers_sweep(
             "phases",
         ),
         (
+            "phase_grace_diff",
+            {**SAMPLE_WORKLOAD, "phases": [{**SAMPLE_WORKLOAD["phases"][0], "grace_period": 30}]},
+            "phases",
+        ),
+        (
             "endpoint_type_diff",
             {**SAMPLE_WORKLOAD, "endpoint_type": "completions"},
             "endpoint_type",
@@ -798,16 +803,16 @@ def test_s3_allows_short_dev_window_while_enforcing_contract_workload(
 ) -> None:
     bdir = tmp_path / "s3_contract_wl"
     trials = _make_abba_trials(bdir, run_prefix="cwl")
-    _patch_trial_workloads(
-        monkeypatch, {tr["run_id"]: copy.deepcopy(SAMPLE_WORKLOAD) for tr in trials}
-    )
+    dev = copy.deepcopy(SAMPLE_WORKLOAD)
+    dev["phases"].insert(0, {"kind": "warmup", "request_count": 4})
+    _patch_trial_workloads(monkeypatch, {tr["run_id"]: dev for tr in trials})
     spec = _base_spec(
         fws_extra={
             "min_duration_s": 600.0,  # formal=600s; S3 dev window=30s stays legal
             "workload": {
                 "datasets": SAMPLE_WORKLOAD["datasets"],
                 "scenario": "long_context_chat",
-                "phases": [{**SAMPLE_WORKLOAD["phases"][0], "duration": 600}],
+                "phases": [{**SAMPLE_WORKLOAD["phases"][0], "duration": 600, "grace_period": 180}],
                 "endpoint_type": "chat",
                 "extra_inputs": {"ignore_eos": True},
             },
@@ -819,11 +824,11 @@ def test_s3_allows_short_dev_window_while_enforcing_contract_workload(
     man = {"commit_sha": DEFAULT_CAND_COMMIT}
     res = V.evaluate_s3_selection(bdir, spec, ls, _rec_doc(), {"trials": trials}, man)
     assert res["ok"] is True and res["workload"]["streaming"] is True
-    assert res["workload"]["token_count_source"] == "server"
+    assert res["workload"] == dev
 
     _patch_trial_workloads(
         monkeypatch,
-        {tr["run_id"]: {**SAMPLE_WORKLOAD, "token_count_source": "client"} for tr in trials},
+        {tr["run_id"]: {**dev, "token_count_source": "client"} for tr in trials},
     )
     with pytest.raises(C.GateError) as exc_info:
         V.evaluate_s3_selection(bdir, spec, ls, _rec_doc(), {"trials": trials}, man)
@@ -848,6 +853,13 @@ def test_s3_allows_short_dev_window_while_enforcing_contract_workload(
             SAMPLE_WORKLOAD,
             610.0,
             None,
+        ),
+        (
+            "formal_grace_mismatch",
+            {"workload": {"phases": [{**SAMPLE_WORKLOAD["phases"][0], "grace_period": 180}]}},
+            SAMPLE_WORKLOAD,
+            610.0,
+            "phases",
         ),
         (
             "formal_short_duration_rejected",

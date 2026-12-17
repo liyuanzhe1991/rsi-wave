@@ -165,7 +165,7 @@ def _verify_bundle_schemas() -> dict[str, Any]:
     c1 = "is_complete && !was_cancelled && cancelled_request_count == 0 && in_flight_at_exit == 0"
     inv = [
         "RSI_DISABLE_CLIENT_WARMUP == '1'",
-        "warmup_request_count == 0",
+        "warmup_request_count == 0 and no duration- or session-based warmup",
         c1,
         "submission_valid == true",
         "physical_device_count counts all deployed devices, not the case capacity",

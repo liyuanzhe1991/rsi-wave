@@ -2216,7 +2216,9 @@ class TestManagedClusterExecUnit:
         )
         ssh.chmod(0o700)
         ps = tmp_path / "ps"
-        ps.write_text('#!/bin/sh\n[ "$SITE" = target ] || exit 1\necho "99 1 bench $TEST_TAG"\n')
+        ps.write_text(
+            '#!/bin/sh\n[ "$SITE" = target ] || exit 1\necho "99 1 bench --run-tag=$TEST_TAG x,live,y"\n'
+        )
         ps.chmod(0o700)
         template = (f"{ssh} relay " if via_jump else "") + f"{ssh} -F config {{node}} {{cmd}}"
         env = dict(os.environ, PATH=f"{tmp_path}:/usr/bin:/bin", TEST_TAG="live-instance")
@@ -2224,7 +2226,7 @@ class TestManagedClusterExecUnit:
         result = ctx.run("target", 'echo "$SITE"; printf \'%s\' "$SITE"')
         assert result.returncode == 0 and result.stdout == "target\ntarget"
         assert ctx.probe_active(None) == (True, True)
-        ctx.run_tag = "other-instance"
+        ctx.run_tag = "live"
         assert ctx.probe_active(None) == (False, True)
 
     def test_pull_logs_cleanup_probe_devices_and_probe_active(self, tmp_path: Path) -> None:
@@ -6370,21 +6372,18 @@ class TestRound5And6Regressions:
 
 
 @pytest.mark.parametrize(
-    ("mode", "action", "dirty", "pulled_op", "expected_order"),
+    ("mode", "pulled_op", "activity"),
     [
-        ("spec_only", "cleanup_and_probe", True, "pull", ["pull", "cleanup", "probe"]),
-        ("spec_only", "probe_only", False, None, ["probe", "active"]),
-        ("cfg_only", "cleanup_and_probe", True, "pull_cfg", ["pull_cfg", "cleanup", "probe"]),
-        ("spec_over_cfg", "cleanup_and_probe", True, "pull", ["pull", "cleanup", "probe"]),
+        ("spec_only", "pull", "idle"),
+        ("spec_only", None, "idle"),
+        ("cfg_only", "pull_cfg", "idle"),
+        ("spec_over_cfg", "pull", "idle"),
+        ("spec_only", "pull", "busy"),
+        ("cfg_only", "pull_cfg", "unknown"),
     ],
 )
 def test_verify_node_clean_cluster_exec_option_paths(
-    tmp_path: Path,
-    mode: str,
-    action: str,
-    dirty: bool,
-    pulled_op: str | None,
-    expected_order: list[str],
+    tmp_path: Path, mode: str, pulled_op: str | None, activity: str
 ) -> None:
     """Default subprocess path runs contract log_pull before cleanup, keeps probe_only read-only,
     and preserves --config fallback and case_spec override priority."""
@@ -6392,7 +6391,7 @@ def test_verify_node_clean_cluster_exec_option_paths(
     node_dir = tmp_path / "fake_nodes" / "fake-n0"
     node_dir.mkdir(parents=True)
     (node_dir / "engine.log").write_text(f"marker-{mode}\n", encoding="utf-8")
-    if dirty:
+    if pulled_op:
         (node_dir / "dirty.flag").write_text("1\n", encoding="utf-8")
     order_log = tmp_path / "order.log"
     op_script = tmp_path / "node_op.py"
@@ -6410,9 +6409,10 @@ def test_verify_node_clean_cluster_exec_option_paths(
         "elif op == 'probe':\n"
         "    mem = 1024 if (nd / 'dirty.flag').exists() else 0\n"
         "    print(json.dumps([{'device_index': 0, 'mem_used_mib': mem, 'active_pids': [], 'health_ok': True}]))\n"
-        "elif op == 'active':\n"
-        "    print(json.dumps({'run_active': False}))\n"
-        "order.open('a', encoding='utf-8').write(f'{op}\\n')\n",
+        "elif op in ('active', 'active_cfg'):\n"
+        "    print(json.dumps({'run_active': sys.argv[2] == 'busy'}))\n"
+        "order.open('a', encoding='utf-8').write(f'{op}\\n')\n"
+        "if sys.argv[-1] == 'unknown': sys.exit(2)\n",
         encoding="utf-8",
     )
     cmd = f"{shlex.quote(sys.executable)} {shlex.quote(str(op_script))}"
@@ -6423,6 +6423,7 @@ def test_verify_node_clean_cluster_exec_option_paths(
             "log_pull_cmd_template": f"{cmd} pull_cfg {{run_tag}} {{log_dir}}",
             "cleanup_cmd_template": f"{cmd} cleanup",
             "device_probe_cmd": f"{cmd} probe",
+            "active_probe_cmd": f"{cmd} active_cfg {activity}",
         },
     )
     if mode == "spec_only":
@@ -6430,7 +6431,6 @@ def test_verify_node_clean_cluster_exec_option_paths(
             "log_pull_cmd_template": f"{cmd} pull {{run_tag}} {{log_dir}}",
             "cleanup_cmd_template": f"{cmd} cleanup",
             "device_idle_probe_cmd": f"{cmd} probe",
-            "active_probe_cmd": f"{cmd} active",
         }
     elif mode == "cfg_only":
         cluster = {"exec_config_path": str(cfg_p)}
@@ -6439,6 +6439,8 @@ def test_verify_node_clean_cluster_exec_option_paths(
             "exec_config_path": str(cfg_p),
             "log_pull_cmd_template": f"{cmd} pull {{run_tag}} {{log_dir}}",
         }
+    if mode != "cfg_only":
+        cluster["active_probe_cmd"] = f"{cmd} active {activity}"
     spec = {**build_case_spec(case_id="c_lp", node_count=1, devices_per_node=1), "cluster": cluster}
     elog = tmp_path / "elog"
     quarantined: set[str] = set()
@@ -6451,11 +6453,17 @@ def test_verify_node_clean_cluster_exec_option_paths(
             quarantined_nodes=quarantined,
             spec=spec,
             repo_root=real_repo,
-            action=action,
+            action="cleanup_and_probe" if pulled_op else "probe_only",
         )
     )
-    assert rcpt.clean_nodes == ["fake-n0"] and not rcpt.newly_quarantined and not quarantined
-    assert rcpt.gate_code is None
+    if activity == "idle":
+        assert rcpt.clean_nodes == ["fake-n0"] and not rcpt.newly_quarantined and not quarantined
+        assert rcpt.gate_code is None
+    else:
+        assert not rcpt.clean_nodes and quarantined == {"fake-n0"}
+        assert rcpt.gate_code == C.G12_POSTRUN_DEVICE_NOT_IDLE
+    expected_order = [pulled_op, "cleanup"] if pulled_op else []
+    expected_order += ["probe", "active_cfg" if mode == "cfg_only" else "active"]
     assert order_log.read_text("utf-8").splitlines() == expected_order
     if pulled_op is not None:
         assert rcpt.logs_pulled is True

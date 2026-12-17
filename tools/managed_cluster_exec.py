@@ -353,66 +353,65 @@ class _Ctx:
                 if res is None or res.returncode != 0:
                     return False, False
                 out = res.stdout.strip()
-                if out:
-                    try:
-                        parsed = json.loads(out)
-                    except json.JSONDecodeError:
-                        return out.lower() not in {"false", "0", "no", "inactive", "none"}, True
-                    if isinstance(parsed, dict):
-                        if parsed.get("probe_succeeded") is False:
-                            return False, False
-                        ra = parsed.get("run_active")
-                        return (ra, True) if isinstance(ra, bool) else (False, False)
-                    if isinstance(parsed, bool):
-                        return parsed, True
-                    if isinstance(parsed, int):
-                        return parsed > 0, True
-                    if isinstance(parsed, list):
-                        return bool(parsed), True
+                if not out:
                     return False, False
-                return not bool(re.search(r"\b(?:docker|podman|nerdctl|ctr)\b", cmd)), True
+                try:
+                    parsed = json.loads(out)
+                except json.JSONDecodeError:
+                    return out.lower() not in {"false", "0", "no", "inactive", "none"}, True
+                if isinstance(parsed, dict):
+                    if parsed.get("probe_succeeded") is False:
+                        return False, False
+                    parsed = parsed.get("run_active")
+                    return (parsed, True) if isinstance(parsed, bool) else (False, False)
+                if isinstance(parsed, (int, list)):
+                    return bool(parsed), True
+                return False, False
 
             rows = _map_nodes(self.nodes, _custom)
-            state: dict[str, tuple[bool, bool]] = {}
-            for n, (a, ok) in zip(self.nodes, rows, strict=True):
-                pa, pok = state.get(n, (False, True))
-                state[n] = (pa or bool(a), pok and bool(ok))
-            self.last_node_active_state = state
-            return any(a for a, _ in rows), all(ok for _, ok in rows)
+        elif not self.jump and self.nodes:
+            # All local targets share the same process and container namespace.
+            rows = [self._probe_tag(self.nodes[0])] * len(self.nodes)
+        else:
+            rows = _map_nodes(self.nodes, self._probe_tag)
+        state: dict[str, tuple[bool, bool]] = {}
+        for n, (active, ok) in zip(self.nodes, rows, strict=True):
+            prev_active, prev_ok = state.get(n, (False, True))
+            state[n] = (prev_active or active, prev_ok and ok)
+        self.last_node_active_state = state
+        return any(a for a, _ in rows), all(ok for _, ok in rows)
 
-        awk_ps = (
-            "{ p[$1]=$2; a[$1]=$0 } END { c=spid; while (c && !(c in sk)) { sk[c]=1; c=p[c] } "
-            't=ENVIRON["RSI_TAG"]; cn=ENVIRON["RSI_CNAME"]; for (i in a) if (!(i in sk) && p[i]!=spid '
-            '&& !index(a[i],"RSI_ACTIVE_" "PROBE_SELF") && !index(a[i],"managed_cluster_exec.py") '
-            '&& (index(a[i],t) || (cn!="" && index(a[i],cn)))) { print "ACTIVE"; exit } }'
-        )
-        awk_dk = 'BEGIN{t=ENVIRON["RSI_TAG"];c=ENVIRON["RSI_CNAME"]}$0==c||index($0,t){print "ACTIVE";exit}'
+    def _probe_tag(self, node: str) -> tuple[bool, bool]:
+        # Match literal run identifiers, not substrings of another run's arguments.
+        awk_ps = """
+        { pid=$1; parent[pid]=$2; $1=$2=""; args[pid]=$0 }
+        END {
+            for (i=spid; i && !(i in skip); i=parent[i]) skip[i]=1
+            for (i in args) {
+                if (i in skip || parent[i]==spid || index(args[i], "RSI_ACTIVE_PROBE_SELF") ||
+                    index(args[i], "managed_cluster_exec.py")) continue
+                n=split(args[i], fields, " ")
+                for (j=1; j<=n; j++) {
+                    sub(/^[^=]+=/, "", fields[j])
+                    if (fields[j]==ENVIRON["RSI_TAG"] || fields[j]==ENVIRON["RSI_CNAME"]) {
+                        print "ACTIVE"; exit
+                    }
+                }
+            }
+        }"""
+        awk_dk = '$0==ENVIRON["RSI_CNAME"] || $0==ENVIRON["RSI_TAG"] {print "ACTIVE";exit}'
         sh = (
             f"export RSI_ACTIVE_PROBE_SELF=1 RSI_TAG={shlex.quote(self.run_tag)} RSI_CNAME={shlex.quote(self.cname)}; "
-            f'ps_out=$(ps -eo pid=,ppid=,args=) || exit 1; printf "%s\\n" "$ps_out" | awk -v spid="$$" {shlex.quote(awk_ps)}; '
-            f'command -v docker >/dev/null 2>&1 && docker ps --format "{{{{.Names}}}}" 2>/dev/null | awk {shlex.quote(awk_dk)} || true'
+            "ps_out=$(ps -eo pid=,ppid=,args=) || exit 1; "
+            f'printf "%s\\n" "$ps_out" | awk -v spid="$$" {shlex.quote(awk_ps)} || exit 1; '
+            "if command -v docker >/dev/null 2>&1; then "
+            'names=$(docker ps --format "{{.Names}}") || exit 1; '
+            f'printf "%s\\n" "$names" | awk {shlex.quote(awk_dk)}; fi'
         )
-
-        def _def(n: str) -> tuple[bool, bool]:
-            r = self.run(n, sh, timeout=self.aux_timeout_s)
-            ok = r is not None and r.returncode == 0
-            return ("ACTIVE" in r.stdout.splitlines(), True) if ok else (False, False)
-
-        if not self.nodes:
-            self.last_node_active_state = {}
-            return False, True
-        targets = self.nodes if self.jump else [self.nodes[0]]
-        rows = _map_nodes(targets, _def)
-        if self.jump:
-            state = {}
-            for n, (a, ok) in zip(targets, rows, strict=True):
-                pa, pok = state.get(n, (False, True))
-                state[n] = (pa or bool(a), pok and bool(ok))
-            self.last_node_active_state = state
-        else:
-            a0, ok0 = bool(rows[0][0]), bool(rows[0][1])
-            self.last_node_active_state = {n: (a0, ok0) for n in self.nodes}
-        return any(a for a, _ in rows), all(ok for _, ok in rows)
+        res = self.run(node, sh, timeout=self.aux_timeout_s)
+        if res is None or res.returncode != 0:
+            return False, False
+        return "ACTIVE" in res.stdout.splitlines(), True
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -586,36 +585,19 @@ def main(argv: list[str] | None = None) -> int:
                 exit_code = EXIT_G11 if is_g11 else EXIT_G12
 
         devs, all_clean, dev_ok, all_healthy = ctx.probe_devices(probe_cmd)
-        dev_probe_ok = dict(ctx.last_node_probe_succeeded)
-        run_active, act_ok = ctx.probe_active(active_cmd) if args.probe_only else (False, True)
-        act_state = dict(ctx.last_node_active_state)
-        if act_state:
-            node_run_active: dict[str, bool] = {}
-            node_probe_ok: dict[str, bool] = {}
-            for n in nodes:
-                act_active_n, act_ok_n = act_state.get(n, (False, False))
-                node_run_active[n] = bool(act_active_n)
-                node_probe_ok[n] = bool(
-                    dev_probe_ok.get(n, False) and act_ok_n and not act_active_n
-                )
-            unclean_nodes = {
-                n
-                for n in nodes
-                if node_run_active.get(n) or not act_state.get(n, (False, False))[1]
-            }
-            if unclean_nodes:
-                for d in devs:
-                    if str(d.get("node_id") or "") in unclean_nodes:
-                        d["clean_verified"] = False
-                all_clean = False
-        else:
-            node_run_active = {n: False for n in nodes}
-            node_probe_ok = dict(dev_probe_ok)
-        probe_ok = bool(dev_probe_ok and all(dev_probe_ok.values()) and act_ok)
-        if args.probe_only:
-            if not probe_ok and gate_code is None:
-                gate_code, exit_code = "G12_POSTRUN_DEVICE_NOT_IDLE", EXIT_G12
-        elif not all_clean and gate_code is None:
+        run_active, act_ok = ctx.probe_active(active_cmd)
+        node_run_active, node_probe_ok = {}, {}
+        for n in nodes:
+            active, ok = ctx.last_node_active_state.get(n, (False, False))
+            node_run_active[n] = active
+            node_probe_ok[n] = ctx.last_node_probe_succeeded.get(n, False) and ok and not active
+        for device in devs:
+            if not node_probe_ok[device["node_id"]]:
+                device["clean_verified"] = False
+        all_clean = all_clean and all(node_probe_ok.values())
+        # A read-only probe can successfully observe a live run. Cleanup cannot release it.
+        probe_ok = dev_ok and act_ok
+        if gate_code is None and not (probe_ok if args.probe_only else all_clean):
             gate_code, exit_code = "G12_POSTRUN_DEVICE_NOT_IDLE", EXIT_G12
 
         receipt = {

@@ -1481,6 +1481,8 @@ def test_l3_s4_crash_and_auditor_reject_route_to_debug_fix(
         "recovered",
         "streaming",
         "phase",
+        "warmup_duration",
+        "warmup_cli",
     ],
 )
 def test_s4_measures_selected_deployment_and_workload(tmp_path: Path, change: str) -> None:
@@ -1494,9 +1496,8 @@ def test_s4_measures_selected_deployment_and_workload(tmp_path: Path, change: st
         "prompt_tokens_mean": fws["input_distribution"]["mean_isl"],
         "output_tokens_mean": fws["input_distribution"]["mean_osl"],
     }
-    h.sizing_plans = [
-        {"abba_export_kwargs": {"duration_s": 30}, "abba_a_export_kwargs": {"duration_s": 30}}
-    ]
+    dev = {"duration_s": 30, "warmup_request_count": 4}
+    h.sizing_plans = [{"abba_export_kwargs": dev, "abba_a_export_kwargs": dev}]
     backend, formal = hooks.backend_runner, hooks.formal_exec_fn
 
     async def agent(req: dict[str, Any]) -> Any:
@@ -1507,7 +1508,12 @@ def test_s4_measures_selected_deployment_and_workload(tmp_path: Path, change: st
             for trial in doc["trials"]:
                 raw = bundle / trial["client_raw_dir"] / "profile_export_aiperf.json"
                 data = read_json(raw)
-                data["input_config"]["datasets"] = [ds]
+                ic = data["input_config"]
+                ic["datasets"] = [ds]
+                ic["phases"][0]["grace_period"] = 30
+                ic["phases"].insert(
+                    0, {"kind": "warmup", "request_count": dev["warmup_request_count"]}
+                )
                 write_json(raw, data)
                 trial["raw_sha256"] = sha256_file(raw)
             write_json(path, doc)
@@ -1522,6 +1528,7 @@ def test_s4_measures_selected_deployment_and_workload(tmp_path: Path, change: st
             data = read_json(raw)
             ic = data["input_config"]
             ic["datasets"] = [ds]
+            ic["phases"][0]["grace_period"] = 180
             if change in {"length", "recovered"}:
                 ic["datasets"] = [ds | {"prompt_tokens_mean": 1024}]
             elif change == "dataset":
@@ -1533,6 +1540,10 @@ def test_s4_measures_selected_deployment_and_workload(tmp_path: Path, change: st
                 ).replace("--use-server-token-count", "--no-use-server-token-count")
             elif change == "phase":
                 ic["phases"][0]["type"] = "request_rate"
+            elif change == "warmup_duration":
+                ic["phases"].insert(0, {"kind": "warmup", "duration": 1})
+            elif change == "warmup_cli":
+                data["run_info"]["cli_command"] += " --warmup-duration 1"
             elif change == "generation":
                 ic["endpoint"] = {"extra": {"temperature": 0.9}}
             elif change == "missing":
@@ -1581,9 +1592,8 @@ def test_s4_measures_selected_deployment_and_workload(tmp_path: Path, change: st
         assert after["current_attempt"] == 2 and after["s2_mode"] == S2_MODE_DEBUG_FIX
         receipt = read_json(attempt / "failure_receipt.json")
         assert receipt["triggered_gate_id"] == G15_FORMAL_CONTRACT_VIOLATION
-        assert ("device count" if change == "device_count" else "workload") in receipt[
-            "error_summary"
-        ]
+        reason = "zero-cache" if change.startswith("warmup") else "workload"
+        assert ("device count" if change == "device_count" else reason) in receipt["error_summary"]
 
 
 @pytest.mark.parametrize(
