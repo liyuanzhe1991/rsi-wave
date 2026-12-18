@@ -1036,6 +1036,10 @@ def test_l1_case_spec_window_and_tolerance_g01(tmp_path: Path) -> None:
         ("tol_str", _tol("10.0")),
         ("tol_null", _tol(None)),
         ("fws_str", lambda d: d["benchmark"].__setitem__("formal_window_spec", "bad")),
+        ("zero_conflict", _fws("zero_cache_required", False)),
+        ("zero_not_bool", _fws("zero_cache_required", 1)),
+        ("native_blank", _fws("native_warmup_phase", " ")),
+        ("native_flag", _fws("native_warmup_phase", True)),
         ("cl_empty", _fws("concurrency_levels", [])),
         ("cl_null", _fws("concurrency_levels", None)),
         ("cl_scalar", _fws("concurrency_levels", 16)),
@@ -1070,6 +1074,18 @@ def test_l1_case_spec_window_and_tolerance_g01(tmp_path: Path) -> None:
         with pytest.raises(GateError) as exc:
             _load(f"bad_{label}", sp)
         assert exc.value.gate_code == G01_CASE_SPEC_INVALID and exc.value.exit_code == 10, label
+
+    for label, workload in (
+        ("scenario_mismatch", {"scenario": "other"}),
+        ("extra_warmup", {"phases": [{"kind": "warmup", "request_count": 3}]}),
+    ):
+        sp = build_case_spec(case_id=label)
+        sp["benchmark"]["formal_window_spec"].update(
+            native_warmup_phase="replay.warmup", workload=workload
+        )
+        with pytest.raises(GateError) as exc:
+            _load(label, sp)
+        assert exc.value.gate_code == G01_CASE_SPEC_INVALID
 
     for label, lit in (("nan", "NaN"), ("inf", "Infinity"), ("ninf", "-Infinity")):
         sp = build_case_spec(case_id=f"bad_{label}")

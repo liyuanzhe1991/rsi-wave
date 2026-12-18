@@ -1632,6 +1632,40 @@ def test_l3_s4_crash_and_auditor_reject_route_to_debug_fix(
             assert ls_after["active_failure_receipt"]["present"] is False
 
 
+def test_native_warmup_s4_recovery_keeps_original_measurement(tmp_path: Path) -> None:
+    h = FakeClusterHarness(tmp_path, case_id="native_recovery")
+    seed = h.build_seed_spec_file(duration_s=900)
+    spec = read_json(seed)
+    spec["benchmark"]["formal_window_spec"]["native_warmup_phase"] = "replay.warmup"
+    write_json(seed, spec)
+    daemon.run_s0_freeze(h.case_dir, seed, h.seal_root)
+    trial = {"warmup_request_count": 3, "native_warmup_phase": "replay.warmup", "duration_s": 900}
+    h.sizing_plans = [{"abba_export_kwargs": trial, "abba_a_export_kwargs": trial}]
+    hooks = h.make_daemon_hooks()
+    formal = hooks.formal_exec_fn
+
+    def interrupt_after_export(**kw: Any) -> Any:
+        assert kw["env"]["RSI_DISABLE_CLIENT_WARMUP"] == "0"
+        result = formal(**kw)
+        if kw["run_dir"].name == "s4_run":
+            raise _SimulatedInterrupt()
+        return result
+
+    hooks.formal_exec_fn = interrupt_after_export
+    with pytest.raises(_SimulatedInterrupt):
+        asyncio.run(
+            daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=4)
+        )
+    _restart_s4_daemon(h, hooks)
+    assert [r["is_y0"] for r in h.s4_formal_runs] == [True, False]
+    assert [t["arm"] for t in h.s3_trial_records] == list("ABBA")
+    assert [r["entry_type"] for r in read_jsonl(h.case_dir / "e2e_ledger.jsonl")] == [
+        "Y0_BASELINE",
+        "S4_FORMAL_PASS",
+    ]
+    assert read_json(h.case_dir / "node_leases.json") == {}
+
+
 @pytest.mark.parametrize(
     "change",
     [

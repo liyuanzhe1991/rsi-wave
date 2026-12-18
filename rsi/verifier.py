@@ -840,7 +840,7 @@ def check_pre_score_cache_zero(receipt: dict[str, Any] | None) -> list[str]:
     """Validate `pre_score_cache_zero.json` receipt for zero-cache formal runs."""
     if not isinstance(receipt, dict) or not receipt:
         return ["missing or empty pre_score_cache_zero.json receipt"]
-    bk = toks("ok zero_verified all_instances_idle cache_metric_observed")
+    bk = toks("ok flush_ok zero_verified all_instances_idle cache_metric_observed")
     v = [f"pre_score_cache_zero.{k}=False" for k in bk if receipt.get(k) is False]
     top_zero = False
     for pk in ("pre_score_max_cached_tokens", "cached_tokens"):
@@ -864,7 +864,7 @@ def check_pre_score_cache_zero(receipt: dict[str, Any] | None) -> list[str]:
             v.append(f"pre_score_cache_zero instance[{i}] not object")
             continue
         url = inst.get("url", f"instance[{i}]")
-        for k in ("ok", "is_idle", "cache_metric_observed"):
+        for k in ("ok", "flush_ok", "is_idle", "cache_metric_observed"):
             if inst.get(k) is False:
                 v.append(f"cache_zero {url} {k}=False")
         if not _num(ic := inst.get("cached_tokens")) or float(ic) != 0.0:
@@ -878,6 +878,50 @@ def check_pre_score_cache_zero(receipt: dict[str, Any] | None) -> list[str]:
                     if _num(st.get(sk)) and float(st[sk]) > 0.0:
                         v.append(f"cache_zero {url} {mn}.{sk}={st[sk]} > 0")
     return v
+
+
+def native_warmup_phase(spec: Mapping[str, Any]) -> str | None:
+    window = as_dict(as_dict(spec.get("benchmark")).get("formal_window_spec"))
+    return window.get("native_warmup_phase")
+
+
+def requires_zero_cache(spec: Mapping[str, Any]) -> bool:
+    bench = as_dict(spec.get("benchmark"))
+    for source in (
+        bench,
+        as_dict(bench.get("formal_window_spec")),
+        as_dict(bench.get("formal_window")),
+    ):
+        if isinstance(value := source.get("zero_cache_required"), bool):
+            return value
+    return bench.get("zero_cache_start") is not False
+
+
+def check_client_start(
+    spec: Mapping[str, Any], receipt: dict[str, Any] | None, invocation: dict[str, Any] | None
+) -> list[str]:
+    """Same pre-client boundary at launch and on replay, before any native warmup."""
+    zero = requires_zero_cache(spec)
+    disabled = native_warmup_phase(spec) is None
+    if not zero and disabled:
+        return []
+    errors = check_pre_score_cache_zero(receipt) if zero else []
+    inv = as_dict(invocation)
+    env = as_dict(inv.get("env"))
+    key = C.ENV_DISABLE_CLIENT_WARMUP
+    if not disabled:
+        if key not in env:
+            errors.append(f"missing run_invocation.env.{key} for native warmup")
+        if zero:
+            observed = _parse_iso_ts(as_dict(receipt).get("observed_at"))
+            invoked = _parse_iso_ts(inv.get("invoked_at"))
+            if observed is None or invoked is None or observed > invoked:
+                errors.append("pre_score_cache_zero.observed_at must precede client invocation")
+    if any(key in source and source[key] != str(int(disabled)) for source in (env, inv)):
+        errors.append(f"{key} disagrees with contract")
+    if inv.get("disable_client_warmup", disabled) is not disabled:
+        errors.append("run_invocation.disable_client_warmup disagrees with contract")
+    return errors
 
 
 def _exp_devs(spec: dict[str, Any]) -> int:
@@ -1519,8 +1563,20 @@ def _verify_export_workload(
         actual = parsed_wl if parsed_wl is not None else {}
     req_wl, spec_errs = _extract_contract_workload(spec)
     errs.extend(spec_errs)
+    native = native_warmup_phase(spec)
+    if native:
+        req_wl["scenario"] = spec["benchmark"]["scenario"]
+        if export.native_warmup_phase != native or export.warmup_request_count <= 0:
+            errs.append(f"{label} missing or inconsistent native warmup evidence for {native!r}")
+    elif trial is None and requires_zero_cache(spec):
+        if export.warmup_request_count != 0:
+            errs.append(f"zero-cache violated: warmup_request_count={export.warmup_request_count}")
+        for phase in actual.get("phases") or ():
+            if is_warmup_phase(phase) and (phase.get("duration") or phase.get("num_sessions")):
+                errs.append(f"zero-cache violated: configured warmup phase {phase!r}")
     observed = actual
-    if trial is not None:
+    # A scenario's declared profiling phase is part of the workload, even in ABBA.
+    if trial is not None and not native:
         req_wl = workload_without_window(req_wl)
         observed = workload_without_window(actual)
     for k, exp_val in req_wl.items():
@@ -1630,22 +1686,7 @@ def verify_formal_contract(
             bad = (dk == "duration" and not d_ok) or (dk == "requests" and not r_ok)
             if bad or (dk == "either" and not (d_ok or r_ok)):
                 v.append(f"window ({dk}) unmet: {export.duration_s:.2f}s/{obs_rc} < {dv:.2f}")
-    zc_b, zc_w = bench.get("zero_cache_required"), wcfg.get("zero_cache_required")
-    zcs = (zc_b, zc_w, bench.get("zero_cache_start"))
-    if next((x for x in zcs if isinstance(x, bool)), True) is not False:
-        if export.warmup_request_count != 0:
-            v.append(f"zero-cache violated: warmup_request_count={export.warmup_request_count}")
-        for phase in formal_wl.get("phases") or ():
-            if is_warmup_phase(phase) and (phase.get("duration") or phase.get("num_sessions")):
-                v.append(f"zero-cache violated: configured warmup phase {phase!r}")
-        if isinstance(run_invocation, dict):
-            env, rk = as_dict(run_invocation.get("env")), "RSI_DISABLE_CLIENT_WARMUP"
-            if rk in env or rk in run_invocation:
-                if str(env[rk] if rk in env else run_invocation[rk]) != "1":
-                    v.append(f"zero-cache violated: {rk} != '1'")
-            elif run_invocation.get("disable_client_warmup", True) is not True:
-                v.append("zero-cache violated: disable_client_warmup != True")
-        v.extend(check_pre_score_cache_zero(pre_score_cache_zero))
+    v.extend(check_client_start(spec, pre_score_cache_zero, run_invocation))
     ri_d = as_dict(run_invocation).get("physical_device_count")
     ri_i = ri_d if isinstance(ri_d, int) and not isinstance(ri_d, bool) else None
     rep_dev = reported_device_count if reported_device_count is not None else ri_i
@@ -3058,6 +3099,7 @@ def _evaluate_s3_selection_impl(
     ref_workload_rid = ""
     ref_warmup = 0
     prev_trial_ts: float | None = None
+    prev_invocation: float | None = None
 
     a_trials: list[dict[str, Any]] = []
     b_trials: list[dict[str, Any]] = []
@@ -3194,6 +3236,25 @@ def _evaluate_s3_selection_impl(
             ((lbl, tr), (f"{lbl}.metadata", exp_meta), (f"{lbl}.input_config", exp_ic))
         )
         trial_wl, wl_errs = _verify_export_workload(parsed, spec, trial=lbl)
+        invocation = {}
+        if native_warmup_phase(spec):
+            inv_path, zero_path = (
+                trial_dir / "run_invocation.json",
+                trial_dir / "pre_score_cache_zero.json",
+            )
+            if inv_path.is_symlink() or zero_path.is_symlink():
+                raise C.GateError(_G15, f"{lbl} client start receipts must not be symlinks")
+            invocation = as_dict(_load_obj(inv_path)[0])
+            receipt = as_dict(_load_obj(zero_path)[0])
+            if invocation.get("run_id") != rid:
+                wl_errs.append(f"{lbl} run_invocation.json does not identify trial {rid!r}")
+            wl_errs.extend(check_client_start(spec, receipt, invocation))
+            observed = _parse_iso_ts(receipt.get("observed_at"))
+            if prev_invocation is not None and observed is not None and observed <= prev_invocation:
+                wl_errs.append(
+                    f"{lbl} pre_score_cache_zero must follow the previous client invocation"
+                )
+            prev_invocation = _parse_iso_ts(invocation.get("invoked_at"))
         if wl_errs:
             raise C.GateError(_G15, "; ".join(wl_errs))
         if ref_workload is None:
@@ -3264,7 +3325,7 @@ def _evaluate_s3_selection_impl(
                 _G15, f"{lbl} raw export missing required SLA metrics: {'; '.join(missing_sla)}"
             )
 
-        ts_start_raw = tr.get("started_at") or tr.get("measured_at")
+        ts_start_raw = tr.get("started_at") or tr.get("measured_at") or invocation.get("invoked_at")
         ts_end_raw = tr.get("completed_at")
         ts_start = _parse_iso_ts(ts_start_raw)
         ts_end = _parse_iso_ts(ts_end_raw)

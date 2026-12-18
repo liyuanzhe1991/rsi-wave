@@ -24,7 +24,11 @@ from tests.conftest import (
     make_accuracy_records,
     write_jsonl,
 )
-from tests.fake_cluster_harness import write_aiperf_export, write_s3_trial
+from tests.fake_cluster_harness import (
+    write_aiperf_export,
+    write_pre_score_cache_zero,
+    write_s3_trial,
+)
 
 G13 = C.G13_ACTIVATION_PROOF_UNMET
 G14 = C.G14_ACCURACY_OR_TAU_FAILED
@@ -796,6 +800,44 @@ def test_s3_derives_workload_digest_and_checks_explicit_constraints(tmp_path: Pa
     window["workload_sha256"] = "f" * 64
     with pytest.raises(C.GateError, match="workload_sha256"):
         V.evaluate_s3_selection(*args)
+
+
+def test_s3_requires_independent_native_warmup_before_each_arm(tmp_path: Path) -> None:
+    spec = _base_spec(fws_extra={"native_warmup_phase": "replay.warmup"})
+    args = {
+        "native_warmup_phase": "replay.warmup",
+        "warmup_request_count": 4,
+        "scenario": spec["benchmark"]["scenario"],
+    }
+    trials = _make_abba_trials(tmp_path, extra_export_kwargs=args)
+    d = tmp_path / trials[-1]["client_raw_dir"]
+    inputs = (
+        tmp_path,
+        spec,
+        {"working_trunk": {"commit": DEFAULT_BASE_COMMIT}},
+        _rec_doc(),
+        {"trials": trials},
+        {"commit_sha": DEFAULT_CAND_COMMIT},
+    )
+    assert V.evaluate_s3_selection(*inputs)["ok"]
+    window = spec["benchmark"]["formal_window_spec"]
+    window["workload"] = {"phases": [{**SAMPLE_WORKLOAD["phases"][0], "duration": 900}]}
+    with pytest.raises(C.GateError, match="phases"):
+        V.evaluate_s3_selection(*inputs)
+    del window["workload"]
+    clean = json.loads((d / "pre_score_cache_zero.json").read_text())
+    first = tmp_path / trials[0]["client_raw_dir"] / "pre_score_cache_zero.json"
+    _wjson(d / "pre_score_cache_zero.json", json.loads(first.read_text()))
+    with pytest.raises(C.GateError, match="cache_zero"):
+        V.evaluate_s3_selection(*inputs)
+    write_pre_score_cache_zero(d / "pre_score_cache_zero.json", cached_tokens=9)
+    with pytest.raises(C.GateError, match="cache_zero"):
+        V.evaluate_s3_selection(*inputs)
+    _wjson(d / "pre_score_cache_zero.json", clean)
+    log = d / "logs/aiperf.log"
+    log.write_text(log.read_text().replace("replay.warmup", "manual"))
+    with pytest.raises(C.GateError, match="warmup"):
+        V.evaluate_s3_selection(*inputs)
 
 
 def test_s3_allows_short_dev_window_while_enforcing_contract_workload(

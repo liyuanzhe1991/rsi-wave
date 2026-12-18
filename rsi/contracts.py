@@ -329,6 +329,7 @@ class NormalizedBenchExport(SerializableMixin):
     error_rate: float
     client_bottleneck_suspected: bool
     unit_map: dict[str, str] = field(default_factory=dict)
+    native_warmup_phase: str | None = field(default=None, kw_only=True)
     workload: dict[str, Any] = field(default_factory=dict)
 
 
@@ -383,7 +384,8 @@ DELIVERABLE_SCHEMAS: dict[str, dict[str, Any]] = {
             "case_id": "str",
             "target": "dict (engine_repo_url, base_commit, node_count, devices_per_node, physical_device_count, allowed_nodes)",
             "benchmark": (
-                "dict (tool, scenario, formal_window_spec [optional concurrency_levels: "
+                "dict (tool, scenario, formal_window_spec [optional zero_cache_required: bool, "
+                "native_warmup_phase: str (scenario-generated, before profiling), concurrency_levels: "
                 "non-empty list[int >0], workload: non-empty dict (e.g. datasets, endpoint_type, "
                 "fixed_schedule, extra_inputs, random_seed), streaming: bool, "
                 "token_count_source: 'server'|'client'], sla_tiers)"

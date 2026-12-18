@@ -312,12 +312,13 @@
     const wlParts = [];
     if (bm.tool) wlParts.push(bm.tool);
     if (bm.scenario || bm.dataset || bm.dataset_name) wlParts.push(bm.scenario || bm.dataset || bm.dataset_name);
-    const durS = fws.duration_or_request_count || fws.min_duration_s;
-    if (durS) wlParts.push(`${durS}s 窗`);
+    const durS = fws.duration_s || fws.min_duration_s || fws.duration_or_request_count;
     if (Array.isArray(fws.concurrency_levels) && fws.concurrency_levels.length) {
       wlParts.push(`C=[${fws.concurrency_levels.join(",")}]`);
     }
-    if (bm.zero_cache_required === true || fws.zero_cache_required === true) wlParts.push("零缓存");
+    if (bm.zero_cache_required === true || fws.zero_cache_required === true) wlParts.push("启动前清零");
+    if (fws.native_warmup_phase) wlParts.push(`原生预热 ${fws.native_warmup_phase}`);
+    if (durS) wlParts.push(`计分 ${durS}s`);
 
     const baseParts = [];
     if (modelId) baseParts.push(modelId);

@@ -169,6 +169,8 @@ class _Ctx:
         dkw = {_SKW.get(k, k): v for k, v in kw.items()}
         dkw.setdefault("s2_mode", self.ls.get("s2_mode"))
         dkw.setdefault("round_intent", self.ls.get("round_intent"))
+        if role == C.ROLE_E2E and self.stage == C.S1_PREPARE:
+            dkw["disable_client_warmup"] = V.native_warmup_phase(self.spec or {}) is None
         if role in _CL_ROLES:
             defs = {"worktree": self.wt, "allowed_nodes": self.nodes}
             if nodes := dkw.get("allowed_nodes", self.nodes):
@@ -1114,21 +1116,6 @@ def _cache_probe_config(
     return flush_paths, metrics_path, metric_keys
 
 
-def _spec_requires_zero_cache(spec: dict[str, Any] | None) -> bool:
-    if not isinstance(spec, dict):
-        return True
-    b = spec.get("benchmark") if isinstance(spec.get("benchmark"), dict) else {}
-    ws = b.get("formal_window_spec") if isinstance(b.get("formal_window_spec"), dict) else {}
-    w = b.get("formal_window") if isinstance(b.get("formal_window"), dict) else {}
-    cands = (
-        b.get("zero_cache_required"),
-        ws.get("zero_cache_required"),
-        w.get("zero_cache_required"),
-        b.get("zero_cache_start"),
-    )
-    return next((v for v in cands if isinstance(v, bool)), True)
-
-
 def _formal_script_timeout_s(spec: dict[str, Any] | None) -> float:
     if (ev := _ffloat(os.environ.get("RSI_FORMAL_TIMEOUT_S"))) is not None and ev > 0:
         return ev
@@ -1249,9 +1236,13 @@ def _flush_and_probe_sync(
     cok = bool(endpoints) and ao and bool(obs)
     mc = (int(m) if (m := max(obs)).is_integer() else m) if cok else None
     zok = bool(endpoints) and aok and af and ai and cok and mc is not None and float(mc) == 0.0
-    out: dict[str, Any] = {"ok": zok, "observed_at": _now(), "flush_requested": True}
+    out: dict[str, Any] = {
+        "ok": zok,
+        "observed_at": datetime.now(UTC).isoformat(),
+        "flush_requested": True,
+    }
     out |= {"flush_ok": af, "cache_metric_observed": cok, "pre_score_max_cached_tokens": mc}
-    out |= {"all_instances_idle": ai, "zero_verified": zok, "disable_client_warmup": True}
+    out |= {"all_instances_idle": ai, "zero_verified": zok}
     return out | {"instances": insts}
 
 
@@ -1399,19 +1390,23 @@ async def _default_formal_script_runner(
                 cache_metric_keys=mkeys,
             ),
         )
-    if _spec_requires_zero_cache(spec) and (
-        zcv := V.check_pre_score_cache_zero(_rjson(cz) if cz.exists() else None)
-    ):
-        msg = f"Pre-score zero-cache check failed before client launch: {'; '.join(zcv)}"
-        raise C.GateError(_G15, msg, data={"cache_zero_path": str(cz), "violations": zcv})
     check_stop_state(case_dir)
     inv: dict[str, Any] = {"run_id": run_id, "case_id": case_dir.name, "commit_c": commit_c}
     inv |= {"physical_device_count": rt_pdc, "used_gpus": rt_pdc}
     if "used_nodes" in meta:
         inv["used_nodes"] = meta["used_nodes"]
     inv |= {"script": str(bench_script.relative_to(case_dir))}
-    inv |= {"locked_operating_point": lop, "disable_client_warmup": True}
-    inv |= {"env": {k: eff_fenv[k] for k in sorted(eff_fenv)}, "invoked_at": _now()}
+    inv |= {
+        "locked_operating_point": lop,
+        "disable_client_warmup": eff_fenv[C.ENV_DISABLE_CLIENT_WARMUP] == "1",
+    }
+    inv |= {
+        "env": {k: eff_fenv[k] for k in sorted(eff_fenv)},
+        "invoked_at": datetime.now(UTC).isoformat(),
+    }
+    if errors := V.check_client_start(spec, _rjson(cz), inv):
+        msg = f"Pre-score zero-cache check failed before client launch: {'; '.join(errors)}"
+        raise C.GateError(_G15, msg, data={"cache_zero_path": str(cz), "violations": errors})
     _wjson(run_dir / "run_invocation.json", inv)
     await _run_script_to_logs(
         bench_script, "client_bench", elog, penv, timeout_s, case_dir=case_dir
@@ -1527,7 +1522,8 @@ async def _execute_six_step_formal_run(
     ekw = {"case_id": case_dir.name, "role": C.ROLE_E2E, "tier": C.ROLE_TIERS[C.ROLE_E2E]}
     task_id = _formal_task_id(run_id, round_id)
     ekw |= {"task_id": task_id, "allowed_nodes": anodes, "run_id": run_id}
-    ekw |= {"engine_log_dir": elog, "client_raw_dir": craw, "disable_client_warmup": True}
+    ekw |= {"engine_log_dir": elog, "client_raw_dir": craw}
+    ekw["disable_client_warmup"] = V.native_warmup_phase(spec) is None
     fenv = AR.build_agent_env(**ekw)
 
     ctx = _Ctx(

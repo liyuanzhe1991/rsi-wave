@@ -33,7 +33,7 @@
 
 ### 总纲五：真实性评测与零缓存正式验收底线
 1. 任何优化点进入合流前必须提供可验证的 `activation_proof`（`G13_ACTIVATION_PROOF_UNMET`）及配对题库非逐元素精度校验（`G14_ACCURACY_OR_TAU_FAILED`）。
-2. `S3_INTEGRATE` 先合流并过激活与完整精度，再由 `sizing` 针对实际合流版本冻结预判；`e2e` 仅提交有序 `trials` 与 `s3_bundle/client_raw/` 独立可核对原件，由 Python 按合同冻结容差与 SLA 决定直采或仅补测 `remaining_grid` 窄扫并锁定 `handoff_manifest.json.locked_operating_point`。`S4_FORMAL` 由纯 Python 微内核直接复用该唯一锁点执行 6 步零缓存正式压测，显式注入 `RSI_DISABLE_CLIENT_WARMUP=1` 禁止客户端预热缓存（`G15_FORMAL_CONTRACT_VIOLATION`），并由零记忆 `auditor` 在 `AWAITING_AUDIT` 独立盲审签章（`G16_AUDITOR_REJECTED`）后，方可追加写入全局真账 `cases/<case_id>/e2e_ledger.jsonl`。
+2. `S3_INTEGRATE` 先合流并过激活与完整精度，再由 `sizing` 针对实际合流版本冻结预判；`e2e` 仅提交有序 `trials` 与 `s3_bundle/client_raw/` 独立可核对原件，由 Python 按合同冻结容差与 SLA 决定直采或仅补测 `remaining_grid` 窄扫并锁定 `handoff_manifest.json.locked_operating_point`。`S4_FORMAL` 由纯 Python 微内核直接复用该唯一锁点执行 6 步正式压测。`zero_cache_required` 约束客户端启动前的缓存；默认 `RSI_DISABLE_CLIENT_WARMUP=1`，仅在 `benchmark.formal_window_spec.native_warmup_phase` 指定时由场景自行预热并保留缓存。`Y0`、该场景的每次 `S3` 试次与 `S4` 均独立核验，禁止外加预热或将预热计分（`G15_FORMAL_CONTRACT_VIOLATION`），并由零记忆 `auditor` 在 `AWAITING_AUDIT` 独立盲审签章（`G16_AUDITOR_REJECTED`）后，方可追加写入全局真账 `cases/<case_id>/e2e_ledger.jsonl`。
 
 ---
 

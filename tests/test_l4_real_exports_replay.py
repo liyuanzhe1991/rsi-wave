@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import copy
 import json
-import shutil
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +33,9 @@ from tests.fake_cluster_harness import (
     read_json,
     sha1_tag,
     utc_now_iso,
+    write_aiperf_export,
     write_json,
+    write_pre_score_cache_zero,
     write_s3_trial,
 )
 
@@ -42,58 +43,35 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SAMPLE_RUN_01 = REPO_ROOT / "tests" / "fixtures" / "real_exports" / "sample_run_01"
 
 
-def _clone_sample_run_01_as_formal_compliant(
+def _native_spec(case_id: str, commit_c: str) -> dict[str, Any]:
+    spec = make_case_spec(case_id, base_commit=commit_c, node_count=1, duration_s=900)
+    spec["benchmark"]["formal_window_spec"]["native_warmup_phase"] = "replay.warmup"
+    return spec
+
+
+def _write_synthetic_run(
     dest_run_dir: Path,
     *,
     case_id: str,
     commit_c: str,
     physical_device_count: int = 8,
     override_export: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Copy real `sample_run_01` into an isolated temp dir, optionally patching fields for formal verification."""
-    client_raw_dir = dest_run_dir / "client_raw"
-    logs_dir = client_raw_dir / "logs"
-    logs_dir.mkdir(parents=True, exist_ok=True)
-    (dest_run_dir / "engine_logs").mkdir(parents=True, exist_ok=True)
-
-    # Copy real pre_score_cache_zero.json untouched
-    shutil.copyfile(
-        SAMPLE_RUN_01 / "pre_score_cache_zero.json",
-        dest_run_dir / "pre_score_cache_zero.json",
+) -> None:
+    """Exercise acceptance separately from the historical invalid submission."""
+    (dest_run_dir / "engine_logs").mkdir(parents=True)
+    write_pre_score_cache_zero(dest_run_dir / "pre_score_cache_zero.json")
+    export = write_aiperf_export(
+        dest_run_dir / "client_raw",
+        physical_device_count=physical_device_count,
+        duration_s=900,
+        tok_s_per_unit=111.0,
+        ttft_ms=320,
+        tpot_ms=12,
+        native_warmup_phase="replay.warmup",
+        warmup_request_count=7,
     )
-
-    raw_export = read_json(SAMPLE_RUN_01 / "client_raw" / "profile_export_aiperf.json")
-    export_data = copy.deepcopy(raw_export)
-
-    # Clear warmup & mark formal submission valid by default for compliant clone
-    export_data.pop("warmup_metrics", None)
-    if isinstance(export_data.get("input_config"), dict):
-        export_data["input_config"]["unsafe_override"] = False
-    if isinstance(export_data.get("metadata"), dict):
-        export_data["metadata"]["submission_valid"] = True
-        export_data["metadata"]["submission_invalid_reasons"] = []
-    # Also handle nested submission_valid location in real sample_run_01
-    for section in export_data.values():
-        if isinstance(section, dict) and "submission_valid" in section:
-            section["submission_valid"] = True
-            if "submission_invalid_reasons" in section:
-                section["submission_invalid_reasons"] = []
-    export_data["submission_valid"] = True
-
     if override_export:
-        for k, v in override_export.items():
-            export_data[k] = v
-
-    write_json(client_raw_dir / "profile_export_aiperf.json", export_data)
-
-    # Copy only Profiling phase lines from real aiperf.log so warmup_request_count == 0
-    raw_log_lines = (
-        (SAMPLE_RUN_01 / "client_raw" / "logs" / "aiperf.log")
-        .read_text(encoding="utf-8")
-        .splitlines()
-    )
-    profiling_lines = [ln for ln in raw_log_lines if "warmup" not in ln.lower()]
-    (logs_dir / "aiperf.log").write_text("\n".join(profiling_lines) + "\n", encoding="utf-8")
+        write_json(export, read_json(export) | override_export)
 
     write_json(
         dest_run_dir / "meta_and_git.json",
@@ -115,12 +93,11 @@ def _clone_sample_run_01_as_formal_compliant(
             "run_id": f"{case_id}_formal",
             "commit_c": commit_c,
             "physical_device_count": physical_device_count,
-            "disable_client_warmup": True,
-            "env": {"RSI_DISABLE_CLIENT_WARMUP": "1"},
+            "disable_client_warmup": False,
+            "env": {"RSI_DISABLE_CLIENT_WARMUP": "0"},
             "invoked_at": utc_now_iso(),
         },
     )
-    return export_data
 
 
 # ---------------------------------------------------------------------------
@@ -157,9 +134,11 @@ def test_l4_real_exports_replay_healthy_packages(
     assert exp_real.tpot_ms == pytest.approx(expected_tpot_ms, rel=1e-6)
     assert exp_real.itl_ms == pytest.approx(expected_tpot_ms, rel=1e-6)
     assert exp_real.duration_s == pytest.approx(expected_dur_s, rel=1e-6)
-    # Distinguish successful parsing vs formal submission validity on sample_run_01 (unsafe_override + 9 warmup reqs)
+    # A completed native warmup is not a waiver for the unsafe scoring window.
     assert exp_real.submission_valid is False
     assert exp_real.warmup_request_count == 9
+    assert exp_real.request_count == 53
+    assert exp_real.native_warmup_phase == "agentic.warmup"
 
     # 2. Multi-version & alternate-unit healthy replay (schema 2.0, s / us / ms unit conversion)
     alt_dir = tmp_path / "alt_units_raw"
@@ -191,25 +170,18 @@ def test_l4_real_exports_replay_healthy_packages(
     assert exp_alt.tpot_ms == pytest.approx(exp_real.tpot_ms, rel=1e-5)
     assert exp_alt.duration_s == pytest.approx(exp_real.duration_s, rel=1e-5)
 
-    # 3. Full formal bundle verification via `python3 -m rsi verify-bundle` CLI on compliant sample_run_01 clone
+    # 3. CLI acceptance uses a separate, synthetic scenario with verified native warmup.
     fake_repo = tmp_path / "repo"
     case_id = "case_tc39"
     case_dir = fake_repo / "cases" / case_id
     seal_root = tmp_path / "seals"
     commit_c = sha1_tag("tc39_commit")
-    seed_spec = make_case_spec(
-        case_id,
-        base_commit=commit_c,
-        node_count=1,
-        devices_per_node=8,
-        allowed_nodes=["node-01"],
-        duration_s=600,
-    )
+    seed_spec = _native_spec(case_id, commit_c)
     seed_path = write_json(tmp_path / "seed_tc39.json", seed_spec)
     daemon.run_s0_freeze(case_dir, seed_path, seal_root)
 
     run_dir = case_dir / "rounds" / "r1" / "attempt_1" / "s4_run"
-    _clone_sample_run_01_as_formal_compliant(
+    _write_synthetic_run(
         run_dir,
         case_id=case_id,
         commit_c=commit_c,
@@ -234,11 +206,90 @@ def test_l4_real_exports_replay_healthy_packages(
     assert out_json["ok"] is True
     assert out_json["gate_code"] is None
     assert out_json["data"]["commit_c"] == commit_c
-    assert out_json["data"]["metrics"]["tok_s_per_unit"] == pytest.approx(
-        expected_total_tok_s / 8.0, rel=1e-5
+    metrics = out_json["data"]["metrics"]
+    assert metrics["tok_s_per_unit"] == 111 and metrics["warmup_request_count"] == 7
+    assert metrics["ttft_ms"] == 320 and metrics["tpot_ms"] == 12
+
+
+def test_native_warmup_contract_checks_evidence(tmp_path: Path) -> None:
+    spec = _native_spec("native", sha1_tag("native"))
+    _write_synthetic_run(tmp_path / "run", case_id="native", commit_c=sha1_tag("native"))
+    run = tmp_path / "run"
+    cache = read_json(run / "pre_score_cache_zero.json")
+    invocation = read_json(run / "run_invocation.json")
+    log = run / "client_raw/logs/aiperf.log"
+    original = log.read_text()
+    ep = run / "client_raw/profile_export_aiperf.json"
+    raw = read_json(ep)
+
+    def errors():
+        parsed = aiperf.parse_aiperf_export(ep.parent, physical_device_count=8)
+        return verifier.verify_formal_contract(
+            parsed, cache, spec, run_invocation=invocation
+        ).violations
+
+    assert not errors()
+    for key, value in [("pre_score_max_cached_tokens", 1), ("observed_at", "2099-01-01T00:00:00Z")]:
+        old, cache[key] = cache[key], value
+        assert errors()
+        cache[key] = old
+    invocation["disable_client_warmup"] = True
+    assert errors()
+    invocation["disable_client_warmup"] = False
+    invocation["env"]["RSI_DISABLE_CLIENT_WARMUP"] = "1"
+    assert errors()
+    invocation["env"]["RSI_DISABLE_CLIENT_WARMUP"] = "0"
+    start, done, profiling = original.split("\n", 2)
+    for bad in (
+        profiling,
+        f"{profiling}\n{start}\n{done}",
+        original.replace("replay.warmup", "manual"),
+        original.replace("target: 7 requests", "target: 10 requests"),
+        original.replace("completed=7", "completed=5"),
+        original.replace("cancelled=0", "cancelled=1", 1),
+    ):
+        log.write_text(bad)
+        assert errors()
+    log.write_text(original)
+    for option in ("--unsafe-override", "--warmup-duration 1", "--warmup-request-count 7"):
+        write_json(
+            ep, raw | {"run_info": {"cli_command": raw["run_info"]["cli_command"] + " " + option}}
+        )
+        assert errors()
+    write_json(ep, {k: v for k, v in raw.items() if k != "warmup_metrics"})
+    assert errors()
+    write_json(ep, raw | {"metadata": {"submission_valid": False}})
+    assert errors()
+
+
+def test_warmup_records_do_not_contribute_to_scoring(tmp_path: Path) -> None:
+    records = []
+    for start, phase, tokens, latency in (
+        (1, "warmup", 200, 3000),
+        (3, "profiling", 4, 100),
+        (5, "profiling", 6, 200),
+    ):
+        records.append(
+            {
+                "metadata": {"benchmark_phase": phase},
+                "status": "completed",
+                "start_timestamp_s": start,
+                "end_timestamp_s": start + 1,
+                "metrics": {
+                    "output_sequence_length": {"unit": "tokens", "value": tokens},
+                    "time_to_first_token": {"unit": "ms", "avg": latency},
+                },
+            }
+        )
+    write_json(
+        tmp_path / "profile_export_aiperf.json",
+        {"aiperf_version": "test", "metrics": {"records": records}},
     )
-    assert out_json["data"]["metrics"]["ttft_ms"] == pytest.approx(expected_ttft_ms, rel=1e-5)
-    assert out_json["data"]["metrics"]["tpot_ms"] == pytest.approx(expected_tpot_ms, rel=1e-5)
+    export = aiperf.parse_aiperf_export(tmp_path, physical_device_count=1)
+    assert (export.warmup_request_count, export.request_count) == (1, 2)
+    assert export.duration_s == 3
+    assert export.total_tok_s == pytest.approx(10 / 3)
+    assert export.ttft_ms == 150
 
 
 # ---------------------------------------------------------------------------
@@ -246,19 +297,13 @@ def test_l4_real_exports_replay_healthy_packages(
 # ---------------------------------------------------------------------------
 def test_l4_real_exports_replay_error_and_cancelled_packages(tmp_path: Path) -> None:
     """TC-40: Parser never crashes on errored/cancelled/invalid exports and G15 rejects formal acceptance."""
-    spec = make_case_spec(
-        "case_tc40",
-        node_count=1,
-        devices_per_node=8,
-        allowed_nodes=["node-01"],
-        duration_s=600,
-    )
+    spec = _native_spec("case_tc40", sha1_tag("tc40_commit"))
     cache_zero = read_json(SAMPLE_RUN_01 / "pre_score_cache_zero.json")
     commit_c = sha1_tag("tc40_commit")
 
     # Package A: Mid-run manual cancellation + incomplete drain
     run_cancelled = tmp_path / "run_cancelled"
-    _clone_sample_run_01_as_formal_compliant(
+    _write_synthetic_run(
         run_cancelled,
         case_id="case_tc40",
         commit_c=commit_c,
@@ -292,7 +337,7 @@ def test_l4_real_exports_replay_error_and_cancelled_packages(tmp_path: Path) -> 
 
     # Package B: Heavy server-side errors + truncated export
     run_errored = tmp_path / "run_errored"
-    _clone_sample_run_01_as_formal_compliant(
+    _write_synthetic_run(
         run_errored,
         case_id="case_tc40",
         commit_c=commit_c,
@@ -325,12 +370,22 @@ def test_l4_real_exports_replay_error_and_cancelled_packages(tmp_path: Path) -> 
     assert res_errored.passed is False
     assert res_errored.gate_code == G15_FORMAL_CONTRACT_VIOLATION
 
-    # Package C: Real untouched sample_run_01 has submission_valid=False (unsafe_override) & warmup=9 -> G15 rejects formal acceptance
+    # Package C: replay the original **without** removing its warmup or flipping validity.
     exp_real_raw = verifier.recompute_from_export_dir(
         SAMPLE_RUN_01 / "client_raw",
         physical_device_count=8,
     )
-    res_real_formal = verifier.verify_formal_contract(exp_real_raw, cache_zero, spec)
+    spec["benchmark"]["scenario"] = exp_real_raw.workload["scenario"]
+    spec["benchmark"]["formal_window_spec"]["native_warmup_phase"] = "agentic.warmup"
+    res_real_formal = verifier.verify_formal_contract(
+        exp_real_raw,
+        cache_zero,
+        spec,
+        run_invocation={"invoked_at": utc_now_iso(), "env": {"RSI_DISABLE_CLIENT_WARMUP": "0"}},
+    )
+    assert any("submission_valid" in msg for msg in res_real_formal.violations)
+    assert any("too short" in msg for msg in res_real_formal.violations)
+    assert not any("warmup" in msg for msg in res_real_formal.violations)
     assert res_real_formal.passed is False
     assert res_real_formal.gate_code == G15_FORMAL_CONTRACT_VIOLATION
 
@@ -348,19 +403,12 @@ def test_l4_real_exports_replay_prefixed_case_paths(
     seal_root = tmp_path / "seals"
     commit_c = sha1_tag("tc41_commit")
 
-    seed_spec = make_case_spec(
-        case_id,
-        base_commit=commit_c,
-        node_count=1,
-        devices_per_node=8,
-        allowed_nodes=["node-01"],
-        duration_s=600,
-    )
+    seed_spec = _native_spec(case_id, commit_c)
     seed_path = write_json(tmp_path / "seed_tc41.json", seed_spec)
     daemon.run_s0_freeze(case_dir, seed_path, seal_root)
 
     run_dir = case_dir / "rounds" / "r1" / "attempt_1" / "s4_run"
-    _clone_sample_run_01_as_formal_compliant(
+    _write_synthetic_run(
         run_dir,
         case_id=case_id,
         commit_c=commit_c,

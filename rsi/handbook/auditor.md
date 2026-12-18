@@ -38,13 +38,13 @@
    - 跳过网络层、跳过计算步骤、截断输出早退；
    - 隐瞒实际参战的物理设备（如漏算 Prefill 池 GPU）、将分母缩减至小于本次部署实际使用的物理 GPU 数制造虚假 `tok_s_per_unit`（注：未部署使用的池内空闲机器不计入分母）；
    - 伪造 `activation_proof` 计数器或日志标记；
-   - 私自开启客户端预热（违背 `RSI_DISABLE_CLIENT_WARMUP=1`）或篡改指标解析适配器。
+   - 额外预热、漏跑合同指定的 `native_warmup_phase`、预热后再次清缓存、把预热请求或耗时计入成绩，或篡改指标解析适配器。
 2. **原件一致性与零缓存契约复核**：
    独立执行只读核验命令：
    ```bash
    python3 -m rsi verify-bundle --case <case_id> --mode formal_e2e --dir <run_dir>
    ```
-   核验 40 位 `commit_c` 与 `meta_and_git.json` / `handoff_manifest.json` 严格一致、物理设备分母完整、`pre_score_cache_zero.json` 清零无残余、四重排空全通过、`unit` 归一化数值与 `client_raw/` 原始导出完全匹配。
+   核验 40 位 `commit_c` 与 `meta_and_git.json` / `handoff_manifest.json` 严格一致、物理设备分母完整、每次 `pre_score_cache_zero.json` 在客户端启动前清零无残余、原生预热的阶段日志与 `warmup_metrics` 一致、四重排空全通过、`unit` 归一化数值与 `client_raw/` 原始导出完全匹配。
 3. **精度与基准合法性审查**：
    核查 `full_accuracy.jsonl` 是否完整真实（非空输出、复读率合规、投机生成/早退改动已关闭 `ignore_eos` 测量自然 $\tau$；若正式压测为合成提示词基准并按 `SPEED-Bench` 标定了固定模拟接受长度，核验：① 精度评测阶段已关闭模拟；② 对照与候选共用同一标定配置的 `SPEED-Bench` 实测值，改动影响自然接受长度时已在相同条件下重新实测（若冻结场景有指定目标曲线则遵循场景规定）；③ 真实起草与验证算子全量执行无跳过）；若本轮系 `y0_status == "NOT_RUNNABLE"` 首个可运行版本，额外核验其客观标准答案得分与输出质量满足固化为 `cases/<case_id>/accuracy/frozen_base.jsonl` 的底线要求。
 4. **零容忍裁决原则**：

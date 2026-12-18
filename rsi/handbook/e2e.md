@@ -42,17 +42,17 @@
    - **② `Y0` 原装基线不要求满足目标 SLA 阈值**：哪怕 `TPOT/TTFT` 超出严苛 SLA 红线，也必须作为 `RUNNABLE` 如实测出基线成绩（微内核会自动标注 `sla_satisfied: false` 且 `best_champion: null`）；冷启动时在本案超时预算内轮询 `/metrics` 确认就绪与空闲。
    - 编写幂等读取 10 个规范 `RSI_*` 环境变量的 `y0_bundle/engine_launch.sh` 与 `y0_bundle/client_bench.sh`：
      - **`RSI_HEALTH_ENDPOINTS_FILE` 强制交付契约**：`engine_launch.sh` 拉起全部服务端实例并轮询健康就绪后，必须将所有实例的基础 HTTP URL 列表以 JSON 数组格式写入环境变量 `"$RSI_HEALTH_ENDPOINTS_FILE"` 指向的文件路径，且各实例需暴露缓存清零接口（`/reset_cache` 或 `/flush_cache`）与指标接口（`/metrics`，返回包含 `cached_tokens` 等缓存计数指标），供 `daemon` 在启动 `client_bench.sh` 之前执行实测清零与零缓存核验（严禁提前伪造 `pre_score_cache_zero.json`）。
-     - **`RSI_DISABLE_CLIENT_WARMUP` 响应契约**：`client_bench.sh` 必须严格响应 `RSI_DISABLE_CLIENT_WARMUP=1` 关闭客户端内置预热，并将完整原始导出写入 `RSI_CLIENT_RAW_DIR`。
+     - **正式客户端**：先按 `benchmark.formal_window_spec` 核对实际场景、数据集、随机种子、生成参数和计分阶段，不得用同名数据集代替场景。`RSI_DISABLE_CLIENT_WARMUP=1` 禁止预热；合同指定 `native_warmup_phase` 时为 `0`，只运行场景本身，不额外传预热选项，不用 `--unsafe-override`。保留从原生预热到计分的缓存；只计 `profiling`，排空后将原始汇总、逐请求导出和含阶段起止的日志写入 `RSI_CLIENT_RAW_DIR`。
 3. **题库锁定、单次冷启动 `Y0` 闭合与设备归零**：
    - 锁定 `cases/<case_id>/accuracy_subset_lock.json`；
-   - **单次冷启动高效闭合规程（免除大模型二次重启）**：当原装零改码可运行时（无需 `boot_fix`），可在**同一次服务驻留周期**内依次完成：① 采集 `cases/<case_id>/accuracy/frozen_base.jsonl` → ② 调用服务端清缓存接口（`/flush_cache` 或 `/reset_cache`）并实测 `/metrics` 确认缓存严格归 `0`，如实写入 `cases/<case_id>/y0_run/pre_score_cache_zero.json` → ③ 以 `RSI_DISABLE_CLIENT_WARMUP=1`（严格关闭客户端预热，参数写法见 `docs/tools/aiperf.md` 第 6 节）在同一服务实例上完成正式窗口 `Y0` 测量，落盘合规的 `y0_run/{meta_and_git.json, run_invocation.json, client_raw/}` 及可复现的 `y0_bundle/{handoff_manifest.json, engine_launch.sh, client_bench.sh}` → ④ 通过 `tools/managed_cluster_exec.py` 回收日志并清场验设备 `0 MiB`（`daemon` 验真 `y0_run/` 合规后将直接采信入账，不再二次冷启动大模型；若实施了 `boot_fix`，则只交付 `y0_bundle/` 与 `frozen_base.jsonl`，待零记忆 `auditor` 签章后再执行正式 `Y0`）。
+   - **单次冷启动**：原装可运行时，在同一服务上采集 `accuracy/frozen_base.jsonl`，再按合同清缓存，实测各实例空闲且缓存归零并写 `y0_run/pre_score_cache_zero.json`。在 `y0_run/run_invocation.json` 记录 `invoked_at` 与实际 `env.RSI_DISABLE_CLIENT_WARMUP` 后，启动一次正式客户端（见 `docs/tools/aiperf.md` 第 6 节）。交齐可复现的 `y0_bundle/` 与 `y0_run/`，通过 `tools/managed_cluster_exec.py` 回收日志、清场验 `0 MiB`。若实施了 `boot_fix`，只交付 `y0_bundle/` 与冻结精度，等独立审核通过再由控制面发压。
    - 单次冷启动时，`meta_and_git.json` 与 `run_invocation.json` 均写入本案 `case_id`、同一 `run_id` 和与 `handoff_manifest.json.commit_sha` 一致的 `commit_c`。在启动正式客户端前落盘 `run_invocation.json`。清场后由控制面验收原件，不能因会话中断而重发。
 
 ### 3.2 `S3_INTEGRATE` 合流、验证与独立可核对 `trials` 实测
 1. **合流与标准化脚本组装**：
    在独立合流工作树中按 `wave_manifest.json` 逐任务终态为 `APPROVED_FOR_S3` 的核准集合，按已核验的 `result_commit_sha` 合并补丁与互斥 `launch_delta.json`（不以工作树当前 HEAD 代替），生成完整 40 位 `commit_c`（显式写入 `s3_bundle/handoff_manifest.json.commit_sha`，严禁以 `base_trunk` 顶替），编写幂等读取 10 个规范 `RSI_*` 环境变量的 `s3_bundle/engine_launch.sh` 与 `s3_bundle/client_bench.sh`：
    - **`RSI_HEALTH_ENDPOINTS_FILE` 强制交付契约**：同 3.1，写入所有实例基础 HTTP URL 的 JSON 数组并暴露清零与 `/metrics` 接口；
-   - **运行点交接**：合流时尚未选点，不在脚本中固定并发或分池。正式运行时读取 `RSI_LOCKED_CONCURRENCY` 和 `RSI_LOCKED_POOL_CONFIG_JSON`，将实际生效配置写入 `RSI_EFFECTIVE_CONFIG_FILE`。`client_bench.sh` 按 3.1 的禁预热和原件归档要求执行。
+   - **运行点交接**：合流时尚未选点，不在脚本中固定并发或分池。正式运行时读取 `RSI_LOCKED_CONCURRENCY` 和 `RSI_LOCKED_POOL_CONFIG_JSON`，将实际生效配置写入 `RSI_EFFECTIVE_CONFIG_FILE`。`client_bench.sh` 按 3.1 的场景与原件归档要求执行。
 2. **`activation_proof` 集成复核**：
    拉起合流服务，逐一核验全部合流任务的 `activation_proof` 在集成态同时命中且 `forbidden_fallbacks` 零触发（任一项未命中立即触发 `G13_ACTIVATION_PROOF_UNMET` 并转入失败收口）。
 3. **完整题库精度校验**：
@@ -60,7 +60,8 @@
    - 当 `loop_state.y0_status == "NOT_RUNNABLE"` 且尚未建立 `frozen_base.jsonl` 时，按 `accuracy_subset_lock.json` 客观标准答案（Gold Labels）、最小解码长度与 `zlib` 复读率上限验收；
    - 当 `frozen_base.jsonl` 已存在时，与 `accuracy/frozen_base.jsonl` 执行逐题配对验收（不通过触发 `G14_ACCURACY_OR_TAU_FAILED`）。
 4. **按冻结 `sizing_recommendation.json` 实测并只交独立原件与 `trials`**：
-   - 沿用 Y0（不可运行时用首次正式通过版本）的实测负载 `loop_state.json.baseline_workload`，不得换数据集、生成参数或计分阶段的发压方式。各轮可重新选并发，开发窗可调整预热、时长、请求数和排空时限；同组各臂和补测须保持窗口配置一致，不能混用冷、热实测。每次都须完全排空，正式窗口仍按合同执行且禁止预热。
+   - 沿用 Y0（不可运行时用首次正式通过版本）的实测负载 `loop_state.json.baseline_workload`，不得换数据集、生成参数或计分阶段的发压方式。各轮可重新选并发。同组各臂及补测须窗口一致、完全排空、`submission_valid=true`。普通开发窗可调整预热、时长、请求数和排空时限。
+   - 合同指定 `native_warmup_phase` 时，**每一次** ABBA、单臂及补测均按 3.1 重做清零、原生预热与计分，保持合同声明的 `workload.phases`。每个试次目录内分别留 `pre_score_cache_zero.json`（`observed_at`）与 `run_invocation.json`（该 `run_id`、`invoked_at`、`env.RSI_DISABLE_CLIENT_WARMUP`）；不得沿用前一次回执。
    - 待 `sizing` 针对本合流版本产出并经 Python 校验冻结 `sizing_recommendation.json` 后，按 `recommended_operating_point`（`concurrency_c_star` 与 `pool_config`）执行测量（**禁止擅自更换并发、放宽配置或默认向更高并发顺探**）；
    - **先确认是否有可用对照版本**：
      - 派单给出当轮冻结的对照提交时：严格按 **`A` → `B` → `B` → `A`** 交替顺序执行 4 次独立试次（`A` 为对照版本，`B` 为本次合流候选 `commit_c`）；

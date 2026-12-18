@@ -429,6 +429,7 @@ def write_aiperf_export(
     client_bottleneck_suspected: bool = False,
     benchmark_id: str | None = None,
     scenario: str = "synthetic-replay-v1",
+    native_warmup_phase: str | None = None,
 ) -> Path:
     """Synthesize a canonical `aiperf` 0.13.0 export + `logs/aiperf.log` under `client_raw_dir`."""
     client_raw_dir.mkdir(parents=True, exist_ok=True)
@@ -542,6 +543,11 @@ def write_aiperf_export(
         },
     }
 
+    if native_warmup_phase:
+        # Synthesized by the scenario, not declared in input_config.phases or CLI options.
+        del base_envelope["input_config"]["warmup_request_count"]
+        del base_envelope["warmup_request_count"]
+        base_envelope["run_info"]["cli_command"] = cli_cmd.replace(cli_warmup_flag, "")
     if warmup_request_count > 0:
         base_envelope["warmup_metrics"] = {
             "request_count": {"unit": "requests", "avg": float(warmup_request_count)},
@@ -572,6 +578,12 @@ def write_aiperf_export(
             f"success_records={completed_requests}, error_records={error_count})"
         ),
     ]
+    if native_warmup_phase:
+        phase = f"PhaseRunner - NOTICE - Phase {native_warmup_phase} (warmup)"
+        log_lines[:0] = [
+            f"{phase} started | target: {warmup_request_count} requests",
+            f"{phase} complete | completed={warmup_request_count}, cancelled=0, errors=0",
+        ]
     (logs_dir / "aiperf.log").write_text("\n".join(log_lines) + "\n", encoding="utf-8")
     return export_path
 
@@ -601,6 +613,16 @@ def write_s3_trial(
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", str(raw_dir_name or run_id)).strip("._") or "trial"
     rel_dir = f"client_raw/{safe_name}"
     trial_dir = bdir / rel_dir
+    if kwargs.get("native_warmup_phase"):
+        write_pre_score_cache_zero(trial_dir / "pre_score_cache_zero.json")
+        write_json(
+            trial_dir / "run_invocation.json",
+            {
+                "run_id": run_id,
+                "invoked_at": utc_now_iso(),
+                "env": {ENV_DISABLE_CLIENT_WARMUP: "0"},
+            },
+        )
 
     if "benchmark_id" not in kwargs or kwargs["benchmark_id"] is None:
         kwargs["benchmark_id"] = f"bench_{arm}_{run_id}"
@@ -1242,7 +1264,7 @@ class FakeClusterHarness:
                 "physical_device_count": phys_devices,
                 "disable_client_warmup": disable_client_warmup,
                 "env": env_snapshot,
-                "started_at": utc_now_iso(),
+                "invoked_at": utc_now_iso(),
             },
         )
 
@@ -1276,6 +1298,9 @@ class FakeClusterHarness:
                 itl_ms=itl_ms,
                 error_rate=error_rate,
                 warmup_request_count=warmup_request_count,
+                native_warmup_phase=spec["benchmark"]["formal_window_spec"].get(
+                    "native_warmup_phase"
+                ),
                 submission_valid=submission_valid,
                 is_complete=True,
                 was_cancelled=False,
@@ -2430,7 +2455,8 @@ class FakeClusterHarness:
             concurrency=concurrency,
             run_id=run_id,
             crash=should_crash,
-            disable_client_warmup=True,
+            disable_client_warmup=env[ENV_DISABLE_CLIENT_WARMUP] == "1",
+            warmup_request_count=3 if env[ENV_DISABLE_CLIENT_WARMUP] == "0" else 0,
             skip_cleanup=True,  # daemon's finally runs wave_scheduler cleanup & quarantine
             env_override=env,
         )

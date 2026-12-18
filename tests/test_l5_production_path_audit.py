@@ -823,6 +823,7 @@ def test_rev03_default_executor_live_cache_zero_and_no_fabricated_clean(tmp_path
             cleanup_cmd_template="true",
             duration_or_request_count=10,
         )
+        spec_b["benchmark"]["formal_window_spec"]["native_warmup_phase"] = "auto.prime"
         seed_b = tmp_path / "seed_b.json"
         seed_b.write_text(json.dumps(spec_b), encoding="utf-8")
         daemon.run_s0_freeze(case_dir_b, seed_b, seal_root)
@@ -838,10 +839,20 @@ def test_rev03_default_executor_live_cache_zero_and_no_fabricated_clean(tmp_path
         )
         raw_b = tmp_path / "synth_raw_b"
         write_aiperf_export(
-            raw_b, tok_s_per_unit=60.0, physical_device_count=8, concurrency=8, duration_s=12.0
+            raw_b,
+            tok_s_per_unit=60.0,
+            physical_device_count=8,
+            concurrency=8,
+            duration_s=12.0,
+            scenario=spec_b["benchmark"]["scenario"],
+            native_warmup_phase="auto.prime",
+            warmup_request_count=3,
         )
         bench_b.write_text(
-            f'#!/usr/bin/env bash\ncp -R {raw_b}/* "$RSI_CLIENT_RAW_DIR/"\n',
+            "#!/usr/bin/env bash\nset -eu\n"
+            'test "$RSI_DISABLE_CLIENT_WARMUP" = 0\n'
+            'test -s "$(dirname "$RSI_ENGINE_LOG_DIR")/pre_score_cache_zero.json"\n'
+            f'cp -R {raw_b}/* "$RSI_CLIENT_RAW_DIR/"\n',
             encoding="utf-8",
         )
         launch_b.chmod(0o755)
@@ -876,6 +887,7 @@ def test_rev03_default_executor_live_cache_zero_and_no_fabricated_clean(tmp_path
         )
         assert flushed["called"] is True
         assert v_res_b.passed is True, v_res_b.violations
+        assert v_res_b.metrics["warmup_request_count"] == 3
         assert v_res_b.physical_device_count == 8 and v_res_b.metrics["tok_s_per_unit"] == 60
         assert not ls_b.get("quarantined_nodes")
     finally:
