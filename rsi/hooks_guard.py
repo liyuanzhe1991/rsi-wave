@@ -602,6 +602,13 @@ def _check_frozen_artifact_write(res: Path, *, ctx: dict[str, Any]) -> C.GuardDe
     if cd is None or not res.is_relative_to(cr := _res(cd)):
         return None
     role, stage, name_cf = ctx["role"], ctx["stage"], res.name.casefold()
+    parts = res.relative_to(cr).parts
+    if (
+        len(parts) >= 2
+        and parts[0].casefold() == "dispatches"
+        and parts[1].casefold().startswith("runs-")
+    ):
+        return _deny(_G05, "Only managed_cluster_exec may register a lease run")
     if res in _load_sealed_paths(cr, ctx["seal_root"]):
         return _deny(_G05, f"Direct write to sealed/frozen artifact {res.name!r} is forbidden")
     if name_cf == "sizing_model_state.json":
@@ -621,7 +628,6 @@ def _check_frozen_artifact_write(res: Path, *, ctx: dict[str, Any]) -> C.GuardDe
         return _deny(_G05, f"Role {role!r} cannot modify {res.name}")
     if stage and stage != req_stage:
         return _deny(_G05, f"{res.name} is frozen outside {req_stage} (stage={stage!r})")
-    parts = res.relative_to(cr).parts
     ls = _read_json_dict(cr / "loop_state.json")
     if (
         len(parts) >= 4

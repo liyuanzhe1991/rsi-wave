@@ -328,16 +328,18 @@ def build_dispatch_envelope(
     kbl.extend(f"- Topic Tree: `{tf}`" for tf in (kb_nav.get("topic_files") or ()))
     if eids := (kb_nav.get("entry_ids") or ()):
         kbl.append("- Relevant Entry IDs: " + ", ".join(f"`{e}`" for e in eids))
-        kbl.extend(f"  - Query: `python3 -m rsi kb show {e}`" for e in eids)
+        kbl.extend(f"  - Query: `python3 -m rsi kb show {shlex.quote(e)}`" for e in eids)
     kbl.extend(f"- Query: `{q}`" for q in (kb_nav.get("queries") or ()))
     schema_hint = "" if architect_section == "design" else _S_HINT
     def_v = "- Ensure all required output files exist and conform to canonical JSON schema."
     vl = f"- Run verification command: `{verify_cmd}`" if verify_cmd else def_v
     env_md = "\n".join(f"- `{k}`: `{rsi_env[k]}`" for k in C.ALL_ENV_VARS)
+    incidents = "kb/data/topics/e2e.incidents.json"
     if role == C.ROLE_E2E:
-        incidents = "kb/data/topics/e2e.incidents.json"
         source = rroot if (rroot / incidents).is_file() else _repo_root_default()
         input_paths = [str(source / incidents), *input_paths]
+    elif role in (C.ROLE_WORKER, C.ROLE_PROFILER) and (rroot / incidents).is_file():
+        kbl.append(f"- Delivery, startup and cleanup issues (by symptom): `{rroot / incidents}`")
     ins_md = "\n".join([f"- `{p}`" for p in input_paths] or ["- _(none)_"])
     kb_md = "\n".join(kbl or ["- _(use `python3 -m rsi kb find` if needed)_"])
     docs_md = "\n".join([f"- `{d}`" for d in tool_docs] or ["- _(none)_"])
@@ -393,7 +395,7 @@ def build_dispatch_envelope(
         (
             f"## 2. Runtime Environment, Isolation & Hard Boundaries\n\n{env_md}\n"
             "- Non-interactive CLI: use exact assigned paths for file tools. No approval prompts. "
-            "Use sandboxed `exec` only within your role and workspace; do not change permissions.\n"
+            "Use `exec` only within your role and assigned paths; do not change permissions.\n"
             f"- Memory Policy: {mp}\n- Cluster Policy: {cp}\n{_H_BOUND}"
         ),
         (
@@ -432,6 +434,11 @@ def _coerce_result(
     sid = str(raw.get("session_id") or default_sid)
     ar, dur = bool(raw.get("artifacts_ready", False)), float(raw.get("duration_s", elapsed_s))
     return C.SessionResult(sid, st, ec, tc, ar, str(err) if err is not None else None, dur)
+
+
+def devin_permission_mode() -> str:
+    """Select Bypass for trusted RSI runs unless the operator specifies another mode."""
+    return os.environ.get("RSI_PERMISSION_MODE", "").strip() or "dangerous"
 
 
 def _resolve_cli(cli: str | None = None) -> str:
@@ -539,6 +546,44 @@ def _read_trace(path: Path) -> dict[str, Any]:
     return {}
 
 
+def trace_session_metrics(case_dir: Path, task_id: str, session_id: str) -> dict[str, Any]:
+    """ATIF totals sum repeated prompts. Only the last inference describes current input."""
+    result = {"permission_mode": None, "model_uid": None, "context_tokens": None}
+    try:
+        path = case_dir / "dispatches" / f"{C.validate_task_id(task_id)}_trace.json"
+    except ValueError:
+        return result
+    if path.is_symlink() or path.parent.is_symlink():
+        return result
+    trace = _read_trace(path)
+    if session_id and trace.get("session_id") and trace["session_id"] != session_id:
+        return result
+    agent = trace.get("agent")
+    if (
+        isinstance(agent, dict)
+        and isinstance(extra := agent.get("extra"), dict)
+        and isinstance(mode := extra.get("permission_mode"), str)
+    ):
+        result["permission_mode"] = mode
+    steps = trace.get("steps")
+    for step in reversed(steps if isinstance(steps, list) else []):
+        if not isinstance(step, dict):
+            continue
+        if step.get("source") == "user":
+            break  # A resumed turn can still contain all the preceding turn's steps.
+        if step.get("source") != "agent" or not isinstance(metrics := step.get("metrics"), dict):
+            continue
+        count = metrics.get("prompt_tokens")
+        if type(count) is int and count > 0:
+            extra = step.get("extra")
+            uid = (extra.get("generation_model") if isinstance(extra, dict) else None) or step.get(
+                "model_name"
+            )
+            result.update(context_tokens=count, model_uid=uid if isinstance(uid, str) else None)
+            break
+    return result
+
+
 def has_output(path: Path) -> bool:
     return not path.is_symlink() and path.is_file() and path.stat().st_size > 0
 
@@ -563,7 +608,7 @@ async def _default_devin_backend(request: dict[str, Any]) -> C.SessionResult:
     rwt = request.get("worktree") or (request.get("env") or {}).get(C.ENV_WORKTREE) or ""
     cwd = Path(rwt).expanduser().resolve() if (rwt and role != C.ROLE_IO_SCRIBE) else cdir
     cwd.mkdir(parents=True, exist_ok=True)
-    permission_mode = os.environ.get("RSI_PERMISSION_MODE", "autonomous").strip() or "autonomous"
+    permission_mode = devin_permission_mode()
     autonomous = permission_mode == "autonomous"
     cfg = _write_hook_cfg(cdir, rroot, request, autonomous=autonomous)
     trace_path = cdir / "dispatches" / f"{tid}_trace.json"
@@ -598,6 +643,9 @@ async def _default_devin_backend(request: dict[str, Any]) -> C.SessionResult:
         argv.extend(["--prompt-file", str(Path(request["envelope_path"])), "-p"])
 
     penv = {**os.environ, **request["env"]}
+    # Ambient CLI flags must not change the mode selected by the dispatcher.
+    penv.pop("DEVIN_SANDBOX", None)
+    penv.pop("DEVIN_PERMISSION_MODE", None)
     pye = [p for p in penv.get("PYTHONPATH", "").split(os.pathsep) if p]
     for rt in (_repo_root_default().resolve(), rroot):
         if (rt / "rsi").is_dir() and str(rt) not in pye:
@@ -714,6 +762,11 @@ async def _run_turns(
             f"Continue the same task. Check existing evidence and complete only missing or invalid "
             f"outputs ({outputs}). Preserve verified results and do not repeat completed measurements."
         )
+        if req["role"] == C.ROLE_WORKER:
+            prompt += (
+                " Restore existing originals to RSI_ENGINE_LOG_DIR and RSI_CLIENT_RAW_DIR, not a"
+                " temporary copy. If the experiment failed, report FAIL with counter_evidence."
+            )
         if verify_cmd:
             prompt += f" Then run: `{verify_cmd}`."
         default_sid = "" if zero_memory else res.session_id

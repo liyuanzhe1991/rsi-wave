@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from rsi import contracts as C
-from rsi import paths, verifier
+from rsi import paths, state_store, verifier
 from rsi.adapters.aiperf import is_number
 from rsi.agent_runner import _coerce_result, _maybe_await, _repo_root_default
 from rsi.state_store import _sha256_file, atomic_write_json, load_node_leases
@@ -205,9 +205,15 @@ def reap_stalled_workers(
                     capture_output=True,
                     text=True,
                     env=_control_plane_env(),
-                    timeout=eff_cleanup_to + 15.0,
+                    timeout=_cleanup_budget(eff_cleanup_to),
                 )
     return stalled
+
+
+def _cleanup_budget(phase_timeout: float, action: str = "cleanup_and_probe") -> float:
+    # --timeout-s bounds each parallel node batch, not the whole sequence.
+    phases = 2 if action == "probe_only" else 4  # devices + activity, plus pull + cleanup
+    return phases * phase_timeout + 15.0
 
 
 def _eval_cleanup(
@@ -494,7 +500,7 @@ async def verify_node_clean_or_quarantine(
         proc = await asyncio.create_subprocess_exec(
             *argv, stdout=pipe, stderr=pipe, env=env, start_new_session=True
         )
-        await asyncio.wait_for(proc.communicate(), timeout=eff_to + 15.0)
+        await asyncio.wait_for(proc.communicate(), timeout=_cleanup_budget(eff_to, action))
     except asyncio.CancelledError:
         if proc is not None:
             await _terminate_process_group(proc)
@@ -738,6 +744,86 @@ def claim_node_leases(case_dir: Path, task_id: str, run_tag: str, nodes: Sequenc
     atomic_write_json(path, leases)
 
 
+async def _finish_lease_runs(
+    case_dir: Path,
+    task_id: str,
+    parent: str,
+    owned: list[str],
+    *,
+    engine_log_dir: Path,
+    action: str = "cleanup_and_probe",
+    **options: Any,
+) -> C.CleanupReceipt:
+    """Settle only outstanding launches. Never infer ownership from agent output or log names."""
+    runs = state_store.lease_run_dir(case_dir, task_id, parent)
+    pending: dict[str, set[str]] = {}
+    markers = {}
+    dirty: set[str] = set()
+    for path in sorted(runs.glob("*.json")):
+        record = None if path.is_symlink() else _rjson_dict(path)
+        if record is None and not path.is_symlink() and not path.exists():
+            continue  # The executor finished and retired its own marker.
+        tag, nodes = (record or {}).get("run_tag"), (record or {}).get("nodes")
+        if (
+            not state_store.child_run_tag(parent, tag)
+            or not isinstance(nodes, list)
+            or not nodes
+            or not all(isinstance(n, str) for n in nodes)
+        ):
+            dirty.update(owned)
+            continue
+        targets = set(owned).intersection(nodes)
+        if targets:
+            pending.setdefault(tag, set()).update(targets)
+            markers[path] = targets
+
+    async def check(tag: str, nodes: list[str], mode: str) -> C.CleanupReceipt:
+        logs = engine_log_dir
+        if tag != parent:
+            logs = logs / ("cleanup-" + state_store.canonical_digest(tag))
+            if logs.is_symlink():
+                raise C.GateError(
+                    C.G04_PATH_BOUNDS_OR_SYMLINK, f"Invalid child log directory: {logs}"
+                )
+        return await verify_node_clean_or_quarantine(
+            nodes,
+            case_id=case_dir.name,
+            case_dir=case_dir,
+            run_tag=tag,
+            engine_log_dir=logs,
+            action=mode,
+            quarantined_nodes=set(),
+            **options,
+        )
+
+    logs_pulled = True
+    for tag, targets in pending.items():
+        child = await check(tag, sorted(targets), action)
+        logs_pulled &= child.logs_pulled
+        targets.difference_update(child.clean_nodes)
+    final = await check(parent, owned, action)
+    if not pending and not dirty:
+        return final
+    dirty.update(set(owned) - set(final.clean_nodes))
+    # A sibling may still have held the device during an earlier cleanup. Check
+    # that exact child again, read-only, only where the final device probe passed.
+    for tag, targets in pending.items():
+        if retry := sorted(targets - dirty):
+            if action != "probe_only":
+                probe = await check(tag, retry, "probe_only")
+                targets.difference_update(probe.clean_nodes)
+            dirty.update(targets)
+    for path, targets in markers.items():
+        if not targets.intersection(dirty):
+            path.unlink(missing_ok=True)
+    return C.CleanupReceipt(
+        logs_pulled and final.logs_pulled,
+        [n for n in owned if n not in dirty],
+        sorted(dirty),
+        C.G12_POSTRUN_DEVICE_NOT_IDLE if dirty else final.gate_code,
+    )
+
+
 async def finish_node_lease(
     case_dir: Path,
     task_id: str,
@@ -758,16 +844,7 @@ async def finish_node_lease(
     ]
     if not owned:
         return C.CleanupReceipt(True, [], [], None)
-    cleanup = asyncio.create_task(
-        verify_node_clean_or_quarantine(
-            owned,
-            case_id=case_dir.name,
-            case_dir=case_dir,
-            run_tag=run_tag,
-            quarantined_nodes=quarantined_nodes,
-            **options,
-        )
-    )
+    cleanup = asyncio.create_task(_finish_lease_runs(case_dir, task_id, run_tag, owned, **options))
     target = None
     receipt = None
     try:
@@ -1006,6 +1083,13 @@ async def execute_wave(
     wd_t = asyncio.create_task(_watchdog(), name="wave-watchdog") if has_wd else None
     try:
         await asyncio.gather(*running.values())
+    except BaseException:
+        # A sibling can fail before dispatch. Do not release the wave locks over live leases.
+        for task in running.values():
+            if not task.done() and not task.cancelling():
+                task.cancel()
+        await asyncio.gather(*running.values(), return_exceptions=True)
+        raise
     finally:
         stop_wd.set()
         if wd_t is not None:

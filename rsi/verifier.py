@@ -2121,6 +2121,32 @@ def _change_pct(reference: float, measured: float) -> float:
     return round((measured - reference) / reference * 100.0, 4)
 
 
+def _module_claims(wr: Mapping[str, Any]) -> tuple[list[tuple[str, Any]], bool]:
+    perf = as_dict(wr.get("performance_summary"))
+    # A functional change can pass without a benchmark. A claimed throughput or gain
+    # must be backed by a real export, never by copying the claim into the metrics.
+    claims = [
+        (key, src[key])
+        for src in (perf, wr)
+        for key in ("candidate_tok_s_per_unit", "measured_tok_s_per_unit", "tok_s_per_unit")
+        if src.get(key) is not None
+    ]
+    return claims, bool(claims) or perf.get("gain_pct") is not None
+
+
+def module_evidence_present(directory: Path, report: Mapping[str, Any]) -> bool:
+    """Ask for missing originals before closing the session, not a rerun to improve a score."""
+    _, requires_export = _module_claims(report)
+    if requires_export:
+        raw = directory / "client_raw"
+        try:
+            if raw.is_symlink() or not raw.is_dir() or not _resolve_export_path(raw).stat().st_size:
+                return False
+        except (C.AdapterSchemaError, OSError):
+            return False
+    return verify_activation_proof(directory).activated
+
+
 def _verify_module_bench(
     rp: Path,
     spec: dict[str, Any],
@@ -2195,17 +2221,10 @@ def _verify_module_bench(
         acc_ok, gate = False, gate or _G14
         v.extend(acc.violations)
     craw = rp / "client_raw"
-    # A functional change can pass without a benchmark. A claimed throughput or gain
-    # must be backed by a real export, never by copying the claim into the metrics.
-    claims = [
-        (key, src[key])
-        for src in (perf, wr)
-        for key in ("candidate_tok_s_per_unit", "measured_tok_s_per_unit", "tok_s_per_unit")
-        if src.get(key) is not None
-    ]
+    claims, requires_export = _module_claims(wr)
     if craw.is_symlink():
         v.append("module client_raw must not be a symlink")
-    elif claims or perf.get("gain_pct") is not None or any(craw.glob("*.json")):
+    elif requires_export or any(craw.glob("*.json")):
         try:
             e = parse_aiperf_export(craw, physical_device_count=exp_dev)
             v.extend(_development_measurement_errors(e, exp_dev))

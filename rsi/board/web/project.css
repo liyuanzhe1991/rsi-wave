@@ -243,14 +243,15 @@ summary:hover { color: var(--accent); }
   padding: 10px 12px;
   text-align: left;
   display: grid;
-  grid-template-columns: minmax(130px, 1.1fr) minmax(0, 2.2fr) 92px 80px minmax(150px, 1.3fr);
+  grid-template-columns: minmax(130px, 1.1fr) minmax(0, 2.2fr) 118px 72px minmax(205px, 1.4fr);
   gap: 8px 12px;
   align-items: center;
 }
 .ag-row:hover { background: #1c2735; color: var(--text); }
 .ag-role { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-weight: 600; font-size: 13px; }
 .ag-work b { display: block; font-size: 13px; font-weight: 500; color: var(--text); }
-.ag-work span, .ag-cell { font-size: 12px; color: var(--muted); }
+.ag-work .meta { margin-top: 5px; gap: 5px; }
+.ag-work > span, .ag-cell { font-size: 12px; color: var(--muted); }
 .ag-cell b { display: block; font-size: 12.5px; }
 .ag-detail {
   padding: 10px 12px;
@@ -382,8 +383,10 @@ th { color: var(--muted); white-space: nowrap; background: var(--sub); position:
 .lane-card.heavy { border-left: 3px solid var(--accent); }
 .lane-card.medium { border-left: 3px solid var(--ok); }
 .lane-card.light { border-left: 3px solid var(--warn); }
-.lane-items { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 10px; }
+.lane-items { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr)); gap: 10px; }
 .sess-card {
+  min-width: 0;
+  align-content: start;
   border: 1px solid var(--line);
   border-radius: 6px;
   background: var(--sub);
@@ -400,12 +403,12 @@ th { color: var(--muted); white-space: nowrap; background: var(--sub); position:
   .grid, .dual-cards { grid-template-columns: 1fr; }
   .wrap { padding: 14px 12px 28px; gap: 12px; }
   .ag-row { grid-template-columns: 1fr 1fr; gap: 6px 10px; }
-  .ag-role, .ag-work { grid-column: 1 / -1; }
+  .ag-role, .ag-work, .ag-cell:last-child { grid-column: 1 / -1; }
   .spec6 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 580px) {
   h1 { font-size: 18px; }
   .card { padding: 14px 12px; }
-  .spec6, .ptr2, .nodes { grid-template-columns: 1fr; }
+  .spec6, .ptr2, .nodes, .tl-summary { grid-template-columns: minmax(0, 1fr); }
   .prog3-row { grid-template-columns: 46px minmax(0, 1fr); }
 }

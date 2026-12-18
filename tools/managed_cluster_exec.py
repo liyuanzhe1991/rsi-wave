@@ -45,6 +45,7 @@ if _REPO_ROOT not in sys.path:
 
 from rsi import contracts as _C
 from rsi import hooks_guard as _HG
+from rsi import state_store as _SS
 
 EXIT_G01, EXIT_G08, EXIT_G11, EXIT_G12 = 10, 12, 12, 13
 DEFAULT_AUX_TIMEOUT_S = 60.0
@@ -550,6 +551,15 @@ def main(argv: list[str] | None = None) -> int:
     cleanup_tpl = args.cleanup_cmd_template or cfg.get("cleanup_cmd_template")
     pull_tpl = args.log_pull_cmd_template or cfg.get("log_pull_cmd_template")
 
+    registration = None
+    if task_id and not args.probe_only and (parent := os.environ.get(_C.ENV_RUN_ID)):
+        if case_dir is None:
+            return _fail(_C.G08_NODE_LEASE_VIOLATION, "Cannot resolve the lease owner", EXIT_G08)
+        try:
+            registration = _SS.register_lease_run(case_dir, task_id, parent, run_tag, nodes)
+        except _C.GateError as exc:
+            return _fail(exc.gate_code, exc.detail, EXIT_G08)
+
     stop = threading.Event()
     prev_term = signal.signal(signal.SIGTERM, lambda _s, _f: stop.set())
     prev_int = signal.signal(signal.SIGINT, lambda _s, _f: stop.set())
@@ -575,7 +585,13 @@ def main(argv: list[str] | None = None) -> int:
         signal.signal(signal.SIGTERM, prev_term)
         signal.signal(signal.SIGINT, prev_int)
         if not args.probe_only:
-            logs_pulled, pulled_files = ctx.pull_logs(log_dir, cfg.get("remote_log_glob"), pull_tpl)
+            # A local archive error must not prevent scoped shutdown and a fresh idle probe.
+            try:
+                logs_pulled, pulled_files = ctx.pull_logs(
+                    log_dir, cfg.get("remote_log_glob"), pull_tpl
+                )
+            except (OSError, ValueError) as exc:
+                print(f"Log pull failed: {exc}", file=sys.stderr)
             cleanup_ok, cleanup_err = ctx.cleanup(cleanup_tpl)
             if not cleanup_ok and gate_code is None:
                 is_g11 = bool(cleanup_err and cleanup_err.startswith("Destructive cleanup"))
@@ -625,6 +641,8 @@ def main(argv: list[str] | None = None) -> int:
         }
         if not args.probe_only or args.out_json or args.log_dir or log_dir_env:
             _write_json(out_json, receipt, run_tag)
+        if registration and cleanup_ok and all_clean:
+            registration.unlink(missing_ok=True)
         if args.probe_only:
             print(json.dumps(receipt, indent=2))
     return exit_code

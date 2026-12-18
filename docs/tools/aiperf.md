@@ -59,7 +59,8 @@
 2. **干净软链投影目录与本地分词器离线环境变量规避法**：
    - 严禁将 `HF_DATASETS_CACHE` 直接指向多人/多任务共享的脏缓存根目录。
    - 每次运行应在按 `--run-tag` 隔离的独立临时工作区中创建一个干净的投影目录（例如 `<isolated_work_dir>/hf_cache_<run_tag>/`），仅对经校验确认完整的只读数据集快照目录建立符号链接，并将 `HF_DATASETS_CACHE` 指向该干净投影目录，确保同级目录零 `*.incomplete` 与零锁文件干扰。
-   - **本地路径 `--tokenizer` 离线注意事项**：向 `aiperf` 传入本地绝对目录路径作为 `--model` / `--tokenizer` 时，仅设置 `HF_DATASETS_OFFLINE=1` 即可限制数据集离线加载；**切勿**同时设置 `HF_HUB_OFFLINE=1` 或 `TRANSFORMERS_OFFLINE=1`（部分 `aiperf` 版本在检测到这两个变量时会把本地目录路径误作为 Hub Repo ID 传入 `snapshot_download()` 触发 `HFValidationError`）。同时建议传入 `--benchmark-grace-period inf` 确保窗口结束时在途请求 100% 自然排空（`in_flight_at_exit == 0`）。
+   - **区分分词器路径和仓库 ID**：先在客户端实际版本与挂载环境中验证 `--tokenizer` 解析。部分版本在 `HF_HUB_OFFLINE=1` 或 `TRANSFORMERS_OFFLINE=1` 下会把本地绝对路径交给 `snapshot_download()`，报 `HFValidationError`。`HF_DATASETS_OFFLINE=1` 只约束数据集。若必须完全离线，可在本次私有缓存内映射已有分词器快照，用与之匹配的仓库 ID，核对实际文件与模型版本；见 `kb show e2e.incidents.offline_tokenizer`。不要修改共享缓存或放宽离线约束。
+   - **排空预算**：按当前合同和场景设置 `--benchmark-grace-period`，不能为消除取消记录自行改成无限等待。
 
 ---
 

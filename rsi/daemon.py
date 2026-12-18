@@ -223,11 +223,12 @@ class _Ctx:
             "round_id": rnd_id,
             "attempt_id": att_id,
             "status": "RUNNING",
+            "requested_permission_mode": AR.devin_permission_mode() if br is None else None,
             "started_at": started_at,
             "ended_at": None,
             "duration_s": 0.0,
             "tool_calls_count": 0,
-            "context_tokens": 0,
+            "context_tokens": None,
             "nodes": list(eff_nodes),
             "resumed": bool(eff_res),
         }
@@ -270,8 +271,8 @@ class _Ctx:
                 "duration_s": dur_s,
                 "session_id": res.session_id if res is not None else str(eff_res or ""),
                 "tool_calls_count": int(res.tool_calls_count) if res is not None else 0,
-                "context_tokens": _read_trace_context_tokens(self.cdir, tid),
             }
+            final_row.update(AR.trace_session_metrics(self.cdir, tid, final_row["session_id"]))
             if res is not None:
                 final_row["lease_wait_s"] = round(res.lease_wait_s, 4)
                 final_row["exit_code"] = res.exit_code
@@ -1018,15 +1019,6 @@ def _update_frozen_attempt(
     entry = SS.frozen_attempt(ls, round_id, attempt_id) | updates
     ls.setdefault("frozen_attempt_contracts", {})[paths.attempt_key(round_id, attempt_id)] = entry
     return entry
-
-
-def _read_trace_context_tokens(case_dir: Path, task_id: str) -> int:
-    td = _rjson(case_dir / "dispatches" / f"{task_id}_trace.json")
-    fm = td.get("final_metrics") if isinstance(td, dict) else None
-    raw = fm.get("total_prompt_tokens") if isinstance(fm, dict) else None
-    return (
-        int(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0 else 0
-    )
 
 
 def _upsert_agent_session(
@@ -2629,10 +2621,16 @@ async def run_s2_wave(
         tasks = wm["tasks"]
         rem = [t for t in tasks if t["task_id"] not in outcomes and t.get("status") != "SHELVED"]
         unsched: list[str] = []
+        kb_index = None
+        if any(t.get("kb_domains") or t.get("kb_ids") for t in rem):
+            try:
+                kb_index = KB.kb_index(rroot / "kb/data")
+            except (OSError, ValueError, TypeError) as exc:
+                print(f"Skipping optional S2 KB references: {exc}", file=sys.stderr)
 
         async def _inv(**kw: Any) -> C.SessionResult:
             t, hb, cd = kw["task"], kw["heartbeat_fn"], kw["case_dir"]
-            tid, doms = str(t["task_id"]), list(t.get("kb_domains") or [])
+            tid = str(t["task_id"])
             role = str(t.get("role") or C.ROLE_WORKER)
             tdir = mr_root / tid
             if role == C.ROLE_PROFILER:
@@ -2648,11 +2646,14 @@ async def run_s2_wave(
                     outs.append(tdir / "accuracy_min.jsonl")
                 tin = [cd / "case_spec.json", wm_p, *_accuracy_inputs(cd)]
                 vcmd = f"python3 -m rsi verify-bundle --case {cd.name} --mode module_bench --dir {tdir}"
-            t_payload = dict(t)
+            # The frozen plan is evidence. Normalize only the copy used for the dispatch.
+            doms = KB.resolve_ids(kb_index, t.get("kb_domains"))
+            ids = KB.resolve_ids(kb_index, t.get("kb_ids"))
+            t_payload = dict(t, kb_domains=doms, kb_ids=ids)
             if pcal := (SZ.load_published_model(cd) or {}).get("pending_calibrations"):
                 t_payload["pending_calibrations"] = pcal
             kb = {"topic_files": _resolve_kb_domain_files(rroot, doms)}
-            kb["entry_ids"] = list(dict.fromkeys([*doms, *(t.get("kb_ids") or [])]))
+            kb["entry_ids"] = list(dict.fromkeys([*doms, *ids]))
             rkw = {"kb": kb, "rsm": False, "vcmd": vcmd, "wt": kw["worktree"]}
             rkw |= {"ic": json.dumps(t_payload, ensure_ascii=False, indent=2)}
             rkw |= {"nodes": kw["pool"].nodes, "rid": kw["run_tag"], "pass_fds": (locks[tid],)}
@@ -2665,7 +2666,9 @@ async def run_s2_wave(
                         not outs[0].is_symlink()
                         and WS.counter_evidence(outs[0], role, report) is not None
                     )
-                return all(AR.has_output(p) for p in outs)
+                return all(AR.has_output(p) for p in outs) and V.module_evidence_present(
+                    tdir, report
+                )
 
             if role == C.ROLE_WORKER:
                 rkw["is_done_fn"] = _worker_done

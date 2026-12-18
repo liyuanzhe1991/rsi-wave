@@ -265,6 +265,37 @@ def test_s0_hardware_reuse_is_per_measurement_and_profiler_still_runs(tmp_path: 
     assert len(hardware.invalid_reuse(recon, snapshot)) == 2
 
 
+def test_hardware_reprobe_keeps_its_own_receipt_and_time(tmp_path: Path) -> None:
+    _, seed, source = _hardware_case(tmp_path)
+    doc = read_json(source)
+    finished = datetime.now(UTC).isoformat()
+    tag = "second_probe"
+    log = tmp_path / "second" / f"cmd_n1_{tag}.stdout.log"
+    log.parent.mkdir()
+    log.write_text("bandwidth_gb_s=48")
+    receipt = write_json(
+        log.parent / "exec_receipt.json",
+        read_json(tmp_path / "exec_receipt.json")
+        | {"run_tag": tag, "finished_at": finished, "nodes": ["n1"], "pulled_files": [str(log)]},
+    )
+    measured = doc["measurements"]["memory"] | {
+        "run_tag": tag,
+        "collected_at": finished,
+        "values": {"bandwidth_gb_s": 48},
+        "evidence": {p.relative_to(tmp_path).as_posix(): sha256_file(p) for p in (log, receipt)},
+    }
+    doc["measurements"].update(
+        memory=measured,
+        wrong_time=measured | {"collected_at": doc["collected_at"]},
+        wrong_run=measured | {"run_tag": doc["run_tag"]},
+    )
+    snap = hardware.snapshot(write_json(source, doc), read_json(seed))
+    assert set(snap["measurements"]) == {"link", "memory"}
+    assert snap["measurements"]["memory"] == measured
+    assert snap["measurements"]["link"]["run_tag"] == doc["run_tag"]
+    assert snap["valid_until"] == doc["valid_until"]
+
+
 def test_hardware_excludes_conflicting_identity_and_missing_values(tmp_path: Path) -> None:
     h, seed, source = _hardware_case(tmp_path)
     doc = read_json(source)

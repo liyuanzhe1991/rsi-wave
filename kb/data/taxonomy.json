@@ -80,6 +80,7 @@
    "plain": "上机前核验硬件与互联健康，用时间线、单核计数器与屋脊线定位真实瓶颈，并以可复现压测、统计显著性、客观精度与全分母审计守住结论真实性。",
    "topics": [
     "e2e.deploy_and_benchmark",
+    "e2e.incidents",
     "e2e.profiling_and_anatomy",
     "audit.stats_and_accuracy_gates",
     "audit.compliance_and_ceilings",

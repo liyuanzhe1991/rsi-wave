@@ -1,6 +1,6 @@
 {
  "version": 2,
- "generated_at": "2026-12-14T12:46:43+08:00",
+ "generated_at": "2026-12-18T14:41:15.917847+00:00",
  "domains": [
   {
    "id": "serving",
@@ -104,6 +104,7 @@
    "owner_role": "e2e",
    "topics": [
     "e2e.deploy_and_benchmark",
+    "e2e.incidents",
     "e2e.profiling_and_anatomy"
    ],
    "sha256": "b1caf61ef29809adffd80ac20e614a4b8c3e3888747543697228cf58872e232a"
@@ -352,14 +353,21 @@
    "domain": "specdec",
    "title": "投机解码损益判据、波次预算与接受率标定",
    "summary": "按算力拐点、单波容量与分布对齐，核算不同并发、序列长度和拓扑下的投机净收益与验证宽度，规范自然终止双口径、防重复与改精度重标定。",
-   "sha256": "cd275f228a5a74b11735023b3a312c2649ce54cdd77295cbe90dbfbaa2f22f42"
+   "sha256": "59f5cae264f16c54097e2e585dbfb60b9733dae06c8c14171f0ace7d2075c4c8"
   },
   {
    "id": "e2e.deploy_and_benchmark",
    "domain": "e2e",
    "title": "节点健康体检、可复现部署、预热清存与压测口径",
    "summary": "上机前核验 GPU 0 MiB 独占、NVSwitch 握手与网卡同构，规范容器扩展保全与保日志清场，完成编译捕图预热与多级缓存清零，并用多进程客户端对齐真实负载口径。",
-   "sha256": "660ab4e964462ed79cd9cb2767b772da7164523275338f9317e52cbd48ee64a0"
+   "sha256": "044daefddbe34f3ade1e7b2507e9ca5c9d37988887a80cf724f20433a5cee3e7"
+  },
+  {
+   "id": "e2e.incidents",
+   "domain": "e2e",
+   "title": "E2E 启动前必读：跨案例故障与验证记录",
+   "summary": "按症状定位启动、探活、离线加载、交付、激活与清场故障。先核对构建、硬件和负载，能离线排除的先离线查。历史配置、测量与授权不可沿用。",
+   "sha256": "bda2922d5cfc444f553b86acddc4e5ad27fdc7f2be6d503d7b8bc57525fcd962"
   },
   {
    "id": "e2e.profiling_and_anatomy",
@@ -3745,7 +3753,7 @@
     "metric": "TPOT",
     "basis": "verified"
    },
-   "sha256": "a002909aa10a6573fc6fb8ae43151a3455e1785a96c8a3a7859ae7cb5fff0a8d"
+   "sha256": "b93848f7761d852efa7e008eae04c5269b99422c37a72a10c24dbe7939afa8ac"
   },
   {
    "id": "specdec.viability_and_calibration.stratified_and_confidence_calibration",
@@ -3877,7 +3885,7 @@
     "metric": "吞吐",
     "basis": "verified"
    },
-   "sha256": "fd96755b4c170fcbe1f18760edb008b87c9ed0e26f61e563383cbcdf71fa07f9"
+   "sha256": "f7e9ceacca2c466b41ddad5ec61a0020b49d2dae5f2a47fdc13f094c636b2edd"
   },
   {
    "id": "e2e.deploy_and_benchmark.active_micro_burnin_fingerprint",
@@ -3900,6 +3908,205 @@
     "basis": "theory"
    },
    "sha256": "73b3e20c30ab3f296cd0e57a6785b3eb11d992b24b958054a0c9aa144046731d"
+  },
+  {
+   "id": "e2e.incidents.stock_launch",
+   "topic": "e2e.incidents",
+   "domain": "e2e",
+   "title": "原装启动配置：SM120 + DeepSeek-V4.1-Flash NVFP4",
+   "summary": "同一提交重复排查启动兼容性，单次冷启耗时数分钟。先检查以下两条后端故障。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm120",
+    "engine:sglang"
+   ],
+   "sha256": "ea666281739662d61508dd4a8b91ebe2a63d581c6f6681fa0dea642556bed603"
+  },
+  {
+   "id": "e2e.incidents.moe_backend",
+   "topic": "e2e.incidents",
+   "domain": "e2e",
+   "title": "SM120 默认 MoE 后端没有可执行内核",
+   "summary": "SGLang 25c1c439: trtllm-gen batched GEMM cubin manifest contains no kernels runnable on sm120。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm120",
+    "quant:nvfp4"
+   ],
+   "sha256": "7986441a83260f022ed205872a9dc994a9115a012d25f96b8949c5e1c4e3ad9b"
+  },
+  {
+   "id": "e2e.incidents.index_metadata",
+   "topic": "e2e.incidents",
+   "domain": "e2e",
+   "title": "DeepGEMM 索引器 t.is_cuda() 断言",
+   "summary": "V4.1 FP4 索引解码经过 full_topk._deep_gemm_decode，fp8_fp4_paged_mqa_logits_legacy 在 layout.hpp:50 断言。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "arch:sm120",
+    "engine:sglang"
+   ],
+   "sha256": "530e020b3680b8ea0d22ee680c09db468c780838ea3ce3fb2f007c61e9356540"
+  },
+  {
+   "id": "e2e.incidents.harness_import",
+   "topic": "e2e.incidents",
+   "domain": "e2e",
+   "title": "精度脚本 ModuleNotFoundError: No module named rsi",
+   "summary": "服务已经就绪，远端单独运行精度脚本时导入 rsi 失败。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "tool:openai_accuracy_harness"
+   ],
+   "sha256": "ad68b1de804fc70d613c19062f04e1ef1e902b197cd762b64da149b86c563a0e"
+  },
+  {
+   "id": "e2e.incidents.harness_args",
+   "topic": "e2e.incidents",
+   "domain": "e2e",
+   "title": "精度工具 --out 歧义与锁题路径失效",
+   "summary": "ambiguous option: --out；修正后 --dataset 指向不存在的文件，加载再次失败。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "tool:openai_accuracy_harness"
+   ],
+   "sha256": "c51c37c6e1555baf8c86e95240399799df692bd8330c9f09283650947f72e980"
+  },
+  {
+   "id": "e2e.incidents.jump_and_lease",
+   "topic": "e2e.incidents",
+   "domain": "e2e",
+   "title": "双跳脚本落在跳板机或触发 G08",
+   "summary": "远端设备检查落到跳板，或查日志时出现 G08_NODE_LEASE_VIOLATION。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "transport:ssh"
+   ],
+   "sha256": "71ea17348a723219f60619c73bfdc2338239f39a435a3a20dd03577cac83d6fb"
+  },
+  {
+   "id": "e2e.incidents.tunnel_readiness",
+   "topic": "e2e.incidents",
+   "domain": "e2e",
+   "title": "服务已启动，隧道探活阻塞或报 curl (23)",
+   "summary": "stderr.read() 等不到 EOF；pipefail 下 curl | grep -q 已匹配仍报写入失败。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "transport:ssh"
+   ],
+   "sha256": "6012baf6e1a8d7d3c159ec95b870fca4ad6d091baad0d69df3f9e185ea2e34cd"
+  },
+  {
+   "id": "e2e.incidents.cache_probe",
+   "topic": "e2e.incidents",
+   "domain": "e2e",
+   "title": "健康检查通过但零缓存校验失败",
+   "summary": "精度采集后调用 flush，实例空闲但 num_used_tokens 仍为 2816，zero_verified=false。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "engine:sglang"
+   ],
+   "sha256": "6e55388b77fbd46e84853cb226ebd04d52175ba08f70e14a516ad4d6f188c048"
+  },
+  {
+   "id": "e2e.incidents.offline_dataset",
+   "topic": "e2e.incidents",
+   "domain": "e2e",
+   "title": "AIPerf 离线加载命中深层 .incomplete",
+   "summary": "0.13.0 加载 Weka 时 DatasetLoaderError，报 .incomplete/dataset_info.json 不存在。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "tool:aiperf",
+    "dataset:weka"
+   ],
+   "sha256": "8934073bd371bfa0de7ed52457e020c831dea7ad202e5a4ef389a1de593910cc"
+  },
+  {
+   "id": "e2e.incidents.offline_tokenizer",
+   "topic": "e2e.incidents",
+   "domain": "e2e",
+   "title": "AIPerf 离线分词器：本地路径被当成 Hub 仓库 ID",
+   "summary": "AIPerf 0.13.0 中数据集已能加载，但 --tokenizer 仍失败。检查 HF_HUB_OFFLINE、TRANSFORMERS_OFFLINE 与路径解析，区分 HFValidationError 和缺文件。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "tool:aiperf"
+   ],
+   "sha256": "c9ea8c397dac200ddd869ecf5fca14a5af3b7cadf6147513ca9a901e77a3690e"
+  },
+  {
+   "id": "e2e.incidents.traffic_and_drain",
+   "topic": "e2e.incidents",
+   "domain": "e2e",
+   "title": "AIPerf fixed_schedule 缺证和尾部取消",
+   "summary": "AIPerf 0.13.0 冒烟 error_rate=0 仍有取消且缺 fixed_schedule=false；另一次导出 was_cancelled=false，但 submission_valid=false，PhaseRunner 记录取消。",
+   "kind": "established",
+   "evidence_tier": "supported",
+   "requires_traits": [
+    "tool:aiperf"
+   ],
+   "sha256": "14eb9e571f5a62c7d98d56bf3980c00951d724f2985d13ed7664b2146f10408c"
+  },
+  {
+   "id": "e2e.incidents.lease_timeout",
+   "topic": "e2e.incidents",
+   "domain": "e2e",
+   "title": "Agent 等待租约耗尽预算与 Y0 恢复",
+   "summary": "旧版 E2E 派单后 7200 秒退出，锁题与基线已齐但缺交接清单，正式客户端未启动。",
+   "kind": "established",
+   "evidence_tier": "supported",
+   "requires_traits": [
+    "stage:s1"
+   ],
+   "sha256": "f4ac01656da54a255e99e8d958afe8e3a4fc14087697d4d49e7eacb9fc160bd5"
+  },
+  {
+   "id": "e2e.incidents.worker_delivery",
+   "topic": "e2e.incidents",
+   "domain": "e2e",
+   "title": "工作树能改源码，Git 或原件目录却拒写",
+   "summary": "Sandbox 下创建 index.lock 或写 engine_logs、client_raw 报 Operation not permitted；临时副本通过，正式目录未通过。",
+   "kind": "established",
+   "evidence_tier": "verified",
+   "requires_traits": [
+    "stage:s2"
+   ],
+   "sha256": "e88a5d9325d130161839a0815f536ace8fe84c04830f4368c26180e1c2cfa197"
+  },
+  {
+   "id": "e2e.incidents.activation_scope",
+   "topic": "e2e.incidents",
+   "domain": "e2e",
+   "title": "G13：试跑、诊断与计分运行的激活信号混在一起",
+   "summary": "同一任务下多次启动都能命中 log_marker；仅列举 MC_FORCE_TCP 变量名的诊断也会命中 forbidden_fallbacks。",
+   "kind": "established",
+   "evidence_tier": "supported",
+   "requires_traits": [
+    "stage:s2"
+   ],
+   "sha256": "2892ca45627f44f0e2c901f4ee617c7074f80db08548de371e710a1b38ca352e"
+  },
+  {
+   "id": "e2e.incidents.child_cleanup",
+   "topic": "e2e.incidents",
+   "domain": "e2e",
+   "title": "停机后父标签已空，子任务仍占用设备",
+   "summary": "子试次 run_tag 与父租约不同。exec_receipt.json 缺失、logs_pulled=false 或 G12 时分开查日志传输和实际设备占用。",
+   "kind": "established",
+   "evidence_tier": "supported",
+   "requires_traits": [
+    "stage:s2"
+   ],
+   "sha256": "ccb860fd6bb01a4d9dcde8e55975eb1839fb8192d9ec95bcec91044ec271a8c1"
   },
   {
    "id": "e2e.profiling_and_anatomy.sustained_roofline_thermal_and_l2",
@@ -4533,6 +4740,7 @@
    "plain": "上机前核验硬件与互联健康，用时间线、单核计数器与屋脊线定位真实瓶颈，并以可复现压测、统计显著性、客观精度与全分母审计守住结论真实性。",
    "topics": [
     "e2e.deploy_and_benchmark",
+    "e2e.incidents",
     "e2e.profiling_and_anatomy",
     "audit.stats_and_accuracy_gates",
     "audit.compliance_and_ceilings",

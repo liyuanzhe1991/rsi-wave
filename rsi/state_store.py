@@ -404,6 +404,46 @@ def load_node_leases(case_dir: Path) -> dict[str, dict[str, str]]:
     return {n.strip(): {**r, "task_id": r["task_id"].strip()} for n, r in raw.items()}
 
 
+def lease_run_dir(case_dir: Path, task_id: str, lease_tag: str) -> Path:
+    """Outstanding invocations belong to a lease, not to a particular log destination."""
+    directory = case_dir / "dispatches" / ("runs-" + canonical_digest([task_id, lease_tag]))
+    if directory.parent.is_symlink() or directory.is_symlink():
+        _fail(_G04, f"Invalid run registry: {directory}")
+    return directory
+
+
+def child_run_tag(parent: str, tag: str) -> bool:
+    return (
+        isinstance(tag, str)
+        and tag.startswith(parent)
+        and ".." not in tag
+        and bool(re.fullmatch(r"[_.-][A-Za-z0-9_.-]+", tag[len(parent) :]))
+    )
+
+
+def register_lease_run(
+    case_dir: Path, task_id: str, parent: str, tag: str, nodes: list[str]
+) -> Path | None:
+    """Record a child *before* remote launch, even if the executor never writes a receipt."""
+    leases = load_node_leases(case_dir)
+    for node in nodes:
+        row = leases.get(node, {})
+        if (row.get("task_id"), row.get("run_tag"), row.get("status")) != (
+            task_id,
+            parent,
+            "LEASED",
+        ):
+            _fail(C.G08_NODE_LEASE_VIOLATION, f"No active lease for {task_id} on {node}")
+    if tag == parent:
+        return None
+    if not parent or not child_run_tag(parent, tag):
+        _fail(
+            C.G08_NODE_LEASE_VIOLATION, f"Use the lease tag {parent!r} or append a delimited suffix"
+        )
+    path = lease_run_dir(case_dir, task_id, parent) / f"{secrets.token_hex(16)}.json"
+    return atomic_write_json(path, {"run_tag": tag, "nodes": nodes})
+
+
 def append_ledger_entry(
     case_dir: Path, seal_root: Path, case_instance_id: str, entry: dict[str, Any]
 ) -> str:
