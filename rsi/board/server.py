@@ -422,7 +422,10 @@ def compute_board_state(case_dir: Path) -> dict[str, Any]:
         or ""
     )
     afr: dict[str, Any] = dict(_NO_FAIL)
-    if adir and isinstance(fr := _rjson(fr_p := adir / "failure_receipt.json"), dict):
+    # DEBUG_FIX advances the attempt before the failure has been resolved.
+    if isinstance(active := ls.get("active_failure_receipt"), dict):
+        afr.update(active)
+    elif adir and isinstance(fr := _rjson(fr_p := adir / "failure_receipt.json"), dict):
         afr = {
             "present": True,
             "gate_code": fr.get("triggered_gate_id"),

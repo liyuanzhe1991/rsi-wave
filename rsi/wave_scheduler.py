@@ -24,7 +24,7 @@ from rsi import contracts as C
 from rsi import paths, state_store, verifier
 from rsi.adapters.aiperf import is_number
 from rsi.agent_runner import _coerce_result, _maybe_await, _repo_root_default
-from rsi.state_store import _sha256_file, atomic_write_json, load_node_leases
+from rsi.state_store import _sha256_file, load_node_leases, locked_node_leases
 
 ClusterExecFn = Callable[
     ..., C.CleanupReceipt | dict[str, Any] | Awaitable[C.CleanupReceipt | dict[str, Any]]
@@ -734,14 +734,13 @@ def node_leases(case_dir: Path) -> dict[str, dict[str, str]]:
 def claim_node_leases(case_dir: Path, task_id: str, run_tag: str, nodes: Sequence[str]) -> None:
     if not nodes:
         return
-    path = case_dir / "node_leases.json"
-    leases = node_leases(case_dir)
-    for node in nodes:
-        lease = {"node_id": node, "status": "LEASED", "task_id": task_id, "run_tag": run_tag}
-        if node in leases and leases[node] != lease:
-            raise C.GateError(C.G08_NODE_LEASE_VIOLATION, f"Node {node} is already leased")
-        leases[node] = lease
-    atomic_write_json(path, leases)
+    case_dir.mkdir(parents=True, exist_ok=True)
+    with locked_node_leases(case_dir) as leases:
+        for node in nodes:
+            lease = {"node_id": node, "status": "LEASED", "task_id": task_id, "run_tag": run_tag}
+            if node in leases and leases[node] != lease:
+                raise C.GateError(C.G08_NODE_LEASE_VIOLATION, f"Node {node} is already leased")
+            leases[node] = lease
 
 
 async def _finish_lease_runs(
@@ -834,16 +833,20 @@ async def finish_node_lease(
     **options: Any,
 ) -> C.CleanupReceipt:
     """Keep ownership through log collection and idle checks, including during cancellation."""
-    path = case_dir / "node_leases.json"
-    leases = node_leases(case_dir)
-    status = "QUARANTINED" if options.get("action") == "probe_only" else "LEASED"
-    owned = [
-        n
-        for n, rec in leases.items()
-        if (rec["task_id"], rec["run_tag"], rec["status"]) == (task_id, run_tag, status)
-    ]
-    if not owned:
-        return C.CleanupReceipt(True, [], [], None)
+    probe = options.get("action") == "probe_only"
+    statuses = {"QUARANTINED"} if probe else {"LEASED", "CLEANING"}
+    with locked_node_leases(case_dir) as leases:
+        owned = [
+            n
+            for n, rec in leases.items()
+            if (rec["task_id"], rec["run_tag"]) == (task_id, run_tag) and rec["status"] in statuses
+        ]
+        if not owned:
+            return C.CleanupReceipt(True, [], [], None)
+        # Close admission before enumerating markers. Re-entry can resume a stopped cleanup.
+        if not probe:
+            for node in owned:
+                leases[node]["status"] = "CLEANING"
     cleanup = asyncio.create_task(_finish_lease_runs(case_dir, task_id, run_tag, owned, **options))
     target = None
     receipt = None
@@ -858,20 +861,19 @@ async def finish_node_lease(
         return receipt
     finally:
         # Other disjoint owners may have finished while the probe was running.
-        current = load_node_leases(case_dir)
         clean = set(receipt.clean_nodes) - quarantined_nodes if receipt else set()
         quarantined_nodes.update(set(owned) - clean)
-        for node in owned:
-            if current.get(node) != leases[node]:
-                continue
-            if node not in clean:
-                # Keep the probe identity without granting execution rights.
-                current[node]["status"] = "QUARANTINED"
-            elif target:
-                current[node].update(task_id=target[0], run_tag=target[1])
-            else:
-                del current[node]
-        atomic_write_json(path, current)
+        with locked_node_leases(case_dir) as current:
+            for node in owned:
+                if current.get(node) != leases[node]:
+                    continue
+                if node not in clean:
+                    # Keep the probe identity without granting execution rights.
+                    current[node]["status"] = "QUARANTINED"
+                elif target:
+                    current[node].update(status="LEASED", task_id=target[0], run_tag=target[1])
+                else:
+                    del current[node]
 
 
 def has_observation(value: Any) -> bool:

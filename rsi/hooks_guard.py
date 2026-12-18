@@ -346,6 +346,19 @@ def _extract_nodes(argv: list[str]) -> tuple[bool, list[str]]:
     return remote, nodes
 
 
+def _task_root(path: Path, case: Path) -> Path | None:
+    """Return the private worktree or delivery directory containing a case path."""
+    if not path.is_relative_to(case):
+        return None
+    parts = path.relative_to(case).parts
+    if parts and parts[0].casefold().startswith("wt_"):
+        return case / parts[0]
+    for i, part in enumerate(parts[:-1]):
+        if part.casefold() == "module_runs":
+            return case.joinpath(*parts[: i + 2])
+    return None
+
+
 def check_worktree_boundary(
     target_path: Path,
     *,
@@ -357,26 +370,18 @@ def check_worktree_boundary(
 ) -> C.GuardDecision:
     """Enforce worktree isolation (G09) for concurrent worker writes."""
     tr, cr, wr = _res(target_path), _res(case_dir), _res(worktree) if worktree else None
+    if wr and tr.is_relative_to(wr):
+        return _ALLOW
+    root = _task_root(tr, cr)
     if role != C.ROLE_WORKER:
-        if wr and tr.is_relative_to(cr):
-            rel = tr.relative_to(cr).parts
-            if rel and rel[0].casefold().startswith("wt_") and not tr.is_relative_to(wr):
-                return _deny(_G09, f"Foreign worktree write blocked: {rel[0]}")
+        if wr and root and root.parent == cr:
+            return _deny(_G09, f"Foreign worktree write blocked: {root.name}")
         return _ALLOW
     if _is_external_temp(tr, case_dir, repo_root):
         return _ALLOW
     tid = task_id or (wr.name[3:] if wr and wr.name.startswith("wt_") else None)
-    if wr and tr.is_relative_to(wr):
+    if root and root.parent.name.casefold() == "module_runs" and root.name == tid:
         return _ALLOW
-    if tr.is_relative_to(cr):
-        rel = tr.relative_to(cr).parts
-        if rel and rel[0].casefold().startswith("wt_"):
-            return _deny(_G09, f"Worker cross-worktree write blocked: {tr}")
-        folded = [p.casefold() for p in rel]
-        if "module_runs" in folded and tid and (idx := folded.index("module_runs")) + 1 < len(rel):
-            if rel[idx + 1].casefold() == tid.casefold():
-                return _ALLOW
-            return _deny(_G09, f"Foreign task dir blocked: module_runs/{rel[idx + 1]}")
     return _deny(_G09, f"Worker write {tr} outside {wr} and module_runs/{tid or '<task_id>'}")
 
 
@@ -725,7 +730,7 @@ def _check_path(raw: str, *, is_write: bool, ctx: dict[str, Any]) -> C.GuardDeci
 
 
 def _resolve_redir_target(raw: str, *, cwd: Path | None, ctx: dict[str, Any]) -> str:
-    p = Path(os.path.expanduser(raw))
+    p = Path(os.path.expanduser(os.path.expandvars(raw)))
     if p.is_absolute():
         return str(p)
     base = cwd or ctx["worktree"] or ctx["case_dir"]
@@ -759,29 +764,33 @@ def _inspect_segments(
                         return _deny(_G05, f"Subagent {role!r} cannot invoke 'rsi {sub}'")
                     if sub in {"run-daemon", "resume"}:
                         return _deny(_G10, f"Subagent {role!r} cannot invoke 'rsi {sub}'")
-        clean, r_redirs, w_redirs = _strip_redirs(seg)
+        clean, reads, writes = _strip_redirs(seg)
         if is_sub:
-            for tok in (*clean, *r_redirs):
-                cands = (
-                    (tok, tok.split("=", 1)[1]) if ("=" in tok and tok.startswith("-")) else (tok,)
-                )
-                for cand in cands:
+            for tok in (*clean, *reads):
+                for cand in tok.split("=", 1) if tok.startswith("-") else (tok,):
                     if sd := _seal_deny(cand, role, ctx["seal_root"]):
                         return sd
-            for target in w_redirs:
-                if not target or target in devs:
-                    continue
+            if role == C.ROLE_WORKER and ctx["case_dir"] and ctx["repo_root"]:
+                # Exec operands have no access mode. Check their task roots, not
+                # arbitrary argument text or shared inputs, for ownership.
+                case = _res(ctx["case_dir"])
+                for tok in (str(cwd or "."), *clean):
+                    key, sep, value = tok.partition("=")
+                    raw = value if sep and (key.startswith("-") or key.isidentifier()) else tok
+                    path = _resolve_redir_target(raw, cwd=cwd, ctx=ctx)
+                    root = _task_root(_res(ctx["repo_root"] / path), case)
+                    if root and root != ctx["worktree"]:
+                        writes.append(str(root))
+            targets = {t for t in writes if t and t not in devs}
+            cmd, args = _unwrap_head(clean)
+            if cmd in {"rm", "unlink", "rmdir", "shred"}:
+                targets.update(_parse_pos(args))
+            for target in targets:
                 resolved = _resolve_redir_target(target, cwd=cwd, ctx=ctx)
                 if not (d := _check_path(resolved, is_write=True, ctx=ctx)).allowed:
                     return d
         if not (dd := check_destructive_command(seg, allow_new_frozen_base=allow_new_fb)).allowed:
             return dd
-        cmd, args = _unwrap_head(clean)
-        if is_sub and cmd in {"rm", "unlink", "rmdir", "shred"}:
-            for a in _parse_pos(args):
-                resolved = _resolve_redir_target(a, cwd=cwd, ctx=ctx)
-                if not (d := _check_path(resolved, is_write=True, ctx=ctx)).allowed:
-                    return d
     return _ALLOW
 
 

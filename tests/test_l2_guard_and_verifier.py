@@ -638,6 +638,21 @@ def test_l2_hooks_block_cross_worktree_write(
     assert hook_decision.allowed is False
     assert hook_decision.gate_code == G09_WORKTREE_CROSS_WRITE
 
+    event["tool_name"] = "exec"
+    # A script can name shared inputs without requesting a write.
+    inputs = {"command": "python3 - <<'PY'\nprint('case_spec.json', 'frozen_base.jsonl')\nPY"}
+    assert hooks_guard.check_pre_tool_use(event | {"tool_args": inputs}).allowed
+    (wt_own / "redirect").symlink_to(wt_other / "src", target_is_directory=True)
+    for args in (
+        {"argv": ["report", "--output=../wt_t_002/src/foo.py"]},
+        {"command": "report foo.py", "workdir": str(wt_other / "src")},
+        {"command": "report redirect/foo.py", "workdir": str(wt_own)},
+    ):
+        result = hooks_guard.check_pre_tool_use(event | {"tool_args": args})
+        assert result.gate_code == G09_WORKTREE_CROSS_WRITE
+    event.update(tool_name="read", tool_args={"file_path": str(other_file)})
+    assert hooks_guard.check_pre_tool_use(event).allowed
+
 
 # ---------------------------------------------------------------------------
 # TC-13: hooks_guard Blocks Out-of-Pool Nodes (G08) & Nested Subagents (G10)

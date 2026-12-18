@@ -75,7 +75,7 @@ def _leases(case_dir: Path) -> dict[str, str]:
     return {
         str(n): str(e.get("task_id") or "")
         for n, e in (raw.items() if isinstance(raw, dict) else ())
-        if isinstance(e, dict) and e.get("status") == "LEASED"
+        if isinstance(e, dict) and e.get("status") in {"LEASED", "CLEANING"}
     }
 
 
@@ -316,8 +316,14 @@ def test_cancel_during_child_cleanup_drains_siblings_before_release(tmp_path):
             )
         )
         await entered.wait()
-        task.cancel()
-        resume.set()
+        try:
+            for tag in ("run", "run_late"):
+                with pytest.raises(C.GateError) as denied:
+                    state_store.register_lease_run(case, "worker", "run", tag, nodes)
+                assert denied.value.gate_code == _G08
+        finally:
+            task.cancel()
+            resume.set()
         with pytest.raises(asyncio.CancelledError):
             await task
         assert not q and not WS.node_leases(case)
@@ -327,7 +333,7 @@ def test_cancel_during_child_cleanup_drains_siblings_before_release(tmp_path):
     assert seen[-1] == (seen[0][0], "probe_only")
 
 
-def test_s1_parallel_cleanup_before_handoff_and_quarantine(tmp_path: Path) -> None:
+def test_s1_parallel_cleanup_before_handoff_and_quarantine(tmp_path: Path, monkeypatch) -> None:
     """S1 holds conflict leases through profiler cleanup, then hands off only clean nodes."""
 
     async def _run() -> None:
@@ -345,6 +351,37 @@ def test_s1_parallel_cleanup_before_handoff_and_quarantine(tmp_path: Path) -> No
             assert spy.clean_s.is_set() and not bars["s1_architect"][0].is_set()
             assert _leases(h.case_dir) == _PROF
             assert _guard(h, "node-01", C.ROLE_E2E, "s1_e2e_y0").gate_code == _G08
+
+            tag = f"{h.case_id}_s1_profiler"
+            env = agent_runner.build_agent_env(
+                case_id=h.case_id,
+                task_id="s1_profiler",
+                role=C.ROLE_PROFILER,
+                tier=C.TIER_MEDIUM,
+                allowed_nodes=_NODES,
+                run_id=tag,
+                engine_log_dir=h.case_dir / "s1_profiler/engine_logs",
+            )
+            launched = tmp_path / "late-launch"
+            with monkeypatch.context() as patch:
+                for key, val in env.items():
+                    patch.setenv(key, val)
+                patch.setenv("LAUNCHED", str(launched))
+                rc = mce.main(
+                    [
+                        "--nodes",
+                        "node-01",
+                        "--run-tag",
+                        tag + "_late",
+                        "--cmd",
+                        'touch "$LAUNCHED"',
+                        "--active-probe-cmd",
+                        "echo false",
+                    ]
+                )
+            assert rc == mce.EXIT_G08 and not launched.exists()
+            assert _guard(h, "node-01", C.ROLE_PROFILER, "s1_profiler").gate_code == _G08
+            assert WS.node_leases(h.case_dir)["node-01"]["status"] == "CLEANING"
 
             spy.clean_r.set()
             await asyncio.wait_for(bars["s1_architect"][0].wait(), timeout=_T)
@@ -677,6 +714,11 @@ def test_s1_resume_during_preparation_cleanup(tmp_path: Path, monkeypatch, owner
 
     async def interrupt(case_dir, tid, tag, **kw):
         if tid == owner and tid in _leases(case_dir).values():
+            # Crash after admission closes, before even the first remote probe.
+            with state_store.locked_node_leases(case_dir) as leases:
+                for entry in leases.values():
+                    if entry["task_id"] == owner:
+                        entry["status"] = "CLEANING"
             raise asyncio.CancelledError
         return await finish(case_dir, tid, tag, **kw)
 

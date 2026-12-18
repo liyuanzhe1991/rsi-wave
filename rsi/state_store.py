@@ -12,7 +12,7 @@ import os
 import re
 import secrets
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, NoReturn
@@ -389,7 +389,7 @@ def load_node_leases(case_dir: Path) -> dict[str, dict[str, str]]:
                 C.G08_NODE_LEASE_VIOLATION,
                 f"Lease entry for {nid!r} has missing or mismatched node_id",
             )
-        if st not in ("LEASED", "QUARANTINED"):
+        if st not in ("LEASED", "CLEANING", "QUARANTINED"):
             raise C.GateError(
                 C.G08_NODE_LEASE_VIOLATION, f"Invalid lease status for {nid!r}: {st!r}"
             )
@@ -402,6 +402,23 @@ def load_node_leases(case_dir: Path) -> dict[str, dict[str, str]]:
                 C.G08_NODE_LEASE_VIOLATION, f"Lease entry for {nid!r} is missing run_tag"
             )
     return {n.strip(): {**r, "task_id": r["task_id"].strip()} for n, r in raw.items()}
+
+
+@contextlib.contextmanager
+def locked_node_leases(case_dir: Path) -> Iterator[dict[str, dict[str, str]]]:
+    """Serialize local lease transitions and run registration, never remote work."""
+    # Atomic replacement changes the JSON inode; the case directory stays put.
+    fd = os.open(case_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        path = case_dir / "node_leases.json"
+        original = load_node_leases(case_dir) if path.exists() else {}
+        leases = {node: row.copy() for node, row in original.items()}
+        yield leases
+        if leases != original:
+            atomic_write_json(path, leases)
+    finally:
+        os.close(fd)
 
 
 def lease_run_dir(case_dir: Path, task_id: str, lease_tag: str) -> Path:
@@ -425,23 +442,24 @@ def register_lease_run(
     case_dir: Path, task_id: str, parent: str, tag: str, nodes: list[str]
 ) -> Path | None:
     """Record a child *before* remote launch, even if the executor never writes a receipt."""
-    leases = load_node_leases(case_dir)
-    for node in nodes:
-        row = leases.get(node, {})
-        if (row.get("task_id"), row.get("run_tag"), row.get("status")) != (
-            task_id,
-            parent,
-            "LEASED",
-        ):
-            _fail(C.G08_NODE_LEASE_VIOLATION, f"No active lease for {task_id} on {node}")
-    if tag == parent:
-        return None
-    if not parent or not child_run_tag(parent, tag):
-        _fail(
-            C.G08_NODE_LEASE_VIOLATION, f"Use the lease tag {parent!r} or append a delimited suffix"
-        )
-    path = lease_run_dir(case_dir, task_id, parent) / f"{secrets.token_hex(16)}.json"
-    return atomic_write_json(path, {"run_tag": tag, "nodes": nodes})
+    with locked_node_leases(case_dir) as leases:
+        for node in nodes:
+            row = leases.get(node, {})
+            if (row.get("task_id"), row.get("run_tag"), row.get("status")) != (
+                task_id,
+                parent,
+                "LEASED",
+            ):
+                _fail(C.G08_NODE_LEASE_VIOLATION, f"No active lease for {task_id} on {node}")
+        if tag == parent:
+            return None
+        if not parent or not child_run_tag(parent, tag):
+            _fail(
+                C.G08_NODE_LEASE_VIOLATION,
+                f"Use the lease tag {parent!r} or append a delimited suffix",
+            )
+        path = lease_run_dir(case_dir, task_id, parent) / f"{secrets.token_hex(16)}.json"
+        return atomic_write_json(path, {"run_tag": tag, "nodes": nodes})
 
 
 def append_ledger_entry(

@@ -2687,7 +2687,7 @@ async def run_s2_wave(
             locked_runs = {(tid, WS.wave_run_tag(cdir, rdir, tid)) for tid in locks}
             held = WS.node_leases(cdir)
             leased = {
-                (e["task_id"], e["run_tag"]) for e in held.values() if e["status"] == "LEASED"
+                (e["task_id"], e["run_tag"]) for e in held.values() if e["status"] != "QUARANTINED"
             }
             for tid, tag in locked_runs & leased:
                 logs = mr_root / tid / "engine_logs"

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shlex
 import subprocess
 import sys
 import threading
@@ -1965,18 +1966,28 @@ def _offline_worker() -> None:
     config = json.loads(Path(argv[argv.index("--config") + 1]).read_text())
     hook = config["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
 
-    def check(path: Path) -> int:
-        event = {"tool_name": "write", "tool_input": {"file_path": str(path)}}
-        return subprocess.run(
-            hook, shell=True, input=json.dumps(event), text=True, check=False
-        ).returncode
+    def guarded(tool, **tool_input):
+        event = {"tool_name": tool, "tool_input": tool_input}
+        decision = subprocess.run(hook, shell=True, input=json.dumps(event), text=True, check=False)
+        if not decision.returncode and tool == "exec":
+            subprocess.run(tool_input["command"], shell=True, check=True)
+        return decision.returncode
 
     logs = Path(os.environ["RSI_ENGINE_LOG_DIR"])
     raw = Path(os.environ["RSI_CLIENT_RAW_DIR"])
     run = logs.parent
-    assert check(run.parent / "w2/engine_logs/foreign") == 2
-    assert check(Path.cwd().parent / "loop_state.json") == 2
-    assert check(logs / "engine.log") == check(raw / "profile_export_aiperf.json") == 0
+    assert guarded("write", file_path=str(Path.cwd().parent / "loop_state.json")) == 2
+    assert guarded("write", file_path=str(raw / "profile_export_aiperf.json")) == 0
+    source = run / "local log"
+    source.write_text("OPT_ACTIVE=1")
+    for dest, expected in (
+        (logs / "engine.log", 0),
+        (run.parent / "w2/engine_logs/engine.log", 2),
+        (run.parent / "w2/client_raw/export.json", 2),
+        (Path.cwd().parent / "wt_w2/engine.py", 2),
+    ):
+        assert guarded("write", file_path=str(dest)) == expected
+        assert guarded("exec", command=shlex.join(["cp", str(source), str(dest)])) == expected
     subprocess.run(
         [
             sys.executable,
@@ -1993,10 +2004,9 @@ def _offline_worker() -> None:
     Path("engine.py").write_text('MODE = "candidate"')
     for key in ("user.name", "user.email"):
         subprocess.run(["git", "config", key], check=True)
-    subprocess.run(["git", "add", "engine.py"], check=True)
-    subprocess.run(["git", "commit", "-s", "-m", "test: exercise worker delivery"], check=True)
+    assert guarded("exec", command="git add engine.py") == 0
+    assert guarded("exec", command="git commit -s -m 'test: exercise worker delivery'") == 0
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    (logs / "engine.log").write_text("OPT_ACTIVE=1")
     write_aiperf_export(raw, physical_device_count=1, tok_s_per_unit=100.0)
     state_store.atomic_write_json(run / "launch_delta.json", {"task_id": run.name})
     state_store.atomic_write_json(
@@ -2026,7 +2036,10 @@ def test_default_worker_dispatch_delivers_from_linked_worktree(
     case, engine = tmp_path / "cases" / "delivery", tmp_path / "engine"
     base = _init_git_engine_repo(engine)
     wt = wave_scheduler.prepare_task_worktree(case, engine, task_id="w1", base_commit=base)
+    other = wave_scheduler.prepare_task_worktree(case, engine, task_id="w2", base_commit=base)
     run = case / "rounds/r1/attempt_1/module_runs/w1"
+    (run.parent / "w2/engine_logs").mkdir(parents=True)
+    (run.parent / "w2/client_raw").mkdir()
     logs, raw = run / "engine_logs", run / "client_raw"
     logs.mkdir(parents=True)
     raw.mkdir()
@@ -2086,6 +2099,13 @@ def test_default_worker_dispatch_delivers_from_linked_worktree(
         subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=engine, text=True).strip() == base
     )
     assert not subprocess.check_output(["git", "status", "--porcelain"], cwd=wt)
+    assert not subprocess.check_output(["git", "status", "--porcelain"], cwd=other)
+    assert not any((run.parent / "w2").glob("*/*"))
+    merge = wave_scheduler.prepare_task_worktree(
+        case, engine, task_id="r1_a1_s3_merge", base_commit=base
+    )
+    subprocess.run(["git", "merge", "--ff-only", verified.commit_c], cwd=merge, check=True)
+    assert (merge / "engine.py").read_bytes() == (wt / "engine.py").read_bytes()
 
 
 def test_explicit_autonomous_dispatch_preserves_scoped_permissions(

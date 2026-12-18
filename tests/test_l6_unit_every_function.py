@@ -1687,9 +1687,20 @@ class TestBoardServerUnit:
         assert json.loads((cdir / "board_state.json").read_text("utf-8")) == written
 
     def test_session_usage_follows_last_inference_not_history_or_reused_task_id(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
     ) -> None:
-        monkeypatch.setattr(board_srv, "_model_windows", lambda: {"variant": 1_000_000})
+        def models(cmd, **kwargs):
+            assert cmd[1:] == ["models", "list", "--format", "json"]
+            variants = [
+                {"model_uid": "variant", "max_context_tokens": 1_000_000},
+                {"model_uid": "unknown", "max_context_tokens": None},
+            ]
+            data = {"families": [{"variants": variants}]}
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(data).encode())
+
+        board_srv._model_windows.cache_clear()
+        request.addfinalizer(board_srv._model_windows.cache_clear)
+        monkeypatch.setattr(subprocess, "run", models)
         board = {"stage": C.S2_OPTIMIZE, "round_id": 1, "attempt_id": 2}
         task = {"task_id": "work", "role": "worker", "session_id": "s", "context_tokens": 9_000_000}
         _write_json(
@@ -4046,6 +4057,10 @@ class TestVerifierRemainingUnit:
 
 
 class TestWaveSchedulerRemainingUnit:
+    def test_cleanup_budget_covers_each_sequential_phase(self) -> None:
+        assert WS._cleanup_budget(30) == 135
+        assert WS._cleanup_budget(30, "probe_only") == 75
+
     def test_reap_stalled_workers_exact_selection_and_cleanup_callback(self) -> None:
         leases = {
             "t_fresh": C.LeaseState("t_fresh", ["node-01"], "tag_fresh", 80.0, 95.0),

@@ -19,6 +19,7 @@ import pytest
 
 from rsi import __main__ as rsi_cli
 from rsi import agent_runner, daemon, hardware, state_store, verifier, wave_scheduler
+from rsi.board.server import compute_board_state
 from rsi.contracts import (
     COUNTER_EVIDENCE_ROLES,
     G03_CASE_STOPPED_BY_USER,
@@ -1309,6 +1310,9 @@ def test_l3_s3_smoke_fail_routes_to_debug_fix_and_recovers(tmp_path: Path) -> No
     assert ls_mid["current_attempt"] == 2
     assert ls_mid["active_failure_receipt"]["present"] is True
     assert ls_mid["active_failure_receipt"]["gate_code"] == G13_ACTIVATION_PROOF_UNMET
+    board = compute_board_state(harness.case_dir)
+    assert board["active_failure_receipt"] == ls_mid["active_failure_receipt"]
+    assert board["attempt_id"] == 2 and not board["tasks"]
 
     # Repair attempt 2 in DEBUG_FIX -> S3 succeeds and produces clean s3_bundle/
     asyncio.run(
@@ -1411,6 +1415,9 @@ def test_l3_s4_crash_and_auditor_reject_route_to_debug_fix(
     assert ls_after_crash["stage"] == S2_OPTIMIZE
     assert ls_after_crash["s2_mode"] == S2_MODE_DEBUG_FIX
     assert ls_after_crash["current_attempt"] == 2
+    board = compute_board_state(harness.case_dir)
+    assert board["active_failure_receipt"] == ls_after_crash["active_failure_receipt"]
+    assert board["attempt_id"] == 2 and not board["tasks"]
 
     # Case 2: Zero-memory auditor rejects via REAL `rsi.__main__.main(["audit-sign", ..., "--verdict", "REJECT"])`
     monkeypatch.setattr(rsi_cli, "_repo_root", lambda: harness.repo_root)
