@@ -15,7 +15,7 @@ import tempfile
 from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, NoReturn
+from typing import Any, BinaryIO, Literal, NoReturn
 
 from rsi import contracts as C
 from rsi.paths import _res, attempt_key, get_seal_dir, resolve_case_path
@@ -429,10 +429,11 @@ def lease_run_dir(case_dir: Path, task_id: str, lease_tag: str) -> Path:
     return directory
 
 
-def child_run_tag(parent: str, tag: str) -> bool:
-    return (
-        isinstance(tag, str)
-        and tag.startswith(parent)
+def valid_lease_run_tag(parent: str, tag: str) -> bool:
+    if not parent or not isinstance(tag, str):
+        return False
+    return tag == parent or (
+        tag.startswith(parent)
         and ".." not in tag
         and bool(re.fullmatch(r"[_.-][A-Za-z0-9_.-]+", tag[len(parent) :]))
     )
@@ -440,8 +441,8 @@ def child_run_tag(parent: str, tag: str) -> bool:
 
 def register_lease_run(
     case_dir: Path, task_id: str, parent: str, tag: str, nodes: list[str]
-) -> Path | None:
-    """Record a child *before* remote launch, even if the executor never writes a receipt."""
+) -> BinaryIO:
+    """Publish and lock the marker before releasing admission. Close the handle, never unlock it."""
     with locked_node_leases(case_dir) as leases:
         for node in nodes:
             row = leases.get(node, {})
@@ -451,15 +452,27 @@ def register_lease_run(
                 "LEASED",
             ):
                 _fail(C.G08_NODE_LEASE_VIOLATION, f"No active lease for {task_id} on {node}")
-        if tag == parent:
-            return None
-        if not parent or not child_run_tag(parent, tag):
+        if not valid_lease_run_tag(parent, tag):
             _fail(
                 C.G08_NODE_LEASE_VIOLATION,
                 f"Use the lease tag {parent!r} or append a delimited suffix",
             )
         path = lease_run_dir(case_dir, task_id, parent) / f"{secrets.token_hex(16)}.json"
-        return atomic_write_json(path, {"run_tag": tag, "nodes": nodes})
+        marker = atomic_write_json(path, {"run_tag": tag, "nodes": nodes}).open("rb")
+        fcntl.flock(marker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return marker
+
+
+def lease_run_active(path: Path) -> bool:
+    """A transport can outlive its executor; the last inherited descriptor releases the lock."""
+    try:
+        with path.open("rb") as marker:
+            fcntl.flock(marker, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except FileNotFoundError:
+        pass  # The executor verified cleanup and retired its marker.
+    return False
 
 
 def append_ledger_entry(

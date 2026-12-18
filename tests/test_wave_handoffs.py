@@ -284,11 +284,129 @@ def test_interrupted_child_cleanup_uses_leased_subset_and_exact_templates(tmp_pa
     assert trace.read_text().splitlines() == actions + recovery
 
 
+@pytest.mark.parametrize("suffix, interrupt", [("", False), ("_child", False), ("_child", True)])
+def test_s1_handoff_waits_for_admitted_transport(tmp_path, suffix, interrupt):
+    """The node looks idle until the transport is allowed to forward its command."""
+    h, spec, ls, hooks, spy = _setup(tmp_path, "inflight")
+    tag = f"{h.case_id}_s1_profiler"
+    logs = h.case_dir / "s1_profiler/engine_logs"
+    env = agent_runner.build_agent_env(
+        case_id=h.case_id,
+        task_id="s1_profiler",
+        role=C.ROLE_PROFILER,
+        tier=C.TIER_MEDIUM,
+        allowed_nodes=_NODES,
+        run_id=tag,
+        engine_log_dir=logs,
+    )
+
+    async def run():
+        task, bars = await _start_s1(h, spec, ls, hooks)
+        reader, writer = os.pipe()
+        try:
+            with os.fdopen(reader) as pipe, os.fdopen(writer, "w") as release:
+                proc = await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    mce.__file__,
+                    "--nodes",
+                    "node-02",
+                    "--run-tag",
+                    tag + suffix,
+                    "--jump-cmd-template",
+                    'touch "$RSI_ENGINE_LOG_DIR/ready"; read -r line; exec bash -c {cmd}',
+                    "--cmd",
+                    'touch "$RSI_ENGINE_LOG_DIR/launched"',
+                    "--idle-probe-cmd",
+                    """echo '[{"device_index":0,"mem_used_mib":0}]'""",
+                    "--active-probe-cmd",
+                    "echo false",
+                    stdin=pipe,
+                    env=os.environ | env,
+                )
+                try:
+                    while not (logs / "ready").exists():
+                        assert proc.returncode is None
+                        await asyncio.sleep(0.01)
+                    if interrupt:
+                        proc.kill()  # The transport is in a separate session, still holding the pipe.
+                        await proc.wait()
+                    bars["s1_profiler"][1].set()
+                    bars["s1_sizing"][1].set()
+                    while (
+                        not spy.clean
+                        and WS.node_leases(h.case_dir)["node-02"]["status"] == "LEASED"
+                    ):
+                        await asyncio.sleep(0)
+                    # An unrelated owner can finish while the old transmission is still pending.
+                    WS.claim_node_leases(h.case_dir, "other", "spare", ["other-node"])
+                    await WS.finish_node_lease(
+                        h.case_dir,
+                        "other",
+                        "spare",
+                        engine_log_dir=tmp_path / "other",
+                        cluster_exec_fn=lambda **kw: C.CleanupReceipt(True, kw["nodes"], [], None),
+                        quarantined_nodes=set(),
+                    )
+                    assert "other-node" not in WS.node_leases(h.case_dir)
+                    assert not spy.clean and _leases(h.case_dir) == _PROF
+                    assert not (logs / "launched").exists()
+                finally:
+                    release.close()
+                    await proc.wait()
+            await bars["s1_architect"][0].wait()
+            assert (logs / "launched").exists() and _leases(h.case_dir) == _E2E
+            if interrupt:
+                assert [t for t, _, _ in spy.clean] == [tag + suffix, tag]
+            assert not list(
+                state_store.lease_run_dir(h.case_dir, "s1_profiler", tag).glob("*.json")
+            )
+            h.release_all_barriers()
+            assert (await task).y0_status == C.Y0_READY
+        finally:
+            await _teardown(h, task, spy)
+
+    asyncio.run(asyncio.wait_for(run(), timeout=_T))
+
+
+def test_launch_drain_timeout_isolates_only_pending_nodes_until_exit(tmp_path):
+    case = tmp_path / "case"
+    WS.claim_node_leases(case, "p", "run", _NODES)
+    calls = []
+
+    def clean(**kw):
+        calls.append((kw["run_tag"], kw["nodes"]))
+        return {"all_devices_clean": True, "logs_pulled": True}
+
+    opts = {"engine_log_dir": case / "logs", "cluster_exec_fn": clean, "timeout_s": 0}
+
+    def finish(action):
+        return asyncio.run(
+            WS.finish_node_lease(
+                case,
+                "p",
+                "run",
+                action=action,
+                quarantined_nodes=set(),
+                **opts,
+            )
+        )
+
+    with state_store.register_lease_run(case, "p", "run", "run_trial", ["node-02"]):
+        receipt = finish("cleanup_and_probe")
+        assert receipt.clean_nodes == ["node-01"] and not receipt.logs_pulled
+        assert receipt.newly_quarantined == ["node-02"]
+        assert not finish("probe_only").clean_nodes
+        assert calls == [("run", ["node-01"])]
+    assert finish("probe_only").clean_nodes == ["node-02"]
+    assert calls[1:] == [("run_trial", ["node-02"]), ("run", ["node-02"])]
+    assert not WS.node_leases(case)
+
+
 def test_cancel_during_child_cleanup_drains_siblings_before_release(tmp_path):
     case, nodes = tmp_path / "case", ["n"]
     WS.claim_node_leases(case, "worker", "run", nodes)
     for tag in ("run_a", "run_b"):
-        state_store.register_lease_run(case, "worker", "run", tag, nodes)
+        state_store.register_lease_run(case, "worker", "run", tag, nodes).close()
     entered, resume = asyncio.Event(), asyncio.Event()
     seen = []
 

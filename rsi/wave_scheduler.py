@@ -758,13 +758,14 @@ async def _finish_lease_runs(
     pending: dict[str, set[str]] = {}
     markers = {}
     dirty: set[str] = set()
+    deadline = time.monotonic() + options.get("timeout_s", DEFAULT_CLEANUP_TIMEOUT_S)
     for path in sorted(runs.glob("*.json")):
         record = None if path.is_symlink() else _rjson_dict(path)
         if record is None and not path.is_symlink() and not path.exists():
             continue  # The executor finished and retired its own marker.
         tag, nodes = (record or {}).get("run_tag"), (record or {}).get("nodes")
         if (
-            not state_store.child_run_tag(parent, tag)
+            not state_store.valid_lease_run_tag(parent, tag)
             or not isinstance(nodes, list)
             or not nodes
             or not all(isinstance(n, str) for n in nodes)
@@ -772,9 +773,18 @@ async def _finish_lease_runs(
             dirty.update(owned)
             continue
         targets = set(owned).intersection(nodes)
-        if targets:
-            pending.setdefault(tag, set()).update(targets)
+        if not targets:
+            continue
+        # An empty remote probe means nothing while a launch can still arrive.
+        while state_store.lease_run_active(path):
+            if action == "probe_only" or time.monotonic() >= deadline:
+                dirty.update(targets)
+                break
+            await asyncio.sleep(0.05)
+        if path.exists():
             markers[path] = targets
+            if tag != parent:
+                pending.setdefault(tag, set()).update(targets)
 
     async def check(tag: str, nodes: list[str], mode: str) -> C.CleanupReceipt:
         logs = engine_log_dir
@@ -795,13 +805,13 @@ async def _finish_lease_runs(
             **options,
         )
 
-    logs_pulled = True
+    logs_pulled = not dirty
     for tag, targets in pending.items():
-        child = await check(tag, sorted(targets), action)
+        child = await check(tag, sorted(targets - dirty), action)
         logs_pulled &= child.logs_pulled
         targets.difference_update(child.clean_nodes)
-    final = await check(parent, owned, action)
-    if not pending and not dirty:
+    final = await check(parent, [n for n in owned if n not in dirty], action)
+    if not markers and not dirty:
         return final
     dirty.update(set(owned) - set(final.clean_nodes))
     # A sibling may still have held the device during an earlier cleanup. Check

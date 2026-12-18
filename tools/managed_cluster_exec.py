@@ -103,6 +103,7 @@ class _Ctx:
     aux_timeout_s: float = DEFAULT_AUX_TIMEOUT_S
     log_dir: Path | None = None
     devices_per_node: int = 0
+    pass_fds: tuple[int, ...] = ()
     last_node_probe_succeeded: dict[str, bool] = field(default_factory=dict, init=False, repr=False)
     last_node_active_state: dict[str, tuple[bool, bool]] = field(
         default_factory=dict, init=False, repr=False
@@ -133,6 +134,7 @@ class _Ctx:
             proc = subprocess.Popen(
                 argv,
                 env=self.env,
+                pass_fds=self.pass_fds,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -178,6 +180,7 @@ class _Ctx:
             proc = subprocess.Popen(
                 self._sh(node, cmd),
                 env=self.env,
+                pass_fds=self.pass_fds,
                 stdout=out_fh,
                 stderr=err_fh,
                 start_new_session=True,
@@ -544,13 +547,6 @@ def main(argv: list[str] | None = None) -> int:
         log_dir=log_dir,
         devices_per_node=devices_per_node,
     )
-    pkeys = ("device_probe_cmd", "device_idle_probe_cmd", "idle_probe_cmd")
-    probe_cmd = args.idle_probe_cmd or next((cfg[k] for k in pkeys if cfg.get(k)), None)
-    akeys = ("active_probe_cmd", "run_active_probe_cmd")
-    active_cmd = args.active_probe_cmd or next((cfg[k] for k in akeys if cfg.get(k)), None)
-    cleanup_tpl = args.cleanup_cmd_template or cfg.get("cleanup_cmd_template")
-    pull_tpl = args.log_pull_cmd_template or cfg.get("log_pull_cmd_template")
-
     registration = None
     if task_id and not args.probe_only and (parent := os.environ.get(_C.ENV_RUN_ID)):
         if case_dir is None:
@@ -559,6 +555,28 @@ def main(argv: list[str] | None = None) -> int:
             registration = _SS.register_lease_run(case_dir, task_id, parent, run_tag, nodes)
         except _C.GateError as exc:
             return _fail(exc.gate_code, exc.detail, EXIT_G08)
+
+    with registration or contextlib.nullcontext():
+        if registration:
+            ctx.pass_fds = (registration.fileno(),)
+        rc, clean = _execute(ctx, args, cfg, out_json)
+    if registration and clean:
+        path = Path(registration.name)
+        if not _SS.lease_run_active(path):
+            path.unlink(missing_ok=True)
+    return rc
+
+
+def _execute(
+    ctx: _Ctx, args: argparse.Namespace, cfg: dict[str, Any], out_json: Path
+) -> tuple[int, bool]:
+    nodes, run_tag, log_dir = ctx.nodes, ctx.run_tag, ctx.log_dir
+    pkeys = ("device_probe_cmd", "device_idle_probe_cmd", "idle_probe_cmd")
+    probe_cmd = args.idle_probe_cmd or next((cfg[k] for k in pkeys if cfg.get(k)), None)
+    akeys = ("active_probe_cmd", "run_active_probe_cmd")
+    active_cmd = args.active_probe_cmd or next((cfg[k] for k in akeys if cfg.get(k)), None)
+    cleanup_tpl = args.cleanup_cmd_template or cfg.get("cleanup_cmd_template")
+    pull_tpl = args.log_pull_cmd_template or cfg.get("log_pull_cmd_template")
 
     stop = threading.Event()
     prev_term = signal.signal(signal.SIGTERM, lambda _s, _f: stop.set())
@@ -639,13 +657,11 @@ def main(argv: list[str] | None = None) -> int:
             "healthy": bool(dev_ok and all_healthy),
             "gate_code": gate_code,
         }
-        if not args.probe_only or args.out_json or args.log_dir or log_dir_env:
+        if not args.probe_only or args.out_json or args.log_dir or os.getenv("RSI_ENGINE_LOG_DIR"):
             _write_json(out_json, receipt, run_tag)
-        if registration and cleanup_ok and all_clean:
-            registration.unlink(missing_ok=True)
         if args.probe_only:
             print(json.dumps(receipt, indent=2))
-    return exit_code
+    return exit_code, cleanup_ok and all_clean
 
 
 if __name__ == "__main__":
