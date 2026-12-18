@@ -518,6 +518,8 @@
     "problem": "多网卡跨机节点若混入慢速端口、配错 RoCE v2 GID 或未打通 GPUDirect RDMA，通信会静默退回主机内存中转甚至 TCP；而压测期常开详细调试日志又会阻塞主线程。",
     "insight": "跨机集合通信的速度受限于组内最慢端口。无需加载大模型，先逐口跑单流零拷贝测速筛出达标网卡白名单，再用 1 分钟包长扫描分别标定小包启动延迟（alpha_sync）与大包有效总线带宽（busbw），最后仅在建链阶段开 INFO 核对零拷贝选路、压测前切回 WARN 将日志开销归零。",
     "how": [
+     "先按实际互联层级和组内数据变换列出需要的操作、参与组、精度和消息范围，再对照已有曲线。组大小取本次调用的实际成员数。保留设备映射、并发运行的组数及组内慢端时间。区分每端输入、输出和总流量。只补未覆盖的条件，不能用一个组或一种操作的结果代表全部。",
+     "跨案复用由归档方在建案前按原运行整理硬件清单。每项保留真实参与节点、适用条件、带单位的测点、同次执行回执和各端原始输出的摘要。按实际运行标识分别归档，不拼接不同运行的证据。主控用 --hardware-recon 指定清单，再核对实际接纳项。独立测试若没有相符回执，不能直接转为已核实测。Profiler 只用本案获派的合格项，未获派的按缺口处理。",
      "逐口测单流：用 `show_gids` 查准 `RoCE v2` 索引，绑定同根桥 GPU 执行 `ib_write_bw -d mlx5_X -x <gid> --use_cuda=<id> -F -q 4 -s 8388608`（或 `--use_cuda_dmabuf`）核验 400G 端口达到约 45–48 GB/s；测延迟改用 `ib_read_lat`（显存缓冲不可跑 `ib_write_lat`），仅将达标端口写入 `NCCL_IB_HCA` 与 `NCCL_IB_GID_INDEX`。",
      "扫集合曲线：单机运行 `all_reduce_perf -b 8 -e 256M -f 2 -g 8 -w 5 -n 20 -c 1`（MoE 场景加跑 `alltoall_perf`），跨机用 `mpirun -np 16 -N 8 ... -g 1` 每进程单卡模拟真实部署；`<=64KB` 小包看 `time(us)` 固定延迟，`>=8MB` 大包看 `busbw` 并确认 `#wrong==0`。",
      "验选路后关日志：启动验证时设 `NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET,GRAPH,TUNING NCCL_DEBUG_FILE=/tmp/nccl.%h.%p.log` 确认日志命中 `GDRDMA`；正式计分压测前切回 `NCCL_DEBUG=WARN`。"
