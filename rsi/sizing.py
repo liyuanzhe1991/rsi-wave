@@ -80,6 +80,31 @@ def _cache_totals(row: dict[str, Any]) -> bool:
     )
 
 
+def _supply_consistent(obs: dict[str, Any], total: int) -> bool:
+    # A coverage gap excuses missing observations, not contradictory ones.
+    present = {k for k in C.S1_SUPPLY_FIELDS if obs.get(k) is not None}
+    if len(present) != len(C.S1_SUPPLY_FIELDS) and not _gap(obs):
+        return False
+    if not all(_is_finite_num(obs[k]) and obs[k] >= 0 for k in present):
+        return False
+    if "window_s" in present and (
+        obs["window_s"] <= 0 or (obs.get("idle_s") or 0) > obs["window_s"]
+    ):
+        return False
+    if "unfinished_requests" in present and not (
+        _is_nonneg_int(obs["unfinished_requests"]) and obs["unfinished_requests"] <= total
+    ):
+        return False
+    if {"in_flight", "waiting_first_token", "after_first_token"} <= present:
+        return math.isclose(
+            obs["in_flight"],
+            obs["waiting_first_token"] + obs["after_first_token"],
+            rel_tol=1e-6,
+            abs_tol=1e-6,
+        )
+    return True
+
+
 def replay_errors(doc: dict[str, Any], spec: dict[str, Any]) -> list[str]:
     """Validate the architect's offline inputs, not a fitted performance model."""
     required = C.DELIVERABLE_SCHEMAS["workload_replay.json"]["required"]
@@ -118,14 +143,10 @@ def replay_errors(doc: dict[str, Any], spec: dict[str, Any]) -> list[str]:
         or sum(g["requests"] for g in groups) != total
     ):
         errors.append("joint_distributions: partition total_requests or explain reason and scope")
-    obs = as_dict(doc["observed_supply"])
-    if not _gap(obs) and not (
-        all(_is_finite_num(obs.get(k)) and obs[k] >= 0 for k in C.S1_SUPPLY_FIELDS)
-        and obs["window_s"] > 0
-        and obs["idle_s"] <= obs["window_s"]
-        and _is_nonneg_int(obs["unfinished_requests"])
-    ):
-        errors.append("observed_supply: same-window statistics or reason and scope")
+    if not _supply_consistent(as_dict(doc["observed_supply"]), total):
+        errors.append(
+            "observed_supply: same-window means must partition in_flight; check counts and scope"
+        )
     cond = as_dict(doc["conditional_supply"])
     if not _gap(cond) and not all(
         WS.has_observation(cond.get(k)) for k in ("conditions", "supply")

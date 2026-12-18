@@ -504,13 +504,18 @@ def test_rev02_s2_real_worktree_hook_config_and_shelved_filter(tmp_path: Path) -
         {
             "schema_version": "rsi.cluster_model_recon.v1",
             "case_id": "rev02_case",
-            "nodes": [{"node_id": "node-0"}, {"node_id": "node-1"}],
+            **model_inputs(case_dir),
+            "nodes": [
+                {"node_id": n, "healthy": True, "devices_per_node": 1}
+                for n in spec["target"]["allowed_nodes"]
+            ],
             "node_count": 2,
             "devices_per_node": 1,
             "physical_device_count": 2,
         },
     )
     state_store.atomic_write_json(case_dir / "workload_replay.json", _valid_workload_replay())
+    write_s1_design(case_dir)
     lock = build_subset_lock()
     state_store.atomic_write_json(case_dir / "accuracy_subset_lock.json", lock)
     write_jsonl(case_dir / "accuracy/frozen_base.jsonl", make_accuracy_records(lock))
@@ -1646,7 +1651,7 @@ def test_rev08_full_s0_to_s4_e2e_with_all_default_executors(tmp_path: Path) -> N
                     {
                         "schema_version": "rsi.cluster_model_recon.v1",
                         "case_id": "rev08_e2e",
-                        **model_inputs(),
+                        **model_inputs(case_dir),
                         "nodes": [
                             {"node_id": n, "devices_per_node": 1, "healthy": True}
                             for n in ("node-0", "node-1")
@@ -2370,7 +2375,7 @@ def test_r2_03_y0_round0_recovery_never_routes_to_s4(tmp_path: Path) -> None:
                 {
                     "schema_version": "rsi.cluster_model_recon.v1",
                     "case_id": cid,
-                    **model_inputs(),
+                    **model_inputs(case_dir),
                     "nodes": [
                         {"node_id": n, "devices_per_node": 8, "healthy": True}
                         for n in ("node-0", "node-1")

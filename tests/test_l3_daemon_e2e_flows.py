@@ -18,7 +18,7 @@ from typing import Any
 import pytest
 
 from rsi import __main__ as rsi_cli
-from rsi import agent_runner, daemon, hardware, state_store, verifier, wave_scheduler
+from rsi import agent_runner, daemon, hardware, hooks_guard, state_store, verifier, wave_scheduler
 from rsi.board.server import compute_board_state
 from rsi.contracts import (
     COUNTER_EVIDENCE_ROLES,
@@ -357,7 +357,7 @@ def test_s1_dropped_calibration_needs_an_explicit_disposition(tmp_path: Path) ->
     assert len(h.s4_formal_runs) == 1 and not state_store.load_node_leases(h.case_dir)
 
 
-@pytest.mark.parametrize("first", ["expired", "omitted", "accepted"])
+@pytest.mark.parametrize("first", ["expired", "omitted", "accepted", "legacy"])
 def test_s1_reentry_uses_only_accepted_recon(tmp_path: Path, monkeypatch, first: str) -> None:
     h, seed, source = _hardware_case(tmp_path)
     daemon.run_s0_freeze(h.case_dir, seed, h.seal_root, hardware_recon=source)
@@ -375,21 +375,36 @@ def test_s1_reentry_uses_only_accepted_recon(tmp_path: Path, monkeypatch, first:
             reports.append(read_json(path))
             if not second:
                 raise RuntimeError("interrupt architecture")
+        if tid == "s1_profiler":
+            assert can_write(path)
         res = await run(req)
         if tid == "s1_profiler":
             assert (frozen in _required_input_paths(req["envelope_path"])) == (first != "expired")
             doc = read_json(path)
             for node in doc["nodes"]:
                 node.update(snap["identity"][node["node_id"]])
+            reuse = not second or first == "legacy"
             if first != "omitted" or second:
-                doc["reused_hardware"] = {} if second else snap["measurements"]
+                doc["reused_hardware"] = snap["measurements"] if reuse else {}
             if first != "expired":
-                unmeasured = [*snap["reprobe"], *(snap["measurements"] if second else [])]
+                unmeasured = [*snap["reprobe"], *([] if reuse else snap["measurements"])]
                 doc["missing_or_unmeasured_items"] = [
                     {"item": name, "reason": "Placement differs"} for name in unmeasured
                 ]
             write_json(path, doc)
         return res
+
+    def can_write(path):
+        event = {
+            "case_dir": h.case_dir,
+            "repo_root": h.repo_root,
+            "seal_root": h.seal_root,
+            "role": ROLE_PROFILER,
+            "task_id": "s1_profiler",
+            "tool_name": "write",
+            "tool_args": {"file_path": str(path)},
+        }
+        return hooks_guard.check_pre_tool_use(event).allowed
 
     def advance():
         run_case = daemon.run_case_daemon(
@@ -400,18 +415,36 @@ def test_s1_reentry_uses_only_accepted_recon(tmp_path: Path, monkeypatch, first:
     hooks.backend_runner = dispatch
     if first == "expired":
         monkeypatch.setattr(hardware, "current", lambda _: False)
-    accepted = first == "accepted"
+    accepted = first in ("accepted", "legacy")
     with pytest.raises(RuntimeError, match="interrupt architecture" if accepted else "hardware"):
         advance()
     assert len(reports) == int(accepted)
-    if accepted:
+    path = h.case_dir / "cluster_model_recon.json"
+    if first == "legacy":
+        # Pre-handoff versions accepted and sealed reports without the model fields.
+        old = read_json(path)
+        del old["model_recon"]
+        write_json(path, old)
+        instance = read_json(h.case_dir / "loop_state.json")["case_instance_id"]
+        state_store.seal_case(h.case_dir, h.seal_root, instance)
+        original = sha256_file(path)
+        assert not can_write(path)
+    if first == "accepted":
         monkeypatch.setattr(hardware, "current", lambda _: False)
     second = True
     assert advance() == S2_OPTIMIZE
+    if first == "legacy":
+        seal = state_store.verify_hmac_seal(h.case_dir, h.seal_root, instance)
+        (archived,) = [h.case_dir / k for k, sha in seal["files_sha256"].items() if sha == original]
+        assert read_json(archived) == old and archived != path
+        assert not can_write(archived) and not can_write(path)
+        assert "model_recon" in reports[-1]
     assert reports[-1]["reused_hardware"] == (snap["measurements"] if accepted else {})
     calls = [inv.task_id for inv in h.invocations]
     # A rejected report exhausts one bounded dispatch; reentry starts fresh.
-    assert calls.count("s1_profiler") == (1 if accepted else 1 + hooks.max_followups + 1)
+    assert calls.count("s1_profiler") == (
+        {"accepted": 1, "legacy": 2}.get(first, 2 + hooks.max_followups)
+    )
     assert calls.count("s1_e2e_y0") == calls.count("s1_sizing") == 1
     assert len(h.s4_formal_runs) == len(read_jsonl(h.case_dir / "e2e_ledger.jsonl")) == 1
     assert not state_store.load_node_leases(h.case_dir)

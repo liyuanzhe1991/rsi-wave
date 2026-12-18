@@ -360,21 +360,26 @@ def _tail(text: str, n: int = C.INLINE_CONTEXT_MAX_BYTES) -> str:
 
 
 def _nodes(spec: dict[str, Any], recon: dict[str, Any] | None = None) -> list[str]:
-    contract = WS.extract_node_ids(spec, "target", "cluster", "hardware")
-    if isinstance(recon, dict) and (rn := WS.extract_node_ids(recon)):
-        if not contract:
-            return rn
-        cset = set(contract)
-        if kept := [n for n in rn if n in cset]:
-            return kept
-    return contract
+    contract = C.contract_nodes(spec)
+    if not recon:
+        return contract
+    healthy = [
+        nid
+        for nid, node in WS.node_inventory(recon).items()
+        if WS.node_healthy(node) and (not contract or nid in contract)
+    ]
+    if not healthy:
+        raise C.GateError(_G12, "No authorized node passed the live inventory")
+    return healthy
 
 
 def _s1_doc(path: Path) -> dict[str, Any]:
     return {} if path.is_symlink() else V._load_obj(path)[0] or {}
 
 
-def _verified_recon(cdir: Path, sroot: Path | None) -> dict[str, Any] | None:
+def _verified_recon(
+    cdir: Path, sroot: Path | None, *, design_spec: dict[str, Any] | None = None
+) -> dict[str, Any] | None:
     recon_p = cdir / "cluster_model_recon.json"
     recon = _s1_doc(recon_p)
     if not isinstance(recon.get("nodes"), list) or not recon["nodes"]:
@@ -389,7 +394,15 @@ def _verified_recon(cdir: Path, sroot: Path | None) -> dict[str, Any] | None:
             return None
     elif "reused_hardware" in recon and hardware.invalid_reuse(recon, {}):
         return None
-    return recon if _last_task_session_ok(cdir, "s1_profiler")[0] else None
+    session = _completed_session(cdir, "s1_profiler")
+    if session is None:
+        return None
+    # Revalidate the design against its dispatch, not today's quarantine list.
+    if design_spec is not None and hardware.recon_errors(
+        recon, design_spec, cdir, session.get("nodes")
+    ):
+        return None
+    return recon
 
 
 def _available_nodes(nodes: Sequence[str], ls: dict[str, Any]) -> list[str]:
@@ -400,17 +413,6 @@ def _available_nodes(nodes: Sequence[str], ls: dict[str, Any]) -> list[str]:
             _G12, "All cluster nodes are quarantined; clean nodes and run 'rsi resume'"
         )
     return available
-
-
-def _pdc(spec: dict[str, Any]) -> int:
-    for k in ("target", "cluster", "hardware"):
-        if isinstance(s := spec.get(k), dict):
-            if isinstance(p := s.get("physical_device_count"), int) and p > 0:
-                return p
-            nc, dpn = s.get("node_count"), s.get("devices_per_node")
-            if isinstance(nc, int) and isinstance(dpn, int) and nc > 0 and dpn > 0:
-                return nc * dpn
-    return 1
 
 
 def _load_ls(cdir: Path) -> dict[str, Any]:
@@ -1468,28 +1470,16 @@ async def _execute_six_step_formal_run(
     q_set = await _reprobe_quarantined_nodes(
         case_dir, spec, loop_state, rroot, hooks, elog, seal_root
     )
-    contract_nodes = _nodes(spec, _verified_recon(case_dir, seal_root))
-    healthy_nodes = _available_nodes(contract_nodes, loop_state)
-    man_nodes = V.deployment_nodes(man)
-    if man_nodes:
-        if contract_nodes:
-            bad_mn = [n for n in man_nodes if n not in contract_nodes]
-            if bad_mn:
-                raise C.GateError(
-                    _G15, f"handoff_manifest nodes outside contract allowed_nodes: {bad_mn}"
-                )
-        q_hit = [n for n in man_nodes if n in q_set]
-        if q_hit:
-            raise C.GateError(
-                _G12,
-                f"handoff_manifest requested quarantined nodes: {q_hit}",
-                data={"quarantined_nodes": q_hit},
-            )
-        anodes = man_nodes
-    else:
-        anodes = healthy_nodes
+    available = _available_nodes(_nodes(spec, _verified_recon(case_dir, seal_root)), loop_state)
+    anodes = V.deployment_nodes(man) or available
+    if q_hit := sorted(q_set.intersection(anodes)):
+        raise C.GateError(
+            _G12,
+            f"handoff_manifest requested quarantined nodes: {q_hit}",
+            data={"quarantined_nodes": q_hit},
+        )
     pdc_v: list[str] = []
-    pdc = V.resolve_used_device_count(spec, man, allowed_nodes=anodes, violations=pdc_v)
+    pdc = V.resolve_used_device_count(spec, man, allowed_nodes=available, violations=pdc_v)
     if selection is not None and pdc != selection.physical_device_count:
         pdc_v.append(f"Formal device count {pdc} != S3 selection {selection.physical_device_count}")
     if pdc_v:
@@ -1694,13 +1684,22 @@ def _y0_boot_status(y0_b: Path, manifest: dict[str, Any]) -> str:
 def _s1_design_inputs(cdir: Path, sroot: Path) -> dict[str, Any] | None:
     """Read the same accepted inputs for design, normal advancement and Y0 recovery."""
     spec = SS.load_case_spec(cdir)
-    recon = _verified_recon(cdir, sroot)
-    if recon is None or hardware.recon_errors(recon, spec):
+    recon = _verified_recon(cdir, sroot, design_spec=spec)
+    if recon is None:
         return None
     replay = _s1_doc(cdir / "workload_replay.json")
-    if not _last_task_session_ok(cdir, "s1_sizing")[0] or SZ.replay_errors(replay, spec):
+    if _completed_session(cdir, "s1_sizing") is None or SZ.replay_errors(replay, spec):
         return None
     return dict(zip(C.S1_DESIGN_INPUTS, (spec, recon, replay), strict=True))
+
+
+def _s1_design_ready(cdir: Path, sroot: Path) -> bool:
+    inputs = _s1_design_inputs(cdir, sroot)
+    return (
+        inputs is not None
+        and _completed_session(cdir, "s1_architect") is not None
+        and not V.s1_design_errors(cdir, inputs)
+    )
 
 
 def _s1_required_deliverables_ready(cdir: Path, sroot: Path, *, y0_status: str | None) -> bool:
@@ -1708,12 +1707,7 @@ def _s1_required_deliverables_ready(cdir: Path, sroot: Path, *, y0_status: str |
     st = str(y0_status or "").strip().upper()
     if st not in {C.Y0_READY, C.Y0_NOT_RUNNABLE}:
         return False
-    inputs = _s1_design_inputs(cdir, sroot)
-    if (
-        not inputs
-        or not _last_task_session_ok(cdir, "s1_architect")[0]
-        or V.s1_design_errors(cdir, inputs)
-    ):
+    if not _s1_design_ready(cdir, sroot):
         return False
     if not AR.has_output(cdir / "accuracy_subset_lock.json"):
         return False
@@ -1845,15 +1839,14 @@ def _tail_elog_stderr(elog: Path, max_bytes: int = 2048) -> str:
     return "\n\n".join(snippets)
 
 
-def _last_task_session_ok(cdir: Path, task_id: str) -> tuple[bool, str]:
+def _completed_session(cdir: Path, task_id: str) -> dict[str, Any] | None:
+    """An interrupted dispatch invalidates its outputs. Imported files may have no session."""
     rows = _rjson(cdir / "agent_sessions.json")
     if isinstance(rows, list):
         for rec in reversed(rows):
             if isinstance(rec, dict) and rec.get("task_id") == task_id:
-                if str(rec.get("status") or "").strip().upper() == "COMPLETED":
-                    return True, str(rec.get("session_id") or "")
-                return False, ""
-    return True, ""
+                return rec if rec.get("status") == "COMPLETED" else None
+    return {}
 
 
 def _y0_has_completed_inference(craw_dir: Path, spec: dict[str, Any]) -> bool:
@@ -1861,7 +1854,9 @@ def _y0_has_completed_inference(craw_dir: Path, spec: dict[str, Any]) -> bool:
     if not craw_dir.is_dir() or not any(p.is_file() for p in craw_dir.rglob("*")):
         return False
     try:
-        exp = aiperf.parse_aiperf_export(craw_dir, physical_device_count=max(_pdc(spec), 1))
+        exp = aiperf.parse_aiperf_export(
+            craw_dir, physical_device_count=C.device_capacity(spec) or 1
+        )
     except Exception:  # noqa: BLE001
         return False
     metrics = getattr(exp, "metrics", None)
@@ -1892,10 +1887,7 @@ async def run_s1_prepare(
     arch_md, elog = cdir / "s1_architecture.md", y0_r / "engine_logs"
     y0_rec_p, fb_p = y0_r / "y0_record.json", cdir / "accuracy/frozen_base.jsonl"
     lock_p = cdir / "accuracy_subset_lock.json"
-    recon = _verified_recon(cdir, sroot)
-    # A partial inventory must not narrow the lease for its own repair.
-    if recon is not None and hardware.recon_errors(recon, spec):
-        recon = None
+    recon = _verified_recon(cdir, sroot, design_spec=spec)
     await _reprobe_quarantined_nodes(
         cdir, spec, loop_state, rroot, hooks, cdir / "reprobe_logs", sroot
     )
@@ -1929,7 +1921,7 @@ async def run_s1_prepare(
                 0,
                 1,
                 None,
-                _pdc(spec),
+                C.device_capacity(spec) or 1,
                 "y0_run",
                 "Y0_EXEMPT",
                 tps=None,
@@ -1985,8 +1977,8 @@ async def run_s1_prepare(
         hw = cdir / hardware.FILE
         assigned = {}
         if hw.is_file():
-            seal = SS.verify_hmac_seal(cdir, sroot, loop_state["case_instance_id"])
-            if hw.name in seal["files_sha256"] and hardware.current(doc := _rjson(hw, {})):
+            sealed = SS.prepare_recon_delivery(cdir, sroot, loop_state["case_instance_id"])
+            if hw.name in sealed and hardware.current(doc := _rjson(hw, {})):
                 inputs.append(hw)
                 assigned = doc
         WS.claim_node_leases(cdir, "s1_profiler", prof_tag, ctx.nodes)
@@ -1998,31 +1990,34 @@ async def run_s1_prepare(
                 [recon_p],
                 leased=True,
                 elog=prof_elog,
-                is_done_fn=lambda: hardware.recon_errors(_s1_doc(recon_p), spec, assigned),
+                is_done_fn=lambda: hardware.recon_errors(
+                    _s1_doc(recon_p), spec, cdir, ctx.nodes, assigned
+                ),
             )
             _ok(pres, label="S1 profiler")
             if hw.is_file():
                 ctx.save(extra=[recon_p.name])
         finally:
 
-            def _handoff() -> tuple[str, str] | None:
+            def _handoff() -> tuple[str, str, list[str]] | None:
+                ctx.nodes = _nodes(spec, _verified_recon(cdir, sroot))
                 if (
                     e2e_active
                     and not SS.stop_reason(cdir)
                     and not asyncio.current_task().cancelling()
                 ):
-                    return "s1_e2e_y0", e2e_rid
+                    return "s1_e2e_y0", e2e_rid, ctx.nodes
                 return None
 
             await ctx.finish_lease("s1_profiler", prof_tag, prof_elog, handoff=_handoff)
-            ctx.nodes = _available_nodes(_nodes(spec, _verified_recon(cdir, sroot)), loop_state)
+            ctx.nodes = _available_nodes(ctx.nodes, loop_state)
 
     async def _sizing_branch() -> None:
-        ok, sid = _last_task_session_ok(cdir, "s1_sizing")
-        if sid and not sessions.get("sizing_session_id"):
-            sessions["sizing_session_id"] = sid
-        if ok and not SZ.replay_errors(_s1_doc(replay_p), spec):
-            return
+        if (session := _completed_session(cdir, "s1_sizing")) is not None:
+            if session.get("session_id") and not sessions.get("sizing_session_id"):
+                sessions["sizing_session_id"] = session["session_id"]
+            if not SZ.replay_errors(_s1_doc(replay_p), spec):
+                return
         sres = await ctx.run(
             C.ROLE_SIZING,
             "s1_sizing",
@@ -2041,10 +2036,10 @@ async def run_s1_prepare(
         inputs = _s1_design_inputs(cdir, sroot)
         if inputs is None:
             raise RuntimeError("S1 design inputs changed after delivery")
-        ok, sid = _last_task_session_ok(cdir, "s1_architect")
-        if ok and not V.s1_design_errors(cdir, inputs):
-            if sid and not sessions.get("architect_session_id"):
-                sessions["architect_session_id"] = sid
+        session = _completed_session(cdir, "s1_architect")
+        if session is not None and not V.s1_design_errors(cdir, inputs):
+            if session.get("session_id") and not sessions.get("architect_session_id"):
+                sessions["architect_session_id"] = session["session_id"]
             return
         ares = await ctx.run(
             C.ROLE_ARCHITECT,
@@ -2089,9 +2084,9 @@ async def run_s1_prepare(
             await ctx.finish_lease("s1_e2e_y0", e2e_rid, elog)
 
     async def _prepare_if_needed() -> C.SessionResult:
-        ok, sid = _last_task_session_ok(cdir, "s1_e2e_y0")
-        if ok and _s1_e2e_done():
-            return C.SessionResult(sid, "COMPLETED", 0, 1, True)
+        session = _completed_session(cdir, "s1_e2e_y0")
+        if session is not None and _s1_e2e_done():
+            return C.SessionResult(session.get("session_id", ""), "COMPLETED", 0, 1, True)
         had_base = _fb_ready()
         try:
             return await _prepare_y0()
@@ -2493,19 +2488,6 @@ async def run_s2_wave(
     cdir, rroot = Path(case_dir).resolve(), (repo_root or _repo_root_default()).resolve()
     sroot = seal_root or paths.DEFAULT_SEAL_ROOT
     spec, ls = SS.load_case_spec(cdir), _load_ls(cdir)
-    dpn_s = (
-        _pos_int((spec.get("target") or {}).get("devices_per_node"))
-        or _pos_int((spec.get("cluster") or {}).get("devices_per_node"))
-        or 1
-    )
-    recon = _verified_recon(cdir, sroot) or {}
-    allowed = _nodes(spec, recon)
-    recon["devices_per_node"] = recon.get("devices_per_node") or dpn_s
-    recon["nodes"] = [
-        node
-        for node in recon.get("nodes", [])
-        if set(WS.extract_node_ids({"nodes": [node]})).intersection(allowed)
-    ] or allowed
     pfx = paths.attempt_key(round_id, attempt_id)
     rdir = paths.attempt_dir(cdir, round_id, attempt_id)
     rdir.mkdir(parents=True, exist_ok=True)
@@ -2529,13 +2511,21 @@ async def run_s2_wave(
         _wjson(wm_p, wm)
     elif planned_p.exists() or (mr_root.is_dir() and any(mr_root.iterdir())):
         raise C.GateError(_G15, "Cannot re-plan over existing tasks without a frozen S2 plan")
+    # A design is a planning input, not a condition on already-issued work.
+    first_plan = not resumed and (round_id, attempt_id) == (1, 1)
+    if first_plan and not _s1_design_ready(cdir, sroot):
+        ls.update(stage=C.S1_PREPARE, current_round=0, s2_mode=None)
+        ctx.save()
+        await run_s1_prepare(cdir, spec, ls, repo_root=rroot, seal_root=sroot, hooks=hooks)
+
+    recon = _verified_recon(cdir, sroot) or {}
     q_set = await _reprobe_quarantined_nodes(
         cdir, spec, ls, rroot, hooks, rdir / "reprobe_logs", sroot
     )
-    if (all_n := _nodes(spec, recon)) and not [n for n in all_n if n not in q_set]:
-        raise C.GateError(
-            _G12, "All cluster nodes are quarantined; clean nodes and run 'rsi resume'"
-        )
+    allowed = _available_nodes(_nodes(spec, recon), ls)
+    inventory = WS.node_inventory(recon)
+    recon.setdefault("devices_per_node", C.devices_per_node(spec) or 1)
+    recon["nodes"] = [inventory.get(n, n) for n in allowed]
     ls |= {"stage": C.S2_OPTIMIZE, "s2_mode": s2_mode}
     ls |= {"current_round": round_id, "current_attempt": attempt_id}
     owns_sizing = sizing is None
@@ -2602,6 +2592,10 @@ async def run_s2_wave(
             fp = cdir / "accuracy/frozen_base.jsonl"
             if fp.is_symlink() or (not fp.is_file() and ls.get("y0_status") != C.Y0_NOT_RUNNABLE):
                 raise C.GateError(_G14, "Missing or invalid accuracy/frozen_base.jsonl")
+            if first_plan and not _s1_design_ready(cdir, sroot):
+                raise RuntimeError(
+                    "S1 design changed during planning; refusing to freeze stale tasks"
+                )
             _wjson(planned_p, wm)
             frozen = _update_frozen_attempt(
                 ls,
@@ -2661,16 +2655,18 @@ async def run_s2_wave(
             rkw |= {"nodes": kw["pool"].nodes, "rid": kw["run_tag"], "pass_fds": (locks[tid],)}
             rkw |= {"elog": kw["engine_log_dir"], "raw": kw["client_raw_dir"]}
 
-            def _worker_done() -> bool:
+            def _worker_done() -> bool | list[str]:
                 report = aiperf.as_dict(_rjson(outs[0]))
                 if V.module_report_matches(report, tdir, cd, role, statuses={"FAIL"}):
                     return (
                         not outs[0].is_symlink()
                         and WS.counter_evidence(outs[0], role, report) is not None
                     )
-                return all(AR.has_output(p) for p in outs) and V.module_evidence_present(
+                if not all(AR.has_output(p) for p in outs) or not V.module_evidence_present(
                     tdir, report
-                )
+                ):
+                    return False
+                return WS.worker_checkout_errors(kw["worktree"], eng_repo, base_c, report)
 
             if role == C.ROLE_WORKER:
                 rkw["is_done_fn"] = _worker_done
@@ -2871,10 +2867,8 @@ async def run_s3_integrate_and_select(
     merge_id = f"{pfx}_s3_merge"
     existing_wt = paths.task_worktree(cdir, merge_id)
     s3_wt: Path | None = existing_wt if existing_wt.is_dir() else None
-    await _reprobe_quarantined_nodes(cdir, spec, ls, rroot, hooks, s3_log, sroot)
-    anodes = _available_nodes(_nodes(spec, _verified_recon(cdir, sroot)), ls)
     ctx = _Ctx(
-        cdir, rroot, sroot, hooks, C.S3_INTEGRATE, ls, s3_wt, anodes, s3_log, s3_raw, spec=spec
+        cdir, rroot, sroot, hooks, C.S3_INTEGRATE, ls, s3_wt, elog=s3_log, raw=s3_raw, spec=spec
     )
 
     _verify_approved_modules(ctx, rdir, app_ids, V.resolve_wave_tasks(wm))
@@ -2910,6 +2904,8 @@ async def run_s3_integrate_and_select(
             return await _fail(checked.gate_code or _G15, "; ".join(checked.violations))
         return C.S3Outcome(True, s3_b, checked.commit_c, frozen["locked_operating_point"])
 
+    await _reprobe_quarantined_nodes(cdir, spec, ls, rroot, hooks, s3_log, sroot)
+    ctx.nodes = _nodes(spec, _verified_recon(cdir, sroot))
     prior_merge = "s3_merge_commit_sha" in frozen
     if prior_merge or man_p.is_file():
         man, merged = V.verify_s3_merge(s3_b, spec, ls, case_dir=cdir)
@@ -2974,9 +2970,17 @@ async def run_s3_integrate_and_select(
     # Sizing may overlap the build, but cannot predict until that build has passed.
     await (sizing or SZ.RoundSizing()).finish(ctx)
     reused_rec = "sizing_recommendation_sha256" in frozen
+    available = _available_nodes(ctx.nodes, ls)
     if not reused_rec:
         sz_in = [*SZ.sizing_inputs(ctx, round_id, attempt_id), man_p]
-        sres = await ctx.run(C.ROLE_SIZING, f"{pfx}_sizing_s3", sz_in, [sz_rec_p], sess="sizing")
+        sres = await ctx.run(
+            C.ROLE_SIZING,
+            f"{pfx}_sizing_s3",
+            sz_in,
+            [sz_rec_p],
+            sess="sizing",
+            ic=json.dumps({"available_nodes": available}),
+        )
         if not _ok(sres, sz_rec_p, jdict=True):
             ls["stage"], ls["current_round"], ls["current_attempt"] = (
                 C.S3_INTEGRATE,
@@ -2988,23 +2992,6 @@ async def run_s3_integrate_and_select(
                 f"S3 sizing dispatch failed; s3_bundle preserved for retry "
                 f"(status={sres.status}, exit_code={sres.exit_code}, error={sres.error})"
             )
-    try:
-        if reused_rec:
-            V.verify_frozen_artifact(frozen, "sizing_recommendation_sha256", sz_rec_p)
-        elif sz_rec_p.is_symlink():
-            raise C.GateError(_G15, "Sizing recommendation cannot be a symlink")
-        V.validate_sizing_recommendation(_rjson(sz_rec_p), spec)
-        if not reused_rec:
-            frozen = _update_frozen_attempt(
-                ls,
-                round_id,
-                attempt_id,
-                sizing_recommendation_sha256=_sha256_file(sz_rec_p),
-                baseline_commit_sha=V.resolve_baseline_commit(ls),
-            )
-            ctx.save()
-    except C.GateError as exc:
-        return await _fail(exc.gate_code, exc.detail, "ABBA_FAIL")
 
     def _read_trials() -> dict[str, Any]:
         rec = V.verify_s3_selection_bundle(s3_b, spec, ls, round_id=round_id, attempt_id=attempt_id)
@@ -3030,23 +3017,30 @@ async def run_s3_integrate_and_select(
                     raise C.GateError(_G15, "Sweep may append only unmeasured grid points")
         return rec
 
-    def _checkpoint(trials: list[dict[str, Any]]) -> None:
-        nonlocal frozen
-        frozen = _update_frozen_attempt(
-            ls,
-            round_id,
-            attempt_id,
+    def _checkpoint(trials: Sequence[dict[str, Any]]) -> None:
+        frozen.update(
             verified_trial_count=len(trials),
             verified_trials_sha256=SS.canonical_digest(trials),
         )
         ctx.save()
 
-    async def _measure(task: str, inputs: list[Path], instruction: str, **kw: Any) -> None:
+    async def _measure(
+        task: str,
+        inputs: list[Path],
+        instruction: str,
+        nodes: list[str],
+        prior: Sequence[dict[str, Any]] = (),
+        **kw: Any,
+    ) -> None:
+        # The verified prefix and the next batch's grant must survive interruption together.
+        frozen.setdefault("trial_leases", {})[str(len(prior))] = nodes
+        _checkpoint(prior)
         res = await ctx.run(
             C.ROLE_E2E,
             f"{pfx}_s3_{task}",
             [sp, sz_rec_p, man_p, *V.verified_bundle_scripts(s3_b, man), *inputs],
             [abba_p],
+            nodes=nodes,
             sess="e2e",
             task_objective=f"Measure `{task}` per the inline context. Submit ordered trials and raw exports.",
             ic=instruction,
@@ -3066,6 +3060,10 @@ async def run_s3_integrate_and_select(
         return not rec["remaining_grid"]
 
     try:
+        if reused_rec:
+            V.verify_frozen_artifact(frozen, "sizing_recommendation_sha256", sz_rec_p)
+        elif sz_rec_p.is_symlink():
+            raise C.GateError(_G15, "Sizing recommendation cannot be a symlink")
         rec = None
         if frozen.get("verified_trial_count") or "abba_verdict_sha256" in frozen:
             rec = _read_trials()
@@ -3074,12 +3072,19 @@ async def run_s3_integrate_and_select(
             with contextlib.suppress(C.GateError):
                 rec = _read_trials()
         if rec is None:
+            V.validate_sizing_recommendation(_rjson(sz_rec_p), spec, allowed_nodes=available)
+            if not reused_rec:
+                frozen.update(
+                    sizing_recommendation_sha256=_sha256_file(sz_rec_p),
+                    baseline_commit_sha=V.resolve_baseline_commit(ls),
+                )
             baseline = frozen["baseline_commit_sha"]
             ic = _P_ABBA.format(baseline=baseline) if baseline else _P_ABBA_NR
-            await _measure("abba", [], ic)
+            await _measure("abba", [], ic, available)
             rec = _read_trials()
         if rec["remaining_grid"]:
-            _checkpoint(rec["trials"])
+            nodes = _available_nodes(ctx.nodes, ls)
+            V.check_point_capacity(spec, rec["remaining_grid"], nodes)
             sw_ctx = {
                 "instruction": _P_SWEEP,
                 "remaining_grid": rec["remaining_grid"],
@@ -3092,6 +3097,8 @@ async def run_s3_integrate_and_select(
                 "narrow_sweep",
                 [abba_p, s3_raw],
                 json.dumps(sw_ctx, ensure_ascii=False),
+                nodes,
+                rec["trials"],
                 rid=f"{cdir.name}_{pfx}_s3_sweep",
                 is_done_fn=_sweep_done,
             )
@@ -3643,7 +3650,7 @@ async def _reconcile_interrupted_formal_run_async(
 
     et = "INTERRUPTED_INCOMPLETE"
     entry = _write_ledger(
-        cdir, sroot, inst, rid, et, rnd, att, sha, _pdc(spec), rrel, et, status=et
+        cdir, sroot, inst, rid, et, rnd, att, sha, C.device_capacity(spec) or 1, rrel, et, status=et
     )
     ls["formal_run_in_flight"] = None
     if not is_s4:

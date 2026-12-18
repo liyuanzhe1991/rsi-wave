@@ -1487,6 +1487,28 @@ def test_unified_used_gpu_denominator_across_all_stages(tmp_path: Path) -> None:
     )
     assert v_s2_escape
 
+    # A lease is an upper bound, even when the deployment omits its node list.
+    for source in (
+        {"used_gpus": 16},
+        {"pool_config": {"p_gpus": 4, "d_gpus": 8}},
+        {"locked_operating_point": {"pool_config": {"tp": 8, "used_gpus": 16}}},
+    ):
+        errors = []
+        verifier.resolve_used_device_count(
+            spec_96, source, allowed_nodes=["gpu1"], violations=errors
+        )
+        assert any("exceeds allowed capacity (8)" in error for error in errors)
+
+    # A self-consistent count still cannot put the deployment on a different host.
+    errors = []
+    count = verifier.resolve_used_device_count(
+        spec_96,
+        {"pool_config": {"nodes": ["gpu2"], "used_gpus": 4}},
+        allowed_nodes=["gpu1"],
+        violations=errors,
+    )
+    assert count == 4 and any("gpu2" in error for error in errors)
+
 
 # ---------------------------------------------------------------------------
 # S1 G08 Node-Lease Ownership Parity & Protected/Frozen Artifact Guards

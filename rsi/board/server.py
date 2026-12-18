@@ -17,7 +17,7 @@ from typing import Any
 from rsi import agent_runner, paths, state_store, verifier
 from rsi import contracts as C
 from rsi.state_store import atomic_write_json
-from rsi.wave_scheduler import extract_node_ids
+from rsi.wave_scheduler import node_healthy, node_inventory
 
 _WEB_DIR = Path(__file__).resolve().parent / "web"
 _ASSETS = {
@@ -413,7 +413,6 @@ def compute_board_state(case_dir: Path) -> dict[str, Any]:
     bt = (wm or {}).get("base_trunk") if isinstance((wm or {}).get("base_trunk"), dict) else {}
     wt_d = ls.get("working_trunk") if isinstance(ls.get("working_trunk"), dict) else {}
     tgt = spec.get("target") if isinstance(spec.get("target"), dict) else {}
-    cl = spec.get("cluster") if isinstance(spec.get("cluster"), dict) else {}
     sha = str(
         (hm or {}).get("commit_sha")
         or bt.get("commit_sha")
@@ -439,24 +438,9 @@ def compute_board_state(case_dir: Path) -> dict[str, Any]:
     trunk["delta_vs_champion_pct"] = (
         round((trunk["tok_s_per_unit"] - ctps) / ctps * 100.0, 3) if ctps > 0 else 0.0
     )
-    nids = extract_node_ids(spec, "target", "cluster", "hardware") or (
-        extract_node_ids(recon) if recon else []
-    )
-    dpn0 = _inum(
-        (recon or {}).get("devices_per_node")
-        or tgt.get("devices_per_node")
-        or cl.get("devices_per_node")
-    )
-    rnodes = (
-        recon.get("nodes")
-        if isinstance(recon, dict) and isinstance(recon.get("nodes"), list)
-        else ()
-    )
-    rmap = {
-        nid: it
-        for it in rnodes
-        if isinstance(it, dict) and (nid := str(it.get("node_id") or it.get("id") or "").strip())
-    }
+    dpn0 = C.devices_per_node(spec) or _inum((recon or {}).get("devices_per_node"))
+    rmap = node_inventory(recon or {})
+    nids = C.contract_nodes(spec) or list(rmap)
     q_map: dict[str, str] = {}
     for raw in (
         ls.get("quarantined_nodes"),
@@ -496,12 +480,14 @@ def compute_board_state(case_dir: Path) -> dict[str, Any]:
             if isinstance(rn.get("topology_tags"), list)
             else []
         )
+        le = l_map.get(nid, {})
+        if rmap and not le.get("task_id") and (not rn or not node_healthy(rn)):
+            q_map.setdefault(nid, "health_check_failed" if rn else "not_in_inventory")
         if nid in q_map:
             row = {"node_id": nid, "status": "QUARANTINED", "task_id": None, "run_tag": None}
             row |= {"mem_used_mib": 0, "health_ok": False, "quarantine_reason": q_map[nid]}
             anodes.append(row | {"devices_per_node": ndpn, "topology_tags": ntags})
             continue
-        le = l_map.get(nid, {})
         st = str(le.get("status") or "").upper()
         st = (
             st
@@ -516,16 +502,12 @@ def compute_board_state(case_dir: Path) -> dict[str, Any]:
         }
         row |= {
             "mem_used_mib": _inum(le.get("mem_used_mib")),
-            "health_ok": bool(le.get("health_ok", True)),
+            "health_ok": st != "QUARANTINED" and bool(le.get("health_ok", True)),
         }
         anodes.append(
             row | {"quarantine_reason": None, "devices_per_node": ndpn, "topology_tags": ntags}
         )
-    td0 = _inum(
-        (recon or {}).get("physical_device_count")
-        or tgt.get("physical_device_count")
-        or cl.get("physical_device_count")
-    )
+    td0 = C.device_capacity(spec) or _inum((recon or {}).get("physical_device_count"))
     total_dev = td0 if td0 > 0 else (sum(n["devices_per_node"] for n in anodes) or len(nids) * dpn0)
     cid = str(ls.get("case_id") or spec.get("case_id") or cdir.name)
     ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")

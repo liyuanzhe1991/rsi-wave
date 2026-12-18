@@ -3074,6 +3074,14 @@ class TestReplayAiperfTraceUnit:
         }
         assert not sizing.replay_errors(result | extra, spec)
         assert not sizing.replay_errors(partial | extra, spec)
+        obs = extra["observed_supply"]
+        for inconsistent in (
+            {"in_flight": 0.5},
+            {"after_first_token": 0},
+            {"unfinished_requests": 3},
+        ):
+            doc = result | extra | {"observed_supply": obs | inconsistent}
+            assert any("observed_supply" in e for e in sizing.replay_errors(doc, spec))
         partial["reference_cache"]["hit_rate"] = 0
         assert sizing.replay_errors(partial | extra, spec)
         extra["conditional_supply"] = {"reason": ""}
