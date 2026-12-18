@@ -4,10 +4,11 @@
  "owner_role": "e2e",
  "category": "profiling_bench_and_audit",
  "title": "E2E 启动前必读：跨案例故障与验证记录",
- "summary": "按硬件、版本、负载与错误特征匹配。先离线排除脚本和数据问题，再用最小可行部署验证。历史值不是本案配置、测量或授权。",
+ "summary": "按症状定位启动、探活、离线加载、交付、激活与清场故障。先核对构建、硬件和负载，能离线排除的先离线查。历史配置、测量与授权不可沿用。",
  "sources": {
   "A": "dsv41f-pb16n-15ms-live，RSI 4cf177b。probe 指 y0_run/engine_logs/ 下的同名采集，step 指 dispatches/s1_e2e_y0_trace.json 的 step_id（SHA-256 前缀 0f7ed7dbdefc3204）。未执行正式 Y0。",
-  "B": "dsv41f-pb12n-15ms，y0_run/y0_record.json 为 READY。A、B 的原装引擎提交均为 25c1c439424d0d781d409c462e944cf6197b250c。仅引用证据，不跨案读工作区。"
+  "B": "dsv41f-pb12n-15ms，y0_run/y0_record.json 为 READY。A、B 的原装引擎提交均为 25c1c439424d0d781d409c462e944cf6197b250c。仅引用证据，不跨案读工作区。",
+  "C": "PR7 停机快照（RSI 3ce0746）。S1 步号指 s1_e2e_y0_trace.json（5d57363640ce1f93）；W2、W5、Profiler 为 S2 第一轮第一次尝试。括号内为原件 SHA-256 前缀。仅 Y0 已入账，S2 回放不是合流或正式成绩。"
  },
  "methods": [
   {
@@ -92,6 +93,19 @@
    "evidence": "A: step 10/11 修复传参，step 16 记录 G08，step 29 转发就绪；docs/tools/cluster_exec.md。"
   },
   {
+   "id": "e2e.incidents.tunnel_readiness",
+   "title": "服务已启动，隧道探活阻塞或报 curl (23)",
+   "requires_traits": [
+    "transport:ssh"
+   ],
+   "summary": "stderr.read() 等不到 EOF；pipefail 下 curl | grep -q 已匹配仍报写入失败。",
+   "cause": "长驻隧道不会主动关闭错误流。grep 提前退出时，大响应可能尚未写完，管道返回的是 curl 的失败状态。",
+   "fix": "将长驻进程的错误流持续写入日志。用有截止时间的轮询同时检查进程和目标端点，单次请求限时；先确认请求成功并完整收取响应，再匹配实例标识或指标。先区分转发失败和服务未就绪，避免反复冷启。",
+   "scope": "端点及判据取本次部署。不要关闭 pipefail、忽略请求错误或以端口可连接代替就绪；隧道退出后回收进程。",
+   "evidence_tier": "verified",
+   "evidence": "C: S1 步 8、11–12，y0_bundle/engine_launch.sh:169–171、226–240（71d0f42809dc4825）。本地同一大响应首行命中，管道返回 23，完整读取再匹配返回 0。"
+  },
+  {
    "id": "e2e.incidents.cache_probe",
    "title": "健康检查通过但零缓存校验失败",
    "requires_traits": [
@@ -119,17 +133,30 @@
    "evidence": "A: step 44-48，y0_bundle/client_bench.sh:110-126。"
   },
   {
+   "id": "e2e.incidents.offline_tokenizer",
+   "title": "AIPerf 离线分词器：本地路径被当成 Hub 仓库 ID",
+   "requires_traits": [
+    "tool:aiperf"
+   ],
+   "summary": "AIPerf 0.13.0 中数据集已能加载，但 --tokenizer 仍失败。检查 HF_HUB_OFFLINE、TRANSFORMERS_OFFLINE 与路径解析，区分 HFValidationError 和缺文件。",
+   "cause": "数据集和分词器走不同的加载路径。该离线分支按仓库 ID 查快照，不接受直接传入的本地模型目录。",
+   "fix": "先在相同镜像内验证实际分词器解析。若走 Hub 离线分支，给本次运行独立的 HF_HOME，将与模型匹配的只读分词器和配置映射到 hub/models--<组织>--<仓库>/snapshots/<版本>，refs/main 指向该版本，传对应仓库 ID。检查容器内链接和实际文件。",
+   "scope": "仅限已备齐快照且命中此解析分支的版本。支持绝对路径时不必投影；不改共享缓存、不联网、不改合同模型或负载。",
+   "evidence_tier": "verified",
+   "evidence": "C: S1 步 8、11，y0_bundle/client_bench.sh:189–204、221–236（4fa8952909caf6c8），y0_run/y0_record.json（850c063f2ed6314e）为 READY，未达 SLA。"
+  },
+  {
    "id": "e2e.incidents.traffic_and_drain",
    "title": "AIPerf fixed_schedule 缺证和尾部取消",
    "requires_traits": [
     "tool:aiperf"
    ],
-   "summary": "0.13.0 冒烟 error_rate=0、完成 6 条，但 PhaseRunner 取消 1 条，且缺失合同要求的 fixed_schedule=false。",
-   "cause": "CLI 和结构化配置都未明确关闭固定调度；窗口结束后未完全排空。两者是独立问题。",
-   "fix": "按当前版本 --help 显式给出合同要求的调度模式；该版本 --no-fixed-schedule 经隔离副本解析能得到 false。用原生导出逐项对照 workload，检查 complete、无取消、取消数为零、退出在途为零。正式发压前只在合同允许范围内选取可排空并发。",
-   "scope": "仅离线验证参数解析。没有用新参数跑过正式 Y0，也没有已证实能在该排空时限内完成的并发。禁止改写原件、延长合同窗口或借用旧案 grace。",
+   "summary": "AIPerf 0.13.0 冒烟 error_rate=0 仍有取消且缺 fixed_schedule=false；另一次导出 was_cancelled=false，但 submission_valid=false，PhaseRunner 记录取消。",
+   "cause": "配置缺证、unsafe_override 和排空超时是独立问题。仅凭进程退出码或一个汇总字段不能判断完赛。",
+   "fix": "按合同和当前版本核对 workload 与计分发压时长。先查 submission_valid 及无效原因，再对照同次 profiling 末尾的 PhaseRunner 和导出，检查完整结束、未取消、取消数为零、退出在途为零。冲突时保留双方原件，只作诊断。",
+   "scope": "A 的 --no-fixed-schedule 只验证过参数解析，不是通用参数。不得改写原件、延长合同排空窗口、把预热或排空算入发压，或将无效测量记作未达 SLA 的有效基线。",
    "evidence_tier": "supported",
-   "evidence": "A: step 49-54；冒烟 profile_export_aiperf.json (SHA-256 前缀 0aed0d639564a04d)、logs/aiperf.log:106；tests/test_l4_real_exports_replay.py::test_l4_aiperf_workload_missing_evidence_and_cli_shlex。"
+   "evidence": "A: step 49-54；冒烟 profile_export_aiperf.json (SHA-256 前缀 0aed0d639564a04d)、logs/aiperf.log:106；tests/test_l4_real_exports_replay.py::test_l4_aiperf_workload_missing_evidence_and_cli_shlex。 C: Profiler C64 的 profile_export_aiperf.json（08f88e7dadc4894f，unsafe_override）、logs/aiperf_tail.log:163–168（d26cf91d7baf8488，发出 333、完成 332、取消 1）。"
   },
   {
    "id": "e2e.incidents.lease_timeout",
@@ -143,6 +170,45 @@
    "scope": "恢复路径只做过离线回归。见正式调用记录或原始导出先交控制面核销，不重发。用户停机不自动恢复。",
    "evidence_tier": "supported",
    "evidence": "A: agent_sessions.json (7200.0166 s)、y0_run/engine_logs/exec_receipt.json；tests/test_wave_handoffs.py::test_e2e_timeout_after_accuracy_checkpoint。"
+  },
+  {
+   "id": "e2e.incidents.worker_delivery",
+   "title": "工作树能改源码，Git 或原件目录却拒写",
+   "requires_traits": [
+    "stage:s2"
+   ],
+   "summary": "Sandbox 下创建 index.lock 或写 engine_logs、client_raw 报 Operation not permitted；临时副本通过，正式目录未通过。",
+   "cause": "链接工作树的 Git 元数据和指定原件目录可能都在工作树外。能写报告不代表能提交或归档。",
+   "fix": "首个拒写出现时核对实际权限、git rev-parse --git-dir 和派单两个原件目录。不能交付就保留补丁和诊断，报告阻塞，不再占卡重试。恢复后核实 HEAD、git status 和实际测试的改动一致，在指定目录运行派单的 verify-bundle 命令。",
+   "scope": "权限由控制面决定，不能自行扩大授权。纯配置任务不需要造提交，源码修改未入提交不能靠回填基座 SHA 补救。会话 COMPLETED、自报 PASS 均不代表验收或批准。",
+   "evidence_tier": "verified",
+   "evidence": "C: W2 trace 步 42、46（a2420b7595600aa0），worker_result.json（491b00c0b06138bf）与冻结的 module_outcomes 不一致；W5 trace 步 31（2dd03e7af15547df）记录 index.lock 拒写。"
+  },
+  {
+   "id": "e2e.incidents.activation_scope",
+   "title": "G13：试跑、诊断与计分运行的激活信号混在一起",
+   "requires_traits": [
+    "stage:s2"
+   ],
+   "summary": "同一任务下多次启动都能命中 log_marker；仅列举 MC_FORCE_TCP 变量名的诊断也会命中 forbidden_fallbacks。",
+   "cause": "激活检查按目录检索。早期试跑和本次运行可能有相同握手，变量名列表不证明启用了回退。",
+   "fix": "采集前按实际运行标签和试次区分诊断、试跑与目标运行，保留各自日志、启动参数、回执和原始导出。对照节点、进程和时间核实激活与回退都来自目标试次。",
+   "scope": "不得删改负面日志、放宽禁用条件或借用其他试次。范围不清或验收冲突时保留原件并上报；握手不证明实际数据传输路径。",
+   "evidence_tier": "supported",
+   "evidence": "C: W5 停机副本，C48 两份解码日志（0569b8c6e4f8、7a5d4c449d62）共命中 16 次；加入早期 mc_env 输出（c102ad6295baf3d9:99）后 G13。独立的早期试跑也命中 16 次。仅回放激活检查，未交付最终报告。"
+  },
+  {
+   "id": "e2e.incidents.child_cleanup",
+   "title": "停机后父标签已空，子任务仍占用设备",
+   "requires_traits": [
+    "stage:s2"
+   ],
+   "summary": "子试次 run_tag 与父租约不同。exec_receipt.json 缺失、logs_pulled=false 或 G12 时分开查日志传输和实际设备占用。",
+   "cause": "父标签清理不包含另一个精确标签。执行器中断可能早于回执写出，日志拉取失败也不代表硬件故障。",
+   "fix": "保留派单 RSI_RUN_ID，按工具文档用 --run-tag 标识子试次。核对登记标签与仍持有的节点。按同一标签先回收日志再清理；检查新回执的节点、时间、逐卡显存、进程与健康状态。旧回执或父任务空闲不能替代本次验零。",
+   "scope": "不凭文件名猜归属，不跨租约处理。传输失败要记录缺失，无法确认空闲则隔离。自动恢复只做过本地回放，不等同于集群复测。",
+   "evidence_tier": "supported",
+   "evidence": "C: 停机后按子标签补清的 profiler-coloc96/exec_receipt.json（a2c7a5118f905c79，32 卡）及全池最终探测（2ae3c83b7778dc9c）；tests/test_wave_handoffs.py::test_interrupted_child_cleanup_uses_leased_subset_and_exact_templates。"
   }
  ]
 }

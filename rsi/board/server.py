@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import json
-import re
 import signal
+import subprocess
 import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
+from functools import cache
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from rsi import agent_runner, paths, state_store, verifier
 from rsi import contracts as C
 from rsi.state_store import atomic_write_json
 from rsi.wave_scheduler import extract_node_ids
@@ -20,14 +22,15 @@ from rsi.wave_scheduler import extract_node_ids
 _WEB_DIR = Path(__file__).resolve().parent / "web"
 _ASSETS = {
     "/project.css": ("project.css", "text/css; charset=utf-8"),
+    "/session.js": ("session.js", "application/javascript; charset=utf-8"),
     "/app.js": ("app.js", "application/javascript; charset=utf-8"),
     "/timeline.js": ("timeline.js", "application/javascript; charset=utf-8"),
 }
-_R_RE, _A_RE = re.compile(r"^r(\d+)$"), re.compile(r"^attempt_(\d+)$")
 _NO_FAIL = {"present": False, "gate_code": None, "source_stage": None}
 _NO_FAIL |= {"summary": None, "receipt_path": None}
 _SESS_KS = ("stage", "round_id", "attempt_id", "started_at", "updated_at")
-_SESS_KS += ("duration_s", "tool_calls_count", "context_tokens", "resumed")
+_SESS_KS += ("duration_s", "tool_calls_count", "context_tokens", "resumed", "context_window_size")
+_SESS_KS += ("model_uid", "requested_permission_mode", "permission_mode")
 _RECON_KS = ("memory_bandwidth_gb_s", "topology_tags", "node_count", "devices_per_node")
 _RECON_KS += ("physical_device_count", "interconnect", "hardware_pool", "accelerator_name")
 
@@ -36,7 +39,7 @@ def _rjson(path: Path) -> dict[str, Any] | list[Any] | None:
     try:
         d = json.loads(path.read_text("utf-8")) if path.is_file() else None
         return d if isinstance(d, (dict, list)) else None
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return None
 
 
@@ -70,13 +73,14 @@ def _ptr_entry(raw: Any, ledger: list[dict[str, Any]], *, is_champ: bool) -> dic
     }
 
 
-def _enrich(tid: str, role: str, m_st: str, px: bool, wr: dict[str, Any] | None) -> dict[str, Any]:
-    st, act, hits, fb = m_st, "GRAY", 0, 0
+def _enrich(
+    tid: str, role: str, status: str, px: bool, wr: dict[str, Any] | None
+) -> dict[str, Any]:
+    act, hits, fb = "GRAY", 0, 0
     acc_st, acc_d = ("EXACT_SKIP" if px else "PENDING"), 0.0
     perf: dict[str, Any] = {}
     ce_note: str | None = None
     if isinstance(wr, dict):
-        st = str(wr.get("status") or "").strip() or st
         av, ap = wr.get("activation_verified"), wr.get("activation_proof")
         hits, fb = _inum(wr.get("activation_hits"), 1 if av else 0), _inum(wr.get("fallback_count"))
         if isinstance(ap, dict) and ap.get("locator"):
@@ -101,39 +105,67 @@ def _enrich(tid: str, role: str, m_st: str, px: bool, wr: dict[str, Any] | None)
             ce_note = (
                 str(ce.get("summary") or ce.get("hypothesis_challenged") or "").strip() or None
             )
-    row: dict[str, Any] = {"task_id": tid, "role": role, "status": st, "pixelwise_exact": px}
+    row: dict[str, Any] = {"task_id": tid, "role": role, "status": status, "pixelwise_exact": px}
+    row["reported_status"] = (wr or {}).get("status")
     row |= {"activation_proof_status": act, "activation_hits": hits, "fallback_count": fb}
     row |= {"min_accuracy_status": acc_st, "min_accuracy_delta_pct": acc_d}
     return row | {"performance_summary": perf, "counter_evidence_summary": ce_note}
 
 
-def _build_tasks(adir: Path | None, wm: dict[str, Any] | None) -> list[dict[str, Any]]:
-    out, seen, mruns = [], set(), (adir / "module_runs") if adir else None
-    if isinstance(wm, dict) and isinstance(wm.get("tasks"), list):
-        for it in wm["tasks"]:
-            tid = str(it.get("task_id") or "").strip() if isinstance(it, dict) else ""
-            if not tid or tid in seen:
-                continue
-            seen.add(tid)
-            rw = _rjson(mruns / tid / "worker_result.json") if mruns else None
-            r, s = str(it.get("role") or "worker"), str(it.get("status") or "PENDING")
-            row = _enrich(
-                tid, r, s, it.get("pixelwise_exact") is True, rw if isinstance(rw, dict) else None
+def _build_tasks(
+    adir: Path, wm: dict[str, Any], frozen: dict[str, Any], sessions: dict[str, str]
+) -> list[dict[str, Any]]:
+    runs = adir / "module_runs"
+    tasks: dict[str, dict[str, Any]] = {}
+    for task in wm["tasks"] if isinstance(wm.get("tasks"), list) else ():
+        if not isinstance(task, dict):
+            continue
+        try:
+            tasks.setdefault(C.validate_task_id(task.get("task_id")), task)
+        except ValueError:
+            continue
+    if runs.is_dir() and not runs.is_symlink():
+        for ch in sorted(runs.iterdir()):
+            if not ch.is_symlink() and (ch / "worker_result.json").is_file():
+                tasks.setdefault(ch.name, {})
+
+    # A draft review (including one left by a failed reviewer) is not an approval.
+    approved = None
+    if "wave_manifest_sha256" in frozen:
+        try:
+            verifier.verify_frozen_artifact(
+                frozen, "wave_manifest_sha256", adir / "wave_manifest.json"
             )
-            if desc := str(
-                it.get("title") or it.get("objective") or it.get("description") or ""
-            ).strip():
-                row["title"] = desc
-            out.append(row)
-    if mruns and mruns.is_dir():
-        for ch in sorted(mruns.iterdir(), key=lambda p: p.name):
-            if not ch.is_dir() or ch.name in seen:
-                continue
-            if isinstance(wr := _rjson(ch / "worker_result.json"), dict):
-                seen.add(ch.name)
-                r, s = str(wr.get("role") or "worker"), str(wr.get("status") or "PASS")
-                out.append(_enrich(ch.name, r, s, wr.get("pixelwise_exact") is True, wr))
-    return out
+            approved = verifier.resolve_approved_task_ids(wm)
+        except (C.GateError, OSError):
+            pass
+    rows = []
+    for tid, task in tasks.items():
+        report_path = runs / tid / "worker_result.json"
+        report = (
+            None
+            if runs.is_symlink() or report_path.parent.is_symlink() or report_path.is_symlink()
+            else _rjson(report_path)
+        )
+        wr = report if isinstance(report, dict) else {}
+        role = str((task or wr).get("role") or C.ROLE_WORKER)
+        record = state_store.module_outcome(frozen, tid)
+        outcome = record.get("status") if isinstance(record, dict) else None
+        status = outcome.upper() if outcome in ("succeeded", "failed", "timed_out") else "PENDING"
+        row = _enrich(tid, role, status, (task or wr).get("pixelwise_exact") is True, wr)
+        row["session_status"] = sessions.get(tid)
+        row["review_status"] = None
+        if role == C.ROLE_WORKER and approved is not None and task:
+            if tid not in approved:
+                row["review_status"] = "SHELVED"
+            elif status == "SUCCEEDED":
+                row["review_status"] = "APPROVED_FOR_S3"
+        if desc := str(
+            task.get("title") or task.get("objective") or task.get("description") or ""
+        ).strip():
+            row["title"] = desc
+        rows.append(row)
+    return rows
 
 
 def _build_s3_recon(adir: Path | None) -> dict[str, Any]:
@@ -191,7 +223,7 @@ def _build_extras(
     nids: list[str],
     dpn: int,
     total_dev: int,
-    rounds_tasks: dict[str, list[dict[str, Any]]],
+    attempt_tasks: dict[str, list[dict[str, Any]]],
 ) -> dict[str, Any]:
     replay = r if isinstance(r := _rjson(cdir / "workload_replay.json"), dict) else None
     rc_sum = {k: recon[k] for k in _RECON_KS if k in recon} if isinstance(recon, dict) else {}
@@ -303,6 +335,9 @@ def _build_extras(
         "stopped_by_user": bool(ls.get("stopped_by_user"))
         or (isinstance(sd, dict) and bool(sd.get("stopped"))),
         "stop_reason": str(sd.get("reason") or "") if isinstance(sd, dict) else "",
+        "stopped_at": sd.get("requested_at")
+        if isinstance(sd, dict) and sd.get("stopped")
+        else None,
         "formal_run_in_flight": v
         if isinstance(v := ls.get("formal_run_in_flight"), dict)
         else None,
@@ -310,7 +345,7 @@ def _build_extras(
         "devices_per_node": dpn,
         "total_devices": total_dev,
         "artifacts": arts,
-        "rounds_tasks": rounds_tasks,
+        "attempt_tasks": attempt_tasks,
     }
     return {
         "overview": ov,
@@ -341,32 +376,35 @@ def compute_board_state(case_dir: Path) -> dict[str, Any]:
             pass
     recon = r if isinstance(r := _rjson(cdir / "cluster_model_recon.json"), dict) else None
     rid, aid = _inum(ls.get("current_round")), _inum(ls.get("current_attempt"), 1)
-    adir, rr, rounds_tasks = None, cdir / "rounds", {}
-    if rr.is_dir():
-        rds = [
-            (int(m.group(1)), p)
-            for p in rr.iterdir()
-            if p.is_dir() and (m := _R_RE.fullmatch(p.name))
-        ]
-        for rn, rdir in sorted(rds, key=lambda x: x[0], reverse=True):
-            ats = [
-                (int(m.group(1)), p)
-                for p in rdir.iterdir()
-                if p.is_dir() and (m := _A_RE.fullmatch(p.name))
-            ]
-            if ats:
-                an, top_a = max(ats, key=lambda x: x[0])
-                twm = d if isinstance(d := _rjson(top_a / "wave_manifest.json"), dict) else None
-                rounds_tasks[str(rn)] = _build_tasks(top_a, twm)
-                if adir is None:
-                    adir, rid, aid = (
-                        top_a,
-                        (rn if rid == 0 and rn > 0 else rid),
-                        (an if an > 0 else aid),
-                    )
-    if adir is None and (exp := rr / f"r{rid}" / f"attempt_{aid}").is_dir():
-        adir = exp
-    wm = r if (adir and isinstance(r := _rjson(adir / "wave_manifest.json"), dict)) else None
+    sessions: dict[str, dict[str, str]] = {}
+    raw = _rjson(cdir / "agent_sessions.json")
+    for item in raw if isinstance(raw, list) else ():
+        if isinstance(item, dict) and item.get("stage") == C.S2_OPTIMIZE:
+            key = paths.attempt_key(item.get("round_id"), item.get("attempt_id"))
+            sessions.setdefault(key, {})[str(item.get("task_id"))] = item.get("status")
+    current = paths.attempt_key(rid, aid)
+    adir, wm, attempt_tasks = None, {}, {}
+    for directory in (cdir / "rounds").glob("r*/attempt_*"):
+        ids = paths.attempt_ids(directory)
+        if (
+            not ids
+            or directory.is_symlink()
+            or directory.parent.is_symlink()
+            or not directory.is_dir()
+        ):
+            continue
+        key = paths.attempt_key(*ids)
+        manifest = _rjson(directory / "wave_manifest.json")
+        manifest = manifest if isinstance(manifest, dict) else {}
+        try:
+            frozen = state_store.frozen_attempt(ls, *ids)
+        except C.GateError:
+            frozen = {}
+        if not isinstance(frozen.get("module_outcomes", {}), dict):
+            frozen = {}
+        attempt_tasks[key] = _build_tasks(directory, manifest, frozen, sessions.get(key, {}))
+        if key == current:
+            adir, wm = directory, manifest
     hm = (
         r
         if (adir and isinstance(r := _rjson(adir / "s3_bundle/handoff_manifest.json"), dict))
@@ -384,7 +422,10 @@ def compute_board_state(case_dir: Path) -> dict[str, Any]:
         or ""
     )
     afr: dict[str, Any] = dict(_NO_FAIL)
-    if adir and isinstance(fr := _rjson(fr_p := adir / "failure_receipt.json"), dict):
+    # DEBUG_FIX advances the attempt before the failure has been resolved.
+    if isinstance(active := ls.get("active_failure_receipt"), dict):
+        afr.update(active)
+    elif adir and isinstance(fr := _rjson(fr_p := adir / "failure_receipt.json"), dict):
         afr = {
             "present": True,
             "gate_code": fr.get("triggered_gate_id"),
@@ -505,10 +546,10 @@ def compute_board_state(case_dir: Path) -> dict[str, Any]:
     }
     out |= {
         "allowed_nodes": anodes,
-        "tasks": _build_tasks(adir, wm),
+        "tasks": attempt_tasks.get(current, []),
         "s3_sizing_reconciliation": _build_s3_recon(adir),
     }
-    return out | _build_extras(cdir, spec, ls, recon, ledger, nids, dpn0, total_dev, rounds_tasks)
+    return out | _build_extras(cdir, spec, ls, recon, ledger, nids, dpn0, total_dev, attempt_tasks)
 
 
 def build_board_state(case_dir: Path) -> dict[str, Any]:
@@ -519,87 +560,92 @@ def build_board_state(case_dir: Path) -> dict[str, Any]:
     return state
 
 
-def _sess_row(sid, role, tier, tid, board, st="COMPLETED", **kw) -> dict[str, Any]:
-    toks = _inum(kw.get("context_tokens"))
-    zone = "red" if toks >= 450000 else ("yellow" if toks >= 300000 else "green")
-    d: dict[str, Any] = {"session_id": str(sid), "role": role, "tier": tier, "task_id": tid}
-    d |= {
+@cache
+def _model_windows() -> dict[str, int]:
+    """One read-only model listing per board process, never on the daemon's dispatch path."""
+    try:
+        result = subprocess.run(
+            [agent_runner._resolve_cli(), "models", "list", "--format", "json"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=5,
+            check=True,
+        )
+        return {
+            variant["model_uid"]: size
+            for family in json.loads(result.stdout)["families"]
+            for variant in family["variants"]
+            if type(size := variant.get("max_context_tokens")) is int and size > 0
+        }
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
+def _sess_row(sid, role, tier, tid, board, st="UNKNOWN", **kw) -> dict[str, Any]:
+    toks, window = _inum(kw.get("context_tokens")), _inum(kw.get("context_window_size"))
+    uid = kw.get("model_uid")
+    if not window and isinstance(uid, str) and uid:
+        window = _model_windows().get(uid, 0)
+    ratio = toks / window if toks > 0 and window > 0 else None
+    zone = (
+        None if ratio is None else "red" if ratio >= 0.9 else "yellow" if ratio >= 0.6 else "green"
+    )
+    return {
+        **kw,
+        "session_id": str(sid),
+        "role": role,
+        "tier": tier,
+        "task_id": tid,
         "stage": kw.get("stage") or board.get("stage"),
+        "status": str(st),
         "round_id": _inum(kw.get("round_id"), board["round_id"]),
-    }
-    d |= {
         "attempt_id": _inum(kw.get("attempt_id"), board["attempt_id"]),
-        "started_at": kw.get("started_at"),
-    }
-    d |= {"ended_at": kw.get("ended_at"), "duration_s": round(_num(kw.get("duration_s")), 3)}
-    d |= {
+        "duration_s": round(_num(kw.get("duration_s")), 3),
         "tool_calls_count": _inum(kw.get("tool_calls_count")),
-        "context_tokens": toks,
+        "resumed": bool(kw.get("resumed")),
+        "context_tokens": toks if toks > 0 else None,
+        "context_window_size": window if window > 0 else None,
+        "context_usage_percent": round(100 * ratio, 1) if ratio is not None else None,
         "context_zone": zone,
     }
-    d |= {"resumed": bool(kw.get("resumed", False)), "status": str(st)}
-    if "updated_at" in kw:
-        d["updated_at"] = kw["updated_at"]
-    return d
 
 
 def _normalize_sessions(case_dir: Path, board: dict[str, Any]) -> list[dict[str, Any]]:
     raw = _rjson(case_dir / "agent_sessions.json")
-    if isinstance(raw, list):
-        out = []
-        for it in raw:
-            if not isinstance(it, dict):
-                continue
-            r = str(it.get("role") or "worker")
-            t = str(it.get("tier") or C.ROLE_TIERS.get(r, C.TIER_MEDIUM))
-            kw = {k: it.get(k) for k in _SESS_KS} | {
-                "ended_at": it.get("ended_at") or it.get("updated_at")
-            }
-            out.append(
-                _sess_row(
-                    it.get("session_id") or "",
-                    r,
-                    t,
-                    it.get("task_id"),
-                    board,
-                    it.get("status") or "COMPLETED",
-                    **kw,
-                )
-            )
-        return out
-    ls = r if isinstance(r := _rjson(case_dir / "loop_state.json"), dict) else {}
-    out = []
-    if isinstance(act := ls.get("active_agent_sessions"), dict):
-        for k, sid in act.items():
-            if not sid:
-                continue
-            r = "architect" if "architect" in k else ("sizing" if "sizing" in k else "e2e")
-            out.append(
-                _sess_row(
-                    sid,
-                    r,
-                    C.ROLE_TIERS.get(r, C.TIER_HEAVY),
-                    None,
-                    board,
-                    "ACTIVE",
-                    started_at=ls.get("updated_at"),
-                    resumed=True,
-                )
-            )
-    for tk in board.get("tasks", []):
-        r = tk["role"] if tk["role"] in C.ROLES else "worker"
-        out.append(
-            _sess_row(
-                f"task-{tk['task_id']}",
-                r,
-                C.ROLE_TIERS.get(r, C.TIER_MEDIUM),
-                tk["task_id"],
-                board,
-                tk["status"],
-                started_at=board["updated_at"],
-            )
-        )
-    return out
+    if not isinstance(raw, list):
+        # Resume IDs and task reports do not establish whether a session is running.
+        return []
+    tasks = {
+        (key, t["task_id"]): t
+        for key, rows in board.get("overview", {}).get("attempt_tasks", {}).items()
+        for t in rows
+    }
+    out, seen = [], set()
+    for it in reversed(raw):
+        if not isinstance(it, dict):
+            continue
+        role = str(it.get("role") or C.ROLE_WORKER)
+        tier = it.get("tier") or C.ROLE_TIERS.get(role, C.TIER_MEDIUM)
+        tid, sid = it.get("task_id"), it.get("session_id") or ""
+        kw = {k: it.get(k) for k in _SESS_KS}
+        kw["ended_at"] = it.get("ended_at")
+        # Legacy context_tokens stored cumulative usage. Only the most recent dispatch
+        # of a task ID owns its live trace; older rows must rely on their own snapshot.
+        if "model_uid" not in it and "context_window_size" not in it:
+            kw["context_tokens"] = None
+            if isinstance(tid, str) and tid not in seen:
+                kw.update(agent_runner.trace_session_metrics(case_dir, tid, sid))
+        if isinstance(tid, str):
+            seen.add(tid)
+        row = _sess_row(sid, role, tier, tid, board, it.get("status") or "UNKNOWN", **kw)
+        if row["stage"] == C.S2_OPTIMIZE and isinstance(tid, str):
+            key = paths.attempt_key(row["round_id"], row["attempt_id"])
+            if task := tasks.pop((key, tid), None):
+                row["delivery"] = {
+                    k: task[k] for k in ("status", "reported_status", "review_status")
+                }
+        out.append(row)
+    return out[::-1]
 
 
 def _make_handler(
@@ -658,6 +704,8 @@ def _make_handler(
                         "s2_mode": bd.get("s2_mode"),
                         "round_intent": bd.get("round_intent"),
                         "created_at": (bd.get("overview") or {}).get("created_at"),
+                        "stopped_by_user": (bd.get("overview") or {}).get("stopped_by_user"),
+                        "stopped_at": (bd.get("overview") or {}).get("stopped_at"),
                         "ports": ports,
                         "lanes": lanes,
                     }

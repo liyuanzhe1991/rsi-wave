@@ -235,9 +235,13 @@ flowchart TB
 
 信封结构见 [项目准则第 2 节](../AGENTS.md)，由 [agent_runner.build_dispatch_envelope](../rsi/agent_runner.py) 生成。派单时列出本次已存在的输入、目标输出、相应字段与工具路径。核对交接以 `dispatches/<task_id>_prompt.md` 为准，不从任务名反推章节，也不假定接收人记得上次派单。
 
-默认以 `--permission-mode autonomous --sandbox` 非交互执行。文件工具的 `Write(...)` 仅按守卫允许的本次交付路径逐文件生成，执行时仍检查冻结、工作树、角色和节点归属。不得借宿主机控制套接字、改权限或绕开守卫。
+S2 的 `kb_domains`、`kb_ids` 是可选导航。派单时按 `kb show` 的同一份条目、领域和别名表解析，一轮只扫描一次。只在派单副本里去重并去掉无效引用，不改冻结工单、不猜替代 ID；知识库读取失败时告警，不阻断执行。Worker 和 Profiler 可按错误特征查[故障库](../kb/data/topics/e2e.incidents.json)，不把历史配置当成本案参数。
 
-进程返回成功不等于交付。首轮与补交用同一验收条件、同一执行预算；调用工具次数只作记录。缺交付时只补原任务，零记忆角色每次新开，补交耗尽记 `EMPTY_EXIT_EXHAUSTED`。已有正式客户端调用或原件时仅能核验，不可重发；有效负向报告不是漏交。停机只取消未完成分支一次，等租约持有者收日志、清场并核实回执后退出。
+RSI 的 Devin 派单默认使用 **Bypass**（`--permission-mode dangerous`，不带 `--sandbox`），新开、续派和补交一致。工具调用自动批准，无操作系统沙箱；仅在受信任的实验环境使用。控制面始终注入 `PreToolUse` 守卫，保留角色、工作树、节点租约、冻结和验收检查。Worker 在自己的工作树执行 Git 提交，原件写入指定的 `RSI_ENGINE_LOG_DIR` 和 `RSI_CLIENT_RAW_DIR`。
+
+可在启动守护进程时显式设置 `RSI_PERMISSION_MODE`（空值取默认），不继承宿主的 `DEVIN_SANDBOX` 或 `DEVIN_PERMISSION_MODE`。仅显式选择 `autonomous` 时才添加 `--sandbox` 和逐文件 `Write(...)` 授权；该模式不保证可写工作树外的 Git 元数据和原件目录。不要复用强制追加 `--sandbox` 的启动脚本。
+
+进程返回成功不等于交付。首轮与补交用同一验收条件、同一执行预算；调用工具次数只作记录。缺交付时只补原任务。Worker 以任务指定目录为准，补齐激活证据和所声称的吞吐或增益对应的客户端原件；纯功能交付不强求吞吐。零记忆角色每次新开，补交耗尽记 `EMPTY_EXIT_EXHAUSTED`。已有正式客户端调用或原件时仅能核验，不可重发；有效负向报告不是漏交。停机只取消未完成分支一次，等租约持有者收日志、清场并核实回执后退出。
 
 ---
 
@@ -275,6 +279,7 @@ stateDiagram-v2
 - **读取原件**：`--spec <seed_json_path>`，可选 `--hardware-recon <archive>/hardware_recon.json`。原始测量和清单可置于不入库的 `hardware_recon/`，不得覆盖历史文件。
   - 清单为 `schema_version: rsi.hardware_recon.v1`，含原始 `run_tag`、带时区的 `collected_at` / `valid_until`、`hardware_pool`、`devices_per_node` 及 `identity`（授权节点 ID 到静态身份的映射，包含 `device_model`、`device_memory_mib`、`cpu_model`、`driver_version` 和需要比对的其他属性）。身份不包括健康、空闲、模型或工作负载。只匹配当前合同授权且提供完整身份的节点，逐机核对设备数。
   - `measurements` 按独立标定项命名。每项含 `scope`（`node` 或 `network`）、`nodes`、子测 `status`、`source_tag`、带单位的 `values` 对象、`evidence`（相对清单目录的原件路径到 SHA-256，各项各自包含一份 `exec_receipt.json` 与该项所有节点同目录非空 `cmd_<node>_<run_tag>.stdout.log`）。网络项另比对清单顶层 `network` 中的 `rdma_devices` 和 `exclude_rdma_devices`，未指定的字段填 `null`。仅在核实子测完成且数据完整后标 `PASS` 和 `[MEASURED]`；总命令成功不代表所有子测成功。失败项保留原件与真实状态。
+  - 同一硬件身份和网络配置下，原批次沿用清单的 `run_tag`、`collected_at`；后续补测项同时填写这两个字段，分别对应本项回执的 `run_tag`、`finished_at`。补测时间不能早于原批次或晚于当前时间，合并不延长原 `valid_until`。历史失败、模型专项剖析和未验收结果保存在 `archive_only`，不参与硬件复用。
   - S0 离线校验时效、适用范围、摘要与执行回执；只把合格项冻结在案内 `hardware_recon.json` 并纳入 HMAC。`init` 回显 `hardware_candidates`，不合格项不作为实测；缺失、过期或无匹配项走完整流程。S1 只向 Profiler 派发有效快照，逐节点复核身份后跳过匹配标定，补测其余。模型、权重、量化、软件环境、实时健康、租约、清场与负载回放不跳过。
 - **调用内核**：
   1. `rsi/verifier.py` 校验合同字段完整性与合法性，若缺失核心契约（如压测工具、场景、SLA 等）则触发 `G01_CASE_SPEC_INVALID` 并阻断初始化。
@@ -740,7 +745,7 @@ S3/S4 确认失败时统一经 `route_failure_to_debug_fix` 回到本轮下一�
 
 ### 10.1 `8796` 项目主看板 5 大核心面板与 `cases/<case_id>/board_state.json` 规格
 
-`8796` 端口提供面向当前 Case 的工程状态实时看板，后端唯一数据源由控制面周期性原子写入 `cases/<case_id>/board_state.json`。
+`8796` 端口提供面向当前 Case 的工程状态实时看板，控制面原子写入 `cases/<case_id>/board_state.json`。HTTP 查询按当前状态只读重算，回看时按 `round` 和 `attempt` 同时定位，不借用其他尝试的结果。
 
 #### 5 大核心面板规格
 
@@ -755,10 +760,9 @@ S3/S4 确认失败时统一经 `route_failure_to_debug_fix` 回到本轮下一�
 3. **面板 ③：Wave 节点池实时矩阵（仅渲染真实 `allowed_nodes`）**
    - 严格读取 `cases/<case_id>/board_state.json` 中的 `allowed_nodes` 真实节点列表进行渲染（禁止展示任何写死或占位节点）。
    - 每个节点卡片实时展示：当前状态（`IDLE` / `LEASED` / `CLEANING` / `QUARANTINED`）、绑定 `task_id` 与 `run_tag`、各物理加速设备内存占用（清理态必须归零 `mem_used_mib == 0`）及硬件健康告警状态。
-4. **面板 ④：任务卡 `activation_proof` 真生效核验灯与非逐元素最小集精度灯**
-   - 在每个 `S2_OPTIMIZE` 任务卡上集成两枚强制核验指示灯：
-     - **`activation_proof` 灯**：`GREEN`（探针命中且 `fallback_count == 0`）、`RED`（命中数为 0 或发生静默回退，触发 `G13_ACTIVATION_PROOF_UNMET`）、`GRAY`（未声明新路径探针）。
-     - **`min_accuracy` 灯**：当 `pixelwise_exact=true` 时显示 `EXACT_SKIP`（免最小集）；当 `pixelwise_exact=false` 时强制显示 `accuracy_min.jsonl` 配对准确率、`zlib` 复读变化及 `PASS / FAIL` 状态（缺失时触发 `G14_ACCURACY_OR_TAU_FAILED`）。
+4. **面板 ④：任务卡分列会话、报告、验收和合流**
+   - `agent_sessions.json` 的 `COMPLETED` 只表示会话结束。`worker_result.json` 中的状态、激活、精度与性能是自报明细，不是审批依据。
+   - `status` 只投影本次冻结的 `module_outcomes`；没有记录就显示未记录。仅验收成功的 Worker 且同次评审清单与冻结摘要一致时可显示 `APPROVED_FOR_S3`。Profiler 不参与合流。
 5. **面板 ⑤：`S3_INTEGRATE` `sizing` 对账卡 & 异常回执置顶栏**
    - **置顶告警栏**：只要当前存在未消化的 `failure_receipt.json`，在页面最顶部以高对比度置顶展示失败阶段（`S3_INTEGRATE` / `S4_FORMAL`）、门禁码（`G01`..`G16`）、证据摘要与 `failure_receipt.json` 路径。
    - **`sizing` 对账卡**：绘制 `sizing_recommendation.json` 预测曲线与 `S3_INTEGRATE` 实测点（展示 `Sizing` 推荐点 $C^*$ + `ABBA` 验证 + 按需触发的窄区间 `Sweep` 实测点，指标统一使用 `tok_s_per_unit`）对比折线图，标出预测误差、SLA 达标线与最终锁定的合规运行点。
@@ -817,7 +821,10 @@ S3/S4 确认失败时统一经 `route_failure_to_debug_fix` 回到本轮下一�
     {
       "task_id": "<str>",
       "role": "worker | profiler | e2e",
-      "status": "<str>",
+      "session_status": "<str|null>",
+      "reported_status": "<str|null>",
+      "status": "PENDING | SUCCEEDED | FAILED | TIMED_OUT",
+      "review_status": "APPROVED_FOR_S3 | SHELVED | null",
       "pixelwise_exact": true,
       "activation_proof_status": "GREEN | RED | GRAY",
       "activation_hits": 0,
@@ -845,7 +852,7 @@ S3/S4 确认失败时统一经 `route_failure_to_debug_fix` 回到本轮下一�
 
 `8795` 端口用于展示 7 个专职角色协同的实时会话时间轴与资源消耗分布，适配如下：
 1. **三档并发泳道（Swimlanes）**：按 `heavy`（`architect` / `sizing` / `auditor`）、`medium`（`profiler` / `worker` / `e2e`）与 `light`（`io_scribe`）三条独立时间轴车道分组渲染，直观暴露是否存在高档模型被低价值搬运任务占用的异常。
-2. **上下文水位与阈值预警**：每个会话节点条实时显示当前已用上下文 Token 数及占比水位（如 `< 300k` 绿区、`300k–450k` 黄区、`>= 450k` 红区交接提示）。
+2. **上下文与权限**：两个视图都用本次 ATIF 最后一次推理的 `metrics.prompt_tokens`，不是累计量。按实际模型 UID 从 `devin models list --format json` 取 `max_context_tokens`，按占比着色（60% 黄、90% 红，仅作显示，不是压缩阈值）。缺数据展示未知。派单请求和导出的实际 `agent.extra.permission_mode` 分列，未导出时不推断实际权限。
 3. **耗时与事件关联**：标注每次会话的起止时间、未交付时的补续标记以及关联的 `task_id` / `round_id` / `attempt_id`，便于定位长尾阻塞会话。
 
 ---

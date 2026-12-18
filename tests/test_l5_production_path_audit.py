@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import shlex
 import subprocess
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -17,7 +20,7 @@ from typing import Any
 
 import pytest
 
-from rsi import daemon, state_store, verifier
+from rsi import agent_runner, daemon, state_store, verifier, wave_scheduler
 from rsi.contracts import (
     DEFAULT_SIZING_ABBA_ERROR_TOLERANCE_PCT,
     G14_ACCURACY_OR_TAU_FAILED,
@@ -1953,14 +1956,163 @@ def test_rev08_full_s0_to_s4_e2e_with_all_default_executors(tmp_path: Path) -> N
 # ---------------------------------------------------------------------------
 
 
-def test_r2_01_real_devin_cli_flag_parser_accepts_initial_and_resume_argv(
+def _offline_worker() -> None:
+    """CLI stand-in: run the generated hook and real local tools in the child environment."""
+    argv = sys.argv[1:]
+    assert argv[argv.index("--permission-mode") + 1] == "dangerous"
+    assert "--sandbox" not in argv and "DEVIN_SANDBOX" not in os.environ
+    assert "DEVIN_PERMISSION_MODE" not in os.environ
+    assert Path.cwd() == Path(os.environ["RSI_WORKTREE"])
+    config = json.loads(Path(argv[argv.index("--config") + 1]).read_text())
+    hook = config["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+
+    def guarded(tool, **tool_input):
+        event = {"tool_name": tool, "tool_input": tool_input}
+        decision = subprocess.run(hook, shell=True, input=json.dumps(event), text=True, check=False)
+        if not decision.returncode and tool == "exec":
+            subprocess.run(tool_input["command"], shell=True, check=True)
+        return decision.returncode
+
+    logs = Path(os.environ["RSI_ENGINE_LOG_DIR"])
+    raw = Path(os.environ["RSI_CLIENT_RAW_DIR"])
+    run = logs.parent
+    assert guarded("write", file_path=str(Path.cwd().parent / "loop_state.json")) == 2
+    assert guarded("write", file_path=str(raw / "profile_export_aiperf.json")) == 0
+    source = run / "local log"
+    source.write_text("OPT_ACTIVE=1")
+    for dest, expected in (
+        (logs / "engine.log", 0),
+        (run.parent / "w2/engine_logs/engine.log", 2),
+        (run.parent / "w2/client_raw/export.json", 2),
+        (Path.cwd().parent / "wt_w2/engine.py", 2),
+    ):
+        assert guarded("write", file_path=str(dest)) == expected
+        assert guarded("exec", command=shlex.join(["cp", str(source), str(dest)])) == expected
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "tools.managed_cluster_exec",
+            "--probe-only",
+            "--idle-probe-cmd",
+            """echo '[{"device_index":0,"mem_used_mib":0,"active_pids":[],"health_ok":true}]'""",
+            "--active-probe-cmd",
+            "echo false",
+        ],
+        check=True,
+    )
+    Path("engine.py").write_text('MODE = "candidate"')
+    for key in ("user.name", "user.email"):
+        subprocess.run(["git", "config", key], check=True)
+    assert guarded("exec", command="git add engine.py") == 0
+    assert guarded("exec", command="git commit -s -m 'test: exercise worker delivery'") == 0
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    write_aiperf_export(raw, physical_device_count=1, tok_s_per_unit=100.0)
+    state_store.atomic_write_json(run / "launch_delta.json", {"task_id": run.name})
+    state_store.atomic_write_json(
+        run / "worker_result.json",
+        {
+            "case_id": os.environ["RSI_CASE_ID"],
+            "task_id": run.name,
+            "round": 1,
+            "attempt": 1,
+            "status": "PASS",
+            "result_commit_sha": sha,
+            "pixelwise_exact": True,
+            "performance_summary": {"physical_device_count": 1, "candidate_tok_s_per_unit": 100.0},
+            "activation_proof": {
+                "proof_type": "log_marker",
+                "locator": "OPT_ACTIVE=1",
+                "expected_predicate": "count > 0",
+                "forbidden_fallbacks": [],
+            },
+        },
+    )
+
+
+def test_default_worker_dispatch_delivers_from_linked_worktree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """R2-1: Default backend argv must use real `devin` CLI flags (`--model`/`--prompt-file`/`-p`/`-r`),
-    never unsupported `--profile` or `--prompt`, and never fabricate resumable session IDs."""
-    import sys
+    case, engine = tmp_path / "cases" / "delivery", tmp_path / "engine"
+    base = _init_git_engine_repo(engine)
+    wt = wave_scheduler.prepare_task_worktree(case, engine, task_id="w1", base_commit=base)
+    other = wave_scheduler.prepare_task_worktree(case, engine, task_id="w2", base_commit=base)
+    run = case / "rounds/r1/attempt_1/module_runs/w1"
+    (run.parent / "w2/engine_logs").mkdir(parents=True)
+    (run.parent / "w2/client_raw").mkdir()
+    logs, raw = run / "engine_logs", run / "client_raw"
+    logs.mkdir(parents=True)
+    raw.mkdir()
+    spec = _make_prod_spec(case.name, engine, base, nodes=["local"], devices_per_node=1)
+    state = {"stage": S2_OPTIMIZE, "y0_status": "NOT_RUNNABLE"}
+    state_store.atomic_write_json(case / "loop_state.json", state)
+    state_store.atomic_write_json(
+        run.parent.parent / "wave_manifest.json",
+        {
+            "tasks": [{"task_id": "w1", "role": ROLE_WORKER, "pixelwise_exact": True}],
+        },
+    )
+    wave_scheduler.claim_node_leases(case, "w1", "delivery_w1", ["local"])
+    args = {
+        "case_dir": case,
+        "task_id": "w1",
+        "role": ROLE_WORKER,
+        "tier": "medium",
+        "repo_root": tmp_path,
+        "engine_log_dir": logs,
+        "client_raw_dir": raw,
+        "worktree": wt,
+        "allowed_nodes": ["local"],
+        "run_id": "delivery_w1",
+        "output_paths": [str(run / name) for name in ("worker_result.json", "launch_delta.json")],
+    }
+    prompt = agent_runner.build_dispatch_envelope(
+        **args,
+        stage=S2_OPTIMIZE,
+        input_paths=[],
+        kb_nav={},
+        tool_docs=[],
+        verify_cmd=None,
+        s2_mode=None,
+        round_intent=None,
+    )
+    cli = tmp_path / "offline_worker"
+    cli.write_text(
+        f"#!{sys.executable}\nfrom tests.test_l5_production_path_audit import _offline_worker\n_offline_worker()\n"
+    )
+    cli.chmod(0o700)
+    monkeypatch.setenv("RSI_AGENT_CLI", str(cli))
+    monkeypatch.delenv("RSI_PERMISSION_MODE", raising=False)
+    monkeypatch.setenv("DEVIN_PERMISSION_MODE", "autonomous")
+    monkeypatch.setenv("DEVIN_SANDBOX", "true")
+    result = asyncio.run(agent_runner.invoke_agent(**args, envelope_path=prompt, max_followups=0))
+    assert result.status == "COMPLETED" and result.artifacts_ready, result.error
+    assert json.loads((logs / "exec_receipt.json").read_text())["all_devices_clean"] is True
+    verified = verifier.verify_bundle(run, spec, state, mode="module_bench", case_dir=case)
+    assert verified.passed, verified.violations
+    assert (
+        verified.commit_c
+        == subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=wt, text=True).strip()
+        != base
+    )
+    assert (
+        subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=engine, text=True).strip() == base
+    )
+    assert not subprocess.check_output(["git", "status", "--porcelain"], cwd=wt)
+    assert not subprocess.check_output(["git", "status", "--porcelain"], cwd=other)
+    assert not any((run.parent / "w2").glob("*/*"))
+    merge = wave_scheduler.prepare_task_worktree(
+        case, engine, task_id="r1_a1_s3_merge", base_commit=base
+    )
+    subprocess.run(["git", "merge", "--ff-only", verified.commit_c], cwd=merge, check=True)
+    assert (merge / "engine.py").read_bytes() == (wt / "engine.py").read_bytes()
 
-    from rsi import agent_runner
+
+def test_explicit_autonomous_dispatch_preserves_scoped_permissions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Opt-in sandbox dispatch still requires the flag and file-tool scopes."""
+    monkeypatch.setenv("RSI_PERMISSION_MODE", "autonomous")
 
     argv_log = tmp_path / "argv_log.jsonl"
     proxy = tmp_path / "devin_proxy.py"
@@ -1969,7 +2121,6 @@ def test_r2_01_real_devin_cli_flag_parser_accepts_initial_and_resume_argv(
         "import argparse, json, sys\n"
         "from pathlib import Path\n"
         f"Path({str(argv_log)!r}).open('a', encoding='utf-8').write(json.dumps(sys.argv[1:]) + '\\n')\n"
-        "# Exact parser replicating Devin 3000.17.16 flags (rejects --profile and --prompt with code 2!)\n"
         "p = argparse.ArgumentParser(allow_abbrev=False)\n"
         "p.add_argument('--prompt-file')\n"
         "p.add_argument('--config')\n"
@@ -2022,6 +2173,7 @@ def test_r2_01_real_devin_cli_flag_parser_accepts_initial_and_resume_argv(
     assert "--profile" not in logged
     assert "--prompt" not in logged
     assert "--prompt-file" in logged and "-p" in logged
+    assert logged[logged.index("--permission-mode") + 1] == "autonomous"
     assert "--sandbox" in logged
     config = json.loads(Path(logged[logged.index("--config") + 1]).read_text())
     assert config["hooks"]["PreToolUse"]

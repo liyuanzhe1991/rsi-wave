@@ -1686,6 +1686,113 @@ class TestBoardServerUnit:
         assert (cdir / "board_state.json").is_file()
         assert json.loads((cdir / "board_state.json").read_text("utf-8")) == written
 
+    def test_session_usage_follows_last_inference_not_history_or_reused_task_id(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+    ) -> None:
+        def models(cmd, **kwargs):
+            assert cmd[1:] == ["models", "list", "--format", "json"]
+            variants = [
+                {"model_uid": "variant", "max_context_tokens": 1_000_000},
+                {"model_uid": "unknown", "max_context_tokens": None},
+            ]
+            data = {"families": [{"variants": variants}]}
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(data).encode())
+
+        board_srv._model_windows.cache_clear()
+        request.addfinalizer(board_srv._model_windows.cache_clear)
+        monkeypatch.setattr(subprocess, "run", models)
+        board = {"stage": C.S2_OPTIMIZE, "round_id": 1, "attempt_id": 2}
+        task = {"task_id": "work", "role": "worker", "session_id": "s", "context_tokens": 9_000_000}
+        _write_json(
+            tmp_path / "agent_sessions.json",
+            [
+                dict(task, attempt_id=1, status="COMPLETED"),
+                dict(task, attempt_id=2, status="RUNNING", requested_permission_mode="dangerous"),
+                dict(task, task_id="other", status="ABORTED"),
+            ],
+        )
+        trace = {
+            "agent": {"extra": {"permission_mode": "Autonomous"}},
+            "session_id": "s",
+            "steps": [
+                {"source": "agent", "metrics": {"prompt_tokens": 800_000}},
+                {"source": "user"},
+                {
+                    "source": "agent",
+                    "extra": {"generation_model": "variant"},
+                    "metrics": {"prompt_tokens": 150_000, "cached_tokens": 145_000},
+                },
+                {"source": "tool"},
+            ],
+            "final_metrics": {"total_prompt_tokens": 9_000_000},
+        }
+        path = tmp_path / "dispatches/work_trace.json"
+        _write_json(path, trace)
+        old, active, missing = board_srv._normalize_sessions(tmp_path, board)
+        assert old["context_tokens"] is missing["context_zone"] is None
+        assert active["context_tokens"] == 150_000 and active["context_usage_percent"] == 15
+        assert (
+            active["permission_mode"] == "Autonomous"
+            and active["requested_permission_mode"] == "dangerous"
+        )
+        trace["steps"].append({"source": "user"})
+        _write_json(path, trace)
+        assert board_srv._normalize_sessions(tmp_path, board)[1]["context_tokens"] is None
+        trace["steps"].append(
+            {"source": "agent", "model_name": "unknown", "metrics": {"prompt_tokens": 42}}
+        )
+        _write_json(path, trace)
+        latest = board_srv._normalize_sessions(tmp_path, board)[1]
+        assert latest["context_tokens"] == 42 and latest["context_usage_percent"] is None
+
+    def test_board_requires_matching_attempt_outcome_and_frozen_review(
+        self, tmp_path: Path
+    ) -> None:
+        attempt = tmp_path / "rounds/r2/attempt_1"
+        manifest = attempt / "wave_manifest.json"
+        task = {"task_id": "w", "role": "worker", "status": "APPROVED_FOR_S3"}
+        _write_json(manifest, {"tasks": [task]})
+        _write_json(attempt / "module_runs/w/worker_result.json", {"status": "PASS"})
+        _write_json(
+            tmp_path / "agent_sessions.json",
+            [dict(task, round_id=2, attempt_id=1, stage=C.S2_OPTIMIZE, status="COMPLETED")],
+        )
+        frozen = {"module_outcomes": {"w": {"status": "failed"}}}
+        state = {
+            "current_round": 2,
+            "current_attempt": 1,
+            "stage": C.S2_OPTIMIZE,
+            "frozen_attempt_contracts": {"r2_a1": frozen},
+        }
+
+        def snapshot():
+            _write_json(tmp_path / "loop_state.json", state)
+            return board_srv.compute_board_state(tmp_path)
+
+        initial = snapshot()
+        row = initial["tasks"][0]
+        assert (row["session_status"], row["reported_status"], row["status"]) == (
+            "COMPLETED",
+            "PASS",
+            "FAILED",
+        )
+        assert row["review_status"] is None
+        assert board_srv._normalize_sessions(tmp_path, initial)[0]["delivery"]["status"] == "FAILED"
+        frozen["module_outcomes"]["w"] = "succeeded"
+        assert snapshot()["tasks"][0]["review_status"] is None
+        frozen["wave_manifest_sha256"] = SS._sha256_file(manifest)
+        assert snapshot()["tasks"][0]["review_status"] == "APPROVED_FOR_S3"
+        _write_json(manifest, {"tasks": [dict(task, title="later change")]})
+        assert snapshot()["tasks"][0]["review_status"] is None
+        state["current_attempt"] = 2
+        assert snapshot()["tasks"] == []
+        _write_json(attempt.parent / "attempt_2/wave_manifest.json", {"tasks": [task]})
+        newer = snapshot()["tasks"][0]
+        assert (
+            newer["status"] == "PENDING"
+            and newer["session_status"] is newer["review_status"] is None
+        )
+
     def test_sess_row_and_normalize_sessions_three_tiers_and_lights(self, tmp_path: Path) -> None:
         cdir = tmp_path / "case_sess"
         cdir.mkdir()
@@ -1697,34 +1804,11 @@ class TestBoardServerUnit:
             "tasks": [{"task_id": "t1", "role": "worker", "status": "PASS"}],
         }
 
-        # Direct _sess_row zone thresholds: <300k green, 300k..449999 yellow, >=450k red
-        g = board_srv._sess_row(
-            "s-g", "architect", "heavy", None, board, context_tokens=120_000, updated_at="T1"
-        )
-        y = board_srv._sess_row("s-y", "worker", "medium", "t1", board, context_tokens=320_000)
-        r = board_srv._sess_row("s-r", "io_scribe", "light", "t2", board, context_tokens=460_000)
-        assert (g["context_zone"], y["context_zone"], r["context_zone"]) == (
-            "green",
-            "yellow",
-            "red",
-        )
-        assert g["updated_at"] == "T1"
-        assert "updated_at" not in y
-
-        # Fallback synthesis without agent_sessions.json
+        # Task reports and retained resume IDs are not live sessions.
         ls = build_loop_state(case_id="case_sess")
-        ls["active_agent_sessions"] = {
-            "architect_session_id": "arch-1",
-            "sizing_session_id": "size-1",
-            "e2e_s3_s4_session_id": "e2e-1",
-        }
+        ls["active_agent_sessions"] = {"architect_session_id": "arch-1"}
         _write_json(cdir / "loop_state.json", ls)
-        synth = board_srv._normalize_sessions(cdir, board)
-        roles_synth = {(s["role"], s["tier"], s["status"]) for s in synth}
-        assert ("architect", "heavy", "ACTIVE") in roles_synth
-        assert ("sizing", "heavy", "ACTIVE") in roles_synth
-        assert ("e2e", "medium", "ACTIVE") in roles_synth
-        assert ("worker", "medium", "PASS") in roles_synth
+        assert board_srv._normalize_sessions(cdir, board) == []
 
         # Explicit agent_sessions.json overrides synthesis with 3-tier classification & lights
         _write_json(
@@ -1736,6 +1820,7 @@ class TestBoardServerUnit:
                     "role": "architect",
                     "status": "COMPLETED",
                     "context_tokens": 100_000,
+                    "context_window_size": 400_000,
                     "duration_s": 12.3456,
                     "tool_calls_count": 4,
                     "resumed": True,
@@ -1746,6 +1831,7 @@ class TestBoardServerUnit:
                     "task_id": "t1",
                     "status": "RUNNING",
                     "context_tokens": 350_000,
+                    "context_window_size": 550_000,
                     "duration_s": 55.1,
                 },
                 {
@@ -1754,6 +1840,7 @@ class TestBoardServerUnit:
                     "task_id": "scribe_1",
                     "status": "COMPLETED",
                     "context_tokens": 500_000,
+                    "context_window_size": 520_000,
                 },
             ],
         )
@@ -1787,6 +1874,7 @@ class TestBoardServerUnit:
                     "session_id": "h1",
                     "role": "architect",
                     "context_tokens": 50_000,
+                    "context_window_size": 200_000,
                     "status": "ACTIVE",
                 },
                 {
@@ -1794,12 +1882,14 @@ class TestBoardServerUnit:
                     "role": "worker",
                     "task_id": "t1",
                     "context_tokens": 330_000,
+                    "context_window_size": 510_000,
                     "status": "PASS",
                 },
                 {
                     "session_id": "l1",
                     "role": "io_scribe",
                     "context_tokens": 480_000,
+                    "context_window_size": 520_000,
                     "status": "COMPLETED",
                 },
             ],
@@ -3967,6 +4057,10 @@ class TestVerifierRemainingUnit:
 
 
 class TestWaveSchedulerRemainingUnit:
+    def test_cleanup_budget_covers_each_sequential_phase(self) -> None:
+        assert WS._cleanup_budget(30) == 135
+        assert WS._cleanup_budget(30, "probe_only") == 75
+
     def test_reap_stalled_workers_exact_selection_and_cleanup_callback(self) -> None:
         leases = {
             "t_fresh": C.LeaseState("t_fresh", ["node-01"], "tag_fresh", 80.0, 95.0),
@@ -4126,7 +4220,7 @@ class TestAgentRunnerDevinBackendUnit:
         fake_devin.chmod(0o755)
 
         monkeypatch.setenv("RSI_AGENT_CLI", str(fake_devin))
-        monkeypatch.setenv("RSI_PERMISSION_MODE", "autonomous")
+        monkeypatch.setenv("RSI_PERMISSION_MODE", "   ")
         monkeypatch.setenv("RSI_MODEL_MEDIUM", "test-tier-medium-model")
         monkeypatch.setenv("RSI_AGENT_TIMEOUT_S", "30")
         monkeypatch.setenv("FAKE_DEVIN_RECORD", str(record_file))
@@ -4202,7 +4296,10 @@ class TestAgentRunnerDevinBackendUnit:
         assert cfg_path == case_dir / "dispatches" / "t_devin_devin_config.json"
         assert cfg_path.is_file()
         assert "PreToolUse" in json.loads(cfg_path.read_text("utf-8"))["hooks"]
-        assert argv_a[argv_a.index("--permission-mode") + 1] == "autonomous"
+        for call in calls:
+            argv = call["argv"]
+            assert argv[argv.index("--permission-mode") + 1] == "dangerous"
+            assert "--sandbox" not in argv
         assert argv_a[argv_a.index("--model") + 1] == "test-tier-medium-model"
         assert argv_a[argv_a.index("--prompt-file") + 1] == str(env_p)
         assert argv_a[-1] == "-p"
@@ -5800,7 +5897,8 @@ class TestRound5And6Regressions:
             assert "--prompt-file" in call_argv
             assert "--respect-workspace-trust" not in call_argv
             pm_i = call_argv.index("--permission-mode")
-            assert call_argv[pm_i + 1] == "autonomous"
+            assert call_argv[pm_i + 1] == "dangerous"
+            assert "--sandbox" not in call_argv
         assert res.session_id == ""
 
     def test_audited_export_whitelist_and_synonymous_pool_conflict_and_missing_ttft(
@@ -6287,7 +6385,13 @@ class TestRound5And6Regressions:
                     "artifacts_ready": False,
                 }
             (h_p.case_dir / "dispatches" / "s1_architect_trace.json").write_text(
-                json.dumps({"final_metrics": {"total_prompt_tokens": 54321}}), "utf-8"
+                json.dumps(
+                    {
+                        "steps": [{"source": "agent", "metrics": {"prompt_tokens": 54321}}],
+                        "final_metrics": {"total_prompt_tokens": 654321},
+                    }
+                ),
+                "utf-8",
             )
             (h_p.case_dir / "s1_architecture.md").write_text("# Complete final arch\n", "utf-8")
             return {"tool_calls_count": 2, "artifacts_ready": True}

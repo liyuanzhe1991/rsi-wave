@@ -132,7 +132,7 @@ def _read_leased_owners(case_dir: Path) -> dict[str, str]:
     return {
         str(node): str(entry.get("task_id") or "")
         for node, entry in raw.items()
-        if isinstance(entry, dict) and entry.get("status") == "LEASED"
+        if isinstance(entry, dict) and entry.get("status") in {"LEASED", "CLEANING"}
     }
 
 

@@ -308,6 +308,23 @@ def _resolve_alias(target_id: str, amap: dict[str, str]) -> tuple[str, str | Non
     return cur, (orig if cur != orig else None)
 
 
+def resolve_ids(index: dict[str, Any] | None, refs: Any) -> list[str]:
+    """Resolve optional dispatch hints against the same entries and domains as kb show."""
+    if index is None or not isinstance(refs, list):
+        return []
+    selected: dict[str, None] = {}
+    for ref in refs:
+        if not isinstance(ref, str):
+            continue
+        try:
+            cid, _ = _resolve_alias(ref, index["alias_map"])
+        except ValueError:
+            continue  # Alias cycles are reported by kb lint, not a reason to halt a wave.
+        if cid in index["entries"] or cid in index["domain_tree"]:
+            selected[cid] = None
+    return list(selected)
+
+
 def kb_find(
     kb_data_dir: Path,
     *,

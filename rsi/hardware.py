@@ -23,11 +23,20 @@ def current(doc: dict[str, Any]) -> bool:
         return False
 
 
-def _verified(root: Path, row: dict[str, Any], run_tag: str) -> bool:
+def _verified(root: Path, row: dict[str, Any], origin: dict[str, str]) -> bool:
     # A successful wrapper does not imply every subtest succeeded. Require both.
     if row.get("status") != "PASS" or row.get("source_tag") != "[MEASURED]":
         return False
     if not isinstance(row.get("values"), dict) or not has_observation(row["values"]):
+        return False
+    # A later probe has its own receipt, not the original batch's timestamp.
+    run_tag, collected = origin["run_tag"], None
+    if "run_tag" in row or "collected_at" in row:
+        run_tag = row["run_tag"]
+        collected = datetime.fromisoformat(row["collected_at"])
+        if not datetime.fromisoformat(origin["collected_at"]) <= collected <= datetime.now(UTC):
+            return False
+    if not isinstance(run_tag, str) or not run_tag.strip():
         return False
     # Bind each participant to its own managed_cluster_exec output, not just
     # any non-empty log next to a successful receipt.
@@ -46,6 +55,7 @@ def _verified(root: Path, row: dict[str, Any], run_tag: str) -> bool:
     r = json.loads(receipt.read_bytes())
     return (
         r["run_tag"] == run_tag
+        and (collected is None or datetime.fromisoformat(r["finished_at"]) == collected)
         and r["exit_code"] == 0
         and not r.get("gate_code")
         and r["timed_out"] is False
@@ -89,6 +99,7 @@ def snapshot(source: Path, spec: dict[str, Any]) -> dict[str, Any] | None:
             and json_equal(fields.get("devices_per_node", dpn), dpn)
         }
         network = {k: cluster.get(k) for k in ("rdma_devices", "exclude_rdma_devices")}
+        origin = {k: doc[k] for k in ("run_tag", "collected_at")}
         rows = {}
         for name, row in doc["measurements"].items():
             try:
@@ -98,11 +109,8 @@ def snapshot(source: Path, spec: dict[str, Any]) -> dict[str, Any] | None:
                     continue
                 if not row["nodes"] or not set(row["nodes"]) <= identity.keys():
                     continue
-                if _verified(source.parent, row, doc["run_tag"]):
-                    rows[name] = row | {
-                        "run_tag": doc["run_tag"],
-                        "collected_at": doc["collected_at"],
-                    }
+                if _verified(source.parent, row, origin):
+                    rows[name] = origin | row
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 continue  # Missing or damaged evidence affects only this calibration.
         if not rows:

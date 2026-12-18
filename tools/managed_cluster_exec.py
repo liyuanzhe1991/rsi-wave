@@ -45,6 +45,7 @@ if _REPO_ROOT not in sys.path:
 
 from rsi import contracts as _C
 from rsi import hooks_guard as _HG
+from rsi import state_store as _SS
 
 EXIT_G01, EXIT_G08, EXIT_G11, EXIT_G12 = 10, 12, 12, 13
 DEFAULT_AUX_TIMEOUT_S = 60.0
@@ -102,6 +103,7 @@ class _Ctx:
     aux_timeout_s: float = DEFAULT_AUX_TIMEOUT_S
     log_dir: Path | None = None
     devices_per_node: int = 0
+    pass_fds: tuple[int, ...] = ()
     last_node_probe_succeeded: dict[str, bool] = field(default_factory=dict, init=False, repr=False)
     last_node_active_state: dict[str, tuple[bool, bool]] = field(
         default_factory=dict, init=False, repr=False
@@ -132,6 +134,7 @@ class _Ctx:
             proc = subprocess.Popen(
                 argv,
                 env=self.env,
+                pass_fds=self.pass_fds,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -177,6 +180,7 @@ class _Ctx:
             proc = subprocess.Popen(
                 self._sh(node, cmd),
                 env=self.env,
+                pass_fds=self.pass_fds,
                 stdout=out_fh,
                 stderr=err_fh,
                 start_new_session=True,
@@ -543,6 +547,30 @@ def main(argv: list[str] | None = None) -> int:
         log_dir=log_dir,
         devices_per_node=devices_per_node,
     )
+    registration = None
+    if task_id and not args.probe_only and (parent := os.environ.get(_C.ENV_RUN_ID)):
+        if case_dir is None:
+            return _fail(_C.G08_NODE_LEASE_VIOLATION, "Cannot resolve the lease owner", EXIT_G08)
+        try:
+            registration = _SS.register_lease_run(case_dir, task_id, parent, run_tag, nodes)
+        except _C.GateError as exc:
+            return _fail(exc.gate_code, exc.detail, EXIT_G08)
+
+    with registration or contextlib.nullcontext():
+        if registration:
+            ctx.pass_fds = (registration.fileno(),)
+        rc, clean = _execute(ctx, args, cfg, out_json)
+    if registration and clean:
+        path = Path(registration.name)
+        if not _SS.lease_run_active(path):
+            path.unlink(missing_ok=True)
+    return rc
+
+
+def _execute(
+    ctx: _Ctx, args: argparse.Namespace, cfg: dict[str, Any], out_json: Path
+) -> tuple[int, bool]:
+    nodes, run_tag, log_dir = ctx.nodes, ctx.run_tag, ctx.log_dir
     pkeys = ("device_probe_cmd", "device_idle_probe_cmd", "idle_probe_cmd")
     probe_cmd = args.idle_probe_cmd or next((cfg[k] for k in pkeys if cfg.get(k)), None)
     akeys = ("active_probe_cmd", "run_active_probe_cmd")
@@ -575,7 +603,13 @@ def main(argv: list[str] | None = None) -> int:
         signal.signal(signal.SIGTERM, prev_term)
         signal.signal(signal.SIGINT, prev_int)
         if not args.probe_only:
-            logs_pulled, pulled_files = ctx.pull_logs(log_dir, cfg.get("remote_log_glob"), pull_tpl)
+            # A local archive error must not prevent scoped shutdown and a fresh idle probe.
+            try:
+                logs_pulled, pulled_files = ctx.pull_logs(
+                    log_dir, cfg.get("remote_log_glob"), pull_tpl
+                )
+            except (OSError, ValueError) as exc:
+                print(f"Log pull failed: {exc}", file=sys.stderr)
             cleanup_ok, cleanup_err = ctx.cleanup(cleanup_tpl)
             if not cleanup_ok and gate_code is None:
                 is_g11 = bool(cleanup_err and cleanup_err.startswith("Destructive cleanup"))
@@ -623,11 +657,11 @@ def main(argv: list[str] | None = None) -> int:
             "healthy": bool(dev_ok and all_healthy),
             "gate_code": gate_code,
         }
-        if not args.probe_only or args.out_json or args.log_dir or log_dir_env:
+        if not args.probe_only or args.out_json or args.log_dir or os.getenv("RSI_ENGINE_LOG_DIR"):
             _write_json(out_json, receipt, run_tag)
         if args.probe_only:
             print(json.dumps(receipt, indent=2))
-    return exit_code
+    return exit_code, cleanup_ok and all_clean
 
 
 if __name__ == "__main__":

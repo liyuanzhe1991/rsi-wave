@@ -21,7 +21,7 @@ from typing import Any
 
 import pytest
 
-from rsi import agent_runner, daemon, hooks_guard
+from rsi import agent_runner, daemon, hooks_guard, state_store
 from rsi import contracts as C
 from rsi import wave_scheduler as WS
 from tests.fake_cluster_harness import (
@@ -33,6 +33,7 @@ from tests.fake_cluster_harness import (
     write_json,
     write_s3_trial,
 )
+from tools import managed_cluster_exec as mce
 from tools import openai_accuracy_harness
 
 _T = 10.0
@@ -74,7 +75,7 @@ def _leases(case_dir: Path) -> dict[str, str]:
     return {
         str(n): str(e.get("task_id") or "")
         for n, e in (raw.items() if isinstance(raw, dict) else ())
-        if isinstance(e, dict) and e.get("status") == "LEASED"
+        if isinstance(e, dict) and e.get("status") in {"LEASED", "CLEANING"}
     }
 
 
@@ -206,7 +207,251 @@ def _assert_g15(out: Any, h: FakeClusterHarness, spy: _Spy) -> None:
     assert [f for f in spy.formal if "y0" not in f[0]] == []
 
 
-def test_s1_parallel_cleanup_before_handoff_and_quarantine(tmp_path: Path) -> None:
+def test_interrupted_child_cleanup_uses_leased_subset_and_exact_templates(tmp_path, monkeypatch):
+    """A missing final receipt must not hide a child launched with a custom log directory."""
+    case = tmp_path / "case"
+    logs = case / "engine_logs"
+    write_json(case / "loop_state.json", {"stage": C.S2_OPTIMIZE})
+    WS.claim_node_leases(case, "p", "run", _NODES)
+    WS.claim_node_leases(case, "other", "unrelated", ["spare"])
+    env = agent_runner.build_agent_env(
+        case_id=case.name,
+        task_id="p",
+        role=C.ROLE_PROFILER,
+        tier=C.TIER_MEDIUM,
+        allowed_nodes=[*_NODES, "spare"],
+        run_id="run",
+        engine_log_dir=logs,
+    )
+    trace = tmp_path / "actions"
+    monkeypatch.setenv("ORDER_LOG", str(trace))
+    spec = {
+        "cluster": {
+            "devices_per_node": 1,
+            "log_pull_cmd_template": 'echo pull {run_tag} {node} >> "$ORDER_LOG"; test {run_tag} != run_child',
+            "cleanup_cmd_template": 'echo clean {run_tag} {node} >> "$ORDER_LOG"',
+            "idle_probe_cmd": """echo '[{"device_index":0, "mem_used_mib":0, "active_pids":[]}]'""",
+            "active_probe_cmd": "test {run_tag} = run_child && echo true || echo false",
+        }
+    }
+    cfg = tmp_path / "config.json"
+    write_json(cfg, spec["cluster"])
+    args = [
+        "--cmd",
+        'echo launch >> "$ORDER_LOG"',
+        "--config",
+        str(cfg),
+        "--log-dir",
+        str(logs / "sub"),
+    ]
+    with monkeypatch.context() as m:
+        for key, value in env.items():
+            m.setenv(key, value)
+        for tag, node in [("run_child", "spare"), ("runaway", _NODES[0])]:
+            assert mce.main([*args, "--nodes", node, "--run-tag", tag]) == mce.EXIT_G08
+        assert not trace.exists()
+        assert mce.main([*args, "--nodes", _NODES[0], "--run-tag", "run_done"]) == 0
+
+        def interrupt(*_args):
+            raise InterruptedError("executor lost before writing receipt")
+
+        m.setattr(mce, "_write_json", interrupt)
+        with pytest.raises(InterruptedError):
+            mce.main([*args, "--nodes", _NODES[0], "--run-tag", "run_child"])
+    actions = trace.read_text().splitlines()
+    assert actions.count("launch") == 2
+    options = {"spec": spec, "engine_log_dir": logs, "quarantined_nodes": set()}
+    receipt = asyncio.run(WS.finish_node_lease(case, "p", "run", **options))
+    recovery = trace.read_text().splitlines()[len(actions) :]
+    assert recovery[:2] == ["pull run_child node-01", "clean run_child node-01"]
+    assert sorted(recovery[2:]) == [
+        "clean run node-01",
+        "clean run node-02",
+        "pull run node-01",
+        "pull run node-02",
+    ]
+    assert not receipt.logs_pulled and receipt.clean_nodes == ["node-02"]
+    assert options["quarantined_nodes"] == {"node-01"}
+    assert WS.node_leases(case)["node-01"]["status"] == "QUARANTINED"
+    assert _leases(case) == {"spare": "other"}
+    # A parent-only probe would incorrectly release the still-active child.
+    options.update(action="probe_only", quarantined_nodes=set())
+    assert not asyncio.run(WS.finish_node_lease(case, "p", "run", **options)).clean_nodes
+    spec["cluster"]["active_probe_cmd"] = "echo false"
+    options["quarantined_nodes"].clear()
+    assert asyncio.run(WS.finish_node_lease(case, "p", "run", **options)).clean_nodes == ["node-01"]
+    assert list(WS.node_leases(case)) == ["spare"]
+    assert trace.read_text().splitlines() == actions + recovery
+
+
+@pytest.mark.parametrize("suffix, interrupt", [("", False), ("_child", False), ("_child", True)])
+def test_s1_handoff_waits_for_admitted_transport(tmp_path, suffix, interrupt):
+    """The node looks idle until the transport is allowed to forward its command."""
+    h, spec, ls, hooks, spy = _setup(tmp_path, "inflight")
+    tag = f"{h.case_id}_s1_profiler"
+    logs = h.case_dir / "s1_profiler/engine_logs"
+    env = agent_runner.build_agent_env(
+        case_id=h.case_id,
+        task_id="s1_profiler",
+        role=C.ROLE_PROFILER,
+        tier=C.TIER_MEDIUM,
+        allowed_nodes=_NODES,
+        run_id=tag,
+        engine_log_dir=logs,
+    )
+
+    async def run():
+        task, bars = await _start_s1(h, spec, ls, hooks)
+        reader, writer = os.pipe()
+        try:
+            with os.fdopen(reader) as pipe, os.fdopen(writer, "w") as release:
+                proc = await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    mce.__file__,
+                    "--nodes",
+                    "node-02",
+                    "--run-tag",
+                    tag + suffix,
+                    "--jump-cmd-template",
+                    'touch "$RSI_ENGINE_LOG_DIR/ready"; read -r line; exec bash -c {cmd}',
+                    "--cmd",
+                    'touch "$RSI_ENGINE_LOG_DIR/launched"',
+                    "--idle-probe-cmd",
+                    """echo '[{"device_index":0,"mem_used_mib":0}]'""",
+                    "--active-probe-cmd",
+                    "echo false",
+                    stdin=pipe,
+                    env=os.environ | env,
+                )
+                try:
+                    while not (logs / "ready").exists():
+                        assert proc.returncode is None
+                        await asyncio.sleep(0.01)
+                    if interrupt:
+                        proc.kill()  # The transport is in a separate session, still holding the pipe.
+                        await proc.wait()
+                    bars["s1_profiler"][1].set()
+                    bars["s1_sizing"][1].set()
+                    while (
+                        not spy.clean
+                        and WS.node_leases(h.case_dir)["node-02"]["status"] == "LEASED"
+                    ):
+                        await asyncio.sleep(0)
+                    # An unrelated owner can finish while the old transmission is still pending.
+                    WS.claim_node_leases(h.case_dir, "other", "spare", ["other-node"])
+                    await WS.finish_node_lease(
+                        h.case_dir,
+                        "other",
+                        "spare",
+                        engine_log_dir=tmp_path / "other",
+                        cluster_exec_fn=lambda **kw: C.CleanupReceipt(True, kw["nodes"], [], None),
+                        quarantined_nodes=set(),
+                    )
+                    assert "other-node" not in WS.node_leases(h.case_dir)
+                    assert not spy.clean and _leases(h.case_dir) == _PROF
+                    assert not (logs / "launched").exists()
+                finally:
+                    release.close()
+                    await proc.wait()
+            await bars["s1_architect"][0].wait()
+            assert (logs / "launched").exists() and _leases(h.case_dir) == _E2E
+            if interrupt:
+                assert [t for t, _, _ in spy.clean] == [tag + suffix, tag]
+            assert not list(
+                state_store.lease_run_dir(h.case_dir, "s1_profiler", tag).glob("*.json")
+            )
+            h.release_all_barriers()
+            assert (await task).y0_status == C.Y0_READY
+        finally:
+            await _teardown(h, task, spy)
+
+    asyncio.run(asyncio.wait_for(run(), timeout=_T))
+
+
+def test_launch_drain_timeout_isolates_only_pending_nodes_until_exit(tmp_path):
+    case = tmp_path / "case"
+    WS.claim_node_leases(case, "p", "run", _NODES)
+    calls = []
+
+    def clean(**kw):
+        calls.append((kw["run_tag"], kw["nodes"]))
+        return {"all_devices_clean": True, "logs_pulled": True}
+
+    opts = {"engine_log_dir": case / "logs", "cluster_exec_fn": clean, "timeout_s": 0}
+
+    def finish(action):
+        return asyncio.run(
+            WS.finish_node_lease(
+                case,
+                "p",
+                "run",
+                action=action,
+                quarantined_nodes=set(),
+                **opts,
+            )
+        )
+
+    with state_store.register_lease_run(case, "p", "run", "run_trial", ["node-02"]):
+        receipt = finish("cleanup_and_probe")
+        assert receipt.clean_nodes == ["node-01"] and not receipt.logs_pulled
+        assert receipt.newly_quarantined == ["node-02"]
+        assert not finish("probe_only").clean_nodes
+        assert calls == [("run", ["node-01"])]
+    assert finish("probe_only").clean_nodes == ["node-02"]
+    assert calls[1:] == [("run_trial", ["node-02"]), ("run", ["node-02"])]
+    assert not WS.node_leases(case)
+
+
+def test_cancel_during_child_cleanup_drains_siblings_before_release(tmp_path):
+    case, nodes = tmp_path / "case", ["n"]
+    WS.claim_node_leases(case, "worker", "run", nodes)
+    for tag in ("run_a", "run_b"):
+        state_store.register_lease_run(case, "worker", "run", tag, nodes).close()
+    entered, resume = asyncio.Event(), asyncio.Event()
+    seen = []
+
+    async def clean(**kw):
+        assert _leases(case) == {"n": "worker"}
+        seen.append((kw["run_tag"], kw["action"]))
+        if len(seen) == 1:
+            entered.set()
+            await resume.wait()
+        # A sibling still occupies the device on the first check. A failed log pull
+        # on its own is not evidence of a dirty device.
+        return {"logs_pulled": False, "all_devices_clean": len(seen) > 1}
+
+    async def run():
+        q = set()
+        task = asyncio.create_task(
+            WS.finish_node_lease(
+                case,
+                "worker",
+                "run",
+                engine_log_dir=case / "logs",
+                quarantined_nodes=q,
+                cluster_exec_fn=clean,
+                handoff=lambda: ("other", "run_other"),
+            )
+        )
+        await entered.wait()
+        try:
+            for tag in ("run", "run_late"):
+                with pytest.raises(C.GateError) as denied:
+                    state_store.register_lease_run(case, "worker", "run", tag, nodes)
+                assert denied.value.gate_code == _G08
+        finally:
+            task.cancel()
+            resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not q and not WS.node_leases(case)
+
+    asyncio.run(asyncio.wait_for(run(), timeout=_T))
+    assert {tag for tag, mode in seen if mode == "cleanup_and_probe"} == {"run_a", "run_b", "run"}
+    assert seen[-1] == (seen[0][0], "probe_only")
+
+
+def test_s1_parallel_cleanup_before_handoff_and_quarantine(tmp_path: Path, monkeypatch) -> None:
     """S1 holds conflict leases through profiler cleanup, then hands off only clean nodes."""
 
     async def _run() -> None:
@@ -224,6 +469,37 @@ def test_s1_parallel_cleanup_before_handoff_and_quarantine(tmp_path: Path) -> No
             assert spy.clean_s.is_set() and not bars["s1_architect"][0].is_set()
             assert _leases(h.case_dir) == _PROF
             assert _guard(h, "node-01", C.ROLE_E2E, "s1_e2e_y0").gate_code == _G08
+
+            tag = f"{h.case_id}_s1_profiler"
+            env = agent_runner.build_agent_env(
+                case_id=h.case_id,
+                task_id="s1_profiler",
+                role=C.ROLE_PROFILER,
+                tier=C.TIER_MEDIUM,
+                allowed_nodes=_NODES,
+                run_id=tag,
+                engine_log_dir=h.case_dir / "s1_profiler/engine_logs",
+            )
+            launched = tmp_path / "late-launch"
+            with monkeypatch.context() as patch:
+                for key, val in env.items():
+                    patch.setenv(key, val)
+                patch.setenv("LAUNCHED", str(launched))
+                rc = mce.main(
+                    [
+                        "--nodes",
+                        "node-01",
+                        "--run-tag",
+                        tag + "_late",
+                        "--cmd",
+                        'touch "$LAUNCHED"',
+                        "--active-probe-cmd",
+                        "echo false",
+                    ]
+                )
+            assert rc == mce.EXIT_G08 and not launched.exists()
+            assert _guard(h, "node-01", C.ROLE_PROFILER, "s1_profiler").gate_code == _G08
+            assert WS.node_leases(h.case_dir)["node-01"]["status"] == "CLEANING"
 
             spy.clean_r.set()
             await asyncio.wait_for(bars["s1_architect"][0].wait(), timeout=_T)
@@ -556,6 +832,11 @@ def test_s1_resume_during_preparation_cleanup(tmp_path: Path, monkeypatch, owner
 
     async def interrupt(case_dir, tid, tag, **kw):
         if tid == owner and tid in _leases(case_dir).values():
+            # Crash after admission closes, before even the first remote probe.
+            with state_store.locked_node_leases(case_dir) as leases:
+                for entry in leases.values():
+                    if entry["task_id"] == owner:
+                        entry["status"] = "CLEANING"
             raise asyncio.CancelledError
         return await finish(case_dir, tid, tag, **kw)
 
@@ -695,6 +976,76 @@ def test_existing_input_is_not_a_completed_delivery(
     assert spy.dispatched.count("r1_a1_t01") == spy.dispatched.count("r1_a1_s3_merge") == 1
     assert [t["concurrency"] for t in h.s3_trial_records] == [16, 16, 16, 16, 12, 20]
     assert not WS.node_leases(h.case_dir)
+
+
+def test_s2_dispatch_resolves_kb_references_without_changing_the_plan(tmp_path: Path) -> None:
+    refs = ["decode.old", "decode.real", "decode.unknown"]
+
+    async def run(req, orig):
+        result = await orig(req)
+        if req["task_id"] == "r1_a1_architect_plan":
+            plan = read_json(manifest)
+            plan["tasks"][0].update(kb_domains=["decode", "missing"], kb_ids=refs)
+            write_json(manifest, plan)
+        return result
+
+    h, _, _, hooks, _ = _setup(tmp_path, "kb_refs", wrap=run)
+    manifest = h.case_dir / "rounds/r1/attempt_1/wave_manifest.json"
+    write_json(
+        h.repo_root / "kb/data/topics/decode.real.json",
+        {"id": "decode.real", "domain": "decode", "aliases": ["decode.old"]},
+    )
+    result = asyncio.run(
+        daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=2)
+    )
+    assert result.final_stage == C.S3_INTEGRATE
+    prompt = (h.case_dir / "dispatches/r1_a1_t01_prompt.md").read_text()
+    assert prompt.count("kb show decode.real`") == 1 and "kb show decode`" in prompt
+    assert "decode.old" not in prompt and "decode.unknown" not in prompt
+    assert "kb show missing" not in prompt
+    assert read_json(manifest.with_name("wave_manifest.planned.json"))["tasks"][0]["kb_ids"] == refs
+
+
+def test_s2_unreadable_kb_does_not_block_delivery(tmp_path: Path, capsys) -> None:
+    h, _, _, hooks, _ = _setup(tmp_path, "bad_kb")
+    index = h.repo_root / "kb/data/index.json"
+    index.parent.mkdir(parents=True, exist_ok=True)
+    index.write_text("{")
+    result = asyncio.run(
+        daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=2)
+    )
+    assert result.final_stage == C.S3_INTEGRATE
+    assert "S2 KB" in capsys.readouterr().err
+    assert "kb show decode" not in (h.case_dir / "dispatches/r1_a1_t01_prompt.md").read_text()
+
+
+@pytest.mark.parametrize("missing", ["client_raw", "engine_logs"])
+def test_s2_worker_repairs_only_missing_official_evidence(tmp_path: Path, missing: str) -> None:
+    tid = "r1_a1_t01"
+    staged = tmp_path / missing
+    measured = None
+
+    async def run(req, orig):
+        nonlocal measured
+        if req["task_id"] != tid:
+            return await orig(req)
+        if not req["followup_attempt"]:
+            measured = await orig(req)
+            (directory / missing).rename(staged)
+        else:
+            assert req["resume_id"] == measured.session_id
+            assert str(directory) in req["followup_prompt"]
+            staged.rename(directory / missing)
+        return measured
+
+    h, _, _, hooks, spy = _setup(tmp_path, "staged", wrap=run)
+    directory = h.case_dir / "rounds/r1/attempt_1/module_runs" / tid
+    result = asyncio.run(
+        daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=2)
+    )
+    assert spy.dispatched.count(tid) == 2
+    assert result.final_stage == C.S3_INTEGRATE
+    assert len(spy.formal) == 1 and not _leases(h.case_dir)
 
 
 @pytest.mark.parametrize("fault", ["failed_worker", "review_exit", "review_change"])

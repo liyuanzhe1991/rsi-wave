@@ -12,10 +12,10 @@ import os
 import re
 import secrets
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, NoReturn
+from typing import Any, BinaryIO, Literal, NoReturn
 
 from rsi import contracts as C
 from rsi.paths import _res, attempt_key, get_seal_dir, resolve_case_path
@@ -389,7 +389,7 @@ def load_node_leases(case_dir: Path) -> dict[str, dict[str, str]]:
                 C.G08_NODE_LEASE_VIOLATION,
                 f"Lease entry for {nid!r} has missing or mismatched node_id",
             )
-        if st not in ("LEASED", "QUARANTINED"):
+        if st not in ("LEASED", "CLEANING", "QUARANTINED"):
             raise C.GateError(
                 C.G08_NODE_LEASE_VIOLATION, f"Invalid lease status for {nid!r}: {st!r}"
             )
@@ -402,6 +402,77 @@ def load_node_leases(case_dir: Path) -> dict[str, dict[str, str]]:
                 C.G08_NODE_LEASE_VIOLATION, f"Lease entry for {nid!r} is missing run_tag"
             )
     return {n.strip(): {**r, "task_id": r["task_id"].strip()} for n, r in raw.items()}
+
+
+@contextlib.contextmanager
+def locked_node_leases(case_dir: Path) -> Iterator[dict[str, dict[str, str]]]:
+    """Serialize local lease transitions and run registration, never remote work."""
+    # Atomic replacement changes the JSON inode; the case directory stays put.
+    fd = os.open(case_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        path = case_dir / "node_leases.json"
+        original = load_node_leases(case_dir) if path.exists() else {}
+        leases = {node: row.copy() for node, row in original.items()}
+        yield leases
+        if leases != original:
+            atomic_write_json(path, leases)
+    finally:
+        os.close(fd)
+
+
+def lease_run_dir(case_dir: Path, task_id: str, lease_tag: str) -> Path:
+    """Outstanding invocations belong to a lease, not to a particular log destination."""
+    directory = case_dir / "dispatches" / ("runs-" + canonical_digest([task_id, lease_tag]))
+    if directory.parent.is_symlink() or directory.is_symlink():
+        _fail(_G04, f"Invalid run registry: {directory}")
+    return directory
+
+
+def valid_lease_run_tag(parent: str, tag: str) -> bool:
+    if not parent or not isinstance(tag, str):
+        return False
+    return tag == parent or (
+        tag.startswith(parent)
+        and ".." not in tag
+        and bool(re.fullmatch(r"[_.-][A-Za-z0-9_.-]+", tag[len(parent) :]))
+    )
+
+
+def register_lease_run(
+    case_dir: Path, task_id: str, parent: str, tag: str, nodes: list[str]
+) -> BinaryIO:
+    """Publish and lock the marker before releasing admission. Close the handle, never unlock it."""
+    with locked_node_leases(case_dir) as leases:
+        for node in nodes:
+            row = leases.get(node, {})
+            if (row.get("task_id"), row.get("run_tag"), row.get("status")) != (
+                task_id,
+                parent,
+                "LEASED",
+            ):
+                _fail(C.G08_NODE_LEASE_VIOLATION, f"No active lease for {task_id} on {node}")
+        if not valid_lease_run_tag(parent, tag):
+            _fail(
+                C.G08_NODE_LEASE_VIOLATION,
+                f"Use the lease tag {parent!r} or append a delimited suffix",
+            )
+        path = lease_run_dir(case_dir, task_id, parent) / f"{secrets.token_hex(16)}.json"
+        marker = atomic_write_json(path, {"run_tag": tag, "nodes": nodes}).open("rb")
+        fcntl.flock(marker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return marker
+
+
+def lease_run_active(path: Path) -> bool:
+    """A transport can outlive its executor; the last inherited descriptor releases the lock."""
+    try:
+        with path.open("rb") as marker:
+            fcntl.flock(marker, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except FileNotFoundError:
+        pass  # The executor verified cleanup and retired its marker.
+    return False
 
 
 def append_ledger_entry(

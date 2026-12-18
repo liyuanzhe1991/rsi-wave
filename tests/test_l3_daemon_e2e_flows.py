@@ -19,6 +19,7 @@ import pytest
 
 from rsi import __main__ as rsi_cli
 from rsi import agent_runner, daemon, hardware, state_store, verifier, wave_scheduler
+from rsi.board.server import compute_board_state
 from rsi.contracts import (
     COUNTER_EVIDENCE_ROLES,
     G03_CASE_STOPPED_BY_USER,
@@ -263,6 +264,37 @@ def test_s0_hardware_reuse_is_per_measurement_and_profiler_still_runs(tmp_path: 
     assert [m.split(":")[0] for m in hardware.invalid_reuse(recon, snapshot)] == ["link"]
     recon["reused_hardware"]["memory"]["values"]["bandwidth_gb_s"] += 1
     assert len(hardware.invalid_reuse(recon, snapshot)) == 2
+
+
+def test_hardware_reprobe_keeps_its_own_receipt_and_time(tmp_path: Path) -> None:
+    _, seed, source = _hardware_case(tmp_path)
+    doc = read_json(source)
+    finished = datetime.now(UTC).isoformat()
+    tag = "second_probe"
+    log = tmp_path / "second" / f"cmd_n1_{tag}.stdout.log"
+    log.parent.mkdir()
+    log.write_text("bandwidth_gb_s=48")
+    receipt = write_json(
+        log.parent / "exec_receipt.json",
+        read_json(tmp_path / "exec_receipt.json")
+        | {"run_tag": tag, "finished_at": finished, "nodes": ["n1"], "pulled_files": [str(log)]},
+    )
+    measured = doc["measurements"]["memory"] | {
+        "run_tag": tag,
+        "collected_at": finished,
+        "values": {"bandwidth_gb_s": 48},
+        "evidence": {p.relative_to(tmp_path).as_posix(): sha256_file(p) for p in (log, receipt)},
+    }
+    doc["measurements"].update(
+        memory=measured,
+        wrong_time=measured | {"collected_at": doc["collected_at"]},
+        wrong_run=measured | {"run_tag": doc["run_tag"]},
+    )
+    snap = hardware.snapshot(write_json(source, doc), read_json(seed))
+    assert set(snap["measurements"]) == {"link", "memory"}
+    assert snap["measurements"]["memory"] == measured
+    assert snap["measurements"]["link"]["run_tag"] == doc["run_tag"]
+    assert snap["valid_until"] == doc["valid_until"]
 
 
 def test_hardware_excludes_conflicting_identity_and_missing_values(tmp_path: Path) -> None:
@@ -1278,6 +1310,9 @@ def test_l3_s3_smoke_fail_routes_to_debug_fix_and_recovers(tmp_path: Path) -> No
     assert ls_mid["current_attempt"] == 2
     assert ls_mid["active_failure_receipt"]["present"] is True
     assert ls_mid["active_failure_receipt"]["gate_code"] == G13_ACTIVATION_PROOF_UNMET
+    board = compute_board_state(harness.case_dir)
+    assert board["active_failure_receipt"] == ls_mid["active_failure_receipt"]
+    assert board["attempt_id"] == 2 and not board["tasks"]
 
     # Repair attempt 2 in DEBUG_FIX -> S3 succeeds and produces clean s3_bundle/
     asyncio.run(
@@ -1380,6 +1415,9 @@ def test_l3_s4_crash_and_auditor_reject_route_to_debug_fix(
     assert ls_after_crash["stage"] == S2_OPTIMIZE
     assert ls_after_crash["s2_mode"] == S2_MODE_DEBUG_FIX
     assert ls_after_crash["current_attempt"] == 2
+    board = compute_board_state(harness.case_dir)
+    assert board["active_failure_receipt"] == ls_after_crash["active_failure_receipt"]
+    assert board["attempt_id"] == 2 and not board["tasks"]
 
     # Case 2: Zero-memory auditor rejects via REAL `rsi.__main__.main(["audit-sign", ..., "--verdict", "REJECT"])`
     monkeypatch.setattr(rsi_cli, "_repo_root", lambda: harness.repo_root)

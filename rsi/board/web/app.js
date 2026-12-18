@@ -12,12 +12,8 @@
     lte: "<=", "<=": "<=", lt: "<", "<": "<",
     gte: ">=", ">=": ">=", gt: ">", ">": ">", eq: "=", "==": "=",
   };
-  const TOK_CEIL = 500000;
-  const ENT = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
-  const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ENT[c]);
-  const byId = id => document.getElementById(id);
+  const { esc, byId, isNum, parseTs, fmtDur, isRunningStatus, liveSessionSec, statusCls, permission, context, delivery } = window.RsiSession;
   const isObj = v => v !== null && typeof v === "object" && !Array.isArray(v);
-  const isNum = v => typeof v === "number" && Number.isFinite(v);
 
   const ui = {
     state: null,
@@ -32,23 +28,6 @@
     lastFetchOk: true,
   };
 
-  function parseTs(ts) {
-    if (!ts || typeof ts !== "string") return null;
-    const ms = Date.parse(ts);
-    return Number.isFinite(ms) ? ms : null;
-  }
-
-  function fmtDur(sec) {
-    if (!isNum(sec) || sec < 0) return "—";
-    const s = Math.floor(sec);
-    const h = Math.floor(s / 3600);
-    const m = Math.floor((s % 3600) / 60);
-    const r = s % 60;
-    if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m ${String(r).padStart(2, "0")}s`;
-    if (m > 0) return `${m}m ${String(r).padStart(2, "0")}s`;
-    return `${r}s`;
-  }
-
   function fmtNum(v, dec = 2) {
     if (!isNum(v)) return "—";
     if (Math.abs(v - Math.round(v)) < 1e-6) return String(Math.round(v));
@@ -60,25 +39,6 @@
     if (n < 1024) return `${Math.round(n)} B`;
     if (n < 1048576) return `${(n / 1024).toFixed(1)} KB`;
     return `${(n / 1048576).toFixed(2)} MB`;
-  }
-
-  function fmtTok(n) {
-    if (!isNum(n)) return "0";
-    if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
-    return String(Math.round(n));
-  }
-
-  function isRunningStatus(st) {
-    const u = String(st || "").toUpperCase();
-    return u === "RUNNING" || u === "ACTIVE" || u === "IN_PROGRESS";
-  }
-
-  function liveSessionSec(s) {
-    if (isRunningStatus(s.status)) {
-      const t0 = parseTs(s.started_at);
-      if (t0 !== null) return Math.max(0, (Date.now() - t0) / 1000);
-    }
-    return isNum(s.duration_s) ? s.duration_s : 0;
   }
 
   function stageIdx(stage) {
@@ -203,11 +163,13 @@
       next = miss.length ? `完成 ${miss[0]}` : "启动 R1 S2 波次优化";
     } else if (stg === "S2_OPTIMIZE") {
       const tasks = d.tasks || [];
-      const pending = tasks.filter(t => !["PASS", "DONE", "COMPLETED", "FALSIFIED"].includes(String(t.status || "").toUpperCase())).length;
+      const accepted = tasks.filter(t => t.status === "SUCCEEDED").length;
+      const failed = tasks.filter(t => ["FAILED", "TIMED_OUT"].includes(t.status)).length;
+      const approved = tasks.filter(t => t.review_status === "APPROVED_FOR_S3").length;
       left = tasks.length
-        ? `本波任务 ${tasks.length} 项（待收口 ${pending} 项），完成后进入 S3 集成选点`
+        ? `本波 ${tasks.length} 项：验收通过 ${accepted}，失败或超时 ${failed}，未记录 ${tasks.length - accepted - failed}；批准合流 ${approved} 项`
         : "待下发本轮波次任务并完成单点验证";
-      next = d.s2_mode === "DEBUG_FIX" ? "按失败收据修复阻断并复测" : "收口波次任务并合流进入 S3 集成选点";
+      next = d.s2_mode === "DEBUG_FIX" ? "按失败收据修复阻断并复测" : "仅已验收且获批的 Worker 可进入 S3 合流";
     } else if (stg === "S3_INTEGRATE") {
       const sr = d.s3_sizing_reconciliation || {};
       left = sr.abba_verified
@@ -222,9 +184,9 @@
     }
     return {
       done: done.length ? done.join(" · ") : "已初始化案例目录",
-      doing,
+      doing: ov.stopped_by_user ? "项目已停止" : doing,
       left,
-      next,
+      next: ov.stopped_by_user ? "已停止派单" : next,
     };
   }
 
@@ -275,8 +237,8 @@
       src.textContent = "连接重试中";
       src.className = "tag err";
     } else {
-      src.textContent = "实时 · 2秒";
-      src.className = "tag ok";
+      src.textContent = ov.stopped_by_user ? "项目已停止" : "实时 · 2秒";
+      src.className = ov.stopped_by_user ? "tag warn" : "tag ok";
     }
 
     const modelId = tgt.model_identifier || tgt.model_name || "";
@@ -372,7 +334,7 @@
     byId("summary").innerHTML = [
       ["done", "已完成", prog.done],
       ["now", "正在做", prog.doing],
-      ["left", "还剩", prog.left],
+      ["left", d.stage === "S2_OPTIMIZE" ? "验收" : "还剩", prog.left],
     ].map(([cls, k, v]) => `<div class="prog3-row"><span class="prog3-k ${cls}">${k}</span><span>${esc(v)}</span></div>`).join("");
 
     // 5-segment Stage bar
@@ -515,37 +477,28 @@
     ];
 
     const tierCls = t => (t === "heavy" ? "accent" : t === "light" ? "warn" : "ok");
-    const statusCls = st => {
-      const u = String(st || "").toUpperCase();
-      if (isRunningStatus(u)) return "accent";
-      if (["PASS", "DONE", "COMPLETED"].includes(u)) return "ok";
-      if (["FAIL", "FAILED", "ERROR", "ABORTED", "TIMED_OUT", "EMPTY_EXIT_EXHAUSTED"].includes(u)) return "err";
-      return "";
-    };
 
     const rowsHtml = filtered.length
       ? filtered.map((s, idx) => {
-          const skey = `${s.session_id || "s"}-${s.task_id || idx}`;
+          const skey = `${s.session_id || "s"}-${s.task_id || idx}-${s.started_at || idx}`;
           const open = ui.expandedSessions.has(skey);
           const run = isRunningStatus(s.status);
           const dur = fmtDur(liveSessionSec(s));
-          const toks = isNum(s.context_tokens) ? s.context_tokens : 0;
-          const pct = Math.min(100, Math.round((toks / TOK_CEIL) * 100));
-          const zone = s.context_zone || (toks >= 450000 ? "red" : toks >= 300000 ? "yellow" : "green");
-          const zoneCls = zone === "red" ? "err" : zone === "yellow" ? "warn" : "ok";
           return `<div class="ag-item${run ? " act" : ""}">
             <button type="button" class="ag-row" data-skey="${esc(skey)}" aria-expanded="${open}">
               <span class="ag-role">
                 ${run ? '<span class="pulse-dot" title="RUNNING"></span>' : ""}
                 <span>${esc(s.role || "worker")}</span>
                 <span class="tag ${tierCls(s.tier)}">${esc(s.tier || "medium")}</span>
+                ${permission(s)}
               </span>
               <span class="ag-work">
                 <b class="mono">${esc(s.task_id || s.session_id || "—")}</b>
                 <span>${esc(s.stage || d.stage || "—")} · R${esc(s.round_id ?? d.round_id)} A${esc(s.attempt_id ?? d.attempt_id)}${s.resumed ? " · 续跑" : ""}</span>
+                ${delivery(s.delivery, s.role)}
               </span>
               <span class="ag-cell">
-                <span>状态 / 耗时</span>
+                <span>会话 / 耗时</span>
                 <b><span class="tag ${statusCls(s.status)}">${esc(s.status || "—")}</span></b>
                 <span class="mono" data-live-sec="${run ? esc(s.started_at || "") : ""}">${esc(dur)}</span>
               </span>
@@ -553,17 +506,12 @@
                 <span>工具调用</span>
                 <b class="mono">${esc(s.tool_calls_count ?? 0)} 次</b>
               </span>
-              <span class="ag-cell">
-                <span class="tok-wrap">
-                  <span>Context <b class="mono" style="display:inline">${esc(fmtTok(toks))}</b> <span class="tag ${zoneCls}" style="padding:0 5px;font-size:11px">${esc(zone)}</span></span>
-                  <span class="tok-bar"><span class="tok-fill ${esc(zone)}" style="width:${pct}%"></span></span>
-                </span>
-              </span>
+              <span class="ag-cell">${context(s)}</span>
             </button>
             ${open ? `<div class="ag-detail mono">
               <div><b>session_id：</b>${esc(s.session_id || "—")} · <b>task_id：</b>${esc(s.task_id || "—")} · <b>tier：</b>${esc(s.tier || "—")}</div>
               <div><b>started_at：</b>${esc(s.started_at || "—")} · <b>ended_at：</b>${esc(s.ended_at || "—")} · <b>resumed：</b>${s.resumed ? "true" : "false"}</div>
-              <div><b>context_tokens：</b>${esc(toks)} / ${TOK_CEIL} (${pct}%, zone=${esc(zone)}) · <b>tool_calls：</b>${esc(s.tool_calls_count ?? 0)}</div>
+              <div><b>model_uid：</b>${esc(s.model_uid || "未知")} · <b>tool_calls：</b>${esc(s.tool_calls_count ?? 0)}</div>
             </div>` : ""}
           </div>`;
         }).join("")
@@ -795,28 +743,17 @@
   function renderTasks(d) {
     const pts = Array.isArray(d.history_points) ? d.history_points : [];
     const selPt = pts.find(p => p.id === ui.selectedPointId) || null;
-    const roundsTasks = d.overview?.rounds_tasks || {};
     let tasks = Array.isArray(d.tasks) ? d.tasks : [];
     let scopeLabel = `当前波次 R${d.round_id ?? 0} A${d.attempt_id ?? 1}`;
-    if (selPt && selPt.round !== d.round_id) {
-      const hist = roundsTasks[String(selPt.round)];
-      scopeLabel = hist
-        ? `回看 R${selPt.round} 波次任务`
-        : `回看 ${selPt.round === 0 ? "Y0" : "R" + selPt.round}（无独立波次清单）`;
+    if (selPt) {
+      const hist = d.overview?.attempt_tasks?.[`r${selPt.round}_a${selPt.attempt}`];
+      scopeLabel = selPt.round === 0 ? "回看 Y0（无波次任务）" : `回看 R${selPt.round} A${selPt.attempt}`;
       tasks = Array.isArray(hist) ? hist : [];
     }
 
-    const stCls = s => {
-      const u = String(s || "").toUpperCase();
-      if (isRunningStatus(u)) return "accent";
-      if (["PASS", "DONE", "COMPLETED"].includes(u)) return "ok";
-      if (["FAIL", "FAILED", "ERROR", "FALSIFIED"].includes(u)) return "err";
-      return "";
-    };
-
     const listHtml = tasks.length
       ? tasks.map(t => {
-          const run = isRunningStatus(t.status);
+          const run = isRunningStatus(t.session_status);
           const ps = t.performance_summary || {};
           const perfParts = [];
           const tps = ps.measured_tok_s_per_unit ?? ps.tok_s_per_unit;
@@ -835,10 +772,12 @@
                 <span class="tag">${esc(t.role || "worker")}</span>
                 ${t.pixelwise_exact ? '<span class="tag">exact</span>' : ""}
               </div>
-              <span class="tag ${stCls(t.status)}">${esc(t.status || "PENDING")}</span>
+              <span class="tag ${statusCls(t.session_status)}">会话 ${esc(t.session_status || "未知")}</span>
             </div>
+            ${delivery(t, t.role)}
             ${t.title ? `<div class="task-why">${esc(t.title)}</div>` : ""}
             <div class="lights meta">
+              <span>自报明细：</span>
               <span><i class="light-dot ${esc(actSt)}"></i> 激活证明 <b>${esc(actSt)}</b> (hits=${esc(t.activation_hits ?? 0)}, fb=${esc(t.fallback_count ?? 0)})</span>
               <span><i class="light-dot ${esc(accSt)}"></i> 精度冒烟 <b>${esc(accSt)}${esc(accDelta)}</b></span>
               ${perfParts.length ? `<span>性能 <b>${esc(perfParts.join(" · "))}</b></span>` : ""}
@@ -1031,12 +970,15 @@
     if (!d) return;
     const elEl = byId("elapsed");
     const c0 = parseTs(d.overview?.created_at);
-    if (c0 !== null) {
+    const end = d.overview?.stopped_by_user ? parseTs(d.overview.stopped_at) : Date.now();
+    if (c0 !== null && end !== null) {
       elEl.hidden = false;
-      const tot = fmtDur(Math.max(0, (Date.now() - c0) / 1000));
+      const tot = fmtDur(Math.max(0, (end - c0) / 1000));
       const s0 = parseTs(d.overview?.stage_updated_at);
-      if (s0 !== null && Math.abs(s0 - c0) > 5000) {
-        elEl.textContent = `已运行 ${tot}（本阶段 ${fmtDur(Math.max(0, (Date.now() - s0) / 1000))}）`;
+      if (d.overview?.stopped_by_user) {
+        elEl.textContent = `停机前运行 ${tot}`;
+      } else if (s0 !== null && Math.abs(s0 - c0) > 5000) {
+        elEl.textContent = `已运行 ${tot}（本阶段 ${fmtDur(Math.max(0, (end - s0) / 1000))}）`;
       } else {
         elEl.textContent = `已运行 ${tot}`;
       }
