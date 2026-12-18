@@ -12,6 +12,7 @@ import copy
 import dataclasses
 import json
 import multiprocessing
+import os
 import sys
 import time
 from collections.abc import Callable
@@ -248,6 +249,202 @@ def test_s1_parallel_cleanup_before_handoff_and_quarantine(tmp_path: Path) -> No
             await _teardown(h, task, spy)
 
     asyncio.run(_run())
+
+
+def test_agent_deadline_waits_for_lease_and_reaps_cli(tmp_path: Path, monkeypatch) -> None:
+    async def run():
+        ready = asyncio.get_running_loop().create_future()
+        started = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def work(req):
+            started.set()
+            await finish.wait()
+            return C.SessionResult("local", "COMPLETED", 0, 1, True)
+
+        args = {
+            "case_dir": tmp_path,
+            "role": C.ROLE_E2E,
+            "tier": C.TIER_MEDIUM,
+            "task_id": "s1_e2e_y0",
+            "envelope_path": prompt,
+        }
+        task = asyncio.create_task(
+            agent_runner.invoke_agent(**args, lease_after=ready, backend_runner=work)
+        )
+        await started.wait()
+        await asyncio.sleep(0.3)
+        assert not task.done()
+        ready.set_result(None)
+        await asyncio.sleep(0.02)
+        finish.set()
+        res = await task
+        assert res.status == "COMPLETED" and res.lease_wait_s >= 0.25
+        # Start the real process clock only after the executable has reached its wait.
+        handoff = asyncio.get_running_loop().create_future()
+        child = asyncio.create_task(agent_runner.invoke_agent(**args, lease_after=handoff))
+        while not (tmp_path / "pid").exists() and not child.done():
+            await asyncio.sleep(0.01)
+        handoff.set_result(None)
+        res = await child
+        assert res.status == "TIMED_OUT" and res.exit_code == 124
+        assert "execution timed out" in res.error and not res.artifacts_ready
+        with pytest.raises(ProcessLookupError):
+            os.kill(int((tmp_path / "pid").read_text()), 0)
+
+    cli = tmp_path / "fake-cli"
+    cli.write_text("#!/bin/sh\necho $$ > pid\nexec sleep 30\n")
+    cli.chmod(0o700)
+    prompt = tmp_path / "prompt.md"
+    prompt.write_text("prepare")
+    monkeypatch.setenv("RSI_AGENT_TIMEOUT_S", "0.25")
+    monkeypatch.setenv("RSI_AGENT_CLI", str(cli))
+    asyncio.run(asyncio.wait_for(run(), timeout=_T))
+
+
+@pytest.mark.parametrize("state", ["checkpoint", "client_started", "incomplete"])
+def test_e2e_timeout_after_accuracy_checkpoint(tmp_path: Path, state: str) -> None:
+    async def run(req, orig):
+        if req["task_id"] == "s1_architect":
+            transferred.set()
+        if req["task_id"] != "s1_e2e_y0":
+            return await orig(req)
+        await transferred.wait()
+        assert _leases(h.case_dir) == _E2E
+        if spy.dispatched.count("s1_e2e_y0") == 1:
+            if state == "incomplete":
+                write_json(h.case_dir / "accuracy_subset_lock.json", {"pending": True})
+                write_json(h.case_dir / "y0_bundle/boot_probe_result.json", {"not_runnable": True})
+            else:
+                await orig(req)
+            if state == "client_started":
+                write_json(h.case_dir / "y0_run/run_invocation.json", {"started": True})
+            return C.SessionResult("interrupted", "TIMED_OUT", 124, error="budget expired")
+        assert spy.clean[-1][0].endswith("_s1_e2e_y0")
+        assert str(h.case_dir / "accuracy/frozen_base.jsonl") in req["prompt_text"]
+        return C.SessionResult("recovered", "COMPLETED", 0, 1, True)
+
+    transferred = asyncio.Event()
+    h, _, _, hooks, spy = _setup(tmp_path, "deadline", wrap=run)
+
+    def advance():
+        coro = daemon.run_case_daemon(
+            h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=1
+        )
+        return asyncio.run(asyncio.wait_for(coro, timeout=_T))
+
+    if state != "checkpoint":
+        with pytest.raises(TimeoutError, match="budget expired"):
+            advance()
+        if state == "client_started":
+            with pytest.raises(RuntimeError, match="client invocation"):
+                advance()
+        assert spy.dispatched.count("s1_e2e_y0") == 1 and not spy.formal
+        assert not read_jsonl(h.case_dir / "e2e_ledger.jsonl")
+    else:
+        assert advance().final_stage == C.S2_OPTIMIZE
+        assert spy.dispatched.count("s1_e2e_y0") == 2 and len(spy.formal) == 1
+        assert all(
+            spy.dispatched.count(k) == 1 for k in ("s1_architect", "s1_profiler", "s1_sizing")
+        )
+    assert not _leases(h.case_dir)
+    rows = read_json(h.case_dir / "agent_sessions.json")
+    assert any(r["status"] == "TIMED_OUT" and r["exit_code"] == 124 for r in rows)
+
+
+@pytest.mark.parametrize(
+    "status, conflict",
+    [(status, None) for status in ("COMPLETED", "TIMED_OUT", "FAILED", "ABORTED")]
+    + [
+        ("TIMED_OUT", key)
+        for key in ("case_id", "commit_c", "run_id", "script", "probe", "audit", "accuracy")
+    ],
+)
+def test_single_cold_start_settles_only_verified_delivery(
+    tmp_path: Path, status: str, conflict: str | None
+) -> None:
+    transferred = asyncio.Event()
+
+    async def deliver(req, orig):
+        if req["task_id"] == "s1_architect":
+            transferred.set()
+        if req["task_id"] != "s1_e2e_y0":
+            return await orig(req)
+        await transferred.wait()
+        assert _leases(h.case_dir) == _E2E
+        result = await orig(req)
+        h.run_formal_six_step_sim(
+            h.case_dir / "y0_bundle",
+            h.case_dir / "y0_run",
+            spec=spec,
+            commit_c=h.base_commit,
+            run_id=req["env"]["RSI_RUN_ID"],
+            tok_s_per_unit=h.y0_throughput,
+            concurrency=16,
+            skip_cleanup=True,
+        )
+        if conflict in {"case_id", "commit_c", "run_id"}:
+            path = h.case_dir / "y0_run/run_invocation.json"
+            write_json(path, read_json(path) | {conflict: "e" * 40})
+        elif conflict == "script":
+            (h.case_dir / "y0_bundle/client_bench.sh").write_text("changed")
+        elif conflict == "probe":
+            write_json(h.case_dir / "y0_bundle/boot_probe_result.json", {"not_runnable": True})
+        elif conflict == "audit":
+            path = h.case_dir / "y0_bundle/handoff_manifest.json"
+            write_json(path, read_json(path) | {"boot_fix_applied": True})
+        elif conflict == "accuracy":
+            path = h.case_dir / "accuracy/frozen_base.jsonl"
+            path.write_text(path.read_text().splitlines()[0] + "\n")
+        if status == "ABORTED":
+            raise asyncio.CancelledError
+        code = {"COMPLETED": 0, "TIMED_OUT": 124, "FAILED": 1}[status]
+        return dataclasses.replace(result, status=status, exit_code=code)
+
+    h, spec, _, hooks, spy = _setup(tmp_path, "one_boot", wrap=deliver)
+
+    def advance():
+        run = daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=1)
+        return asyncio.run(asyncio.wait_for(run, timeout=_T)).final_stage
+
+    if status == "ABORTED":
+        with pytest.raises(asyncio.CancelledError):
+            advance()
+        assert not read_jsonl(h.case_dir / "e2e_ledger.jsonl")
+    if conflict:
+        for _ in range(2):  # Same evidence on re-entry must not trigger another dispatch.
+            with pytest.raises(C.GateError):
+                advance()
+            assert read_json(h.case_dir / "loop_state.json")["stage"] == C.S1_PREPARE
+            assert not read_jsonl(h.case_dir / "e2e_ledger.jsonl")
+    else:
+        assert advance() == C.S2_OPTIMIZE
+        (entry,) = read_jsonl(h.case_dir / "e2e_ledger.jsonl")
+        assert entry["entry_type"] == "Y0_BASELINE" and entry["accuracy_score"] == 1.0
+        assert entry["commit_sha"] == h.base_commit and entry["tok_s_per_unit"] == h.y0_throughput
+    assert spy.dispatched.count("s1_e2e_y0") == 1 and not spy.formal
+    assert not WS.node_leases(h.case_dir) and all(node.is_clean() for node in h.nodes.values())
+    rows = read_json(h.case_dir / "agent_sessions.json")
+    assert [r["status"] for r in rows if r["task_id"] == "s1_e2e_y0"] == [status]
+
+
+def test_s1_unaudited_boot_fix_cannot_replay_client(tmp_path: Path) -> None:
+    async def deliver(req, orig):
+        result = await orig(req)
+        if req["task_id"] == "s1_e2e_boot_fix":
+            write_json(
+                h.case_dir / "y0_run/run_invocation.json", {"run_id": req["env"]["RSI_RUN_ID"]}
+            )
+        return result
+
+    h, _, _, hooks, spy = _setup(tmp_path, "early_client", wrap=deliver)
+    h.boot_crash_mode = "boot_fix"
+    with pytest.raises(RuntimeError, match="client invocation"):
+        asyncio.run(
+            daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=1)
+        )
+    assert not spy.formal and "s1_auditor_boot_fix" not in spy.dispatched
+    assert not read_jsonl(h.case_dir / "e2e_ledger.jsonl") and not WS.node_leases(h.case_dir)
 
 
 @pytest.mark.parametrize("owner", ["s1_profiler", "s1_e2e_y0"])
@@ -684,7 +881,7 @@ def test_s2_cancel_mid_batch_keeps_finished_task_and_isolates_retry(
     _assert_worker_handoff(h, attempt, review, slow if failed == fast else fast, failed)
 
 
-@pytest.mark.parametrize("fault", ["timed_out", "false_gain"])
+@pytest.mark.parametrize("fault", ["timed_out", "agent_timeout", "false_gain"])
 def test_s2_partial_success_after_review_exit(tmp_path: Path, fault: str) -> None:
     good, bad = "r1_a1_t01", "r1_a1_t02"
     reviews = []
@@ -697,6 +894,8 @@ def test_s2_partial_success_after_review_exit(tmp_path: Path, fault: str) -> Non
             plan["tasks"].append(dict(plan["tasks"][0], task_id=bad, heartbeat_paused=True))
             write_json(manifest, plan)
         elif tid == bad:
+            if fault == "agent_timeout":
+                return dataclasses.replace(result, status="TIMED_OUT", exit_code=124)
             if fault == "timed_out":
                 await asyncio.sleep(_T)
             doc = read_json(report)
@@ -726,7 +925,7 @@ def test_s2_partial_success_after_review_exit(tmp_path: Path, fault: str) -> Non
     assert result.final_stage == C.S4_FORMAL and _leases(h.case_dir) == {}
     assert spy.dispatched.count(good) == spy.dispatched.count(bad) == 1
     assert len(reviews) == 2 and reviews[0] == reviews[1]
-    assert reviews[0]["timed_out" if fault == "timed_out" else "failed"] == [bad]
+    assert reviews[0]["failed" if fault == "false_gain" else "timed_out"] == [bad]
     assert sha256_file(report) == digest
     _assert_worker_handoff(h, attempt, reviews[0], good, bad)
 

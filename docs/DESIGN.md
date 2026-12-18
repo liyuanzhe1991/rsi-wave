@@ -43,7 +43,7 @@
 1. **减分支 = 减门禁 = 零死锁**
    将全系统收敛为严格线性的五阶段闭环：`S0_CONTRACT → S1_PREPARE → S2_OPTIMIZE → S3_INTEGRATE → S4_FORMAL`。取消一切旁路状态与多头回退边，全系统仅保留唯一一条异常回退链：`S3_INTEGRATE` 或 `S4_FORMAL` 任意环节失败时，按需经 `io_scribe` 提炼大体积异常日志（`<= 16KB` 明确报错由 Python `daemon` 直接透传）、`e2e` 签发 `failure_receipt.json`，直接回退至 `S2_OPTIMIZE`（`s2_mode = "DEBUG_FIX"`）。
 2. **契约与证据驱动收敛，废除硬卡时与硬重试上限**
-   系统不在内核中硬编码任何任务超时秒数、重试次数上限、集群台数或硬件/模型/引擎名称。单任务的推进、重测、搁置（写入 `shelved_hypotheses.json`）或跨波次接力，完全由 `architect` 依据 `worker_result.json`（含 `counter_evidence`）与真实门禁反馈自主裁决；仅由用户显式执行 `python3 -m rsi stop --case <case_id> --reason <text>`（触发 `G03_CASE_STOPPED_BY_USER`）或合同变更才能中止循环。
+   不以卡时或重试数裁决技术方向。单个 Agent 每次派单默认执行预算 4 小时（`RSI_AGENT_TIMEOUT_S`，单位秒，非正值禁用），同一派单的空交付追问共享预算。S1 E2E 可在等待冲突租约时本地准备，从 Profiler 清场交接后开始计费；无冲突立即计时。静默时长仅供诊断，不作为任务失败的判据。单任务的推进、重测、搁置（写入 `shelved_hypotheses.json`）或跨波次接力，完全由 `architect` 依据 `worker_result.json`（含 `counter_evidence`）与真实门禁反馈自主裁决；仅由用户显式执行 `python3 -m rsi stop --case <case_id> --reason <text>`（触发 `G03_CASE_STOPPED_BY_USER`）或合同变更才能中止循环。
 3. **双指针分离：`best_champion` 与 `working_trunk`**
    在 `loop_state.json` 中显式维护两个独立演进指针：
    - **`best_champion`**：全自动保底存档指针。仅当 `S4_FORMAL` 完成零缓存正式窗口压测、通过 `auditor` 签章（`PASS`）、满足全部 SLA 且 `tok_s_per_unit` 严格优于历史最高成绩时，由微内核自动推进，确保历史最高有效成果永不丢失。
@@ -268,7 +268,10 @@ stateDiagram-v2
 
 #### 阶段 0：`S0_CONTRACT`（合同校验与仓外 HMAC 冻结 — 纯 Python 执行）
 - **执行主体**：`rsi/__main__.py`（`init` 命令）与 `rsi/daemon.py`（纯 Python，不拉起任何 LLM Agent，严禁集群操作）。
-- **读取原件**：用户提供的种子配置 `--spec <seed_json_path>`。
+- **读取原件**：`--spec <seed_json_path>`，可选 `--hardware-recon <archive>/hardware_recon.json`。原始测量和清单可置于不入库的 `hardware_recon/`，不得覆盖历史文件。
+  - 清单为 `schema_version: rsi.hardware_recon.v1`，含原始 `run_tag`、带时区的 `collected_at` / `valid_until`、`hardware_pool`、`devices_per_node` 及 `identity`（授权节点 ID 到静态身份的映射，包含 `device_model`、`device_memory_mib`、`cpu_model`、`driver_version` 和需要比对的其他属性）。身份不包括健康、空闲、模型或工作负载。只匹配当前合同授权且提供完整身份的节点，逐机核对设备数。
+  - `measurements` 按独立标定项命名。每项含 `scope`（`node` 或 `network`）、`nodes`、子测 `status`、`source_tag`、带单位的 `values` 对象、`evidence`（相对清单目录的原件路径到 SHA-256，各项各自包含一份 `exec_receipt.json` 与该项所有节点同目录非空 `cmd_<node>_<run_tag>.stdout.log`）。网络项另比对清单顶层 `network` 中的 `rdma_devices` 和 `exclude_rdma_devices`，未指定的字段填 `null`。仅在核实子测完成且数据完整后标 `PASS` 和 `[MEASURED]`；总命令成功不代表所有子测成功。失败项保留原件与真实状态。
+  - S0 离线校验时效、适用范围、摘要与执行回执；只把合格项冻结在案内 `hardware_recon.json` 并纳入 HMAC。`init` 回显 `hardware_candidates`，不合格项不作为实测；缺失、过期或无匹配项走完整流程。S1 只向 Profiler 派发有效快照，逐节点复核身份后跳过匹配标定，补测其余。模型、权重、量化、软件环境、实时健康、租约、清场与负载回放不跳过。
 - **调用内核**：
   1. `rsi/verifier.py` 校验合同字段完整性与合法性，若缺失核心契约（如压测工具、场景、SLA 等）则触发 `G01_CASE_SPEC_INVALID` 并阻断初始化。
   2. `rsi/paths.py` 解析并创建 `cases/<case_id>/` 目录骨架与仓外 `~/.config/devin/rsi_seals/<case_instance_id>/`（权限 `0700`）。
@@ -278,14 +281,14 @@ stateDiagram-v2
 #### 阶段 1：`S1_PREPARE`（三路并行准备、节点租约互斥、架构首建模与原装 `Y0` 闭合）
 - **Step 1.1 三路并发起步（`s1_profiler ‖ s1_sizing ‖ s1_e2e_y0`）**：
   - `S0_CONTRACT` 冻结后，`daemon.py` 立即三路并行拉起：
-    1. **`s1_profiler`（硬件与模型拓扑勘察）**：在独占节点上调用 `tools/managed_cluster_exec.py` 完成硬件拓扑、互联与模型容量勘察，**仅产出 `cases/<case_id>/cluster_model_recon.json`**（完成后清场归零，将重叠节点租约交接给 `s1_e2e_y0`）。
+    1. **`s1_profiler`（硬件与模型拓扑勘察）**：按 S0 快照跳过匹配的硬件标定，在独占节点上调用 `tools/managed_cluster_exec.py` 核验身份、健康、软件和模型及补测缺项，**仅产出 `cases/<case_id>/cluster_model_recon.json`**（完成后清场归零，将重叠节点租约交接给 `s1_e2e_y0`）。
     2. **`s1_sizing`（离线测试集与负载分布分析）**：无需等待勘察或 `Y0`，离线读取 `case_spec.json` 与可访问数据集/轨迹（有参考轨迹时调用 `tools/replay_aiperf_trace.py`，无轨迹时按合同生成规则统计），**产出 `cases/<case_id>/workload_replay.json`**（**S1 不拟合性能、不产出也不要求 `sizing_model_state.json`**）。
-    3. **`s1_e2e_y0`（原装基线准备与探活）**：与前两者同步启动，不等 `s1_architecture.md` 或 `workload_replay.json`；先行不占设备地完成本地脚本模板、`y0_bundle/` 骨架与 `cases/<case_id>/accuracy_subset_lock.json` 锁定；任何远端操作仅受 `node_leases.json` 实际节点 `task_id` 持有约束（与 `s1_profiler` 无节点交集则无需等待，有重叠节点待勘察清场移交后再执行）。
+    3. **`s1_e2e_y0`（原装基线准备与探活）**：所有 E2E 派单（含 S3 与故障诊断）先读跨案例 [故障库](../kb/data/topics/e2e.incidents.json)，按构建、设备和负载复核再应用；新故障由维护者凭原件去敏更新。与前两者同步启动，不等 `s1_architecture.md` 或 `workload_replay.json`；先行不占设备地完成本地脚本模板、`y0_bundle/` 骨架与 `cases/<case_id>/accuracy_subset_lock.json` 锁定；任何远端操作仅受 `node_leases.json` 实际节点 `task_id` 持有约束（与 `s1_profiler` 无节点交集则无需等待，有重叠节点待勘察清场移交后再执行）。
 - **Step 1.2 原装基线 `RUNNABLE` / `boot_fix` / `NOT_RUNNABLE` 严格界定**：
   - **可运行与语义等价 `boot_fix` 路径**：若原装引擎仅因启动参数/环境适配无法直接拉起，`e2e` 实施最小语义等价 `boot_fix`（严禁夹带性能优化）并登记于 `y0_bundle/handoff_manifest.json`、交零记忆 `auditor` 签章核验；原装即使慢、未达目标 SLA，只要真实跑通仍是 `RUNNABLE`（微内核如实标注 `sla_satisfied: false`、`best_champion: null`）；探活通过后冻结 `cases/<case_id>/accuracy/frozen_base.jsonl`。
   - **原装不可运行（`NOT_RUNNABLE`）路径**：严禁把原装慢、客户端配置错误、未交卷或临时资源不可用当作 `NOT_RUNNABLE`；仅在原装确实无法运行并有客观证据时标为 `y0_status = "NOT_RUNNABLE"`（**不以 `0` 冒充测得零吞吐**）；此时 `accuracy/frozen_base.jsonl` 暂不生成，系统凭 `accuracy_subset_lock.json` 推进至 `S2_OPTIMIZE`（初始 `round_intent = "architecture_bringup"`），待首个可运行版本通过 `S4_FORMAL` 与 `auditor` 签章后再固化 `frozen_base.jsonl`。
 - **Step 1.3 架构首次建模（`s1_architect`）与正式 `Y0` 入账**：
-  - **`s1_architect`** 仅依赖 `cluster_model_recon.json` 与 `workload_replay.json`（无需等待 `Y0` 完赛），控制面按章节注入 `rsi/handbook/architect.md` 的 `## Common` + `## Design`，产出 `cases/<case_id>/s1_architecture.md`、`cases/<case_id>/shelved_hypotheses.json` 与仓外 `architect_notes.md`。
+  - **`s1_architect`** 仅依赖 `cluster_model_recon.json` 与 `workload_replay.json`（无需等待 `Y0` 完赛），控制面按章节注入 `rsi/handbook/architect.md` 的 `## Common` + `## Design`，产出 `cases/<case_id>/s1_architecture.md`、`cases/<case_id>/shelved_hypotheses.json`。设计只用合同、勘察、负载与方法知识库，不读源码。独立推演 Prefill、Decode 并行与 Serving 组合，同口径建模和反证；到 S2 Plan 再对照实际代码与 Y0 复算。
   - 当 `y0_status == "RUNNABLE"` 时，由纯 Python 零缓存协议（`RSI_DISABLE_CLIENT_WARMUP=1`，或在单次冷启动闭合合规经验真后采信）完成 `y0_run/` 并追加写入 `e2e_ledger.jsonl`（初始化 `working_trunk`，满足 SLA 且有完整精度证据时才初始化 `best_champion`）；当 `y0_status == "NOT_RUNNABLE"` 时记入 `y0_run/y0_record.json`（`best_champion = null`，`working_trunk = null`）。全部完备后（不要求 S1 存在 `sizing_model_state.json`）推进至 `S2_OPTIMIZE`（`s2_mode = "DEV_OPT"`）。
 
 #### 阶段 2：`S2_OPTIMIZE`（`sizing_online` 与研发并行、架构师按章节排单评审与单一批准源）
@@ -464,9 +467,9 @@ python3 -m rsi verify-bundle --case <case_id> --mode <mode> --dir <run_dir>
 
 | 任务 | 专项章节 | 依据与决定 |
 |---|---|---|
-| S1 设计 | `design` | 合同、勘察和负载分布就绪即开始，不预设 Y0 结论 |
+| S1 设计 | `design` | 仅合同、勘察、负载分布和知识库；禁止读实现，不等待 Y0 |
 | S1 异常裁决 | `y0_escalation` | 按已调用窗口与修复证据裁决，不再压测 |
-| S2 排单 | `plan` | 明确架构假设、要验证的实现和验收证据；不等候 Sizing |
+| S2 排单 | `plan` | 读选定提交源码，用实际 workload 和现有测量复核 S1 候选与遗漏，确定工单及判据；不等候 Sizing |
 | S2 故障修复 | `debug_fix` | 只针对失败回执安排最小修复 |
 | S2 评审 | `review` | 对照冻结工单和实测，分别判断是否合流、下一步工程动作和架构去留 |
 
@@ -692,7 +695,7 @@ python3 -m rsi verify-bundle --case <case_id> --mode <mode> --dir <run_dir>
 | 正式进程状态未知 | `reconcile_interrupted_formal_run` 区分存活、探测失败和已退出；未证实结束不重复启动。 |
 | 正式原件完整、尚未记账 | Y0 走同一结算入口；S4 恢复到待审，复用有效签章。已有终局账行按 5.4 恢复。 |
 | 正式进程退出且原件不完整 | 确认退出后清场并记 `INTERRUPTED_INCOMPLETE`，Y0 留在 S1，S4 进入故障修复。 |
-| 空交付或超时 | 执行器按角色记忆范围有界续跑；超时释放任务资源，未核验交付不得合流或发布。 |
+| 空交付或超时 | 空交付按角色记忆范围有界续跑。超时记 `TIMED_OUT` 和等待时长，回收进程组和租约；S1 E2E 仅在新产生有效锁题精度基线且正式客户端未启动时，清场后从该检查点续派一次。已有正式调用的中断不重发。S2 超时单列 `timed_out`，未核验交付不得合流或发布。 |
 | 清场中断或不通过 | S1 重入按准备任务原 `task_id` 和 `run_tag` 完成清场，交付完成不代表已经归还租约。隔离异常节点，按原标签复探确认空闲后才重新分配。 |
 | 合流、激活或完整精度失败 | S3 不启动选点；同次 E2E 据实交付失败回执。 |
 | 推荐点实测未达 SLA 或预测超差 | 仅在原件有效时按 4.2 补测缺点。无合规点或证据不合法，不进入正式窗口。 |
@@ -711,7 +714,7 @@ S3/S4 确认失败时统一经 `route_failure_to_debug_fix` 回到本轮下一�
 | 03 | `G03_CASE_STOPPED_BY_USER` | `daemon.check_stop_state()` | 检测到 `cases/<case_id>/stop_state.json` 处于已由用户通过 `python3 -m rsi stop` 触发的停止态。 | 立即优雅收尾并保持停机态，直到用户显式执行 `python3 -m rsi resume --case <case_id>`。 |
 | 04 | `G04_PATH_BOUNDS_OR_SYMLINK` | `paths.resolve_case_path()` | 路径包含 `..` 逃逸、指向允许工作根之外，或经符号链接穿透至沙箱外部（已白名单放行 `devin-overflows-*` 只读溢出目录）。 | 立即拒绝读写操作并记录路径审计异常。 |
 | 05 | `G05_PROTECTED_FILE_WRITE` | `hooks_guard.check_pre_tool_use()` | 非控制面角色尝试直接写入受保护状态文件（`case_spec.json`、`loop_state.json`、`e2e_ledger.jsonl`、`.seal.json`、`.audit_tokens.json`、`audit_receipt.json`），或 `light` 角色（`io_scribe`）尝试修改代码/执行集群命令。 | `PreToolUse` 硬拦截工具调用并返回明确拒绝码。 |
-| 06 | `G06_KERNEL_SOURCE_READ_BLOCKED` | `hooks_guard.check_pre_tool_use()` | 任何子 Agent 尝试直接读取进程外密封密钥库（`~/.config/devin/rsi_seals/` 下的 `.hmac.key` / `.seal.json` / `.audit_tokens.json`；仓库内代码与数据开放只读，写操作由 `G05` 拦截）。 | `PreToolUse` 硬拦截密钥读取请求，防止对称签名密钥或口令哈希泄漏。 |
+| 06 | `G06_KERNEL_SOURCE_READ_BLOCKED` | `hooks_guard.check_pre_tool_use()` | 任何子 Agent 尝试直接读取进程外密封密钥库（`~/.config/devin/rsi_seals/` 下的 `.hmac.key` / `.seal.json` / `.audit_tokens.json`；S1 架构设计另限制在指定输入和知识库，其他任务仓库内代码与数据开放只读，写操作由 `G05` 拦截）。 | `PreToolUse` 硬拦截密钥读取请求，防止对称签名密钥或口令哈希泄漏。 |
 | 07 | `G07_ARCH_NOTE_ISOLATION` | `state_store.check_arch_note_access()` | 非 `RSI_ROLE=architect` 角色尝试读写 `~/.config/devin/rsi_seals/<case_instance_id>/architect_notes.md`（或调用 `python3 -m rsi arch-note`），或 `auditor` / `profiler` / `io_scribe` 试图携带历史 `resume` 记忆。 | 硬拦截越权访问与记忆污染，强制零记忆角色使用全新会话。 |
 | 08 | `G08_NODE_LEASE_VIOLATION` | `hooks_guard.check_remote_exec_scope()` | 远端执行目标节点不在 `RSI_ALLOWED_NODES` 当前租约集合内，或在 `S0_CONTRACT` 阶段尝试发起集群访问。 | 硬拦截执行，要求仅在租约节点池内通过 `tools/managed_cluster_exec.py` 调度。 |
 | 09 | `G09_WORKTREE_CROSS_WRITE` | `hooks_guard.check_worktree_boundary()` | `worker`（绑定 `RSI_TASK_ID` 与 `RSI_WORKTREE`）尝试向其他任务的 `cases/<case_id>/wt_<other_task_id>/` 或主干源码树写入文件。 | 硬拦截跨工作树写入，保障并发实验完全隔离。 |

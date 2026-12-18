@@ -53,7 +53,7 @@
     const u = String(st || "").toUpperCase();
     if (isRunning(u)) return "accent";
     if (["PASS", "DONE", "COMPLETED"].includes(u)) return "ok";
-    if (["FAIL", "FAILED", "ERROR", "ABORTED"].includes(u)) return "err";
+    if (["FAIL", "FAILED", "ERROR", "ABORTED", "TIMED_OUT"].includes(u)) return "err";
     return "";
   }
 

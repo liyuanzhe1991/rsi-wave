@@ -137,6 +137,8 @@ ALL_GATE_IDS: tuple[str, ...] = tuple(GATE_EXIT_CODES.keys())
 INLINE_CONTEXT_MAX_BYTES = 16 * 1024
 SCHEMA_UNIT_MISSING = "SCHEMA_UNIT_MISSING"
 DEFAULT_SIZING_ABBA_ERROR_TOLERANCE_PCT = 10.0
+S1_DESIGN_INPUTS = ("case_spec.json", "cluster_model_recon.json", "workload_replay.json")
+S1_DESIGN_OUTPUTS = ("s1_architecture.md", "shelved_hypotheses.json")
 HANDOFF_SCRIPTS = (
     ("launch_script", "engine_launch", "engine_launch.sh"),
     ("bench_script", "client_bench", "client_bench.sh"),
@@ -222,12 +224,13 @@ class GuardDecision(SerializableMixin):
 @dataclass(slots=True)
 class SessionResult(SerializableMixin):
     session_id: str
-    status: Literal["COMPLETED", "FAILED", "EMPTY_EXIT_EXHAUSTED", "ABORTED"]
+    status: Literal["COMPLETED", "FAILED", "EMPTY_EXIT_EXHAUSTED", "ABORTED", "TIMED_OUT"]
     exit_code: int
     tool_calls_count: int = 0
     artifacts_ready: bool = False
     error: str | None = None
     duration_s: float = 0.0
+    lease_wait_s: float = 0.0
 
 
 @dataclass(slots=True)
@@ -405,6 +408,7 @@ DELIVERABLE_SCHEMAS: dict[str, dict[str, Any]] = {
             "devices_per_node": "int (>0)",
             "physical_device_count": "int (>0)",
             "memory_bandwidth_gb_s": "float (optional, [MEASURED])",
+            "reused_hardware": "dict (when assigned, unchanged measurements matching live nodes)",
         },
     },
     "workload_replay.json": {
@@ -712,7 +716,13 @@ async def _terminate_process_group(
         with contextlib.suppress(ProcessLookupError, OSError):
             proc.terminate()
     try:
-        await asyncio.wait_for(proc.wait(), timeout=grace_s)
+        async with asyncio.timeout(grace_s):
+            await proc.wait()
+            # The CLI may exit before a child has flushed its logs or handled SIGTERM.
+            while True:
+                os.killpg(pid, 0)
+                await asyncio.sleep(0.05)
+    except (ProcessLookupError, PermissionError):
         return
     except (TimeoutError, asyncio.CancelledError):
         pass

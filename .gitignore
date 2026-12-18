@@ -24,3 +24,4 @@ cases/*/wt_*/
 cases/*/dispatches/
 cases/*/*_run/
 cases/*/rounds/
+/hardware_recon/

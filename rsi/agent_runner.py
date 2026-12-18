@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import inspect
 import json
+import math
 import os
 import re
 import shlex
@@ -24,7 +26,8 @@ BackendRunner = Callable[
     C.SessionResult | dict[str, Any] | Awaitable[C.SessionResult | dict[str, Any]],
 ]
 
-_VALID_ST = ("COMPLETED", "FAILED", "EMPTY_EXIT_EXHAUSTED", "ABORTED")
+_VALID_ST = ("COMPLETED", "FAILED", "EMPTY_EXIT_EXHAUSTED", "ABORTED", "TIMED_OUT")
+_DEFAULT_AGENT_TIMEOUT_S = 4 * 60 * 60
 _DEVIN_BINS = (
     Path("/Applications/Devin.app/Contents/Resources/app/extensions/windsurf/devin/bin/devin"),
     Path.home() / ".local/bin/devin",
@@ -206,8 +209,10 @@ def _default_task_objective(
     if role == C.ROLE_PROFILER:
         if stage == C.S1_PREPARE:
             return (
-                "Probe assigned cluster hardware and model topology to deliver "
-                "cluster_model_recon.json (with non-empty 'nodes'); do not perform workload replay."
+                "Check live node health, model weights, quantization and software stack. "
+                "If hardware_recon.json is assigned, skip matching calibrations after checking live "
+                "identity; probe only missing, expired or mismatched items. Otherwise probe all. "
+                "Deliver cluster_model_recon.json with non-empty 'nodes'; no workload replay."
             )
         return (
             f"Execute read-only cluster profiling task `{task_id}` in `{stage}` and record "
@@ -325,9 +330,14 @@ def build_dispatch_envelope(
         kbl.append("- Relevant Entry IDs: " + ", ".join(f"`{e}`" for e in eids))
         kbl.extend(f"  - Query: `python3 -m rsi kb show {e}`" for e in eids)
     kbl.extend(f"- Query: `{q}`" for q in (kb_nav.get("queries") or ()))
+    schema_hint = "" if architect_section == "design" else _S_HINT
     def_v = "- Ensure all required output files exist and conform to canonical JSON schema."
     vl = f"- Run verification command: `{verify_cmd}`" if verify_cmd else def_v
     env_md = "\n".join(f"- `{k}`: `{rsi_env[k]}`" for k in C.ALL_ENV_VARS)
+    if role == C.ROLE_E2E:
+        incidents = "kb/data/topics/e2e.incidents.json"
+        source = rroot if (rroot / incidents).is_file() else _repo_root_default()
+        input_paths = [str(source / incidents), *input_paths]
     ins_md = "\n".join([f"- `{p}`" for p in input_paths] or ["- _(none)_"])
     kb_md = "\n".join(kbl or ["- _(use `python3 -m rsi kb find` if needed)_"])
     docs_md = "\n".join([f"- `{d}`" for d in tool_docs] or ["- _(none)_"])
@@ -345,10 +355,7 @@ def build_dispatch_envelope(
             raise ValueError(
                 f"Architect dispatch requires a task section, got {architect_section!r}"
             )
-        hb_line = (
-            "- Role Handbook Source "
-            f"(active sections injected below; consult full file on demand only): `{hb}`"
-        )
+        hb_line = f"- Role Handbook Source (use only the injected sections for this task): `{hb}`"
         task_t, task_b = sections[architect_section]
         task_objective = task_t
         guidance_blk = (
@@ -395,7 +402,7 @@ def build_dispatch_envelope(
         ),
         (
             "## 4. Completion Criteria, Self-Check & Abnormal Exit Protocol\n\n"
-            f"### 4.1 Completion Criteria & Self-Check\n{vl}\n{_S_HINT}\n\n"
+            f"### 4.1 Completion Criteria & Self-Check\n{vl}\n{schema_hint}\n\n"
             f"### 4.2 Abnormal Exit Guidance\n{_A_EXIT}\n"
         ),
     ]
@@ -507,6 +514,13 @@ def _count_current_turn_atif_tools(steps: list[Any]) -> int:
     )
 
 
+def _read_trace(path: Path) -> dict[str, Any]:
+    with contextlib.suppress(OSError, ValueError):
+        if isinstance(data := json.loads(path.read_text("utf-8")), dict):
+            return data
+    return {}
+
+
 async def _default_devin_backend(request: dict[str, Any]) -> C.SessionResult:
     """Production backend invoking `devin` CLI via `run_managed_proc` with out-of-worktree guard."""
     cli = _resolve_cli()
@@ -568,19 +582,16 @@ async def _default_devin_backend(request: dict[str, Any]) -> C.SessionResult:
 
     stdout_log = cdir / "dispatches" / f"{tid}_agent.stdout.log"
     stderr_log = cdir / "dispatches" / f"{tid}_agent.stderr.log"
-    timeout_val = float(os.environ.get("RSI_AGENT_TIMEOUT_S", "7200"))
-    timeout_s = timeout_val if timeout_val > 0 else None
 
     t0 = time.monotonic()
     try:
-        ec, timed_out = await C.run_managed_proc(
+        ec, _ = await C.run_managed_proc(
             argv,
             cwd=cwd,
             env=penv,
             stdout_path=stdout_log,
             stderr_path=stderr_log,
             pass_fds=request.get("pass_fds", ()),
-            timeout_s=timeout_s,
         )
     except FileNotFoundError as exc:
         dt = time.monotonic() - t0
@@ -600,22 +611,13 @@ async def _default_devin_backend(request: dict[str, Any]) -> C.SessionResult:
             if isinstance(obj := json.loads(cand), dict):
                 parsed = obj
                 break
-    atif: dict[str, Any] = {}
-    if trace_path.is_file():
-        with contextlib.suppress(OSError, json.JSONDecodeError):
-            if isinstance(td := json.loads(trace_path.read_text("utf-8")), dict):
-                atif = td
-
+    atif = _read_trace(trace_path)
     rsid = parsed.get("session_id") or atif.get("session_id")
     sid = (
         ""
         if is_zero_memory
         else ((rsid.strip() if isinstance(rsid, str) and rsid.strip() else "") or (res_id or ""))
     )
-
-    if timed_out:
-        err = parsed.get("error") or et or f"Agent process timed out after {timeout_s}s"
-        return C.SessionResult(sid, "FAILED", ec if ec != 0 else 124, 0, False, str(err), dt)
 
     outs = request.get("output_paths") or ()
     bases = (cdir, cwd, rroot)
@@ -723,6 +725,37 @@ async def handle_empty_tool_exit(
     return C.SessionResult(sid, "EMPTY_EXIT_EXHAUSTED", 0, 0, False, msg, dur)
 
 
+async def _run_turns(
+    req: dict[str, Any],
+    runner: BackendRunner,
+    default_sid: str,
+    is_done_fn: Callable[[], Awaitable[bool] | bool] | None,
+    verify_cmd: str | None,
+    max_followups: int,
+) -> C.SessionResult:
+    t0 = time.monotonic()
+    res = _coerce_result(
+        await _maybe_await(runner(req)), default_sid=default_sid, elapsed_s=time.monotonic() - t0
+    )
+    if is_done_fn is not None:
+        res.artifacts_ready = bool(await _maybe_await(is_done_fn()))
+    if _is_incomplete_turn_exit(res):
+        ctx = req | {
+            "session_id": res.session_id,
+            "verify_cmd": verify_cmd,
+        }
+        return await handle_empty_tool_exit(
+            ctx,
+            res,
+            max_followups=max_followups,
+            backend_runner=runner,
+            is_done_fn=is_done_fn,
+        )
+    if res.exit_code != 0 and res.status == "COMPLETED":
+        res.status = "FAILED"
+    return res
+
+
 async def invoke_agent(
     *,
     case_dir: Path,
@@ -746,6 +779,7 @@ async def invoke_agent(
     allow_same_task_followup: bool = False,
     pass_fds: tuple[int, ...] = (),
     repo_root: Path | None = None,
+    lease_after: asyncio.Future[Any] | None = None,
 ) -> C.SessionResult:
     """Invoke a specialized RSI agent with strict memory isolation and 10 RSI_* env vars."""
     _validate_rt(role, tier)
@@ -798,29 +832,60 @@ async def invoke_agent(
         "followup_prompt": None,
         "followup_attempt": 0,
     }
-    t0 = time.monotonic()
-    res = _coerce_result(
-        await _maybe_await(runner(req)), default_sid=dsid, elapsed_s=time.monotonic() - t0
+    # Share one deadline across follow-ups. Local preparation can finish before
+    # handoff; the dispatch never owns or cancels the preceding lease holder.
+    budget = float(os.environ.get("RSI_AGENT_TIMEOUT_S") or _DEFAULT_AGENT_TIMEOUT_S)
+    if not math.isfinite(budget):
+        raise ValueError("RSI_AGENT_TIMEOUT_S must be finite")
+    t0 = start = time.monotonic()
+    agent = asyncio.create_task(
+        _run_turns(req, runner, dsid, is_done_fn, verify_cmd, max_followups)
     )
-    res.artifacts_ready = (
-        bool(await _maybe_await(is_done_fn()))
-        if is_done_fn is not None
-        else bool(res.artifacts_ready)
-    )
-    if _is_incomplete_turn_exit(res):
-        ctx = req | {
-            "session_id": res.session_id,
-            "verify_cmd": verify_cmd,
-            "backend_runner": runner,
-            "is_done_fn": is_done_fn,
-        }
-        return await handle_empty_tool_exit(
-            ctx,
-            res,
-            max_followups=max_followups,
-            backend_runner=runner,
-            is_done_fn=is_done_fn,
+    try:
+        while not agent.done():
+            if reason := state_store.stop_reason(cdir):
+                raise C.GateError(C.G03_CASE_STOPPED_BY_USER, reason)
+            if lease_after is not None:
+                await asyncio.wait(
+                    (agent, lease_after), timeout=0.5, return_when=asyncio.FIRST_COMPLETED
+                )
+                start = time.monotonic()
+                if lease_after.done():
+                    lease_after = None
+                continue
+            remaining = start + budget - time.monotonic() if budget > 0 else math.inf
+            if remaining <= 0:
+                break
+            await asyncio.wait((agent,), timeout=min(0.5, remaining))
+        if agent.done():
+            res = agent.result()
+            res.lease_wait_s = start - t0
+            return res
+    finally:
+        if not agent.done():
+            agent.cancel()
+            await asyncio.gather(agent, return_exceptions=True)
+
+    # Cancellation has reaped the CLI process group; its final export may now exist.
+    dispatches = cdir / "dispatches"
+    trace_path = dispatches / f"{task_id}_trace.json"
+    trace = _read_trace(trace_path)
+    sid = "" if role in C.ZERO_MEMORY_ROLES else str(trace.get("session_id") or eres or "")
+    tc = _count_current_turn_atif_tools(trace.get("steps") or [])
+    waited = start - t0
+    err = f"Agent execution timed out after {budget:g}s (lease wait {waited:.1f}s excluded)"
+    # Silence is diagnostic only: device operations need not stream logs.
+    log = dispatches / f"{task_id}_agent.stdout.log"
+    with contextlib.suppress(OSError):
+        signals = [log, *(Path(p) for p in output_paths)]
+        latest = max((p.stat().st_mtime for p in signals if p.is_file()), default=0)
+        err += (
+            f"; no observed stdout or delivery for {min(budget, max(0, time.time() - latest)):.1f}s"
         )
-    if res.exit_code != 0 and res.status == "COMPLETED":
-        res.status = "FAILED"
-    return res
+        if log.is_file():
+            archive = dispatches / f"{task_id}_timeout_{uuid.uuid4().hex[:8]}"
+            archive.mkdir(mode=0o700)
+            for path in (log, dispatches / f"{task_id}_agent.stderr.log", trace_path):
+                if path.is_file() and not path.is_symlink():
+                    shutil.copy(path, archive)
+    return C.SessionResult(sid, "TIMED_OUT", 124, tc, False, err, time.monotonic() - t0, waited)

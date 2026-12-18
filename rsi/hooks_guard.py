@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import ast
+import builtins
 import contextlib
 import json
 import os
@@ -32,11 +34,8 @@ _G10, _G11 = C.G10_SUBAGENT_NESTING_BLOCKED, C.G11_DESTRUCTIVE_CMD_FORBIDDEN
 _ALLOW = C.GuardDecision(allowed=True, gate_code=None, message="")
 
 _SUB_TOOLS = {"run_subagent", "task", "dispatch_agent", "spawn_subagent", "agent", "subagent"}
-_READ_TOOLS = {
-    "read",
-    "read_file",
-    "view",
-    "grep",
+_FILE_READS = {"read", "read_file", "view", "grep"}
+_READ_TOOLS = _FILE_READS | {
     "search",
     "find_file_by_name",
     "glob",
@@ -45,7 +44,7 @@ _READ_TOOLS = {
     "notebook_read",
     "code_search",
 }
-_WRITE_TOOLS = {
+_FILE_WRITES = {
     "write",
     "write_file",
     "edit",
@@ -54,12 +53,10 @@ _WRITE_TOOLS = {
     "patch",
     "apply_patch",
     "create_file",
-    "delete",
-    "delete_file",
-    "remove",
-    "notebook_edit",
 }
-_EXEC = {"exec", "bash", "shell", "run_command", "terminal", "ssh", "remote_exec", "cluster_exec"}
+_WRITE_TOOLS = _FILE_WRITES | {"delete", "delete_file", "remove", "notebook_edit"}
+_LOCAL_EXEC = {"exec", "bash", "shell", "run_command", "terminal"}
+_REMOTE_EXEC = {"ssh", "remote_exec", "cluster_exec"}
 _PROT = {
     "case_spec.json",
     "loop_state.json",
@@ -782,6 +779,66 @@ def _inspect_segments(
     return _ALLOW
 
 
+def _design_command(command: Any) -> bool:
+    """S1 design only needs read-only KB queries and self-contained arithmetic."""
+    if not isinstance(command, str):
+        return False
+    lines = command.strip().splitlines()
+    if len(lines) == 1:
+        return all(
+            re.fullmatch(
+                r"""python3 -m rsi kb (?:find|route|show)(?: [\w.,:'"=+ -]+)?""", part.strip()
+            )
+            for part in lines[0].split("&&")
+        )
+    header = re.fullmatch(r"python3\s+-\s*<<\s*'([A-Za-z_]\w*)'", lines[0]) if lines else None
+    if not header or lines[-1] != header[1] or header[1] in lines[1:-1]:
+        return False
+    try:
+        tree = ast.parse("\n".join(lines[1:-1]))
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    numeric = [
+        "abs",
+        "all",
+        "any",
+        "bool",
+        "dict",
+        "enumerate",
+        "filter",
+        "float",
+        "int",
+        "len",
+        "list",
+        "map",
+        "max",
+        "min",
+        "pow",
+        "print",
+        "range",
+        "reversed",
+        "round",
+        "set",
+        "sorted",
+        "str",
+        "sum",
+        "tuple",
+        "zip",
+    ]
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.ImportFrom, ast.ClassDef)):
+            return False
+        if isinstance(node, ast.alias) and node.name not in {"math", "itertools"}:
+            return False
+        if isinstance(node, ast.Name) and (
+            node.id.startswith("__") or (node.id in vars(builtins) and node.id not in numeric)
+        ):
+            return False
+        if isinstance(node, ast.Attribute) and node.attr.startswith("_"):
+            return False
+    return True
+
+
 def check_pre_tool_use(event: dict[str, Any]) -> C.GuardDecision:
     """Unified PreToolUse guard checking G04..G11 in deterministic order."""
     cd = Path(event["case_dir"]) if event.get("case_dir") else None
@@ -815,25 +872,67 @@ def check_pre_tool_use(event: dict[str, Any]) -> C.GuardDecision:
         "seal_root": sr,
         "worktree": wt,
     }
+    raw_cmd = targs.get("argv") or targs.get("command") or targs.get("cmd")
+    design = role == C.ROLE_ARCHITECT and (
+        tid == "s1_architect" or (stage == C.S1_PREPARE and tid != "s1_architect_y0_escalation")
+    )
+    if design and tl not in _READ_TOOLS | _WRITE_TOOLS:
+        if tl == "todo_write":
+            return _ALLOW
+        cwd = targs.get("workdir") or targs.get("cwd") or cd
+        if (
+            tl not in _LOCAL_EXEC
+            or not cwd
+            or _res(cwd) not in {cd, rr}
+            or targs.get("argv")
+            or not _design_command(raw_cmd)
+        ):
+            return _deny(
+                _G06,
+                "S1 design: use only the assigned files, KB queries or inline math (import math/itertools).",
+            )
     if tl in _READ_TOOLS or tl in _WRITE_TOOLS:
         ps = [targs.get(k) for k in ("file_path", "path", "target_path", "target", "directory")]
         ps.extend(targs["paths"] if isinstance(targs.get("paths"), (list, tuple)) else ())
-        for p in (os.fspath(x) for x in ps if isinstance(x, (str, Path)) and str(x).strip()):
+        files = [os.fspath(x) for x in ps if isinstance(x, (str, Path)) and str(x).strip()]
+        if design:
+            if not files or not cd or not rr or tl not in _FILE_READS | _FILE_WRITES:
+                return _deny(
+                    _G06,
+                    "S1 design requires explicit input or delivery paths; no repository searches.",
+                )
+            for raw in files:
+                path = _res(cd / raw)
+                if path.parent == cd and path.name in C.S1_DESIGN_OUTPUTS:
+                    continue
+                if tl in _WRITE_TOOLS:
+                    return _deny(_G05, "S1 design may write only the two assigned deliverables.")
+                if path.parent == cd and path.name in C.S1_DESIGN_INPUTS:
+                    continue
+                if is_readonly_overflow_path(raw) and path.is_file():
+                    continue
+                if path == cd / "dispatches/s1_architect_prompt.md":
+                    continue
+                if not (path.is_relative_to(rr / "kb/data") and path.suffix == ".json"):
+                    return _deny(
+                        _G06,
+                        "S1 design: read the contract, recon, replay and KB only. Defer source to S2.",
+                    )
+        for p in files:
             if not (d := _check_path(p, is_write=tl in _WRITE_TOOLS, ctx=ctx)).allowed:
                 return d
         return _ALLOW
 
     nkeys = ("target_nodes", "nodes", "hosts", "node", "host")
     exp_nodes = [n for k in nkeys for n in _parse_nodes(targs.get(k))]
-    raw_cmd = targs.get("argv") or targs.get("command") or targs.get("cmd")
     segs = _split_segments(raw_cmd) if raw_cmd else []
-    if tl in _EXEC or segs or exp_nodes:
+    if tl in _LOCAL_EXEC | _REMOTE_EXEC or segs or exp_nodes:
         wd = targs.get("workdir") or targs.get("cwd")
         cwd = _res(str(wd)) if isinstance(wd, (str, Path)) and str(wd).strip() else None
         if not (sd := _inspect_segments(segs, cwd=cwd, ctx=ctx)).allowed:
             return sd
         ext = [_extract_nodes(seg) for seg in segs]
-        if tl in {"ssh", "remote_exec", "cluster_exec"} or exp_nodes or any(f for f, _ in ext):
+        if tl in _REMOTE_EXEC or exp_nodes or any(f for f, _ in ext):
             nodes = [*exp_nodes, *(n for _, ns in ext for n in ns)]
             if is_sub and (role == C.ROLE_IO_SCRIBE or tier == C.TIER_LIGHT):
                 return _deny(_G05, "Light/io_scribe role cannot connect to cluster nodes")

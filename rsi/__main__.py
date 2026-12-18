@@ -197,7 +197,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         raise C.GateError(_G01, f"Seed spec file not found: {seed}")
     from rsi.daemon import run_s0_freeze
 
-    res = run_s0_freeze(cdir, seed, seal)
+    res = run_s0_freeze(cdir, seed, seal, hardware_recon=args.hardware_recon)
     ls, inst = _load_loop_and_instance(cdir)
     if isinstance(res.get("loop_state"), dict):
         ls = res["loop_state"]
@@ -207,6 +207,8 @@ def _cmd_init(args: argparse.Namespace) -> int:
     st = str(ls.get("stage") or "S1_PREPARE")
     data = {"case_id": cid, "case_instance_id": inst, "stage": st, "seal_hmac_prefix": hp}
     data["case_spec_path"] = f"cases/{cid}/case_spec.json"
+    if args.hardware_recon:
+        data["hardware_candidates"] = res["hardware_candidates"]
     return _emit("init", data, "case initialized and sealed")
 
 
@@ -422,6 +424,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = _add("init", _cmd_init, "Initialize and seal a new RSI v3 case.", case=False)
     p.add_argument("case_id", nargs="?")
     p.add_argument("--spec")
+    p.add_argument(
+        "--hardware-recon",
+        type=Path,
+        help="Optional hardware calibration manifest with raw evidence.",
+    )
     p.add_argument("--schema", action="store_true")
     _add("run-daemon", _cmd_run_daemon, "Run the 5-stage autonomous case daemon.")
     _add("resume", _cmd_resume, "Verify HMAC seal, reconcile state, and clear stop.")
