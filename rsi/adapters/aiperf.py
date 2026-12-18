@@ -155,11 +155,10 @@ _RATIO_SET = frozenset((*_GROUPS["error_rate"], "http_req_connection_reused"))
 
 _IC = re.IGNORECASE
 _LOG_INT = r"\d(?:[\d,]*\d)?"
-_RE_W_START = re.compile(r"Phase\s+\S+\s+\(warmup\)\s+started", _IC)
-_RE_W_DONE = re.compile(
-    rf"Phase\s+\S+\s+\(warmup\)\s+complete\s*\|\s*completed=({_LOG_INT})\b", _IC
+_RE_PHASE = re.compile(
+    r"Phase\s+(\S+)\s+\((warmup|profiling)\)\s+(started|sending complete|complete)\b", _IC
 )
-_RE_P_START = re.compile(r"Phase\s+\S+\s+\(profiling\)\s+started", _IC)
+_RE_TARGET_REQUESTS = re.compile(rf"target:\s*({_LOG_INT})\s+requests?\b", _IC)
 _LOG_PATS = tuple(
     (re.compile(rf"\b(?:{'|'.join(alts)})=({_LOG_INT})\b"), key)
     for key, alts in _kv_toks(
@@ -374,6 +373,17 @@ def _normalize_layer(
     return merged_v, merged_u
 
 
+def _warmup_record(row: dict[str, Any]) -> bool:
+    return any(
+        layer.get("is_warmup") is True
+        or any(
+            "warmup" in str(layer.get(k, "")).lower()
+            for k in ("benchmark_phase", "phase_kind", "phase")
+        )
+        for layer in (*_iter_dict_layers(row), as_dict(row.get("metadata")))
+    )
+
+
 def _normalize_records(
     items: list[Any], inherited_units: dict[str, str]
 ) -> tuple[dict[str, float], dict[str, str]]:
@@ -384,7 +394,7 @@ def _normalize_records(
     sum_set = frozenset(_PER_REQ_SUM)
 
     for item in items:
-        if not isinstance(item, dict):
+        if not isinstance(item, dict) or _warmup_record(item):
             continue
         if _is_descriptor_row(item):
             name = str(item.get("metric") or item.get("name")).strip()
@@ -539,21 +549,33 @@ def _parse_aiperf_log(raw_dir: Path, allowed: frozenset[str] | None = None) -> d
         return tuple((0, int(t)) if t.isdigit() else (1, t.lower()) for t in parts if t)
 
     log: dict[str, Any] = {}
-    in_warm = in_prof = False
+    events = []
+    profiling = []
+    in_warm = False
     for _, path in sorted(found.items(), key=lambda kv: (_nat(kv[1].name), _nat(kv[0]))):
         for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
             low = line.lower()
-            if _RE_W_START.search(line):
-                in_warm = True
-            if m := _RE_W_DONE.search(line):
-                log["warmup_completed"] = log.get("warmup_completed", 0) + _log_int(m.group(1))
-            if _RE_P_START.search(line) or ("(profiling)" in low and "complete" in low):
-                in_warm, in_prof = False, True
+            if event := _RE_PHASE.search(line):
+                name, kind, state = event.groups()
+                in_warm = kind.lower() == "warmup"
+                if state.lower() != "sending complete":
+                    events.append((name, kind.lower(), state.lower()))
+                if not in_warm:
+                    ts = _parse_ts_seconds(line.partition(" - ")[0], None)
+                    profiling.append((name, state.lower(), ts))
+                if in_warm and (target := _RE_TARGET_REQUESTS.search(line)):
+                    log["warmup_target"] = _log_int(target.group(1))
+                if in_warm and state.lower() == "complete":
+                    req = _RE_SESS.split(line, maxsplit=1)[0]
+                    for pattern, key in _LOG_PATS:
+                        if match := pattern.search(req):
+                            field = key.replace("profiling_", "warmup_")
+                            log[field] = log.get(field, 0) + _log_int(match.group(1))
             if m := _RE_TCONC.search(line):
                 log.setdefault("concurrency", []).append((path.name, _log_int(m.group(1))))
             is_branch = "branchorchestrator" in low or "branch_orchestrator" in low
             skip = ("warmup" in low and "profiling" not in low) or is_branch
-            if (in_prof or "profiling" in low or not in_warm) and not skip:
+            if not in_warm and not skip:
                 req = _RE_SESS.split(line, maxsplit=1)[0]
                 for pat, key in _LOG_PATS:
                     if m := pat.search(req):
@@ -574,6 +596,24 @@ def _parse_aiperf_log(raw_dir: Path, allowed: frozenset[str] | None = None) -> d
                         log["profiling_in_flight"] = 0
             if "_finalize_and_process_results completed" in line or "All credits completed" in line:
                 log["is_complete"] = True
+    # Phase completion includes drain; only the sending barrier ends load generation.
+    match profiling:
+        case [(p, "started", start), (s, "sending complete", sent), (end, "complete", done)] if (
+            p == s == end
+        ):
+            if None not in (start, sent, done) and start < sent <= done:
+                log["profiling_send_s"] = sent - start
+    # An auto-generated phase is absent from input_config. Require the complete,
+    # ordered barrier, not just the presence of a warmup counter somewhere.
+    match events:
+        case [
+            (w, "warmup", "started"),
+            (w_end, "warmup", "complete"),
+            (p, "profiling", "started"),
+            (p_end, "profiling", "complete"),
+        ] if w == w_end and p == p_end:
+            if log.get("warmup_errors") == log.get("warmup_cancelled") == 0:
+                log["warmup_phase"] = w
     return log
 
 
@@ -737,18 +777,16 @@ def _extract_signals(
             else:
                 _scan({mn: item})
             continue
-        is_w = is_c = False
+        is_c = False
         for sub in _iter_dict_layers(item):
             rec_inc = rec_inc or sub.get("is_complete") is False
             rec_inv = rec_inv or sub.get("submission_valid") is False
             _scan(sub, is_rec=True)
-            ph = f"{sub.get('benchmark_phase', '')} {sub.get('phase', '')}".lower()
-            is_w = is_w or sub.get("is_warmup") is True or "warmup" in ph
             st = {str(sub.get(k, "")).strip().lower() for k in ("status", "finish_reason")}
             c_hit = sub.get("was_cancelled") is True or sub.get("cancelled") is True
             if c_hit or st & {"cancelled", "canceled"}:
                 was_canc = is_c = True
-        w_rows += int(is_w)
+        w_rows += int(_warmup_record(item))
         c_rows += int(is_c)
 
     warm, canc = max(warm, w_rows), max(canc, c_rows)
@@ -1269,7 +1307,7 @@ def parse_aiperf_export(
         if isinstance(rl := ly.get("records"), list):
             raw_recs.extend(it for it in rl if isinstance(it, dict))
     flag_layers = (*dict_layers, *aux_dicts)
-    records = [it for it in raw_recs if not _is_descriptor_row(it)]
+    records = [it for it in raw_recs if not _is_descriptor_row(it) and not _warmup_record(it)]
     aux_layers = [
         _normalize_layer({k: v for k, v in s.items() if k.strip().lower() in _REQ_SET}, {})
         for s in aux_dicts
@@ -1281,6 +1319,21 @@ def parse_aiperf_export(
     warmup, cancelled, was_canc, exit_if, sum_if, rec_if, rec_inc, rec_inv = _extract_signals(
         flag_layers, raw_recs, workload.get("phases", []), log
     )
+
+    # Cross-check the phase log against the separately exported warmup summary.
+    wm = as_dict(raw.get("warmup_metrics"))
+    native_phase = None
+    if (
+        warmup > 0
+        and warmup == log.get("warmup_completed")
+        and warmup == log.get("warmup_target", warmup)
+        and all(
+            _pri(as_dict(wm.get(key))) == warmup
+            for key in ("request_count", "completed_request_count")
+        )
+        and not any(is_warmup_phase(p) for p in workload.get("phases", ()))
+    ):
+        native_phase = log.get("warmup_phase")
 
     def _bflag(key: str, default: bool) -> bool:
         if any(s.get(key) is False for s in flag_layers):
@@ -1394,11 +1447,12 @@ def parse_aiperf_export(
                 ):
                     cb = True
     cli_cmd = as_dict(raw.get("run_info")).get("cli_command")
-    cli_unsafe = isinstance(cli_cmd, str) and "--unsafe-override" in cli_cmd
     sub_valid = (
-        False
-        if rec_inv
-        else _bflag("submission_valid", not (ic.get("unsafe_override") is True or cli_unsafe))
+        not rec_inv
+        and ic.get("unsafe_override") is not True
+        and not (isinstance(cli_cmd, str) and "--unsafe-override" in cli_cmd)
+        and not any(s.get("submission_invalid_reasons") for s in flag_layers)
+        and _bflag("submission_valid", native_phase is None)
     )
     tgt_s = _extract_target_duration_s(raw, dict_layers)
     if tgt_s is not None and duration_s < tgt_s * 0.95:
@@ -1449,6 +1503,8 @@ def parse_aiperf_export(
         duration_s=duration_s,
         concurrency=concurrency,
         warmup_request_count=warmup,
+        native_warmup_phase=native_phase,
+        profiling_send_s=log.get("profiling_send_s"),
         submission_valid=sub_valid,
         is_complete=is_complete,
         was_cancelled=was_canc,

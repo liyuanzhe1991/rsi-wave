@@ -334,7 +334,8 @@ def test_s1_reentry_uses_only_accepted_recon(tmp_path: Path, monkeypatch, first:
     assert advance() == S2_OPTIMIZE
     assert reports[-1]["reused_hardware"] == (snap["measurements"] if accepted else {})
     calls = [inv.task_id for inv in h.invocations]
-    assert calls.count("s1_profiler") == (1 if accepted else 3)
+    # A rejected report exhausts one bounded dispatch; reentry starts fresh.
+    assert calls.count("s1_profiler") == (1 if accepted else 1 + hooks.max_followups + 1)
     assert calls.count("s1_e2e_y0") == calls.count("s1_sizing") == 1
     assert len(h.s4_formal_runs) == len(read_jsonl(h.case_dir / "e2e_ledger.jsonl")) == 1
     assert not state_store.load_node_leases(h.case_dir)
@@ -681,6 +682,8 @@ def test_l3_cross_generation_dual_pointer_evolution(tmp_path: Path) -> None:
     for r_idx, (exp_champ, exp_trunk) in enumerate(
         zip(expected_champions, expected_trunks), start=1
     ):
+        # A completed run does not establish that the target architecture is ready.
+        assert read_json(harness.case_dir / "loop_state.json")["round_intent"] is None
         s2_out = asyncio.run(
             daemon.run_s2_wave(
                 harness.case_dir,
@@ -693,6 +696,7 @@ def test_l3_cross_generation_dual_pointer_evolution(tmp_path: Path) -> None:
             )
         )
         wm = read_json(s2_out.wave_manifest_path)
+        assert read_json(harness.case_dir / "loop_state.json")["round_intent"] == wm["round_intent"]
         if r_idx >= 2:
             # Architect autonomously selected previous round's working_trunk (80 -> 115), NOT blocked by positive-gain gate!
             assert wm["base_trunk"]["pointer_type"] == "working_trunk"
@@ -1165,7 +1169,8 @@ def test_l3_counter_evidence_and_brief_routing(tmp_path: Path) -> None:
     assert arch_r2.prompt_text is not None
     assert "kv_cache_fits_single_pool" in arch_r2.prompt_text
     assert "SIZING_MUST_BE_IGNORED" not in arch_r2.prompt_text
-    assert worker in _required_input_paths(arch_r2.envelope_path)
+    previous_review = harness.case_dir / "rounds/r1/attempt_1/wave_manifest.json"
+    assert {worker, previous_review} <= _required_input_paths(arch_r2.envelope_path)
     assert fake_sizing_dir / "worker_result.json" not in _required_input_paths(
         arch_r2.envelope_path
     )
@@ -1205,7 +1210,8 @@ def test_l3_counter_evidence_and_brief_routing(tmp_path: Path) -> None:
     assert "worker_result.json" in brief_text
 
     arch_r2_a2 = next(r for r in harness.invocations if r.task_id == "r2_a2_architect_plan")
-    assert {profiler, brief_path} <= _required_input_paths(arch_r2_a2.envelope_path)
+    last_review = harness.case_dir / "rounds/r2/attempt_1/wave_manifest.json"
+    assert {profiler, brief_path, last_review} <= _required_input_paths(arch_r2_a2.envelope_path)
     review = next(i for i in harness.invocations if i.task_id == "r2_a2_architect_review")
     assert '"counter_evidences": []' in review.prompt_text
 
@@ -1267,6 +1273,7 @@ def test_l3_s3_smoke_fail_routes_to_debug_fix_and_recovers(tmp_path: Path) -> No
     ls_mid = read_json(harness.case_dir / "loop_state.json")
     assert ls_mid["stage"] == S2_OPTIMIZE
     assert ls_mid["s2_mode"] == S2_MODE_DEBUG_FIX
+    assert ls_mid["round_intent"] is None
     assert ls_mid["current_round"] == 1
     assert ls_mid["current_attempt"] == 2
     assert ls_mid["active_failure_receipt"]["present"] is True
@@ -1629,6 +1636,40 @@ def test_l3_s4_crash_and_auditor_reject_route_to_debug_fix(
             assert ls_after["best_champion"]["commit"] == s3_commit
             assert ls_after["best_champion"]["tok_s_per_unit"] == pytest.approx(160.0, rel=1e-4)
             assert ls_after["active_failure_receipt"]["present"] is False
+
+
+def test_native_warmup_s4_recovery_keeps_original_measurement(tmp_path: Path) -> None:
+    h = FakeClusterHarness(tmp_path, case_id="native_recovery")
+    seed = h.build_seed_spec_file(duration_s=900)
+    spec = read_json(seed)
+    spec["benchmark"]["formal_window_spec"]["native_warmup_phase"] = "replay.warmup"
+    write_json(seed, spec)
+    daemon.run_s0_freeze(h.case_dir, seed, h.seal_root)
+    trial = {"warmup_request_count": 3, "native_warmup_phase": "replay.warmup", "duration_s": 900}
+    h.sizing_plans = [{"abba_export_kwargs": trial, "abba_a_export_kwargs": trial}]
+    hooks = h.make_daemon_hooks()
+    formal = hooks.formal_exec_fn
+
+    def interrupt_after_export(**kw: Any) -> Any:
+        assert kw["env"]["RSI_DISABLE_CLIENT_WARMUP"] == "0"
+        result = formal(**kw)
+        if kw["run_dir"].name == "s4_run":
+            raise _SimulatedInterrupt()
+        return result
+
+    hooks.formal_exec_fn = interrupt_after_export
+    with pytest.raises(_SimulatedInterrupt):
+        asyncio.run(
+            daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=4)
+        )
+    _restart_s4_daemon(h, hooks)
+    assert [r["is_y0"] for r in h.s4_formal_runs] == [True, False]
+    assert [t["arm"] for t in h.s3_trial_records] == list("ABBA")
+    assert [r["entry_type"] for r in read_jsonl(h.case_dir / "e2e_ledger.jsonl")] == [
+        "Y0_BASELINE",
+        "S4_FORMAL_PASS",
+    ]
+    assert read_json(h.case_dir / "node_leases.json") == {}
 
 
 @pytest.mark.parametrize(

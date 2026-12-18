@@ -823,6 +823,7 @@ def test_rev03_default_executor_live_cache_zero_and_no_fabricated_clean(tmp_path
             cleanup_cmd_template="true",
             duration_or_request_count=10,
         )
+        spec_b["benchmark"]["formal_window_spec"]["native_warmup_phase"] = "auto.prime"
         seed_b = tmp_path / "seed_b.json"
         seed_b.write_text(json.dumps(spec_b), encoding="utf-8")
         daemon.run_s0_freeze(case_dir_b, seed_b, seal_root)
@@ -838,10 +839,20 @@ def test_rev03_default_executor_live_cache_zero_and_no_fabricated_clean(tmp_path
         )
         raw_b = tmp_path / "synth_raw_b"
         write_aiperf_export(
-            raw_b, tok_s_per_unit=60.0, physical_device_count=8, concurrency=8, duration_s=12.0
+            raw_b,
+            tok_s_per_unit=60.0,
+            physical_device_count=8,
+            concurrency=8,
+            duration_s=12.0,
+            scenario=spec_b["benchmark"]["scenario"],
+            native_warmup_phase="auto.prime",
+            warmup_request_count=3,
         )
         bench_b.write_text(
-            f'#!/usr/bin/env bash\ncp -R {raw_b}/* "$RSI_CLIENT_RAW_DIR/"\n',
+            "#!/usr/bin/env bash\nset -eu\n"
+            'test "$RSI_DISABLE_CLIENT_WARMUP" = 0\n'
+            'test -s "$(dirname "$RSI_ENGINE_LOG_DIR")/pre_score_cache_zero.json"\n'
+            f'cp -R {raw_b}/* "$RSI_CLIENT_RAW_DIR/"\n',
             encoding="utf-8",
         )
         launch_b.chmod(0o755)
@@ -876,6 +887,7 @@ def test_rev03_default_executor_live_cache_zero_and_no_fabricated_clean(tmp_path
         )
         assert flushed["called"] is True
         assert v_res_b.passed is True, v_res_b.violations
+        assert v_res_b.metrics["warmup_request_count"] == 3
         assert v_res_b.physical_device_count == 8 and v_res_b.metrics["tok_s_per_unit"] == 60
         assert not ls_b.get("quarantined_nodes")
     finally:
@@ -1962,6 +1974,7 @@ def test_r2_01_real_devin_cli_flag_parser_accepts_initial_and_resume_argv(
         "p.add_argument('--prompt-file')\n"
         "p.add_argument('--config')\n"
         "p.add_argument('--permission-mode')\n"
+        "p.add_argument('--sandbox', action='store_true')\n"
         "p.add_argument('--respect-workspace-trust')\n"
         "p.add_argument('--model')\n"
         "p.add_argument('-p', '--print', nargs='?', const='')\n"
@@ -2009,6 +2022,10 @@ def test_r2_01_real_devin_cli_flag_parser_accepts_initial_and_resume_argv(
     assert "--profile" not in logged
     assert "--prompt" not in logged
     assert "--prompt-file" in logged and "-p" in logged
+    assert "--sandbox" in logged
+    config = json.loads(Path(logged[logged.index("--config") + 1]).read_text())
+    assert config["hooks"]["PreToolUse"]
+    assert config["permissions"]["allow"] == [f"Write({out_marker.resolve()})"]
     assert res.session_id == "", (
         "Unverified wrapper without host session ID must return empty session_id!"
     )

@@ -29,24 +29,18 @@
    - 在 `workload_replay.json` 中统一输出以下三组长度分布的 **`{p50, p90, p99, max}`** 分位数（单位：tokens）：
      - `input_len_quantiles`：原始输入序列总长度分布。
      - `output_len_quantiles`：目标输出生成长度分布。
-     - `uncached_miss_len_quantiles`：扣除块对齐前缀命中后的真实未命中计算长度分布。
+     - `uncached_miss_len_quantiles`：分别置于 `reference_cache` 与 `cold_cache_estimate` 内。前者按服务端计数，后者按块对齐估算。
    - 若指定 `--emit-replay-jsonl <path>`，则同步生成标准化的时间轴缩放回放请求序列。
 
 ---
 
-## 3. 离线无限缓存复用上界 vs 在线真实命中率边界说明
+## 3. 历史参考轨迹、冷缓存估算与本案实测
 
-`workload_replay.json` 中的 `block_aligned_prefix_hit_upper_bound` 与 `infinite_cache_reuse_upper_bound` 仅代表**离线静态分析的理论上界**，使用方（尤其是 `architect`、`sizing` 与评估报告）必须明确其与在线真实运行命中率的物理边界差异：
+`total_requests`、时间跨度、长度分布及回放序列只包含成功的计分请求，不含预热、取消或失败请求。两组统计均按输入 token 加权，不能平均每条请求的命中率。
 
-1. **离线无限缓存假设的理想化条件**：
-   - 离线 Trace 统计默认假设系统拥有**无限容量的前缀/KV 缓存池**且**无并发交错驱逐**（即历史出现过的所有前缀块均可永久驻留并在后续任意时刻被零损耗命中）。
-2. **在线真实运行中的物理折损因素**：
-   - **容量受限驱逐（LRU/LFU 等）**：真实服务设备的显存与主机内存 KV 缓存容量有限，热点前缀在长间隔后可能已被淘汰。
-   - **请求交错与批处理调度**：高并发下多条长请求同时处于解码阶段会挤占可用 KV 块配额，进一步压缩前缀缓存驻留窗口。
-   - **并发同时到达**：若多个共享相同前缀的请求在同一调度批次内并发到达，首包尚未完成预填充落盘前，后续同批请求可能无法复用其 KV 结果。
-3. **口径使用纪律**：
-   - `workload_replay.json` 的 `boundary_notes` 字段必须明确标注上述物理上界差异；**实际在线前缀缓存命中率必低于或等于 `infinite_cache_reuse_upper_bound`**。
-   - 严禁将离线无限缓存复用上界直接当作在线实测命中率写入性能预测模型或作为生效证明（`activation_proof`）。
+1. `reference_cache`：统计原始轨迹中成功的 `warmup_request_count`，但只对计分请求取服务端 `usage_prompt_tokens` 与 `usage_prompt_cache_read_tokens`（`unit=tokens`）。每条必须满足 `0 <= cached <= prompt`。`observed_requests` 表示有效计数对数。仅覆盖全部计分请求且分母大于零时报告 `hit_rate = sum(cached) / sum(prompt)`，否则为 `null`，不能把缺失当零。计数完整时输出 `input_tokens`、`hit_tokens`、`miss_tokens` 和逐请求 `prompt - cached` 的分位数。
+2. `cold_cache_estimate`：只将计分请求按轨迹顺序加入空的前缀树，不做预热或驱逐，按相同字段报告估算。优先用块哈希或 token ID；仅有会话标识与长度时只能推测同一会话的前缀延续，无法判断跨会话共享或改写。未提供可比前缀的请求不假设命中。旧字段 `infinite_cache_reuse_upper_bound` 与 `block_aligned_prefix_hit_upper_bound` 不再输出，估算不是物理上界。
+3. 两组数据都不代表本次部署。合同要求在客户端启动前清空缓存时，场景仍可在计分前执行已声明的原生预热；模型应考虑保留的 KV、并发、路由、容量、驱逐和窗口差异。本案命中率必须取自本案实际请求，不可用参考轨迹或冷缓存估算作为 `activation_proof`。
 
 ---
 

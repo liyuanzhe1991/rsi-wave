@@ -329,6 +329,8 @@ class NormalizedBenchExport(SerializableMixin):
     error_rate: float
     client_bottleneck_suspected: bool
     unit_map: dict[str, str] = field(default_factory=dict)
+    native_warmup_phase: str | None = field(default=None, kw_only=True)
+    profiling_send_s: float | None = field(default=None, kw_only=True)
     workload: dict[str, Any] = field(default_factory=dict)
 
 
@@ -381,9 +383,13 @@ DELIVERABLE_SCHEMAS: dict[str, dict[str, Any]] = {
             "schema_version": "str ('rsi.case_spec.v1')",
             "framework_version": "str ('v3')",
             "case_id": "str",
-            "target": "dict (engine_repo_url, base_commit, node_count, devices_per_node, physical_device_count, allowed_nodes)",
+            "target": (
+                "dict (engine_repo_url, base_commit, node_count, devices_per_node, physical_device_count, "
+                "allowed_nodes, optional max_devices_per_instance: int >0)"
+            ),
             "benchmark": (
-                "dict (tool, scenario, formal_window_spec [optional concurrency_levels: "
+                "dict (tool, scenario, formal_window_spec [optional zero_cache_required: bool, "
+                "native_warmup_phase: str (scenario-generated, before profiling), concurrency_levels: "
                 "non-empty list[int >0], workload: non-empty dict (e.g. datasets, endpoint_type, "
                 "fixed_schedule, extra_inputs, random_seed), streaming: bool, "
                 "token_count_source: 'server'|'client'], sla_tiers)"
@@ -427,7 +433,8 @@ DELIVERABLE_SCHEMAS: dict[str, dict[str, Any]] = {
             "detected_time_unit": "str ('s'|'ms'|'us'|'ns', optional; trace replay)",
             "normalized_duration_s": "float (>0, optional; trace replay)",
             "block_size": "int (>0, optional; trace replay)",
-            "infinite_cache_reuse_upper_bound": "float (0..1, optional; offline upper bound when trace available)",
+            "reference_cache": "dict (trace usage: warmup_request_count, observed_requests, hit_rate or null)",
+            "cold_cache_estimate": "dict (cold replay: input_tokens, hit_tokens, miss_tokens, hit_rate, uncached_miss_len_quantiles)",
             "generation_rule": "dict (optional; contract generation rule when no reference trace)",
         },
     },

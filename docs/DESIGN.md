@@ -43,7 +43,7 @@
 1. **减分支 = 减门禁 = 零死锁**
    将全系统收敛为严格线性的五阶段闭环：`S0_CONTRACT → S1_PREPARE → S2_OPTIMIZE → S3_INTEGRATE → S4_FORMAL`。取消一切旁路状态与多头回退边，全系统仅保留唯一一条异常回退链：`S3_INTEGRATE` 或 `S4_FORMAL` 任意环节失败时，按需经 `io_scribe` 提炼大体积异常日志（`<= 16KB` 明确报错由 Python `daemon` 直接透传）、`e2e` 签发 `failure_receipt.json`，直接回退至 `S2_OPTIMIZE`（`s2_mode = "DEBUG_FIX"`）。
 2. **契约与证据驱动收敛，废除硬卡时与硬重试上限**
-   不以卡时或重试数裁决技术方向。单个 Agent 每次派单默认执行预算 4 小时（`RSI_AGENT_TIMEOUT_S`，单位秒，非正值禁用），同一派单的空交付追问共享预算。S1 E2E 可在等待冲突租约时本地准备，从 Profiler 清场交接后开始计费；无冲突立即计时。静默时长仅供诊断，不作为任务失败的判据。单任务的推进、重测、搁置（写入 `shelved_hypotheses.json`）或跨波次接力，完全由 `architect` 依据 `worker_result.json`（含 `counter_evidence`）与真实门禁反馈自主裁决；仅由用户显式执行 `python3 -m rsi stop --case <case_id> --reason <text>`（触发 `G03_CASE_STOPPED_BY_USER`）或合同变更才能中止循环。
+   不以卡时或重试数裁决技术方向。单个 Agent 每次派单默认执行预算 4 小时（`RSI_AGENT_TIMEOUT_S`，单位秒，非正值禁用），同一派单的补交共享预算。S1 E2E 可在等待冲突租约时本地准备，从 Profiler 清场交接后开始计费；无冲突立即计时。静默时长仅供诊断，不作为任务失败的判据。单任务的推进、重测、搁置（写入 `shelved_hypotheses.json`）或跨波次接力，完全由 `architect` 依据 `worker_result.json`（含 `counter_evidence`）与真实门禁反馈自主裁决；仅由用户显式执行 `python3 -m rsi stop --case <case_id> --reason <text>`（触发 `G03_CASE_STOPPED_BY_USER`）或合同变更才能中止循环。
 3. **双指针分离：`best_champion` 与 `working_trunk`**
    在 `loop_state.json` 中显式维护两个独立演进指针：
    - **`best_champion`**：全自动保底存档指针。仅当 `S4_FORMAL` 完成零缓存正式窗口压测、通过 `auditor` 签章（`PASS`）、满足全部 SLA 且 `tok_s_per_unit` 严格优于历史最高成绩时，由微内核自动推进，确保历史最高有效成果永不丢失。
@@ -235,6 +235,10 @@ flowchart TB
 
 信封结构见 [项目准则第 2 节](../AGENTS.md)，由 [agent_runner.build_dispatch_envelope](../rsi/agent_runner.py) 生成。派单时列出本次已存在的输入、目标输出、相应字段与工具路径。核对交接以 `dispatches/<task_id>_prompt.md` 为准，不从任务名反推章节，也不假定接收人记得上次派单。
 
+默认以 `--permission-mode autonomous --sandbox` 非交互执行。文件工具的 `Write(...)` 仅按守卫允许的本次交付路径逐文件生成，执行时仍检查冻结、工作树、角色和节点归属。不得借宿主机控制套接字、改权限或绕开守卫。
+
+进程返回成功不等于交付。首轮与补交用同一验收条件、同一执行预算；调用工具次数只作记录。缺交付时只补原任务，零记忆角色每次新开，补交耗尽记 `EMPTY_EXIT_EXHAUSTED`。已有正式客户端调用或原件时仅能核验，不可重发；有效负向报告不是漏交。停机只取消未完成分支一次，等租约持有者收日志、清场并核实回执后退出。
+
 ---
 
 ## 第 4 章 · 五阶段（`S0_CONTRACT → S1_PREPARE → S2_OPTIMIZE → S3_INTEGRATE → S4_FORMAL`）内部时序、跨阶段交互协议与唯一异常回退链
@@ -288,11 +292,11 @@ stateDiagram-v2
   - **可运行与语义等价 `boot_fix` 路径**：若原装引擎仅因启动参数/环境适配无法直接拉起，`e2e` 实施最小语义等价 `boot_fix`（严禁夹带性能优化）并登记于 `y0_bundle/handoff_manifest.json`、交零记忆 `auditor` 签章核验；原装即使慢、未达目标 SLA，只要真实跑通仍是 `RUNNABLE`（微内核如实标注 `sla_satisfied: false`、`best_champion: null`）；探活通过后冻结 `cases/<case_id>/accuracy/frozen_base.jsonl`。
   - **原装不可运行（`NOT_RUNNABLE`）路径**：严禁把原装慢、客户端配置错误、未交卷或临时资源不可用当作 `NOT_RUNNABLE`；仅在原装确实无法运行并有客观证据时标为 `y0_status = "NOT_RUNNABLE"`（**不以 `0` 冒充测得零吞吐**）；此时 `accuracy/frozen_base.jsonl` 暂不生成，系统凭 `accuracy_subset_lock.json` 推进至 `S2_OPTIMIZE`（初始 `round_intent = "architecture_bringup"`），待首个可运行版本通过 `S4_FORMAL` 与 `auditor` 签章后再固化 `frozen_base.jsonl`。
 - **Step 1.3 架构首次建模（`s1_architect`）与正式 `Y0` 入账**：
-  - **`s1_architect`** 仅依赖 `cluster_model_recon.json` 与 `workload_replay.json`（无需等待 `Y0` 完赛），控制面按章节注入 `rsi/handbook/architect.md` 的 `## Common` + `## Design`，产出 `cases/<case_id>/s1_architecture.md`、`cases/<case_id>/shelved_hypotheses.json`。设计只用合同、勘察、负载与方法知识库，不读源码。独立推演 Prefill、Decode 并行与 Serving 组合，同口径建模和反证；到 S2 Plan 再对照实际代码与 Y0 复算。
-  - 当 `y0_status == "RUNNABLE"` 时，由纯 Python 零缓存协议（`RSI_DISABLE_CLIENT_WARMUP=1`，或在单次冷启动闭合合规经验真后采信）完成 `y0_run/` 并追加写入 `e2e_ledger.jsonl`（初始化 `working_trunk`，满足 SLA 且有完整精度证据时才初始化 `best_champion`）；当 `y0_status == "NOT_RUNNABLE"` 时记入 `y0_run/y0_record.json`（`best_champion = null`，`working_trunk = null`）。全部完备后（不要求 S1 存在 `sizing_model_state.json`）推进至 `S2_OPTIMIZE`（`s2_mode = "DEV_OPT"`）。
+  - **`s1_architect`** 读 `case_spec.json`、`cluster_model_recon.json` 与 `workload_replay.json`，不等 `Y0`。控制面注入 `rsi/handbook/architect.md` 的 `## Common` + `## Design`，产出 `cases/<case_id>/s1_architecture.md`、`cases/<case_id>/shelved_hypotheses.json`。逐候选由负载和模型结构推导工作量，按硬件映射估算端到端表现，对同一工作点逐项核对全部 SLA，并给出覆盖和排除依据。知识库辅助查漏；S1 不读源码，不按现有实现剪枝，到 S2 Plan 再对照所选提交与实测复算。
+  - 当 `y0_status == "RUNNABLE"` 时，由控制面按合同执行（或核验并采信同次冷启动的原件）完成 `y0_run/` 并追加写入 `e2e_ledger.jsonl`（初始化 `working_trunk`，满足 SLA 且有完整精度证据时才初始化 `best_champion`）；当 `y0_status == "NOT_RUNNABLE"` 时记入 `y0_run/y0_record.json`（`best_champion = null`，`working_trunk = null`）。全部完备后（不要求 S1 存在 `sizing_model_state.json`）推进至 `S2_OPTIMIZE`（`s2_mode = "DEV_OPT"`）。
 
 #### 阶段 2：`S2_OPTIMIZE`（`sizing_online` 与研发并行、架构师按章节排单评审与单一批准源）
-本阶段按轮次目录 `cases/<case_id>/rounds/r{N}/attempt_{M}/` 组织运行，`s2_mode` 仅有两个合法值：`"DEV_OPT"`（常规优化/架构演进）或 `"DEBUG_FIX"`（来自 `S3_INTEGRATE`/`S4_FORMAL` 的异常回退修复）；`round_intent` 仅有两个合法值：`"architecture_bringup"` 或 `"perf_optimization"`。
+本阶段按轮次目录 `cases/<case_id>/rounds/r{N}/attempt_{M}/` 组织运行，`s2_mode` 仅有两个合法值：`"DEV_OPT"`（常规优化/架构演进）或 `"DEBUG_FIX"`（来自 `S3_INTEGRATE`/`S4_FORMAL` 的异常回退修复）；`round_intent` 表示工单意图，排单时只选 `architecture_bringup` 或 `perf_optimization`。尚未确定时为 `null`，不能因原装可运行或上轮完赛而推定进入调优。
 
 - **Step 2.1 启动每轮并行 `sizing_online`（`rsi/sizing.py` `RoundSizing`）**：
   - 每个 `round_id` 在排单之前最多启动一次逻辑调优运行 `r{r}_a{a}_sizing_online`，由 `rsi.sizing.sizing_inputs` 汇总合同、勘察、分布、账本、有效 `Y0`、适用的已发布模型、全部已核验单压与前轮推荐/ABBA-Sweep 试次及同点带符号残差（每条试次只校准一次）。
@@ -300,13 +304,13 @@ stateDiagram-v2
   - 候选结果写入 `rounds/r{N}/attempt_{M}/sizing_model_state.json`，由控制面核验 case、递增版本与内容后原子发布至 `cases/<case_id>/sizing_model_state.json`（旧版本、超时或失败不得覆盖有效发布版本）；其中可选的 P/D 单压参考建议不是排单或审批前提。
 - **Step 2.2 按需轮次上下文提炼与架构师按章节排单（`architect`）**：
   - 若上轮结果或报错精简（`<= 16KB`），Python `daemon.py` 直接内联拼入 `dispatches/<task_id>_prompt.md`；仅当存在大体积原始日志或多目录长文需要提纯时，才由控制面按需拉起 `io_scribe` 产出 `round_context_brief.md`。
-  - 控制面按任务仅向 `architect` 注入 `rsi/handbook/architect.md` 的 `## Common` 与对应章节（`## Plan` 或 `### DEBUG_FIX`）。`architect` 全权指定 `base_trunk` 与 `round_intent`（强耦合改动合卡交单个 `worker` 多节点闭环），产出 `rounds/r{N}/attempt_{M}/wave_manifest.json`（排单不等待本轮 `sizing_online` 完成）。
+  - 控制面按任务仅向 `architect` 注入 `rsi/handbook/architect.md` 的 `## Common` 与对应章节（`## Plan` 或 `### DEBUG_FIX`）。`architect` 选定 `base_trunk`，按目标路径的实际就绪证据确定 `round_intent`。缺少必要能力或验证时先搭建；目标路径已贯通、正确且有可比基准才调优。同批任务不保证串行，不能独立验收的改动合卡。产出 `rounds/r{N}/attempt_{M}/wave_manifest.json`（排单不等待本轮 `sizing_online` 完成）。
 - **Step 2.3 波次调度、隔离执行与单点核验（`wave_scheduler` + `worker` / `profiler`）**：
   - `rsi/wave_scheduler.py` 为每个 `task_id` 分配独占节点租约 `RSI_ALLOWED_NODES`（`worker` 另分隔离工作树 `cases/<case_id>/wt_<task_id>/`）并发执行；`worker` 自调编译/实现/OOM，核验 `activation_proof`（`G13`）与（`pixelwise_exact: false` 时）`accuracy_min.jsonl`（`G14`，支持 `NOT_RUNNABLE` 首轮对照客观标准答案）；提前技术失败允许提交 `status: "FAIL"` 的完整负向报告与 `counter_evidence`（严禁虚构指标），`profiler` 仅做只读标定与剖析、绝不进入 `S3`。
   - 产出 `module_runs/<task_id>/{worker_result.json, launch_delta.json, client_raw/, accuracy_min.jsonl, engine_logs/}`，由微内核核验 `verify-bundle --mode module_bench`（**`worker` 自评 `PASS` 不授予合流资格**）。
 - **Step 2.4 架构师按章节评审与逐任务单一批准源**：
-  - 控制面注入 `## Common` + `## Review`，`architect` 审阅已核验波次结果与 `counter_evidence`（不等待在途 `sizing_online`），在 `wave_manifest.json` 为每个任务明确写下终态（`APPROVED_FOR_S3` / `SHELVED` 等）并同步备忘至 `shelved_hypotheses.json`。
-  - `verifier.resolve_approved_task_ids` 以 `wave_manifest.json` 逐任务终态为**唯一批准真源**（仅允许已核验通过的 `worker` 获批，`profiler` 与未核验/失败任务永不可获批；`shelved_hypotheses.json` 仅作跨轮架构备忘，绝不覆盖显式 `APPROVED_FOR_S3`），确认合流集合后 `daemon.py` 立即推进至 `S3_INTEGRATE`。
+  - 控制面注入 `## Common` + `## Review`，`architect` 审阅已核验结果与 `counter_evidence`（不等待在途 `sizing_online`），在 `wave_manifest.json` 逐任务给出终态与依据。任务未合流不等于长期假设失效。
+  - `verifier.resolve_approved_task_ids` 以 `wave_manifest.json` 逐任务终态为**唯一批准真源**（仅允许已核验通过的 `worker` 获批，`profiler` 与未核验/失败任务永不可获批；`shelved_hypotheses.json` 仅作跨轮架构备忘，绝不覆盖显式 `APPROVED_FOR_S3`），有获批任务才进入 `S3_INTEGRATE`；否则保留评审结果，回到同轮下一次排单。
 
 #### 阶段 3：`S3_INTEGRATE`（合流验证 → 针对实际合流版本预判 → E2E 独立原件实测 → Python 核验锁点）
 - **Step 3.1 合流组装、`activation_proof` 集成复核与完整题库精度（`e2e`）**：
@@ -330,9 +334,9 @@ stateDiagram-v2
 - **Step 4.1 纯 Python 复用锁点执行 6 步零缓存正式压测（`daemon.py`）**：
   本步骤完全由 `rsi/daemon.py` 以纯 Python 确定性代码直接复用 `s3_bundle/handoff_manifest.json` 的唯一锁定运行点执行，严禁任何 Agent 干预压测参数或窗口（`S4` 也不借用 `S3` `e2e` 会话）：
   1. **契约与包指纹预检**：校验 `s3_bundle/handoff_manifest.json` 绑定的 40 位 `commit_c`、唯一锁定运行点与脚本 SHA-256 未被篡改。
-  2. **清理服务端缓存与禁用客户端预热**：注入 `RSI_DISABLE_CLIENT_WARMUP=1` 与 `RSI_HEALTH_ENDPOINTS_FILE`，实测清零并落盘 `s4_run/pre_score_cache_zero.json`。
-  3. **拉起受控引擎实例**：执行 `s3_bundle/engine_launch.sh`，日志实时落盘至 `s4_run/engine_logs/`，记录 `s4_run/meta_and_git.json`。
-  4. **正式计分窗压测**：严格按合同正式窗口与唯一锁点执行清单指定的压测脚本，记录 `s4_run/run_invocation.json` 与 `s4_run/client_raw/`。
+  2. **拉起受控引擎实例**：执行 `s3_bundle/engine_launch.sh`，记录 `s4_run/meta_and_git.json` 与 `s4_run/engine_logs/`，读取 `RSI_HEALTH_ENDPOINTS_FILE`。
+  3. **客户端启动前清零**：按合同逐实例核验服务端缓存，保留 `s4_run/pre_score_cache_zero.json`，失败不发压。
+  4. **按合同发压**：先记录 `s4_run/run_invocation.json`，再启动唯一锁点的客户端。仅允许场景自动执行合同指定的 `native_warmup_phase`；保留预热缓存，只计随后 `profiling` 阶段，原件归档至 `s4_run/client_raw/`。
   5. **回收日志与跑后清场**：先完整拉回 `engine_logs/`，再按 `--run-tag` 清理并验设备归零（否则触发 `G12_POSTRUN_DEVICE_NOT_IDLE`）。
   6. **正式包离线重算核验并进入 `AWAITING_AUDIT`**：调用 `adapters/aiperf.py` 与 `verify-bundle --mode formal_e2e` 校验正式契约真实性（仅核验窗口、零缓存、四重排空、单位归一化与完整物理设备分母，违规则触发 `G15`；**绝不因吞吐高低或无正收益拦截**），通过后将运行态置为 `AWAITING_AUDIT`（**尚未写入 `e2e_ledger.jsonl`！**）。
 - **Step 4.2 零记忆 `auditor` 独立盲审签章（先审后记账）**：
@@ -360,7 +364,7 @@ stateDiagram-v2
 
 ### 5.1 案例、执行与恢复
 
-- `case_spec.json`：S0 校验并密封。`target` 是可用资源上限，不是每次测量的计分分母。`benchmark.formal_window_spec` 规定正式窗口、负载和合法并发；`acceptance_policy.sizing_abba_error_tolerance_pct` 只控制同点预测误差回退，不降低原件要求。
+- `case_spec.json`：S0 校验并密封。`target.physical_device_count` 是授权总量，非计分分母。可选正整数 `target.max_devices_per_instance` 限制单个模型实例协同执行的物理设备数，独立副本分别核算，无全局默认值。S0 验证字段，设计和执行按设备映射核对；不能用租约节点数或整池占用推断单实例规模。`benchmark.formal_window_spec` 规定正式窗口、负载和合法并发；`acceptance_policy.sizing_abba_error_tolerance_pct` 只控制同点预测误差回退，不降低原件要求。
 - `loop_state.json`：控制面维护当前阶段、轮次、尝试、双指针与 `active_agent_sessions`。`formal_run_in_flight` 记录在途正式窗口；已有完整原件而未签章的 S4 保持 `AWAITING_AUDIT`，不重测。会话范围见 7.1。
 - `frozen_attempt_contracts` 由控制面按 `paths.attempt_key` 保存。补测、正式前后复核和下轮 Sizing 读取同次冻结的对照提交、精度依据、推荐、试次与清单摘要。不能用后来的 `working_trunk` 或新基线反评旧尝试。
 
@@ -407,7 +411,7 @@ Y0 正常结算和恢复都按锁题逐题计分；无精度证据时不伪造�
 | `RSI_RUN_ID` | `daemon.py` / `wave_scheduler.py` | `engine_launch.sh` / `client_bench.sh` / `verifier.py` | 本次运行的全局唯一追踪 ID |
 | `RSI_ENGINE_LOG_DIR` | `daemon.py` / `wave_scheduler.py` | `engine_launch.sh` / `verifier.py` | 引擎日志唯一落盘目录绝对路径 |
 | `RSI_CLIENT_RAW_DIR` | `daemon.py` / `wave_scheduler.py` | `client_bench.sh` / `rsi/adapters/aiperf.py` | 客户端原始压测导出唯一落盘目录绝对路径 |
-| `RSI_DISABLE_CLIENT_WARMUP` | `daemon.py`（`S1` `Y0` 与 `S4_FORMAL` 强制设为 `1`） | `client_bench.sh` / `verifier.py` | 是否禁用客户端预热（`"1"` 强制零预热零缓存；`"0"` 允许常规探测预热） |
+| `RSI_DISABLE_CLIENT_WARMUP` | `daemon.py` | `client_bench.sh` / `verifier.py` | 正式运行默认 `1`（禁预热），声明 `native_warmup_phase` 时为 `0`（仅允许场景自身预热）；与客户端启动前清零分开核验 |
 
 ---
 
@@ -463,17 +467,19 @@ python3 -m rsi verify-bundle --case <case_id> --mode <mode> --dir <run_dir>
 
 ### 7.2 架构师的分章节派单
 
-`daemon` 在调用位置传入 `architect_section`，`agent_runner` 从同一份 [架构师任务书](../rsi/handbook/architect.md) 注入 `Common` 与一个专项章节。章节隔离不切断模型会话、架构知识或实验证据。
+`daemon` 在调用位置传入 `architect_section`，`agent_runner` 从同一份 [架构师任务书](../rsi/handbook/architect.md) 注入 `Common` 与一个专项章节。知识库导航只给原则与索引，不固定技术专题。章节隔离不切断模型会话、架构知识或实验证据。
 
 | 任务 | 专项章节 | 依据与决定 |
 |---|---|---|
 | S1 设计 | `design` | 仅合同、勘察、负载分布和知识库；禁止读实现，不等待 Y0 |
 | S1 异常裁决 | `y0_escalation` | 按已调用窗口与修复证据裁决，不再压测 |
-| S2 排单 | `plan` | 读选定提交源码，用实际 workload 和现有测量复核 S1 候选与遗漏，确定工单及判据；不等候 Sizing |
-| S2 故障修复 | `debug_fix` | 只针对失败回执安排最小修复 |
+| S2 排单 | `plan` | 读选定提交，对照目标与已验证能力，先搭建后调优；不等候 Sizing |
+| S2 故障修复 | `debug_fix` | 限定在失败回执所指问题，按原件安排修复或区分原因的对照，不自行改线 |
 | S2 评审 | `review` | 对照冻结工单和实测，分别判断是否合流、下一步工程动作和架构去留 |
 
-排单与评审共享合同、公开架构、账本与历史反证。评审不能事后修改工单判据。只有逐任务 `status` 决定批准集合，不另设批准列表，也不把工程失败自动记为架构证伪。
+架构师可以设计引擎重构，改码和验证由 `worker` 在隔离工作树完成。排单与评审共享合同、公开架构、账本与历史反证。评审不能事后修改工单判据；只有逐任务 `status` 决定批准集合。
+
+架构师不在 S3 现场改线。S3 失败后按 `failure_receipt.json` 回到 S2 定向修复，正常完赛后按账本定位同次合流与正式原件。评审先判断任务是否可合流，再按[架构师任务书](../rsi/handbook/architect.md)独立判断路线。可修复或不影响决策的问题不换线；证据不足就明确补证与判据；独立证明目标不可行，或已排除实现干扰且结构性代价足以稳定改变决策时，必须当次更新公开目标，由后续排单落实。
 
 ---
 
@@ -579,7 +585,7 @@ python3 -m rsi verify-bundle --case <case_id> --mode <mode> --dir <run_dir>
 
 #### 工具 3：`tools/replay_aiperf_trace.py`
 
-- **用途**：通用离线流量轨迹（Trace）分析与受控回放生成器。在 `S1_PREPARE` 阶段产出 `cases/<case_id>/workload_replay.json`，提供时间单位校验、前缀缓存块对齐（Block-aligned）、输入/输出/未命中长度分位数统计，以及“条件无限缓存复用上界”与真实运行命中率的物理边界说明。
+- **用途**：通用离线流量轨迹（Trace）分析与受控回放生成器。在 `S1_PREPARE` 阶段产出 `cases/<case_id>/workload_replay.json`，提供时间单位校验、前缀缓存块对齐（Block-aligned）、输入/输出/未命中长度分位数统计，分别报告历史计分请求的缓存观测与从空缓存开始的离线估算。
 - **完整 CLI 参数**：
   - `--trace <path>`：原始轨迹 JSONL 文件路径。
   - `--time-unit <ms|us|s|ns|auto>`：时间轴物理单位（`auto` 时必须从每条记录或文件头 `unit` 字段显式读取，缺失则失败）。
@@ -592,7 +598,7 @@ python3 -m rsi verify-bundle --case <case_id> --mode <mode> --dir <run_dir>
 - **输入文件格式**：
   - `--trace` JSONL：`{"request_id": "<str>", "arrival_offset": <float>, "unit": "<ms|us|s|ns>", "input_tokens": <int>, "prompt_token_ids": [<int>], "output_tokens": <int>, "session_id": "<str|null>"}`。
 - **输出文件精确字段（`workload_replay.json`）**：
-  - `schema_version` (`str`)、`source_trace_sha256` (`str`)、`detected_time_unit` (`str`)、`normalized_duration_s` (`float`)、`block_size` (`int`)、`total_requests` (`int`)、`input_len_quantiles` (`{p50, p90, p99, max}`)、`output_len_quantiles` (`{p50, p90, p99, max}`)、`uncached_miss_len_quantiles` (`{p50, p90, p99, max}`)、`block_aligned_prefix_hit_upper_bound` (`float`)、`infinite_cache_reuse_upper_bound` (`float`)、`boundary_notes` (`str`，明确标注无限缓存假设与真实容量受限驱逐命中率的物理上界差异)。
+  - `schema_version` (`str`)、`source_trace_sha256` (`str`)、`detected_time_unit` (`str`)、`normalized_duration_s` (`float`)、`block_size` (`int`)、`total_requests` (`int`)、`input_len_quantiles` (`{p50, p90, p99, max}`)、`output_len_quantiles` (`{p50, p90, p99, max}`)、`reference_cache`（历史服务端观测与覆盖率）、`cold_cache_estimate`（空缓存条件估算）、`boundary_notes`（口径和假设）。
 - **异常退出作用域清理保证**：
   - 全程以只读方式流式读取 `--trace`，所有输出先写入 `<path>.<run_tag>.tmp`，完结后原子 `os.replace`；异常中断时清理 `.tmp` 残片，绝不污染原 Trace 或目标文件。
 
@@ -637,9 +643,9 @@ python3 -m rsi verify-bundle --case <case_id> --mode <mode> --dir <run_dir>
 5. **`is_complete / was_cancelled / cancelled_request_count / PhaseRunner in_flight` 四重完赛排空核对**
    - 明确“进程退出码为 0”不等于“压测完整无截断”。
    - 所有正式成绩入账前必须同时满足四重核对：`is_complete == true`、`was_cancelled == false`、`cancelled_request_count == 0`、`PhaseRunner.in_flight == 0`。任一条件不满足，均视为截断或未排空残包，禁止参与吞吐/延迟对比。
-6. **正式零缓存起跑时配合 `RSI_DISABLE_CLIENT_WARMUP=1` 关闭客户端内置预热防污染清零证据**
-   - 若服务端已在正式计分前完成前缀缓存/KV 缓存清零并生成 `pre_score_cache_zero.json`，客户端若保留默认的内置 warmup 请求，会在计时窗开启前再次写入缓存，直接污染零缓存起跑基线并使清零证据失效。
-   - 强制规定：凡合同声明“零缓存起跑”的正式压测，控制面必须注入环境变量 `RSI_DISABLE_CLIENT_WARMUP=1`，且 `client_bench.sh` 必须严格关闭客户端预热（具体参数写法见 `docs/tools/aiperf.md` 第 6 节）；`verifier` 核对导出配置与 `pre_score_cache_zero.json` 的一致性，违者触发 `G15_FORMAL_CONTRACT_VIOLATION`。
+6. **缓存清零与计分边界**
+   - `zero_cache_required` 约束客户端启动前。`benchmark.formal_window_spec.native_warmup_phase` 是运行时生成的预热阶段名，不能另传手工预热参数。`Y0`、`S4` 与该场景的每次 `S3` 试次都核对启动回执、阶段顺序、请求数和完整计分配置。普通开发窗仍可短测。
+   - 客户端命令、阶段日志和回执位置见 `docs/tools/aiperf.md` 第 6 节。
 7. **流式服务端分词（`--streaming --use-server-token-count`）与发压端自身 CPU 瓶颈自检**
    - 流式场景必须启用 `--streaming --use-server-token-count`，以服务端返回的精确 usage token 数为准，避免客户端本地 tokenizer 偏差或 SSE 分片延迟估算失真。
    - 规定发压端自检指标：采集发压宿主机 CPU 利用率、事件循环延迟与客户端发送队列积压；当发压端 CPU 饱和或发送间隔抖动超阈值时，标注 `CLIENT_BOTTLENECK_SUSPECTED`，禁止将发压端瓶颈误判为服务端吞吐上限。
@@ -658,7 +664,7 @@ python3 -m rsi verify-bundle --case <case_id> --mode <mode> --dir <run_dir>
 `docs/tools/trace_replay.md` 规范轨迹分析与回放工具的通用协议：
 1. **轨迹时间单位核验**：强制解析并校验每条记录的时间戳物理单位（`ms`/`us`/`s`/`ns`），禁止静默按单一单位硬算。
 2. **块大小对齐与长度分位数**：按目标系统缓存块粒度（`block_size`）对齐前缀序列，统一输出输入长度、目标输出长度及未命中残余长度（`uncached_miss_len`）的 `p50 / p90 / p99 / max` 分位数至 `workload_replay.json`。
-3. **条件无限缓存复用上界 vs 真实运行命中率边界说明**：明确指出离线 Trace 统计给出的仅是“无限 KV 容量假设下的前缀复用理论上界”，真实多并发运行中受限于显存/内存容量驱逐与请求交错时序，实际前缀命中率必低于该上界；禁止将离线理论上界直接当作在线实测命中率。
+3. **缓存命中率口径**：计分请求的历史服务端缓存计数须完整，缺失时不报命中率。冷缓存离线估算排除预热，缺少块哈希或 token ID 时按会话长度推断。两者都不是本次部署的实测或物理上限。
 
 #### 8.2.4 `docs/tools/cluster_exec.md` 通用说明架构
 
@@ -683,7 +689,7 @@ python3 -m rsi verify-bundle --case <case_id> --mode <mode> --dir <run_dir>
 | 3 | 公共接口设计或任务拆解错误 | `architect` 调整接口契约与任务卡。 |
 | 4 | 合流冲突、目标能力未生效 | `e2e` 定位并生成 `failure_receipt.json`，`architect` 在 `DEBUG_FIX` 安排修复。 |
 | 5 | Agent 无有效产出退出 | Python `agent_runner` 自动 `-r` 接续或重新派发（超上限后反馈 `architect` 重派或搁置）。 |
-| 6 | 非必要任务失败 | `architect` 决定是否搁置入 `shelved_hypotheses.json`，其余健康任务继续推进。 |
+| 6 | 非必要任务失败 | `architect` 评审该任务，其他可独立验收的任务继续推进；跨轮假设另行判断。 |
 
 #### 9.1.2 运行期恢复
 
@@ -723,7 +729,7 @@ S3/S4 确认失败时统一经 `route_failure_to_debug_fix` 回到本轮下一�
 | 12 | `G12_POSTRUN_DEVICE_NOT_IDLE` | `wave_scheduler.verify_node_clean_or_quarantine()` | 运行结束 `finally` 清理后，节点加速设备仍存在 `mem_used_mib > 0`、残留进程或硬件异常告警。 | 立即将异常节点标为 `QUARANTINED` 隔离，禁止后续任务调度至该节点，健康节点继续。 |
 | 13 | `G13_ACTIVATION_PROOF_UNMET` | `verifier.verify_activation_proof()` | 优化改动声明启用新路径，但实测探针计数为 `0` 或检测到静默回退（fallback）至旧实现路径（即使吞吐/精度全绿）。 | 硬拦截准入，由 `io_scribe + e2e` 生成 `failure_receipt.json` 回退 `S2_OPTIMIZE (DEBUG_FIX)`。 |
 | 14 | `G14_ACCURACY_OR_TAU_FAILED` | `verifier.verify_accuracy_gates()` | 非 `pixelwise_exact` 改动缺失 `accuracy_min.jsonl`；当 `frozen_base.jsonl` 已存在时做配对精度校验（主集 `< base * 0.98`、长文净少对 `> max(2, 3%)`、新增 `zlib` 复读 `> max(3, 0.3%)`、总占比 `>= 1%`、或关闭 `ignore_eos` 自然 $\tau$ 缺失/退化）；当 `y0_status == "NOT_RUNNABLE"` 尚无 `frozen_base.jsonl` 时，首个可运行版本直接对照 `accuracy_subset_lock.json` 客观标准答案（Gold Labels）、最小解码长度与 `zlib` 复读率上限校验（消除循环依赖）。 | 硬拦截合流或入账，生成 `failure_receipt.json` 回退 `S2_OPTIMIZE (DEBUG_FIX)`；若为 `NOT_RUNNABLE` 首轮且通过，在 `S4_FORMAL` 经 `auditor` 验真后固化为 `frozen_base.jsonl`。 |
-| 15 | `G15_FORMAL_CONTRACT_VIOLATION` | `verifier.verify_formal_contract()` | 仅拦截正式压测契约真实性违规：缺失 `unit` 元数据；未满足四重排空（`is_complete`/`was_cancelled`/`cancelled_request_count`/`in_flight`）；正式窗口 `submission_valid=false`（且非用户确认短窗）；零缓存起跑未关闭客户端预热（见 `docs/tools/aiperf.md` 第 6 节）或 `pre_score_cache_zero.json` 非零；物理设备分母缩减；或错位并发强行比对。**不设“保守增益不足 0.5% 或无正收益拦截入账”的限制——凡合规完赛的真实测量结果不论吞吐高低 100% 如实写入 `e2e_ledger.jsonl`。** | 拒绝入账；若为正式阶段则生成 `failure_receipt.json` 回退 `S2_OPTIMIZE (DEBUG_FIX)`。 |
+| 15 | `G15_FORMAL_CONTRACT_VIOLATION` | `verifier.verify_formal_contract()` | 仅拦截正式压测契约真实性违规：缺失 `unit` 元数据；未满足四重排空（`is_complete`/`was_cancelled`/`cancelled_request_count`/`in_flight`）；正式窗口 `submission_valid=false`（且非用户确认短窗）；预热与场景合同不符（见 `docs/tools/aiperf.md` 第 6 节）或 `pre_score_cache_zero.json` 非零；物理设备分母缩减；或错位并发强行比对。**不设“保守增益不足 0.5% 或无正收益拦截入账”的限制——凡合规完赛的真实测量结果不论吞吐高低 100% 如实写入 `e2e_ledger.jsonl`。** | 拒绝入账；若为正式阶段则生成 `failure_receipt.json` 回退 `S2_OPTIMIZE (DEBUG_FIX)`。 |
 | 16 | `G16_AUDITOR_REJECTED` | `verifier.verify_audit_and_commit_binding()` | 发生在 `S4_FORMAL` 正式压测完赛后（无 `permit` 令牌概念）：一次性 `.audit_tokens.json` 口令缺失/重放、`s4_run/meta_and_git.json` 与 `s4_run/audit_receipt.json` 绑定的 40 位 `commit_c` 不一致，或零记忆 `auditor` 通过 `python3 -m rsi audit-sign --verdict REJECT` 拒签（如检出代码跳过层、截断作弊或伪造原件）。 | 拒绝将该版本采信为有效 `working_trunk` / `best_champion`，生成 `failure_receipt.json` 回退 `S2_OPTIMIZE (DEBUG_FIX)`。 |
 
 ---
@@ -740,7 +746,7 @@ S3/S4 确认失败时统一经 `route_failure_to_debug_fix` 回到本轮下一�
 
 1. **面板 ①：五阶段与 `DEV_OPT / DEBUG_FIX` 状态条**
    - 顶部横向展示 `S0_CONTRACT → S1_PREPARE → S2_OPTIMIZE → S3_INTEGRATE → S4_FORMAL` 主状态机进度条。
-   - 在 `S2_OPTIMIZE` 与回退环路中，高亮显示当前子模式徽章 `s2_mode`（`DEV_OPT` 或 `DEBUG_FIX`）及 `round_intent`（`architecture_bringup` 或 `perf_optimization`），并展示当前轮次 `round_id`、尝试序号 `attempt_id` 与当前 `commit_c` 短哈希。
+   - 在 `S2_OPTIMIZE` 与回退环路中，显示当前子模式 `s2_mode`、轮次 `round_id`、尝试序号 `attempt_id` 与当前 `commit_c` 短哈希。仅在已确定时显示 `round_intent` 徽章；值为 `null` 时隐藏，不沿用上次意图。
 2. **面板 ②：双指针对比卡（`best_champion` vs `working_trunk`）**
    - 并排对比两个独立演进指针，彻底解决“跨代架构切换初期性能暂时低于老架构冠军”导致的误判：
      - **`best_champion`**：历史已通过 `S4_FORMAL` 完整门禁与 `auditor` 签章的最高性能存档（记录 `commit`、`round_id`、`arch_label`、各自最优点并发 `optimal_concurrency`、单设备吞吐 `tok_s_per_unit` 与理论上限余量百分比）。
@@ -766,7 +772,7 @@ S3/S4 确认失败时统一经 `route_failure_to_debug_fix` 回到本轮下一�
   "updated_at": "<ISO-8601>",
   "stage": "S0_CONTRACT | S1_PREPARE | S2_OPTIMIZE | S3_INTEGRATE | S4_FORMAL",
   "s2_mode": "DEV_OPT | DEBUG_FIX",
-  "round_intent": "architecture_bringup | perf_optimization",
+  "round_intent": "architecture_bringup | perf_optimization | null",
   "round_id": 0,
   "attempt_id": 1,
   "commit_c": "<40-char-sha1>",
@@ -840,7 +846,7 @@ S3/S4 确认失败时统一经 `route_failure_to_debug_fix` 回到本轮下一�
 `8795` 端口用于展示 7 个专职角色协同的实时会话时间轴与资源消耗分布，适配如下：
 1. **三档并发泳道（Swimlanes）**：按 `heavy`（`architect` / `sizing` / `auditor`）、`medium`（`profiler` / `worker` / `e2e`）与 `light`（`io_scribe`）三条独立时间轴车道分组渲染，直观暴露是否存在高档模型被低价值搬运任务占用的异常。
 2. **上下文水位与阈值预警**：每个会话节点条实时显示当前已用上下文 Token 数及占比水位（如 `< 300k` 绿区、`300k–450k` 黄区、`>= 450k` 红区交接提示）。
-3. **耗时与事件关联**：标注每次会话的起止时间、空工具自动补续（`resume`）标记以及关联的 `task_id` / `round_id` / `attempt_id`，便于定位长尾阻塞会话。
+3. **耗时与事件关联**：标注每次会话的起止时间、未交付时的补续标记以及关联的 `task_id` / `round_id` / `attempt_id`，便于定位长尾阻塞会话。
 
 ---
 
@@ -892,7 +898,7 @@ S3/S4 确认失败时统一经 `route_failure_to_debug_fix` 回到本轮下一�
 | `TC-13` | `test_l2_hooks_block_out_of_pool_node_and_nested_agent` | 1) 令 `RSI_ALLOWED_NODES="node-a,node-b"`，模拟命令访问 `"node-c"`；<br>2) 模拟子 Agent 尝试调用派单工具拉起二级子 Agent。 | 分别调用 `hooks_guard.check_remote_exec_scope()` 与 `hooks_guard.check_pre_tool_use()`。 | 越界节点触发 `G08_NODE_LEASE_VIOLATION`；嵌套派单触发 `G10_SUBAGENT_NESTING_BLOCKED`。 |
 | `TC-14` | `test_l2_verifier_pixelwise_exact_vs_non_pixelwise_min_acc` | 1) `pixelwise_exact=true` 且无 `accuracy_min.jsonl`；<br>2) 非逐元素改动设置 `pixelwise_exact=false` 且缺失 `accuracy_min.jsonl`；<br>3) `pixelwise_exact=false` 且附合法 `accuracy_min.jsonl`。 | 调用 `verifier.verify_accuracy_gates(task_artifact, mode="module_bench")`（及 `python3 -m rsi verify-bundle --mode module_bench`）。 | 情形 1 放行；情形 2 硬拦截抛出 `G14_ACCURACY_OR_TAU_FAILED`；情形 3 放行。 |
 | `TC-15` | `test_l2_verifier_activation_proof_hit_vs_silent_fallback` | 1) 新路径探针 `activation_hits=128, fallback_count=0`；<br>2) 压测吞吐与精度全绿但 `activation_hits=0, fallback_count=64`（静默回退旧路径）。 | 调用 `verifier.verify_activation_proof(artifact)`。 | 情形 1 放行；情形 2 即使压测指标全绿仍硬拦截并抛出 `G13_ACTIVATION_PROOF_UNMET`。 |
-| `TC-16` | `test_l2_verifier_warmup_zero_and_cache_clean_required` | 1) 零缓存合同下导出显示 `warmup_request_count=10` 或 `RSI_DISABLE_CLIENT_WARMUP != 1`；<br>2) `warmup_request_count=0` 但 `pre_score_cache_zero.json` 显示残余条目 `> 0`；<br>3) 两者均清零。 | 调用 `verifier.verify_formal_contract(export, clear_receipt, contract)`。 | 情形 1 与 2 均触发 `G15_FORMAL_CONTRACT_VIOLATION` 硬拦截；情形 3 放行。 |
+| `TC-16` | `test_l2_verifier_warmup_zero_and_cache_clean_required` | 1) 未声明原生预热的零缓存合同下导出显示 `warmup_request_count=10` 或 `RSI_DISABLE_CLIENT_WARMUP != 1`；<br>2) `warmup_request_count=0` 但 `pre_score_cache_zero.json` 显示残余条目 `> 0`；<br>3) 两者均清零。 | 调用 `verifier.verify_formal_contract(export, clear_receipt, contract)`。 | 情形 1 与 2 均触发 `G15_FORMAL_CONTRACT_VIOLATION` 硬拦截；情形 3 放行。 |
 | `TC-17` | `test_l2_verifier_short_window_reject_vs_user_confirmed_pass` | 构造 `duration_s` 短于合同正式基准窗且 `submission_valid=false` 的导出：分别在正式模式与 `user_confirmed_short_drill=True` 下校验。 | 调用 `verifier.verify_formal_contract(export, clear_receipt, contract, mode)`。 | 正式模式下硬拦截抛出 `G15_FORMAL_CONTRACT_VIOLATION`；用户确认短窗演练模式下正常放行。 |
 | `TC-18` | `test_l2_verifier_device_denominator_shrink_blocked` | 合同规定完整物理设备分母为 `D`，候选导出仅上报 `D/2` 设备并尝试按半数设备计算单设备吞吐。 | 调用 `verifier.verify_formal_contract(export, clear_receipt, contract)`。 | 立即硬拦截并抛出 `G15_FORMAL_CONTRACT_VIOLATION`。 |
 | `TC-19` | `test_l2_verifier_full_acc_main_set_below_threshold` | 构造 `frozen_base.jsonl` 准确率 `0.800`，`full_accuracy.jsonl` 准确率 `0.780`（低于 `0.800 * 0.98 = 0.784`）。 | 调用 `verifier.verify_accuracy_gates(candidate, base, mode="s3_gate")`。 | 拦截并抛出 `G14_ACCURACY_OR_TAU_FAILED`，指出主集跌破 98% 阈值。 |

@@ -18,7 +18,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -429,6 +429,7 @@ def write_aiperf_export(
     client_bottleneck_suspected: bool = False,
     benchmark_id: str | None = None,
     scenario: str = "synthetic-replay-v1",
+    native_warmup_phase: str | None = None,
 ) -> Path:
     """Synthesize a canonical `aiperf` 0.13.0 export + `logs/aiperf.log` under `client_raw_dir`."""
     client_raw_dir.mkdir(parents=True, exist_ok=True)
@@ -542,6 +543,11 @@ def write_aiperf_export(
         },
     }
 
+    if native_warmup_phase:
+        # Synthesized by the scenario, not declared in input_config.phases or CLI options.
+        del base_envelope["input_config"]["warmup_request_count"]
+        del base_envelope["warmup_request_count"]
+        base_envelope["run_info"]["cli_command"] = cli_cmd.replace(cli_warmup_flag, "")
     if warmup_request_count > 0:
         base_envelope["warmup_metrics"] = {
             "request_count": {"unit": "requests", "avg": float(warmup_request_count)},
@@ -559,19 +565,27 @@ def write_aiperf_export(
     logs_dir = client_raw_dir / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
     sent_total = completed_requests + cancelled_request_count + in_flight_at_exit + error_count
+    start = datetime(2026, 12, 15, 18, 24, 27, 877000)
+    sent = (start + timedelta(seconds=duration_s)).isoformat(" ", timespec="milliseconds")
     log_lines = [
-        f"2026-12-15 18:24:27.877 - PhaseRunner - NOTICE - Phase profiling (profiling) started | target: {duration_s:.1f}s duration",
-        f"2026-12-15 18:34:27.879 - PhaseRunner - NOTICE - Phase profiling (profiling) sending complete | sent={sent_total}, completed={completed_requests}, in_flight={in_flight_at_exit}",
-        f"2026-12-15 18:37:27.877 - PhaseRunner - INFO - Stats: sent={sent_total}, completed={completed_requests}, cancelled={cancelled_request_count}, in_flight={in_flight_at_exit}",
-        f"2026-12-15 18:37:27.878 - PhaseRunner - NOTICE - Phase profiling (profiling) complete | completed={completed_requests}, cancelled={cancelled_request_count}, errors={error_count} | elapsed={duration_s:.2f}s",
+        f"{start.isoformat(' ', timespec='milliseconds')} - PhaseRunner - NOTICE - Phase profiling (profiling) started | target: {duration_s:.1f}s duration",
+        f"{sent} - PhaseRunner - NOTICE - Phase profiling (profiling) sending complete | sent={sent_total}, completed={completed_requests}, in_flight={in_flight_at_exit}",
+        f"{sent} - PhaseRunner - INFO - Stats: sent={sent_total}, completed={completed_requests}, cancelled={cancelled_request_count}, in_flight={in_flight_at_exit}",
+        f"{sent} - PhaseRunner - NOTICE - Phase profiling (profiling) complete | completed={completed_requests}, cancelled={cancelled_request_count}, errors={error_count} | elapsed={duration_s:.2f}s",
         (
-            "2026-12-15 18:37:27.878 - records_manager - INFO - Received CREDIT_PHASE_COMPLETE message, "
+            f"{sent} - records_manager - INFO - Received CREDIT_PHASE_COMPLETE message, "
             f"PhaseRecordsStats(final_requests_completed={completed_requests}, "
             f"final_requests_cancelled={cancelled_request_count}, "
             f"final_request_errors={error_count}, was_cancelled={was_cancelled}, "
             f"success_records={completed_requests}, error_records={error_count})"
         ),
     ]
+    if native_warmup_phase:
+        phase = f"PhaseRunner - NOTICE - Phase {native_warmup_phase} (warmup)"
+        log_lines[:0] = [
+            f"{phase} started | target: {warmup_request_count} requests",
+            f"{phase} complete | completed={warmup_request_count}, cancelled=0, errors=0",
+        ]
     (logs_dir / "aiperf.log").write_text("\n".join(log_lines) + "\n", encoding="utf-8")
     return export_path
 
@@ -601,6 +615,16 @@ def write_s3_trial(
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", str(raw_dir_name or run_id)).strip("._") or "trial"
     rel_dir = f"client_raw/{safe_name}"
     trial_dir = bdir / rel_dir
+    if kwargs.get("native_warmup_phase"):
+        write_pre_score_cache_zero(trial_dir / "pre_score_cache_zero.json")
+        write_json(
+            trial_dir / "run_invocation.json",
+            {
+                "run_id": run_id,
+                "invoked_at": utc_now_iso(),
+                "env": {ENV_DISABLE_CLIENT_WARMUP: "0"},
+            },
+        )
 
     if "benchmark_id" not in kwargs or kwargs["benchmark_id"] is None:
         kwargs["benchmark_id"] = f"bench_{arm}_{run_id}"
@@ -1242,7 +1266,7 @@ class FakeClusterHarness:
                 "physical_device_count": phys_devices,
                 "disable_client_warmup": disable_client_warmup,
                 "env": env_snapshot,
-                "started_at": utc_now_iso(),
+                "invoked_at": utc_now_iso(),
             },
         )
 
@@ -1276,6 +1300,9 @@ class FakeClusterHarness:
                 itl_ms=itl_ms,
                 error_rate=error_rate,
                 warmup_request_count=warmup_request_count,
+                native_warmup_phase=spec["benchmark"]["formal_window_spec"].get(
+                    "native_warmup_phase"
+                ),
                 submission_valid=submission_valid,
                 is_complete=True,
                 was_cancelled=False,
@@ -1513,15 +1540,16 @@ class FakeClusterHarness:
             "total_requests": 128,
             "input_len_quantiles": {"p50": 1024, "p90": 4096, "p99": 16384, "max": 32768},
             "output_len_quantiles": {"p50": 256, "p90": 1024, "p99": 2048, "max": 4096},
-            "uncached_miss_len_quantiles": {
-                "p50": 512,
-                "p90": 2048,
-                "p99": 8192,
-                "max": 16384,
+            "reference_cache": {
+                "warmup_request_count": 0,
+                "observed_requests": 0,
+                "hit_rate": None,
             },
-            "block_aligned_prefix_hit_upper_bound": 0.72,
-            "infinite_cache_reuse_upper_bound": 0.75,
-            "boundary_notes": "Offline infinite-cache upper bound; live hit rate is strictly lower.",
+            "cold_cache_estimate": {
+                "hit_rate": 0.72,
+                "uncached_miss_len_quantiles": {"p50": 512, "p90": 2048, "p99": 8192, "max": 16384},
+            },
+            "boundary_notes": "Cold replay excludes warmup and eviction; no live measurement.",
         }
 
     @staticmethod
@@ -2430,7 +2458,8 @@ class FakeClusterHarness:
             concurrency=concurrency,
             run_id=run_id,
             crash=should_crash,
-            disable_client_warmup=True,
+            disable_client_warmup=env[ENV_DISABLE_CLIENT_WARMUP] == "1",
+            warmup_request_count=3 if env[ENV_DISABLE_CLIENT_WARMUP] == "0" else 0,
             skip_cleanup=True,  # daemon's finally runs wave_scheduler cleanup & quarantine
             env_override=env,
         )

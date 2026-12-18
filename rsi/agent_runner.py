@@ -1,4 +1,4 @@
-"""Agent dispatch envelope builder, 10-env injection, memory isolation, and empty-exit recovery."""
+"""Agent dispatch envelope builder, 10-env injection, memory isolation, and incomplete-delivery recovery."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from rsi import contracts as C
-from rsi import state_store
+from rsi import hooks_guard, state_store
 
 BackendRunner = Callable[
     [dict[str, Any]],
@@ -392,6 +392,8 @@ def build_dispatch_envelope(
         ),
         (
             f"## 2. Runtime Environment, Isolation & Hard Boundaries\n\n{env_md}\n"
+            "- Non-interactive CLI: use exact assigned paths for file tools. No approval prompts. "
+            "Use sandboxed `exec` only within your role and workspace; do not change permissions.\n"
             f"- Memory Policy: {mp}\n- Cluster Policy: {cp}\n{_H_BOUND}"
         ),
         (
@@ -469,9 +471,12 @@ def _resolve_model(tier: str) -> str | None:
     return None
 
 
-def _write_hook_cfg(case_dir: Path, task_id: str, repo_root: Path) -> Path:
+def _write_hook_cfg(
+    case_dir: Path, repo_root: Path, request: dict[str, Any], *, autonomous: bool
+) -> Path:
     """Write PreToolUse guard config into out-of-worktree `case_dir/dispatches/` (never wt_*)."""
-    cfg = case_dir / "dispatches" / f"{C.validate_task_id(task_id)}_devin_config.json"
+    task_id = C.validate_task_id(request["task_id"])
+    cfg = case_dir / "dispatches" / f"{task_id}_devin_config.json"
     if cfg.parent.is_symlink() or cfg.is_symlink():
         msg = f"Refusing to write PreToolUse hook config through symlink: {cfg}"
         raise C.GateError(C.G04_PATH_BOUNDS_OR_SYMLINK, msg)
@@ -482,7 +487,20 @@ def _write_hook_cfg(case_dir: Path, task_id: str, repo_root: Path) -> Path:
     pyp, exe = shlex.quote(os.pathsep.join(pp)), shlex.quote(sys.executable)
     cmd = f"PYTHONPATH={pyp} {exe} -m rsi.hooks_guard --repo-root {shlex.quote(str(repo_root))}"
     hk = [{"matcher": ".*", "hooks": [{"type": "command", "command": cmd}]}]
-    return state_store.atomic_write_json(cfg, {"version": 1, "hooks": {"PreToolUse": hk}}, indent=2)
+    # File tools run outside the exec sandbox. Grant literal task outputs only;
+    # the hook rechecks ownership and freezes at the time of every write.
+    event = request | {"case_dir": case_dir, "repo_root": repo_root, "tool_name": "write"}
+    allow = []
+    for raw in request.get("output_paths", ()) if autonomous else ():
+        path = case_dir / raw
+        if case_dir not in path.parents or path.resolve() != path or path.is_dir():
+            continue
+        if not re.fullmatch(r"[\w ./-]+", str(path)):
+            continue
+        if hooks_guard.check_pre_tool_use(event | {"tool_args": {"file_path": str(path)}}).allowed:
+            allow.append(f"Write({path})")
+    doc = {"version": 1, "hooks": {"PreToolUse": hk}, "permissions": {"allow": allow}}
+    return state_store.atomic_write_json(cfg, doc)
 
 
 def _merge_followup_prompt(
@@ -521,6 +539,10 @@ def _read_trace(path: Path) -> dict[str, Any]:
     return {}
 
 
+def has_output(path: Path) -> bool:
+    return not path.is_symlink() and path.is_file() and path.stat().st_size > 0
+
+
 async def _default_devin_backend(request: dict[str, Any]) -> C.SessionResult:
     """Production backend invoking `devin` CLI via `run_managed_proc` with out-of-worktree guard."""
     cli = _resolve_cli()
@@ -541,8 +563,9 @@ async def _default_devin_backend(request: dict[str, Any]) -> C.SessionResult:
     rwt = request.get("worktree") or (request.get("env") or {}).get(C.ENV_WORKTREE) or ""
     cwd = Path(rwt).expanduser().resolve() if (rwt and role != C.ROLE_IO_SCRIBE) else cdir
     cwd.mkdir(parents=True, exist_ok=True)
-    cfg = _write_hook_cfg(cdir, tid, rroot)
     permission_mode = os.environ.get("RSI_PERMISSION_MODE", "autonomous").strip() or "autonomous"
+    autonomous = permission_mode == "autonomous"
+    cfg = _write_hook_cfg(cdir, rroot, request, autonomous=autonomous)
     trace_path = cdir / "dispatches" / f"{tid}_trace.json"
     trace_path.unlink(missing_ok=True)
     argv = [
@@ -554,6 +577,8 @@ async def _default_devin_backend(request: dict[str, Any]) -> C.SessionResult:
         "--export",
         str(trace_path),
     ]
+    if autonomous:
+        argv.append("--sandbox")
     if trust_mode := os.environ.get("RSI_RESPECT_WORKSPACE_TRUST", "").strip():
         argv.extend(["--respect-workspace-trust", trust_mode])
     if res_id:
@@ -621,15 +646,10 @@ async def _default_devin_backend(request: dict[str, Any]) -> C.SessionResult:
 
     outs = request.get("output_paths") or ()
     bases = (cdir, cwd, rroot)
-    if "artifacts_ready" in parsed:
-        ready = bool(parsed["artifacts_ready"])
-    elif outs:
-        ready = all(
-            p.exists() if (p := Path(r)).is_absolute() else any((b / p).exists() for b in bases)
-            for r in outs
-        )
+    if outs:
+        ready = all(any(has_output(base / r) for base in bases) for r in outs)
     else:
-        ready = ec == 0 and bool(ot)
+        ready = bool(parsed.get("artifacts_ready", ec == 0 and bool(ot)))
     if "tool_calls_count" in parsed:
         tc = int(parsed["tool_calls_count"])
     elif isinstance(parsed.get("tool_calls"), list):
@@ -643,88 +663,6 @@ async def _default_devin_backend(request: dict[str, Any]) -> C.SessionResult:
     return C.SessionResult(sid, st, ec, tc, ready, str(err) if err else None, dt)
 
 
-def _is_incomplete_turn_exit(res: C.SessionResult) -> bool:
-    return (not res.artifacts_ready) and (
-        (res.exit_code == 0 and res.tool_calls_count == 0)
-        or "ended its turn without a response" in (res.error or "").lower()
-    )
-
-
-async def handle_empty_tool_exit(
-    session_ctx: dict[str, Any],
-    response: dict[str, Any] | C.SessionResult,
-    *,
-    max_followups: int = 2,
-    backend_runner: BackendRunner | None = None,
-    is_done_fn: Callable[[], Awaitable[bool] | bool] | None = None,
-) -> C.SessionResult:
-    """Auto-resume (`-r`) or re-dispatch with merged envelope on incomplete/empty-tool exits."""
-    runner = backend_runner or session_ctx.get("backend_runner") or _default_devin_backend
-    done_ck = is_done_fn or session_ctx.get("is_done_fn")
-    is_zero_memory = session_ctx.get("role") in C.ZERO_MEMORY_ROLES
-    def_sid = "" if runner is _default_devin_backend else f"sess-{uuid.uuid4().hex[:8]}"
-    init = _coerce_result(
-        response,
-        default_sid="" if is_zero_memory else str(session_ctx.get("session_id") or def_sid),
-        elapsed_s=0.0,
-    )
-    sid = "" if is_zero_memory else init.session_id
-    dur = init.duration_s
-    outs: Sequence[str] = session_ctx.get("output_paths") or ()
-    vcmd: str | None = session_ctx.get("verify_cmd")
-    base_ks = ("case_dir", "repo_root", "worktree", "envelope_path", "pass_fds")
-    env_p = Path(session_ctx["envelope_path"]) if session_ctx.get("envelope_path") else None
-    orig_env = env_p.read_text("utf-8") if (env_p and env_p.is_file()) else ""
-    for att in range(1, max_followups + 1):
-        miss = ", ".join(outs) if outs else "<required deliverables>"
-        hint = f" Then run: `{vcmd}`." if vcmd else ""
-        pr = (
-            f"Your previous turn ended before producing required outputs ({miss}). "
-            f"Continue now and use tools to create and verify the required artifacts.{hint}"
-        )
-        next_resume_id = None if is_zero_memory else (sid or None)
-        prompt_text = (
-            pr
-            if next_resume_id or not orig_env.strip()
-            else f"{orig_env.rstrip()}\n\n---\n\n## Follow-Up Retry (Attempt {att})\n\n{pr}\n"
-        )
-        req: dict[str, Any] = {k: session_ctx.get(k) for k in base_ks}
-        req |= {k: session_ctx.get(k, "") for k in ("case_id", "role", "tier", "task_id")}
-        req |= {
-            "prompt_text": prompt_text,
-            "resume_id": next_resume_id,
-            "output_paths": list(outs),
-            "env": dict(session_ctx.get("env") or {}),
-            "followup_prompt": pr,
-            "followup_attempt": att,
-        }
-        t0 = time.monotonic()
-        res = _coerce_result(
-            await _maybe_await(runner(req)), default_sid=sid, elapsed_s=time.monotonic() - t0
-        )
-        sid = "" if is_zero_memory else res.session_id
-        dur += res.duration_s
-        res.artifacts_ready = (
-            bool(await _maybe_await(done_ck()))
-            if done_ck is not None
-            else bool(res.artifacts_ready)
-        )
-        if _is_incomplete_turn_exit(res):
-            continue
-        if res.exit_code != 0:
-            msg = res.error or f"Follow-up attempt {att} exited with {res.exit_code}"
-            return C.SessionResult(
-                sid, "FAILED", res.exit_code, res.tool_calls_count, res.artifacts_ready, msg, dur
-            )
-        if res.artifacts_ready:
-            return C.SessionResult(sid, "COMPLETED", 0, res.tool_calls_count, True, None, dur)
-        if res.tool_calls_count > 0:
-            msg = "Agent invoked tools on follow-up but required artifacts remain missing"
-            return C.SessionResult(sid, "FAILED", 0, res.tool_calls_count, False, msg, dur)
-    msg = f"Agent exited without completing required outputs across {max_followups} follow-up attempts"
-    return C.SessionResult(sid, "EMPTY_EXIT_EXHAUSTED", 0, 0, False, msg, dur)
-
-
 async def _run_turns(
     req: dict[str, Any],
     runner: BackendRunner,
@@ -732,28 +670,59 @@ async def _run_turns(
     is_done_fn: Callable[[], Awaitable[bool] | bool] | None,
     verify_cmd: str | None,
     max_followups: int,
+    lease_after: asyncio.Future[Any] | None,
 ) -> C.SessionResult:
-    t0 = time.monotonic()
-    res = _coerce_result(
-        await _maybe_await(runner(req)), default_sid=default_sid, elapsed_s=time.monotonic() - t0
-    )
-    if is_done_fn is not None:
-        res.artifacts_ready = bool(await _maybe_await(is_done_fn()))
-    if _is_incomplete_turn_exit(res):
-        ctx = req | {
-            "session_id": res.session_id,
-            "verify_cmd": verify_cmd,
-        }
-        return await handle_empty_tool_exit(
-            ctx,
-            res,
-            max_followups=max_followups,
-            backend_runner=runner,
-            is_done_fn=is_done_fn,
+    """Judge every turn by its delivery. Tool usage is telemetry, not completion."""
+    original = req["prompt_text"]
+    zero_memory = req["role"] in C.ZERO_MEMORY_ROLES
+    duration, calls = 0.0, 0
+    while True:
+        if reason := state_store.stop_reason(req["case_dir"]):
+            raise C.GateError(C.G03_CASE_STOPPED_BY_USER, reason)
+        t0 = time.monotonic()
+        res = _coerce_result(
+            await _maybe_await(runner(req)),
+            default_sid=default_sid,
+            elapsed_s=time.monotonic() - t0,
         )
-    if res.exit_code != 0 and res.status == "COMPLETED":
-        res.status = "FAILED"
-    return res
+        duration += res.duration_s
+        calls += res.tool_calls_count
+        res.duration_s, res.tool_calls_count = duration, calls
+        if res.exit_code and res.status == "COMPLETED":
+            res.status = "FAILED"
+        if res.status != "COMPLETED" and not (
+            res.status == "FAILED"
+            and "ended its turn without a response" in (res.error or "").lower()
+        ):
+            return res
+        if is_done_fn is not None:
+            res.artifacts_ready = bool(await _maybe_await(is_done_fn()))
+        if res.artifacts_ready:
+            return res
+
+        attempt = req["followup_attempt"] + 1
+        outputs = ", ".join(req["output_paths"]) or "required deliverables"
+        if attempt > max_followups:
+            res.status = "EMPTY_EXIT_EXHAUSTED"
+            res.error = f"Incomplete delivery after {attempt - 1} follow-ups: {outputs}"
+            return res
+        if lease_after is not None:
+            # Don't spend follow-ups waiting for another owner or cancel its cleanup.
+            await asyncio.wait((lease_after,))
+            lease_after = None
+        prompt = (
+            f"Continue the same task. Check existing evidence and complete only missing or invalid "
+            f"outputs ({outputs}). Preserve verified results and do not repeat completed measurements."
+        )
+        if verify_cmd:
+            prompt += f" Then run: `{verify_cmd}`."
+        default_sid = "" if zero_memory else res.session_id
+        req = req | {
+            "resume_id": default_sid or None,
+            "prompt_text": prompt if default_sid else f"{original}\n\n{prompt}",
+            "followup_prompt": prompt,
+            "followup_attempt": attempt,
+        }
 
 
 async def invoke_agent(
@@ -776,7 +745,6 @@ async def invoke_agent(
     output_paths: Sequence[str] = (),
     verify_cmd: str | None = None,
     resume_scope_matches: bool = True,
-    allow_same_task_followup: bool = False,
     pass_fds: tuple[int, ...] = (),
     repo_root: Path | None = None,
     lease_after: asyncio.Future[Any] | None = None,
@@ -784,11 +752,7 @@ async def invoke_agent(
     """Invoke a specialized RSI agent with strict memory isolation and 10 RSI_* env vars."""
     _validate_rt(role, tier)
     C.validate_task_id(task_id)
-    if (
-        role in C.ZERO_MEMORY_ROLES
-        and resume_id
-        and not (allow_same_task_followup and role != C.ROLE_AUDITOR)
-    ):
+    if role in C.ZERO_MEMORY_ROLES and resume_id:
         msg = f"Zero-memory role '{role}' forbids resume_id (got {resume_id!r})"
         raise C.GateError(C.G07_ARCH_NOTE_ISOLATION, msg, data={"role": role, "task_id": task_id})
     no_res = role in (C.ROLE_WORKER, C.ROLE_E2E) and not resume_scope_matches
@@ -839,7 +803,7 @@ async def invoke_agent(
         raise ValueError("RSI_AGENT_TIMEOUT_S must be finite")
     t0 = start = time.monotonic()
     agent = asyncio.create_task(
-        _run_turns(req, runner, dsid, is_done_fn, verify_cmd, max_followups)
+        _run_turns(req, runner, dsid, is_done_fn, verify_cmd, max_followups, lease_after)
     )
     try:
         while not agent.done():

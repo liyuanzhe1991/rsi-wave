@@ -13,6 +13,7 @@
 3. **权限与安全红线**：
    - 严禁修改其他任务的工作树 `wt_<other>/`（触发 `G09_WORKTREE_CROSS_WRITE`）；
    - 严禁访问租约 `RSI_ALLOWED_NODES` 以外的集群节点（触发 `G08_NODE_LEASE_VIOLATION`）；
+   - 按合同和工单核对每个实例的实际设备映射，保留运行证据。拿到节点租约不代表可以突破合同约定的单实例上限 `target.max_devices_per_instance`；
    - 严禁擅自修改 `architect` 冻结的公共接口签名、放宽验收条件、用较弱替代实验宣称目标完成或引入跳过物理设备分母的作弊分支；
    - `case_spec.json`、`loop_state.json`、`e2e_ledger.jsonl` 可只读不可写；严禁修改受保护状态文件或框架代码（`case_spec.json`、`loop_state.json`、`accuracy/frozen_base.jsonl`、`rsi/`、`tools/` 等，`G05_PROTECTED_FILE_WRITE`），严禁访问仓外 `architect_notes.md`（`G07_ARCH_NOTE_ISOLATION`）或仓外密封密钥库（`G06_KERNEL_SOURCE_READ_BLOCKED`），严禁嵌套拉起二级子 Agent（`G10_SUBAGENT_NESTING_BLOCKED`）。
 

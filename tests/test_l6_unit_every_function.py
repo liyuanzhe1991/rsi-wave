@@ -2906,7 +2906,60 @@ class TestOpenaiAccuracyHarnessUnit:
 
 
 class TestReplayAiperfTraceUnit:
-    def test_quantiles_pick_resolve_sid_skip_and_walk_radix_three_sources(self) -> None:
+    def test_reference_cache_is_token_weighted_and_independent_of_cold_replay(
+        self, tmp_path: Path
+    ) -> None:
+        def request(phase: str, prompt: int, cached: int) -> dict[str, Any]:
+            return {
+                "metadata": {"benchmark_phase": phase, "conversation_id": "session"},
+                "metrics": {
+                    "usage_prompt_tokens": {"value": prompt, "unit": "tokens"},
+                    "usage_prompt_cache_read_tokens": {"value": cached, "unit": "tokens"},
+                },
+            }
+
+        warm = request("warmup", 80, 0)
+        first = request("profiling", 96, 80)
+        second = request("profiling", 16, 0)
+        failed = request("profiling", 64, 64)
+        failed["metadata"]["was_cancelled"] = True
+        output = tmp_path / "summary.json"
+
+        def analyze():
+            trace = write_jsonl(tmp_path / "trace.jsonl", [warm, first, second, failed])
+            assert (
+                rat.main(
+                    [
+                        "--trace",
+                        str(trace),
+                        "--time-unit",
+                        "auto",
+                        "--block-size",
+                        "16",
+                        "--out",
+                        str(output),
+                    ]
+                )
+                == 0
+            )
+            return read_json(output)
+
+        result = analyze()
+        assert result["total_requests"] == 2
+        observed = result["reference_cache"]
+        assert observed["warmup_request_count"] == 1
+        assert observed["hit_rate"] == pytest.approx(80 / 112)
+        assert observed["miss_tokens"] == 32
+        assert observed["uncached_miss_len_quantiles"]["max"] == 16
+        assert result["cold_cache_estimate"]["hit_tokens"] == 16
+        assert result["cold_cache_estimate"]["miss_tokens"] == 96
+        del second["metrics"]["usage_prompt_cache_read_tokens"]
+        partial = analyze()
+        assert partial["reference_cache"]["observed_requests"] == 1
+        assert partial["reference_cache"]["hit_rate"] is None
+        assert partial["cold_cache_estimate"] == result["cold_cache_estimate"]
+
+    def test_quantiles_pick_resolve_sid_phase_and_walk_radix_three_sources(self) -> None:
         # _quantiles
         assert rat._quantiles([]) == {"p50": 0.0, "p90": 0.0, "p99": 0.0, "max": 0.0}
         q = rat._quantiles([10, 20, 30, 40, 50])
@@ -2922,13 +2975,12 @@ class TestReplayAiperfTraceUnit:
         assert rat._resolve_sid(({"session_num": 3},)) == "session_3"
         assert rat._resolve_sid(({},)) is None
 
-        # _skip_aiperf
-        assert rat._skip_aiperf({}, {"cancellation_time_ns": 123}) is True
-        assert rat._skip_aiperf({}, {"benchmark_phase": "warmup"}) is True
-        assert rat._skip_aiperf({"status": "failed"}, {"benchmark_phase": "profiling"}) is True
-        assert rat._skip_aiperf({"error": "timeout"}, {"benchmark_phase": "profiling"}) is True
-        assert rat._skip_aiperf({"was_cancelled": True}, {"benchmark_phase": "profiling"}) is True
-        assert rat._skip_aiperf({"status": "ok"}, {"benchmark_phase": "profiling"}) is False
+        assert rat._request_phase({"metadata": {"cancellation_time_ns": 123}}, 0) is None
+        assert rat._request_phase({"metadata": {"benchmark_phase": "warmup"}}, 0) == "warmup"
+        assert rat._request_phase({"status": "failed"}, 0) is None
+        assert rat._request_phase({"error": "timeout"}, 0) is None
+        assert rat._request_phase({"was_cancelled": True}, 0) is None
+        assert rat._request_phase({"status": "ok"}, 0) == "profiling"
 
         # _walk_radix across all 3 block key sources: block_hashes, prompt_token_ids, session_id+extra
         radix: dict[Any, Any] = {}
@@ -2950,7 +3002,7 @@ class TestReplayAiperfTraceUnit:
     ) -> None:
         # _parse_record error branches
         with pytest.raises(rat._TraceError) as e_inv:
-            rat._parse_record({"aiperf_version": "0.13"}, 0, "auto", 16, 1.0, [None])
+            rat._request_phase({"aiperf_version": "0.13"}, 0)
         assert "invalid" in e_inv.value.payload["error"]
 
         with pytest.raises(rat._TraceError) as e_unit:
@@ -3081,8 +3133,9 @@ class TestReplayAiperfTraceUnit:
         # Span: (6e9 - 2e9) * 1e-9 * 0.5 = 2.0s
         assert summary["normalized_duration_s"] == 2.0
         # Hits: r_sess_2 matches 3*16=48 tokens; r_hash_2 matches 1*16=16 tokens -> 64 / 160 = 0.4
-        assert summary["block_aligned_prefix_hit_upper_bound"] == 0.4
-        assert summary["infinite_cache_reuse_upper_bound"] == 0.4
+        assert summary["cold_cache_estimate"]["hit_tokens"] == 64
+        assert summary["cold_cache_estimate"]["hit_rate"] == 0.4
+        assert summary["reference_cache"]["hit_rate"] is None
         replay_rows = [
             json.loads(ln) for ln in replay_jl.read_text("utf-8").splitlines() if ln.strip()
         ]

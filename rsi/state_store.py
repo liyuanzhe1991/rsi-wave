@@ -168,6 +168,20 @@ def load_case_spec(case_dir: Path) -> dict[str, Any]:
                 )
         if "workload" in fws:
             _validate_workload_spec(fws["workload"])
+        if "native_warmup_phase" in fws:
+            name = fws["native_warmup_phase"]
+            if not _is_str(name) or not re.fullmatch(r"\S+", name):
+                _fail(_G01, "benchmark.formal_window_spec.native_warmup_phase must name a phase")
+            workload = fws.get("workload", {})
+            scenario = bm.get("scenario")
+            if not _is_str(scenario) or workload.get("scenario", scenario) != scenario:
+                _fail(_G01, "Native warmup requires one consistent benchmark.scenario")
+            phases = workload.get("phases", [])
+            if not isinstance(phases, list) or any(
+                not isinstance(p, dict) or (p.get("kind") or p.get("name")) == "warmup"
+                for p in phases
+            ):
+                _fail(_G01, "A native warmup is not a declared workload phase")
         if "streaming" in fws and not isinstance(fws["streaming"], bool):
             _fail(_G01, "benchmark.formal_window_spec.streaming must be a boolean")
         if "token_count_source" in fws:
@@ -178,11 +192,25 @@ def load_case_spec(case_dir: Path) -> dict[str, Any]:
                     "benchmark.formal_window_spec.token_count_source must be 'server' or 'client'",
                 )
 
+    zero = [
+        source["zero_cache_required"]
+        for source in (bm, fws or {})
+        if "zero_cache_required" in source
+    ]
+    if zero and (not isinstance(zero[0], bool) or any(z is not zero[0] for z in zero)):
+        _fail(_G01, "zero_cache_required must be a consistent boolean")
+
     has_topo, secs = False, [("", spec)]
     for nm in ("target", "cluster", "hardware", "accuracy_policy", "acceptance_policy"):
         if (sv := spec.get(nm)) is not None:
             if not isinstance(sv, dict):
                 _fail(_G01, f"'{nm}' must be an object")
+            if (
+                nm == "target"
+                and "max_devices_per_instance" in sv
+                and not _is_pos(sv["max_devices_per_instance"])
+            ):
+                _fail(_G01, "target.max_devices_per_instance must be a positive integer")
             if nm in ("target", "cluster", "hardware"):
                 secs.append((f"{nm}.", sv))
     if isinstance(ap := spec.get("acceptance_policy"), dict) and (

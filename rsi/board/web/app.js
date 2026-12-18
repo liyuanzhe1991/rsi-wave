@@ -312,12 +312,13 @@
     const wlParts = [];
     if (bm.tool) wlParts.push(bm.tool);
     if (bm.scenario || bm.dataset || bm.dataset_name) wlParts.push(bm.scenario || bm.dataset || bm.dataset_name);
-    const durS = fws.duration_or_request_count || fws.min_duration_s;
-    if (durS) wlParts.push(`${durS}s 窗`);
+    const durS = fws.duration_s || fws.min_duration_s || fws.duration_or_request_count;
     if (Array.isArray(fws.concurrency_levels) && fws.concurrency_levels.length) {
       wlParts.push(`C=[${fws.concurrency_levels.join(",")}]`);
     }
-    if (bm.zero_cache_required === true || fws.zero_cache_required === true) wlParts.push("零缓存");
+    if (bm.zero_cache_required === true || fws.zero_cache_required === true) wlParts.push("启动前清零");
+    if (fws.native_warmup_phase) wlParts.push(`原生预热 ${fws.native_warmup_phase}`);
+    if (durS) wlParts.push(`计分 ${durS}s`);
 
     const baseParts = [];
     if (modelId) baseParts.push(modelId);
@@ -345,6 +346,8 @@
       const inL = rp.mean_input_tokens ?? rp.avg_input_len ?? rp.input_tokens_p50;
       const outL = rp.mean_output_tokens ?? rp.avg_output_len ?? rp.output_tokens_p50;
       if (rcN != null) accParts.push(`回放 ${rcN} 请求`);
+      if (isNum(rp.reference_cache?.hit_rate)) accParts.push(`参考轨迹命中 ${fmtNum(100 * rp.reference_cache.hit_rate)}%`);
+      if (isNum(rp.cold_cache_estimate?.hit_rate)) accParts.push(`冷缓存估算 ${fmtNum(100 * rp.cold_cache_estimate.hit_rate)}%`);
       if (inL != null || outL != null) accParts.push(`in/out ${inL ?? "—"}/${outL ?? "—"}`);
       if (rp.trace_path || rp.dataset) accParts.push(String(rp.dataset || rp.trace_path).split("/").pop());
     }
@@ -516,7 +519,7 @@
       const u = String(st || "").toUpperCase();
       if (isRunningStatus(u)) return "accent";
       if (["PASS", "DONE", "COMPLETED"].includes(u)) return "ok";
-      if (["FAIL", "FAILED", "ERROR", "ABORTED", "TIMED_OUT"].includes(u)) return "err";
+      if (["FAIL", "FAILED", "ERROR", "ABORTED", "TIMED_OUT", "EMPTY_EXIT_EXHAUSTED"].includes(u)) return "err";
       return "";
     };
 

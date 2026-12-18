@@ -169,6 +169,8 @@ class _Ctx:
         dkw = {_SKW.get(k, k): v for k, v in kw.items()}
         dkw.setdefault("s2_mode", self.ls.get("s2_mode"))
         dkw.setdefault("round_intent", self.ls.get("round_intent"))
+        if role == C.ROLE_E2E and self.stage == C.S1_PREPARE:
+            dkw["disable_client_warmup"] = V.native_warmup_phase(self.spec or {}) is None
         if role in _CL_ROLES:
             defs = {"worktree": self.wt, "allowed_nodes": self.nodes}
             if nodes := dkw.get("allowed_nodes", self.nodes):
@@ -203,8 +205,6 @@ class _Ctx:
         ikw["lease_after"] = dkw.get("lease_after")
         if dkw.get("is_done_fn") is not None:
             ikw["is_done_fn"] = dkw["is_done_fn"]
-        if dkw.get("allow_same_task_followup"):
-            ikw["allow_same_task_followup"] = True
         raw_nodes = () if role in C.NO_CLUSTER_ROLES else (dkw.get("allowed_nodes") or ())
         eff_nodes = list(dict.fromkeys(s for n in raw_nodes if n and (s := str(n).strip())))
         eff_rid = str(dkw.get("run_id") or f"{self.cdir.name}_{tid}")
@@ -275,7 +275,7 @@ class _Ctx:
             if res is not None:
                 final_row["lease_wait_s"] = round(res.lease_wait_s, 4)
                 final_row["exit_code"] = res.exit_code
-                if res.status == "TIMED_OUT":
+                if res.status in {"TIMED_OUT", "EMPTY_EXIT_EXHAUSTED"}:
                     final_row["error"] = res.error
             _upsert_agent_session(self.cdir, tid, final_row, match_started_at=started_at)
             build_board_state(self.cdir)
@@ -450,8 +450,7 @@ def _in_flight(kind, rid, rtag, rnd, att, rrel, bpath, sha, **kw) -> dict[str, A
 def _ok(res: C.SessionResult, *req: Path, jdict: bool = False, label: str = "") -> bool:
     ok = res.status == "COMPLETED" and res.exit_code == 0
     for p in req if ok else ():
-        miss = not p.is_file() or p.stat().st_size == 0
-        if miss or (jdict and (not isinstance(d := _rjson(p), dict) or not d)):
+        if not AR.has_output(p) or (jdict and (not isinstance(d := _rjson(p), dict) or not d)):
             ok = False
     if label and not ok:
         st = f"(status={res.status}, exit_code={res.exit_code}, error={res.error})"
@@ -586,18 +585,6 @@ def _default_role_kb_and_docs(
             for rel in ("kb/data/principles.json", "kb/data/index.json")
             if (p := rroot / rel).is_file()
         ]
-        if role == C.ROLE_ARCHITECT:
-            topics = (
-                "prefill.parallelism",
-                "decode.parallelism",
-                "serving.architecture",
-                "serving.routing",
-                "comm.interconnect_runtime",
-                "sizing.capacity_and_pd_planning",
-                "kvcache.tiering_offload",
-                "specdec.viability_and_calibration",
-            )
-            base_f.extend(_resolve_kb_domain_files(rroot, topics))
         return {"topic_files": base_f}, docs
     doms = _ROLE_DEFAULT_DOMAINS.get(role, ())
     tfiles = _resolve_kb_domain_files(rroot, doms) if doms else []
@@ -644,9 +631,7 @@ def should_invoke_io_scribe(
 class _RoundContext:
     raw_ctx: str
     raw_dirs: list[Path]
-    ce_paths: list[Path]
-    failure_receipt_paths: list[Path]
-    feedback_paths: list[Path]
+    evidence_paths: list[Path]
     ce_summary: str
     ledger_tail: str
 
@@ -658,7 +643,7 @@ def _collect_round_context(cdir: Path, rid: int, aid: int, ls: dict[str, Any]) -
     wt = json.dumps(ls.get("working_trunk"), ensure_ascii=False)
     parts: list[str] = [hdr, f"best_champion={bc}", f"working_trunk={wt}"]
     raw_dirs: list[Path] = []
-    ce_paths: list[Path] = []
+    evidence: list[Path] = []
     fr_paths: list[Path] = []
     fb_paths: list[Path] = []
     ce_lines: list[str] = []
@@ -668,6 +653,11 @@ def _collect_round_context(cdir: Path, rid: int, aid: int, ls: dict[str, Any]) -
         ledger_tail = "Recent e2e_ledger entries:\n" + "\n".join(lns[-5:])
         parts.append(ledger_tail)
     for pd in _prev_attempt_dirs(cdir, rid, aid):
+        # Review decisions live on the tasks, not in the scheduler's outcome summary.
+        manifest = None
+        if (wave := pd / "wave_manifest.json").is_file() and not wave.is_symlink():
+            evidence.append(wave)
+            manifest = _rjson(wave)
         if (fr := pd / "failure_receipt.json").is_file():
             fr_paths.append(fr)
             parts.append(f"Previous failure_receipt ({fr}):\n{fr.read_text('utf-8')}")
@@ -678,7 +668,6 @@ def _collect_round_context(cdir: Path, rid: int, aid: int, ls: dict[str, Any]) -
             if (sd := pd / sub).exists():
                 raw_dirs.append(sd)
         if (mr := pd / "module_runs").is_dir() and not mr.is_symlink():
-            manifest = _rjson(pd / "wave_manifest.json")
             tasks = V._task_map(manifest)
             for td in sorted(p for p in mr.iterdir() if p.is_dir() and not p.is_symlink()):
                 wp = td / "worker_result.json"
@@ -687,7 +676,7 @@ def _collect_round_context(cdir: Path, rid: int, aid: int, ls: dict[str, Any]) -
                 if manifest is None:
                     role = aiperf.as_dict(wr).get("role", C.ROLE_WORKER)
                 if ce := WS.counter_evidence(wp, role, wr):
-                    ce_paths.append(wp)
+                    evidence.append(wp)
                     line = f"counter_evidence: {json.dumps(ce, ensure_ascii=False)}"
                     ce_lines.append(line)
                     parts.append(line)
@@ -716,9 +705,7 @@ def _collect_round_context(cdir: Path, rid: int, aid: int, ls: dict[str, Any]) -
     return _RoundContext(
         "\n\n".join(parts),
         paths.dedup_paths(raw_dirs),
-        paths.dedup_paths(ce_paths),
-        paths.dedup_paths(fr_paths),
-        paths.dedup_paths(fb_paths),
+        [*fr_paths, *fb_paths, *evidence],
         ce_summary,
         ledger_tail,
     )
@@ -748,10 +735,7 @@ def _s2_architect_common_inputs(
         path = cdir / name
         if path.is_file() and not path.is_symlink():
             items.append(path)
-    items.extend(rc.failure_receipt_paths)
-    items.extend(rc.feedback_paths)
-    items.extend(rc.ce_paths)
-    return paths.dedup_paths(items)
+    return paths.dedup_paths([*items, *rc.evidence_paths])
 
 
 def _ledger_rows(cdir: Path) -> Iterator[dict[str, Any]]:
@@ -1117,21 +1101,6 @@ def _cache_probe_config(
     return flush_paths, metrics_path, metric_keys
 
 
-def _spec_requires_zero_cache(spec: dict[str, Any] | None) -> bool:
-    if not isinstance(spec, dict):
-        return True
-    b = spec.get("benchmark") if isinstance(spec.get("benchmark"), dict) else {}
-    ws = b.get("formal_window_spec") if isinstance(b.get("formal_window_spec"), dict) else {}
-    w = b.get("formal_window") if isinstance(b.get("formal_window"), dict) else {}
-    cands = (
-        b.get("zero_cache_required"),
-        ws.get("zero_cache_required"),
-        w.get("zero_cache_required"),
-        b.get("zero_cache_start"),
-    )
-    return next((v for v in cands if isinstance(v, bool)), True)
-
-
 def _formal_script_timeout_s(spec: dict[str, Any] | None) -> float:
     if (ev := _ffloat(os.environ.get("RSI_FORMAL_TIMEOUT_S"))) is not None and ev > 0:
         return ev
@@ -1252,9 +1221,13 @@ def _flush_and_probe_sync(
     cok = bool(endpoints) and ao and bool(obs)
     mc = (int(m) if (m := max(obs)).is_integer() else m) if cok else None
     zok = bool(endpoints) and aok and af and ai and cok and mc is not None and float(mc) == 0.0
-    out: dict[str, Any] = {"ok": zok, "observed_at": _now(), "flush_requested": True}
+    out: dict[str, Any] = {
+        "ok": zok,
+        "observed_at": datetime.now(UTC).isoformat(),
+        "flush_requested": True,
+    }
     out |= {"flush_ok": af, "cache_metric_observed": cok, "pre_score_max_cached_tokens": mc}
-    out |= {"all_instances_idle": ai, "zero_verified": zok, "disable_client_warmup": True}
+    out |= {"all_instances_idle": ai, "zero_verified": zok}
     return out | {"instances": insts}
 
 
@@ -1402,19 +1375,23 @@ async def _default_formal_script_runner(
                 cache_metric_keys=mkeys,
             ),
         )
-    if _spec_requires_zero_cache(spec) and (
-        zcv := V.check_pre_score_cache_zero(_rjson(cz) if cz.exists() else None)
-    ):
-        msg = f"Pre-score zero-cache check failed before client launch: {'; '.join(zcv)}"
-        raise C.GateError(_G15, msg, data={"cache_zero_path": str(cz), "violations": zcv})
     check_stop_state(case_dir)
     inv: dict[str, Any] = {"run_id": run_id, "case_id": case_dir.name, "commit_c": commit_c}
     inv |= {"physical_device_count": rt_pdc, "used_gpus": rt_pdc}
     if "used_nodes" in meta:
         inv["used_nodes"] = meta["used_nodes"]
     inv |= {"script": str(bench_script.relative_to(case_dir))}
-    inv |= {"locked_operating_point": lop, "disable_client_warmup": True}
-    inv |= {"env": {k: eff_fenv[k] for k in sorted(eff_fenv)}, "invoked_at": _now()}
+    inv |= {
+        "locked_operating_point": lop,
+        "disable_client_warmup": eff_fenv[C.ENV_DISABLE_CLIENT_WARMUP] == "1",
+    }
+    inv |= {
+        "env": {k: eff_fenv[k] for k in sorted(eff_fenv)},
+        "invoked_at": datetime.now(UTC).isoformat(),
+    }
+    if errors := V.check_client_start(spec, _rjson(cz), inv):
+        msg = f"Pre-score zero-cache check failed before client launch: {'; '.join(errors)}"
+        raise C.GateError(_G15, msg, data={"cache_zero_path": str(cz), "violations": errors})
     _wjson(run_dir / "run_invocation.json", inv)
     await _run_script_to_logs(
         bench_script, "client_bench", elog, penv, timeout_s, case_dir=case_dir
@@ -1530,7 +1507,8 @@ async def _execute_six_step_formal_run(
     ekw = {"case_id": case_dir.name, "role": C.ROLE_E2E, "tier": C.ROLE_TIERS[C.ROLE_E2E]}
     task_id = _formal_task_id(run_id, round_id)
     ekw |= {"task_id": task_id, "allowed_nodes": anodes, "run_id": run_id}
-    ekw |= {"engine_log_dir": elog, "client_raw_dir": craw, "disable_client_warmup": True}
+    ekw |= {"engine_log_dir": elog, "client_raw_dir": craw}
+    ekw["disable_client_warmup"] = V.native_warmup_phase(spec) is None
     fenv = AR.build_agent_env(**ekw)
 
     ctx = _Ctx(
@@ -1596,7 +1574,7 @@ def _commit_y0_ready(cdir, ls, yp, bpath, rec, *, write_rec=True, **kw):
         doc |= {"sla_satisfied": sla, "operating_point": op, "metrics": m, "recorded_at": ts}
         _wjson(yp, doc | kw)
     wt = _ptr(sha, bpath, op, tps, ts, source_round=0)
-    ls.update(y0_status=C.Y0_READY, working_trunk=wt, round_intent=C.INTENT_PERF_OPT)
+    ls.update(y0_status=C.Y0_READY, working_trunk=wt, round_intent=None)
     if sla and rec["eligible"]:
         ls["best_champion"] = _ptr(sha, bpath, op, tps, ts, ledger_run_id=rid)
     elif "best_champion" not in ls or ls.get("y0_status") != C.Y0_READY:
@@ -1717,8 +1695,7 @@ def _y0_boot_status(y0_b: Path, manifest: dict[str, Any]) -> str:
 
 def _s1_recon_missing(recon_p: Path, assigned: dict[str, Any]) -> list[str]:
     miss: list[str] = []
-    recon = _rjson(recon_p)
-    if not isinstance(recon, dict) or not recon:
+    if not AR.has_output(recon_p) or not (recon := aiperf.as_dict(_rjson(recon_p))):
         miss.append(f"{recon_p.name} missing or not a non-empty JSON object")
     elif not (isinstance(recon.get("nodes"), list) and len(recon["nodes"]) > 0):
         miss.append(f"{recon_p.name} missing non-empty 'nodes' list")
@@ -1727,11 +1704,18 @@ def _s1_recon_missing(recon_p: Path, assigned: dict[str, Any]) -> list[str]:
     return miss
 
 
-def _s1_replay_missing(replay_p: Path) -> list[str]:
-    replay = _rjson(replay_p)
-    if not isinstance(replay, dict) or not replay:
-        return [f"{replay_p.name} missing or not a non-empty JSON object"]
-    return []
+def _s1_replay_ready(path: Path) -> bool:
+    if not AR.has_output(path):
+        return False
+    replay = aiperf.as_dict(_rjson(path))
+    required = C.DELIVERABLE_SCHEMAS[path.name]["required"]
+    return (
+        all(replay.get(key) for key in required) and _pos_int(replay["total_requests"]) is not None
+    )
+
+
+def _s1_design_ready(cdir: Path) -> bool:
+    return all(AR.has_output(cdir / name) for name in C.S1_DESIGN_OUTPUTS)
 
 
 def _s1_required_deliverables_ready(cdir: Path, sroot: Path, *, y0_status: str | None) -> bool:
@@ -1741,22 +1725,14 @@ def _s1_required_deliverables_ready(cdir: Path, sroot: Path, *, y0_status: str |
         return False
     if _verified_recon(cdir, sroot) is None:
         return False
-    if _s1_replay_missing(cdir / "workload_replay.json"):
+    if not _s1_replay_ready(cdir / "workload_replay.json") or not _s1_design_ready(cdir):
         return False
-    arch_md = cdir / "s1_architecture.md"
-    lock_p = cdir / "accuracy_subset_lock.json"
-    if not (arch_md.is_file() and arch_md.stat().st_size > 0):
-        return False
-    if not (lock_p.is_file() and lock_p.stat().st_size > 0):
+    if not AR.has_output(cdir / "accuracy_subset_lock.json"):
         return False
     y0_rec = _rjson(cdir / "y0_run" / "y0_record.json")
     if not (isinstance(y0_rec, dict) and y0_rec) or not _ledger_has_y0(cdir):
         return False
-    if st == C.Y0_READY:
-        fb_p = cdir / "accuracy" / "frozen_base.jsonl"
-        if not (fb_p.is_file() and fb_p.stat().st_size > 0):
-            return False
-    return True
+    return st != C.Y0_READY or AR.has_output(cdir / "accuracy/frozen_base.jsonl")
 
 
 def _settle_y0_baseline(
@@ -1941,7 +1917,7 @@ async def run_s1_prepare(
     ctx.nodes = _available_nodes(_nodes(spec, recon), loop_state)
 
     def _fb_ready() -> bool:
-        return fb_p.is_file() and fb_p.stat().st_size > 0
+        return AR.has_output(fb_p)
 
     def _finalize_y0_not_runnable(*, reason: str | None = None) -> C.S1Outcome:
         nr: dict[str, Any] = {"schema_version": "rsi.y0_record.v1", "case_id": cdir.name}
@@ -1985,25 +1961,28 @@ async def run_s1_prepare(
     def _boot_result(res: C.SessionResult) -> str:
         md = aiperf.as_dict(_rjson(y0_b / "handoff_manifest.json"))
         status = _y0_boot_status(y0_b, md)
-        if res.exit_code == 127 or not lock_p.is_file() or not lock_p.stat().st_size:
+        if res.exit_code == 127 or not AR.has_output(lock_p):
             raise RuntimeError(f"S1 e2e missing accuracy_subset_lock.json or failed: {res.error}")
         if status == C.Y0_RUNNABLE:
             _ok(res, y0_b / "handoff_manifest.json", jdict=True, label="S1 e2e")
         return status
 
+    def _require_unstarted_client() -> None:
+        if _formal_client_invoked(y0_r):
+            raise RuntimeError("Interrupted Y0 client invocation; refusing a second dispatch")
+
     def _s1_e2e_done() -> bool:
-        if not lock_p.is_file() or not lock_p.stat().st_size:
-            return False
-        md = aiperf.as_dict(_rjson(y0_b / "handoff_manifest.json"))
-        if _y0_boot_status(y0_b, md) != C.Y0_RUNNABLE:
-            return True
-        if not _fb_ready():
-            return False
-        try:
-            V.verified_bundle_scripts(y0_b, md)
-        except C.GateError:
-            return False
-        return True
+        if AR.has_output(lock_p):
+            md = aiperf.as_dict(_rjson(y0_b / "handoff_manifest.json"))
+            if _y0_boot_status(y0_b, md) != C.Y0_RUNNABLE:
+                return True
+            if _fb_ready():
+                with contextlib.suppress(C.GateError):
+                    V.verified_bundle_scripts(y0_b, md)
+                    return True
+        # A follow-up is another dispatch, even inside one agent session.
+        _require_unstarted_client()
+        return False
 
     sessions = loop_state.setdefault("active_agent_sessions", {})
     e2e_active = False
@@ -2028,32 +2007,11 @@ async def run_s1_prepare(
                 [recon_p],
                 leased=True,
                 elog=prof_elog,
+                is_done_fn=lambda: not _s1_recon_missing(recon_p, assigned),
             )
-            if (
-                pres.status == "COMPLETED"
-                and pres.exit_code == 0
-                and (pmiss := _s1_recon_missing(recon_p, assigned))
-            ):
-                p_ic = (
-                    "Previous s1_profiler turn has incomplete or invalid evidence: "
-                    + "; ".join(pmiss)
-                    + ". Deliver cluster_model_recon.json with a non-empty 'nodes' list."
-                )
-                p_in = [*inputs, *([recon_p] if recon_p.exists() else [])]
-                pres = await ctx.run(
-                    C.ROLE_PROFILER,
-                    "s1_profiler",
-                    p_in,
-                    [recon_p],
-                    leased=True,
-                    elog=prof_elog,
-                    ic=p_ic,
-                    res=pres.session_id or None,
-                    allow_same_task_followup=True,
-                )
-            _ok(pres, recon_p, jdict=True, label="S1 profiler")
             if pmiss := _s1_recon_missing(recon_p, assigned):
-                raise RuntimeError(f"S1 profiler missing required core keys: {'; '.join(pmiss)}")
+                raise RuntimeError(f"S1 profiler ({pres.status}): {'; '.join(pmiss)}")
+            _ok(pres, label="S1 profiler")
             if hw.is_file():
                 ctx.save(extra=[recon_p.name])
         finally:
@@ -2072,16 +2030,23 @@ async def run_s1_prepare(
 
     async def _sizing_branch() -> None:
         ok, sid = _last_task_session_ok(cdir, "s1_sizing")
-        if ok and not _s1_replay_missing(replay_p):
+        if ok and _s1_replay_ready(replay_p):
             if sid and not sessions.get("sizing_session_id"):
                 sessions["sizing_session_id"] = sid
             return
-        sres = await ctx.run(C.ROLE_SIZING, "s1_sizing", [sp], [replay_p], sess="sizing")
-        _ok(sres, replay_p, jdict=True, label="S1 sizing")
+        sres = await ctx.run(
+            C.ROLE_SIZING,
+            "s1_sizing",
+            [sp],
+            [replay_p],
+            sess="sizing",
+            is_done_fn=lambda: _s1_replay_ready(replay_p),
+        )
+        _ok(sres, label="S1 sizing")
 
     async def _arch_branch() -> None:
         ok, sid = _last_task_session_ok(cdir, "s1_architect")
-        if ok and arch_md.is_file() and arch_md.stat().st_size > 0:
+        if ok and _s1_design_ready(cdir):
             if sid and not sessions.get("architect_session_id"):
                 sessions["architect_session_id"] = sid
             return
@@ -2096,8 +2061,9 @@ async def run_s1_prepare(
             sess="arch",
             res=None,
             architect_section="design",
+            is_done_fn=lambda: _s1_design_ready(cdir),
         )
-        _ok(ares, arch_md, label="S1 architect")
+        _ok(ares, label="S1 architect")
 
     async def _prepare_y0() -> C.SessionResult:
         nonlocal e2e_active
@@ -2202,11 +2168,10 @@ async def run_s1_prepare(
 
         def _agent_delivery() -> C.S1Outcome | None:
             # Once a client ran, only the original measurement can settle this case.
-            if not _formal_client_invoked(y0_r):
-                return None
             if ready := _try_reuse_valid_y0():
                 return ready
-            raise RuntimeError("Interrupted Y0 client invocation; refusing a second dispatch")
+            _require_unstarted_client()
+            return None
 
         if ready := _agent_delivery():
             return ready
@@ -2399,13 +2364,9 @@ async def run_s1_prepare(
             )
             esc_ic = (
                 f"{esc_hdr}\n"
-                f"- Attempt 1 error: {err1}\n"
-                f"- Attempt 2 error: {err2}\n"
-                f"- Engine logs dir: {elog}\n"
-                f'Write `{esc_p}` with `{{"y0_status": "NOT_RUNNABLE", "reason": "..."}}` '
-                "if baseline cannot run and should proceed via Round-1 bringup "
-                "(requires existing accuracy_subset_lock.json), or update s1_architecture.md "
-                'and record `{{"y0_status": "FAILED", "reason": "..."}}`.'
+                f"- Initial error: {err1}\n"
+                f"- Recovery outcome: {err2}\n"
+                f"- Engine logs dir: {elog}"
             )
             if elog_tail:
                 esc_ic = f"{esc_ic}\n\nRecent engine stderr:\n{elog_tail}"
@@ -2418,6 +2379,7 @@ async def run_s1_prepare(
                             recon_p,
                             replay_p,
                             arch_md,
+                            lock_p,
                             y0_b / "handoff_manifest.json",
                             y0_b / "boot_probe_result.json",
                             y0_r / "run_invocation.json",
@@ -2489,40 +2451,22 @@ async def run_s1_prepare(
     t_y0 = asyncio.create_task(_y0_branch(), name=f"s1-y0-{cdir.name}")
     all_tasks: list[asyncio.Task[Any]] = [t_prof, t_sz, t_arch, t_y0]
     pending: set[asyncio.Task[Any]] = set(all_tasks)
-    shared_fault: BaseException | None = None
     branch_errors: list[BaseException] = []
     try:
         while pending:
             done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-            for t in done:
-                exc = t.exception() if not t.cancelled() else asyncio.CancelledError()
-                if exc is not None:
-                    if _is_shared_s1_fault(exc) or SS.stop_reason(cdir):
-                        if shared_fault is None or (
-                            isinstance(exc, C.GateError) and exc.gate_code == _G03
-                        ):
-                            shared_fault = exc
-                        for rem_t in pending:
-                            rem_t.cancel()
-                    else:
-                        branch_errors.append(exc)
-            if SS.stop_reason(cdir) and pending:
-                for rem_t in pending:
-                    rem_t.cancel()
-    except BaseException:
-        for t in all_tasks:
-            if not t.done():
-                t.cancel()
-        raise
+            check_stop_state(cdir)
+            for task in done:
+                if exc := task.exception():
+                    if _is_shared_s1_fault(exc):
+                        raise exc
+                    branch_errors.append(exc)
     finally:
+        # Cancel siblings once. A second cancel can interrupt a lease owner's cleanup.
+        for task in pending:
+            task.cancel()
         await asyncio.gather(*all_tasks, return_exceptions=True)
 
-    if shared_fault is not None:
-        if SS.stop_reason(cdir) and not (
-            isinstance(shared_fault, C.GateError) and shared_fault.gate_code == _G03
-        ):
-            check_stop_state(cdir)
-        raise shared_fault
     if branch_errors:
         if not SS.stop_reason(cdir):
             ctx.save()
@@ -2713,6 +2657,18 @@ async def run_s2_wave(
             rkw |= {"ic": json.dumps(t_payload, ensure_ascii=False, indent=2)}
             rkw |= {"nodes": kw["pool"].nodes, "rid": kw["run_tag"], "pass_fds": (locks[tid],)}
             rkw |= {"elog": kw["engine_log_dir"], "raw": kw["client_raw_dir"]}
+
+            def _worker_done() -> bool:
+                report = aiperf.as_dict(_rjson(outs[0]))
+                if V.module_report_matches(report, tdir, cd, role, statuses={"FAIL"}):
+                    return (
+                        not outs[0].is_symlink()
+                        and WS.counter_evidence(outs[0], role, report) is not None
+                    )
+                return all(AR.has_output(p) for p in outs)
+
+            if role == C.ROLE_WORKER:
+                rkw["is_done_fn"] = _worker_done
             hb()
             res = await ctx.run(role, tid, tin, outs, **rkw)
             hb()
@@ -2798,11 +2754,19 @@ async def run_s2_wave(
             ]
         )
         sic = json.dumps(summary | {"counter_evidences": all_ce}, ensure_ascii=False, indent=2)
+
+        def _review_done() -> bool:
+            return AR.has_output(wm_p) and all(
+                t.get("status") not in (None, "PENDING")
+                for t in V.resolve_wave_tasks(_rjson(wm_p)).values()
+            )
+
         rres = await ctx.run(
             C.ROLE_ARCHITECT,
             f"{pfx}_architect_review",
             rev_in,
             [wm_p, sh_p, cdir / "s1_architecture.md"],
+            is_done_fn=_review_done,
             sess="arch",
             architect_section="review",
             ic=sic,
@@ -2856,6 +2820,7 @@ async def run_s2_wave(
             ls["last_s2_feedback"] = fb_doc
             ls |= {
                 "stage": C.S2_OPTIMIZE,
+                "round_intent": None,
                 "current_round": round_id,
                 "current_attempt": attempt_id + 1,
             }
@@ -3071,9 +3036,7 @@ async def run_s3_integrate_and_select(
         )
         ctx.save()
 
-    async def _measure(
-        task: str, inputs: list[Path], instruction: str, **kw: Any
-    ) -> dict[str, Any]:
+    async def _measure(task: str, inputs: list[Path], instruction: str, **kw: Any) -> None:
         res = await ctx.run(
             C.ROLE_E2E,
             f"{pfx}_s3_{task}",
@@ -3089,7 +3052,13 @@ async def run_s3_integrate_and_select(
                 _G15,
                 f"S3 {task} dispatch failed ({res.status}, exit_code={res.exit_code}): {res.error}",
             )
-        return _read_trials()
+
+    def _sweep_done() -> bool:
+        nonlocal rec
+        rec = _read_trials()
+        if rec["remaining_grid"] and len(rec["trials"]) > frozen["verified_trial_count"]:
+            _checkpoint(rec["trials"])
+        return not rec["remaining_grid"]
 
     try:
         rec = None
@@ -3102,7 +3071,8 @@ async def run_s3_integrate_and_select(
         if rec is None:
             baseline = frozen["baseline_commit_sha"]
             ic = _P_ABBA.format(baseline=baseline) if baseline else _P_ABBA_NR
-            rec = await _measure("abba", [], ic)
+            await _measure("abba", [], ic)
+            rec = _read_trials()
         if rec["remaining_grid"]:
             _checkpoint(rec["trials"])
             sw_ctx = {
@@ -3113,20 +3083,18 @@ async def run_s3_integrate_and_select(
                     "pool_config": rec["recommended_pool_config"],
                 },
             }
-            rec = await _measure(
+            await _measure(
                 "narrow_sweep",
                 [abba_p, s3_raw],
                 json.dumps(sw_ctx, ensure_ascii=False),
                 rid=f"{cdir.name}_{pfx}_s3_sweep",
+                is_done_fn=_sweep_done,
             )
     except C.GateError as exc:
         if exc.gate_code != _G15:
             raise
         return await _fail(exc.gate_code, exc.detail, "ABBA_FAIL")
 
-    if rec["remaining_grid"]:
-        _checkpoint(rec["trials"])
-        return await _fail(_G15, rec["reason"], "ABBA_FAIL")
     # Preserve the submitted trial records, including timestamps. Only Python writes derived facts.
     verdict = rec | {
         "verdict": "PASS" if rec["ok"] else "FAIL",
@@ -3482,7 +3450,7 @@ async def _project_s4_terminal(ctx: _Ctx, entry: dict[str, Any]) -> C.FormalOutc
     if new_ch:
         ls["best_champion"] = _ptr(*args, ledger_run_id=rid)
     ls["active_failure_receipt"] = dict(_NO_FAIL)
-    ls |= {"stage": C.S2_OPTIMIZE, "s2_mode": C.S2_MODE_DEV_OPT, "round_intent": C.INTENT_PERF_OPT}
+    ls |= {"stage": C.S2_OPTIMIZE, "s2_mode": C.S2_MODE_DEV_OPT, "round_intent": None}
     ls |= {"current_round": rnd + 1, "current_attempt": 1}
     ctx.save(extra=[str(ar_p.relative_to(cdir))])
     return C.FormalOutcome(digest, "PASS", new_ch, first_reference)
@@ -3800,7 +3768,7 @@ async def route_failure_to_debug_fix(
     afr = {"present": True, "gate_code": gate_code, "source_stage": failed_stage}
     afr |= {"summary": error_summary[:500], "receipt_path": str(rcpt_p.relative_to(cdir))}
     ls |= {"stage": C.S2_OPTIMIZE, "s2_mode": C.S2_MODE_DEBUG_FIX, "current_round": round_id}
-    ls |= {"current_attempt": attempt_id + 1, "active_failure_receipt": afr}
+    ls |= {"current_attempt": attempt_id + 1, "active_failure_receipt": afr, "round_intent": None}
     ctx.save()
     return rcpt_p
 

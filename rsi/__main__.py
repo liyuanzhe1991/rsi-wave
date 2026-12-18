@@ -87,10 +87,16 @@ def _case_spec_schema() -> dict[str, Any]:
     tp: dict[str, Any] = {"engine_repo_url": s, "model_identifier": s, "hardware_pool": s}
     tp |= {"base_commit": {**s, "pattern": "^[0-9a-fA-F]{40}$"}, "node_count": i1}
     tp |= {"devices_per_node": i1, "physical_device_count": i1}
+    tp["max_devices_per_instance"] = {
+        **i1,
+        "description": "Limit on distinct physical devices cooperating in one model instance, not across independent replicas.",
+    }
     tp |= {"allowed_nodes": {"type": "array", "items": s}}
     tp["memory_bandwidth_gb_s"] = {"type": "number", "exclusiveMinimum": 0}
     b = {"type": "boolean"}
     wl_p: dict[str, Any] = {
+        "scenario": s,
+        "phases": {"type": "array", "items": obj},
         "datasets": {"type": "array", "minItems": 1},
         "endpoint_type": s,
         "fixed_schedule": b,
@@ -98,6 +104,13 @@ def _case_spec_schema() -> dict[str, Any]:
         "random_seed": {"type": "integer"},
     }
     fwp: dict[str, Any] = {
+        "duration_s": {"type": "number", "exclusiveMinimum": 0},
+        "zero_cache_required": b,
+        "native_warmup_phase": {
+            **s,
+            "pattern": r"^\S+$",
+            "description": "Scenario-generated phase completed after cache reset and before profiling. Omit to disable formal warmup.",
+        },
         "duration_or_request_count": i1,
         "input_distribution": {
             **obj,
@@ -162,13 +175,19 @@ def _verify_bundle_schemas() -> dict[str, Any]:
         "script_defaults": {key: default for _, key, default in C.HANDOFF_SCRIPTS},
         "handoff_manifest_schema": schemas["handoff_manifest.json"],
         "abba_verdict_schema": schemas["abba_verdict.json"],
+        "conditional_files": [
+            "native_warmup_phase: client_raw/<run_id>/run_invocation.json for each trial",
+            "with zero_cache_required: pre_score_cache_zero.json before each such invocation",
+        ],
     }
 
     e2e = [*C.FORMAL_FILES, "client_raw/", "engine_logs/"]
     c1 = "is_complete && !was_cancelled && cancelled_request_count == 0 && in_flight_at_exit == 0"
     inv = [
-        "RSI_DISABLE_CLIENT_WARMUP == '1'",
-        "warmup_request_count == 0 and no duration- or session-based warmup",
+        "zero_cache_required: verify pre_score_cache_zero.json before client invocation",
+        "native_warmup_phase: RSI_DISABLE_CLIENT_WARMUP == '0'; no extra warmup",
+        "scenario warmup must finish before profiling (phase log and warmup_metrics)",
+        "otherwise RSI_DISABLE_CLIENT_WARMUP == '1' and no client warmup",
         c1,
         "submission_valid == true",
         "physical_device_count counts all deployed devices, not the case capacity",

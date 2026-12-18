@@ -42,7 +42,7 @@
 
 1. **工具原生行为**：
    - 当传入的压测窗口短于工具默认的正式基准窗要求时，`aiperf` 默认拒绝普通正式提交。
-   - 若在开发调试（`S2_OPTIMIZE` 单点实验）或受控短窗演练中需要运行短窗口，必须显式传入 `--unsafe-override` 方可执行；此时工具会在导出 JSON 中强制写入 **`submission_valid = false`**。
+   - 在声明最短时长的场景中，若仅作不计分调试或受控短窗演练，可显式传入 `--unsafe-override` 方可执行；此时工具会在导出 JSON 中强制写入 **`submission_valid = false`**。
 2. **`verifier` 分级核验与门禁拦截**：
    - **正式基准与正式验收窗口**（`S1_PREPARE` 的 `Y0` 运行与 `S4_FORMAL` 的正式压测）：`rsi/verifier.py` 强制要求导出结果满足 **`submission_valid == true`**（且窗口时长符合合同规定）。
    - 仅当合同或用户明确声明的短窗演练模式才允许 `submission_valid == false` 放行；在任何未授权短窗模式下，若检测到 `submission_valid == false` 或擅自使用 `--unsafe-override` 冒充正式窗口，立即触发 **`G15_FORMAL_CONTRACT_VIOLATION`** 拦截入账。
@@ -78,17 +78,17 @@
 
 ---
 
-## 6. 正式零缓存起跑时配合 `RSI_DISABLE_CLIENT_WARMUP=1` 关闭客户端内置预热防污染清零证据
+## 6. 客户端启动前清零与场景原生预热
 
-在合同要求“零缓存起跑”的正式压测（如 `Y0` 与 `S4_FORMAL`）中，服务端清零与客户端零预热必须严格协同：
+`benchmark.formal_window_spec` 定义的是计分阶段，不是引擎或客户端的总耗时。`Y0` 和 `S4_FORMAL` 使用同一合同；指定 `native_warmup_phase` 时，每次 `S3` 试次也要独立执行下列步骤。
 
-1. **污染机理**：
-   - 纯 Python 微内核在正式计分前会执行服务端缓存清零（前缀缓存 / KV 缓存等），并落盘 `pre_score_cache_zero.json` 作为零缓存起跑证据。
-   - 若客户端仍保留默认的内置 warmup 请求，客户端会在正式计时窗开启前抢先向服务端发送预热请求，瞬间重新填充前缀缓存或预热计算图，直接污染零缓存基线并使 `pre_score_cache_zero.json` 的物理语义失效。
-2. **强制协同规范**：
-   - 控制面微内核注入环境变量 **`RSI_DISABLE_CLIENT_WARMUP=1`**。
-   - `client_bench.sh` 收到 `RSI_DISABLE_CLIENT_WARMUP=1` 时禁止试跑或预填缓存。不要设置预热时长、会话数或请求数；仅在客户端支持显式零值时可传 `--warmup-request-count 0`。容器化运行 `aiperf` 时注意部分官方镜像默认使用非 `root` UID，挂载宿主机 `--artifact-dir` 时需传入 `--user "$(id -u):$(id -g)"` 或赋予写权限以避免导出落盘失败。
-   - `rsi/verifier.py` 同时核对 `pre_score_cache_zero.json`、预热配置与实际预热请求。即使 `warmup_request_count` 为零，启用按时长或会话数预热仍违反 **`G15_FORMAL_CONTRACT_VIOLATION`**。
+1. 精度或探活结束后，`zero_cache_required` 要求在**启动客户端前**清空服务端缓存。实测每个实例的缓存及在途请求均为零，保留 `pre_score_cache_zero.json` 和 `observed_at`。缺指标或清零失败不得发压。不要复用先前试次的回执。
+2. 在 `run_invocation.json` 记录本次 `run_id`、`invoked_at` 和实际 `env.RSI_DISABLE_CLIENT_WARMUP`。S3 两份回执均放在对应的 `client_raw/<run_id>/`，按试次顺序记录同一时钟的 UTC 时间。
+3. 默认正式运行 `RSI_DISABLE_CLIENT_WARMUP=1`，不设置任何预热时长、会话数或请求数。仅当该客户端支持显式零值时才可传 `--warmup-request-count 0`。
+4. 若合同声明 `native_warmup_phase`，`RSI_DISABLE_CLIENT_WARMUP=0` **只允许** `benchmark.scenario` 自动生成该阶段。必须真正启用该场景，而不是仅选同名数据集。不得另发请求、设置手工预热选项或在预热与计分之间再次清缓存。不要将原生预热填入 `workload.phases`，该字段按导出的计分配置核对。
+5. 保留 `logs/aiperf.log`、`warmup_metrics` 和逐请求原件。阶段日志须显示指定预热成功完成后才开始 `profiling`，预热目标（如有）、实际完成数和导出计数须一致，不能有取消或错误。仅计 `profiling` 的请求、延迟和吞吐。原生预热场景按同一 `PhaseRunner` 计分阶段的 `started` 到 `sending complete` 核验发压时长；保留完整时间戳。`complete` 包括排空，`benchmark_duration` 用于原有统计，二者都不能补足发压时间。原生预热不豁免 `submission_valid`、计分配置和四重排空校验。
+
+容器内运行时，事先确认实际用户可写挂载的 `--artifact-dir`，确保回收到完整原件。
 
 ---
 
