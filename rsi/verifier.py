@@ -1624,6 +1624,62 @@ def _development_measurement_errors(export: C.NormalizedBenchExport, devices: in
     return errors
 
 
+def _scoring_window_errors(
+    export: C.NormalizedBenchExport, spec: Mapping[str, Any], obs_rc: int | None
+) -> list[str]:
+    """Verify the scoring budget for formal measurements and native scenario trials."""
+    bench = as_dict(spec.get("benchmark"))
+    wcfg = as_dict(bench.get("formal_window_spec"))
+    v: list[str] = []
+    # The scenario has a single timed phase. Drain affects throughput, not send time.
+    measured, planned = export.duration_s, None
+    if native_warmup_phase(spec):
+        measured = export.profiling_send_s
+        planned = _fnum(as_dict(export.workload).get("phases") or (), "duration", 0.0)
+
+    def meets_duration(seconds: float) -> bool:
+        return (
+            measured is not None
+            and measured >= seconds * 0.95
+            and (planned is None or planned >= seconds)
+        )
+
+    md = _fnum((wcfg, bench), "min_duration_s duration_s duration_sec formal_duration_sec")
+    if planned is not None:
+        phases = as_dict(wcfg.get("workload")).get("phases") or ()
+        md = max(md or 0.0, _fnum(phases, "duration") or 0.0)
+    if md and not meets_duration(md):
+        v.append(
+            f"formal window duration too short or missing: measured={measured}, planned={planned}, required={md:.2f}s"
+        )
+    mr = _fnum((wcfg, bench), "min_request_count request_count")
+    if mr and (obs_rc is None or obs_rc < mr * 0.95):
+        v.append(f"formal window request_count too small: {obs_rc} < {mr:.0f}")
+    dor = wcfg.get("duration_or_request_count", bench.get("duration_or_request_count"))
+    pdor: tuple[str, float] | None = None
+    if _num(dor) and float(dor) > 0:
+        pdor = ("either", float(dor))
+    elif isinstance(dor, str) and (ds := dor.strip().lower()):
+        d_re = r"^(\d+(?:\.\d+)?)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hour|hours)$"
+        r_re = r"^(\d+(?:\.\d+)?)\s*(req|reqs|request|requests|prompts?)$"
+        if (m := re.match(d_re, ds)) and float(m.group(1)) > 0:
+            sc = {"s": 1.0, "m": 60.0}.get(m.group(2)[0], 3600.0)
+            pdor = ("duration", float(m.group(1)) * sc)
+        elif (m := re.match(r_re, ds)) and float(m.group(1)) > 0:
+            pdor = ("requests", float(m.group(1)))
+        elif re.match(r"^\d+(?:\.\d+)?$", ds) and float(ds) > 0:
+            pdor = ("either", float(ds))
+    if pdor is not None:
+        dk, dv = pdor
+        d_ok, r_ok = meets_duration(dv), obs_rc is not None and obs_rc >= dv * 0.95
+        bad = (dk == "duration" and not d_ok) or (dk == "requests" and not r_ok)
+        if bad or (dk == "either" and not (d_ok or r_ok)):
+            v.append(
+                f"window ({dk}) unmet: measured={measured}/{obs_rc}, planned={planned}, required={dv:.2f}"
+            )
+    return v
+
+
 def verify_formal_contract(
     export: C.NormalizedBenchExport,
     pre_score_cache_zero: dict[str, Any] | None,
@@ -1660,32 +1716,7 @@ def verify_formal_contract(
     if not allow_short:
         if export.submission_valid is not True:
             v.append("formal window rejected: submission_valid is False")
-        md = _fnum((wcfg, bench), "min_duration_s duration_s duration_sec formal_duration_sec")
-        if md and export.duration_s < md * 0.95:
-            v.append(f"formal window duration too short: {export.duration_s:.2f}s < {md:.2f}s")
-        mr = _fnum((wcfg, bench), "min_request_count request_count")
-        if mr and (obs_rc is None or obs_rc < mr * 0.95):
-            v.append(f"formal window request_count too small: {obs_rc} < {mr:.0f}")
-        dor = wcfg.get("duration_or_request_count", bench.get("duration_or_request_count"))
-        pdor: tuple[str, float] | None = None
-        if _num(dor) and float(dor) > 0:
-            pdor = ("either", float(dor))
-        elif isinstance(dor, str) and (ds := dor.strip().lower()):
-            d_re = r"^(\d+(?:\.\d+)?)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hour|hours)$"
-            r_re = r"^(\d+(?:\.\d+)?)\s*(req|reqs|request|requests|prompts?)$"
-            if (m := re.match(d_re, ds)) and float(m.group(1)) > 0:
-                sc = {"s": 1.0, "m": 60.0}.get(m.group(2)[0], 3600.0)
-                pdor = ("duration", float(m.group(1)) * sc)
-            elif (m := re.match(r_re, ds)) and float(m.group(1)) > 0:
-                pdor = ("requests", float(m.group(1)))
-            elif re.match(r"^\d+(?:\.\d+)?$", ds) and float(ds) > 0:
-                pdor = ("either", float(ds))
-        if pdor is not None:
-            dk, dv = pdor
-            d_ok, r_ok = export.duration_s >= dv * 0.95, obs_rc is not None and obs_rc >= dv * 0.95
-            bad = (dk == "duration" and not d_ok) or (dk == "requests" and not r_ok)
-            if bad or (dk == "either" and not (d_ok or r_ok)):
-                v.append(f"window ({dk}) unmet: {export.duration_s:.2f}s/{obs_rc} < {dv:.2f}")
+        v.extend(_scoring_window_errors(export, spec, obs_rc))
     v.extend(check_client_start(spec, pre_score_cache_zero, run_invocation))
     ri_d = as_dict(run_invocation).get("physical_device_count")
     ri_i = ri_d if isinstance(ri_d, int) and not isinstance(ri_d, bool) else None
@@ -3249,6 +3280,7 @@ def _evaluate_s3_selection_impl(
             if invocation.get("run_id") != rid:
                 wl_errs.append(f"{lbl} run_invocation.json does not identify trial {rid!r}")
             wl_errs.extend(check_client_start(spec, receipt, invocation))
+            wl_errs.extend(_scoring_window_errors(parsed, spec, parsed.request_count))
             observed = _parse_iso_ts(receipt.get("observed_at"))
             if prev_invocation is not None and observed is not None and observed <= prev_invocation:
                 wl_errs.append(

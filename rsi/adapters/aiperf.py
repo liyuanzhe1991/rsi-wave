@@ -155,7 +155,9 @@ _RATIO_SET = frozenset((*_GROUPS["error_rate"], "http_req_connection_reused"))
 
 _IC = re.IGNORECASE
 _LOG_INT = r"\d(?:[\d,]*\d)?"
-_RE_PHASE = re.compile(r"Phase\s+(\S+)\s+\((warmup|profiling)\)\s+(started|complete)\b", _IC)
+_RE_PHASE = re.compile(
+    r"Phase\s+(\S+)\s+\((warmup|profiling)\)\s+(started|sending complete|complete)\b", _IC
+)
 _RE_TARGET_REQUESTS = re.compile(rf"target:\s*({_LOG_INT})\s+requests?\b", _IC)
 _LOG_PATS = tuple(
     (re.compile(rf"\b(?:{'|'.join(alts)})=({_LOG_INT})\b"), key)
@@ -548,6 +550,7 @@ def _parse_aiperf_log(raw_dir: Path, allowed: frozenset[str] | None = None) -> d
 
     log: dict[str, Any] = {}
     events = []
+    profiling = []
     in_warm = False
     for _, path in sorted(found.items(), key=lambda kv: (_nat(kv[1].name), _nat(kv[0]))):
         for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -555,7 +558,11 @@ def _parse_aiperf_log(raw_dir: Path, allowed: frozenset[str] | None = None) -> d
             if event := _RE_PHASE.search(line):
                 name, kind, state = event.groups()
                 in_warm = kind.lower() == "warmup"
-                events.append((name, kind.lower(), state.lower()))
+                if state.lower() != "sending complete":
+                    events.append((name, kind.lower(), state.lower()))
+                if not in_warm:
+                    ts = _parse_ts_seconds(line.partition(" - ")[0], None)
+                    profiling.append((name, state.lower(), ts))
                 if in_warm and (target := _RE_TARGET_REQUESTS.search(line)):
                     log["warmup_target"] = _log_int(target.group(1))
                 if in_warm and state.lower() == "complete":
@@ -589,6 +596,13 @@ def _parse_aiperf_log(raw_dir: Path, allowed: frozenset[str] | None = None) -> d
                         log["profiling_in_flight"] = 0
             if "_finalize_and_process_results completed" in line or "All credits completed" in line:
                 log["is_complete"] = True
+    # Phase completion includes drain; only the sending barrier ends load generation.
+    match profiling:
+        case [(p, "started", start), (s, "sending complete", sent), (end, "complete", done)] if (
+            p == s == end
+        ):
+            if None not in (start, sent, done) and start < sent <= done:
+                log["profiling_send_s"] = sent - start
     # An auto-generated phase is absent from input_config. Require the complete,
     # ordered barrier, not just the presence of a warmup counter somewhere.
     match events:
@@ -1490,6 +1504,7 @@ def parse_aiperf_export(
         concurrency=concurrency,
         warmup_request_count=warmup,
         native_warmup_phase=native_phase,
+        profiling_send_s=log.get("profiling_send_s"),
         submission_valid=sub_valid,
         is_complete=is_complete,
         was_cancelled=was_canc,

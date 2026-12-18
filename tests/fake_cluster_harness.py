@@ -18,7 +18,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -565,13 +565,15 @@ def write_aiperf_export(
     logs_dir = client_raw_dir / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
     sent_total = completed_requests + cancelled_request_count + in_flight_at_exit + error_count
+    start = datetime(2026, 12, 15, 18, 24, 27, 877000)
+    sent = (start + timedelta(seconds=duration_s)).isoformat(" ", timespec="milliseconds")
     log_lines = [
-        f"2026-12-15 18:24:27.877 - PhaseRunner - NOTICE - Phase profiling (profiling) started | target: {duration_s:.1f}s duration",
-        f"2026-12-15 18:34:27.879 - PhaseRunner - NOTICE - Phase profiling (profiling) sending complete | sent={sent_total}, completed={completed_requests}, in_flight={in_flight_at_exit}",
-        f"2026-12-15 18:37:27.877 - PhaseRunner - INFO - Stats: sent={sent_total}, completed={completed_requests}, cancelled={cancelled_request_count}, in_flight={in_flight_at_exit}",
-        f"2026-12-15 18:37:27.878 - PhaseRunner - NOTICE - Phase profiling (profiling) complete | completed={completed_requests}, cancelled={cancelled_request_count}, errors={error_count} | elapsed={duration_s:.2f}s",
+        f"{start.isoformat(' ', timespec='milliseconds')} - PhaseRunner - NOTICE - Phase profiling (profiling) started | target: {duration_s:.1f}s duration",
+        f"{sent} - PhaseRunner - NOTICE - Phase profiling (profiling) sending complete | sent={sent_total}, completed={completed_requests}, in_flight={in_flight_at_exit}",
+        f"{sent} - PhaseRunner - INFO - Stats: sent={sent_total}, completed={completed_requests}, cancelled={cancelled_request_count}, in_flight={in_flight_at_exit}",
+        f"{sent} - PhaseRunner - NOTICE - Phase profiling (profiling) complete | completed={completed_requests}, cancelled={cancelled_request_count}, errors={error_count} | elapsed={duration_s:.2f}s",
         (
-            "2026-12-15 18:37:27.878 - records_manager - INFO - Received CREDIT_PHASE_COMPLETE message, "
+            f"{sent} - records_manager - INFO - Received CREDIT_PHASE_COMPLETE message, "
             f"PhaseRecordsStats(final_requests_completed={completed_requests}, "
             f"final_requests_cancelled={cancelled_request_count}, "
             f"final_request_errors={error_count}, was_cancelled={was_cancelled}, "

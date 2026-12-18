@@ -86,7 +86,7 @@
 2. 在 `run_invocation.json` 记录本次 `run_id`、`invoked_at` 和实际 `env.RSI_DISABLE_CLIENT_WARMUP`。S3 两份回执均放在对应的 `client_raw/<run_id>/`，按试次顺序记录同一时钟的 UTC 时间。
 3. 默认正式运行 `RSI_DISABLE_CLIENT_WARMUP=1`，不设置任何预热时长、会话数或请求数。仅当该客户端支持显式零值时才可传 `--warmup-request-count 0`。
 4. 若合同声明 `native_warmup_phase`，`RSI_DISABLE_CLIENT_WARMUP=0` **只允许** `benchmark.scenario` 自动生成该阶段。必须真正启用该场景，而不是仅选同名数据集。不得另发请求、设置手工预热选项或在预热与计分之间再次清缓存。不要将原生预热填入 `workload.phases`，该字段按导出的计分配置核对。
-5. 保留 `logs/aiperf.log`、`warmup_metrics` 和逐请求原件。阶段日志须显示指定预热成功完成后才开始 `profiling`，预热目标（如有）、实际完成数和导出计数须一致，不能有取消或错误。仅计 `profiling` 的请求、延迟和吞吐；排空不能补足截短的发压窗。原生预热不豁免 `submission_valid`、计分配置和四重排空校验。
+5. 保留 `logs/aiperf.log`、`warmup_metrics` 和逐请求原件。阶段日志须显示指定预热成功完成后才开始 `profiling`，预热目标（如有）、实际完成数和导出计数须一致，不能有取消或错误。仅计 `profiling` 的请求、延迟和吞吐。原生预热场景按同一 `PhaseRunner` 计分阶段的 `started` 到 `sending complete` 核验发压时长；保留完整时间戳。`complete` 包括排空，`benchmark_duration` 用于原有统计，二者都不能补足发压时间。原生预热不豁免 `submission_valid`、计分配置和四重排空校验。
 
 容器内运行时，事先确认实际用户可写挂载的 `--artifact-dir`，确保回收到完整原件。
 

@@ -134,6 +134,7 @@ def test_l4_real_exports_replay_healthy_packages(
     assert exp_real.tpot_ms == pytest.approx(expected_tpot_ms, rel=1e-6)
     assert exp_real.itl_ms == pytest.approx(expected_tpot_ms, rel=1e-6)
     assert exp_real.duration_s == pytest.approx(expected_dur_s, rel=1e-6)
+    assert exp_real.profiling_send_s == pytest.approx(600.002, abs=0.001)
     # A completed native warmup is not a waiver for the unsafe scoring window.
     assert exp_real.submission_valid is False
     assert exp_real.warmup_request_count == 9
@@ -229,6 +230,22 @@ def test_native_warmup_contract_checks_evidence(tmp_path: Path) -> None:
         ).violations
 
     assert not errors()
+    # AIPerf's elapsed duration can include drain after the profiling send window.
+    short = read_json(ep)
+    short["input_config"]["phases"][0]["duration"] = 30
+    short["run_info"]["cli_command"] = "aiperf profile --benchmark-duration 30"
+    short["benchmark_duration"]["avg"] = 930
+    write_json(ep, short)
+    assert any("duration too short" in err for err in errors())
+    # A full configured window and a long drain do not prove that sending continued.
+    write_json(ep, raw | {"benchmark_duration": short["benchmark_duration"]})
+    sent = next(line for line in original.splitlines() if "(profiling) sending complete" in line)
+    for replacement in ("", "2026-12-15 18:24:57.877 - " + sent.split(" - ", 1)[1]):
+        log.write_text(original.replace(sent, replacement))
+        assert any("duration too short" in err for err in errors())
+    log.write_text(original)
+    assert not errors()
+    write_json(ep, raw)
     for key, value in [("pre_score_max_cached_tokens", 1), ("observed_at", "2099-01-01T00:00:00Z")]:
         old, cache[key] = cache[key], value
         assert errors()

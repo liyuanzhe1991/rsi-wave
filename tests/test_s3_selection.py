@@ -803,7 +803,12 @@ def test_s3_derives_workload_digest_and_checks_explicit_constraints(tmp_path: Pa
 
 
 def test_s3_requires_independent_native_warmup_before_each_arm(tmp_path: Path) -> None:
-    spec = _base_spec(fws_extra={"native_warmup_phase": "replay.warmup"})
+    spec = _base_spec()
+    window = spec["benchmark"]["formal_window_spec"] = {
+        "native_warmup_phase": "replay.warmup",
+        "zero_cache_required": True,
+        "duration_s": 30,
+    }
     args = {
         "native_warmup_phase": "replay.warmup",
         "warmup_request_count": 4,
@@ -820,7 +825,14 @@ def test_s3_requires_independent_native_warmup_before_each_arm(tmp_path: Path) -
         {"commit_sha": DEFAULT_CAND_COMMIT},
     )
     assert V.evaluate_s3_selection(*inputs)["ok"]
-    window = spec["benchmark"]["formal_window_spec"]
+    window["duration_s"] = 900
+    with pytest.raises(C.GateError, match="duration"):
+        V.evaluate_s3_selection(*inputs)
+    window["duration_s"] = 30
+    window["min_request_count"] = 70
+    with pytest.raises(C.GateError, match="request_count"):
+        V.evaluate_s3_selection(*inputs)
+    del window["min_request_count"]
     window["workload"] = {"phases": [{**SAMPLE_WORKLOAD["phases"][0], "duration": 900}]}
     with pytest.raises(C.GateError, match="phases"):
         V.evaluate_s3_selection(*inputs)
@@ -835,7 +847,11 @@ def test_s3_requires_independent_native_warmup_before_each_arm(tmp_path: Path) -
         V.evaluate_s3_selection(*inputs)
     _wjson(d / "pre_score_cache_zero.json", clean)
     log = d / "logs/aiperf.log"
-    log.write_text(log.read_text().replace("replay.warmup", "manual"))
+    original = log.read_text()
+    log.write_text(original.replace("(profiling) sending complete", "(profiling) incomplete"))
+    with pytest.raises(C.GateError, match="duration|sending"):
+        V.evaluate_s3_selection(*inputs)
+    log.write_text(original.replace("replay.warmup", "manual"))
     with pytest.raises(C.GateError, match="warmup"):
         V.evaluate_s3_selection(*inputs)
 

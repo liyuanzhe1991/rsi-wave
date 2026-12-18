@@ -330,6 +330,7 @@ class NormalizedBenchExport(SerializableMixin):
     client_bottleneck_suspected: bool
     unit_map: dict[str, str] = field(default_factory=dict)
     native_warmup_phase: str | None = field(default=None, kw_only=True)
+    profiling_send_s: float | None = field(default=None, kw_only=True)
     workload: dict[str, Any] = field(default_factory=dict)
 
 
