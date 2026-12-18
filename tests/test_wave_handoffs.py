@@ -674,6 +674,29 @@ def _assert_worker_handoff(h, attempt, review, good, bad):
     assert f"{bad}/worker_result.json" not in sizing.prompt_text
 
 
+@pytest.mark.parametrize("task", ["architect_review", "s3_narrow_sweep"])
+def test_existing_input_is_not_a_completed_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, task: str
+) -> None:
+    monkeypatch.setenv("RSI_AGENT_CLI", "true")
+    tid = f"r1_a1_{task}"
+
+    async def run(req, orig):
+        if req["task_id"] == tid and not req["followup_attempt"]:
+            return await agent_runner._default_devin_backend(req)
+        return await orig(req)
+
+    h, _, _, hooks, spy = _setup(tmp_path, task, plan=_SWEEP_PLAN, wrap=run)
+    result = asyncio.run(
+        daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=3)
+    )
+    assert result.final_stage == C.S4_FORMAL
+    assert spy.dispatched.count(tid) == 2
+    assert spy.dispatched.count("r1_a1_t01") == spy.dispatched.count("r1_a1_s3_merge") == 1
+    assert [t["concurrency"] for t in h.s3_trial_records] == [16, 16, 16, 16, 12, 20]
+    assert not WS.node_leases(h.case_dir)
+
+
 @pytest.mark.parametrize("fault", ["failed_worker", "review_exit", "review_change"])
 def test_s2_review_reentry_uses_issued_tasks_and_execution(tmp_path: Path, fault: str) -> None:
     tid = "r1_a1_t01"

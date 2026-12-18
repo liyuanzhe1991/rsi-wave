@@ -2754,11 +2754,19 @@ async def run_s2_wave(
             ]
         )
         sic = json.dumps(summary | {"counter_evidences": all_ce}, ensure_ascii=False, indent=2)
+
+        def _review_done() -> bool:
+            return AR.has_output(wm_p) and all(
+                t.get("status") not in (None, "PENDING")
+                for t in V.resolve_wave_tasks(_rjson(wm_p)).values()
+            )
+
         rres = await ctx.run(
             C.ROLE_ARCHITECT,
             f"{pfx}_architect_review",
             rev_in,
             [wm_p, sh_p, cdir / "s1_architecture.md"],
+            is_done_fn=_review_done,
             sess="arch",
             architect_section="review",
             ic=sic,
@@ -3028,9 +3036,7 @@ async def run_s3_integrate_and_select(
         )
         ctx.save()
 
-    async def _measure(
-        task: str, inputs: list[Path], instruction: str, **kw: Any
-    ) -> dict[str, Any]:
+    async def _measure(task: str, inputs: list[Path], instruction: str, **kw: Any) -> None:
         res = await ctx.run(
             C.ROLE_E2E,
             f"{pfx}_s3_{task}",
@@ -3046,7 +3052,13 @@ async def run_s3_integrate_and_select(
                 _G15,
                 f"S3 {task} dispatch failed ({res.status}, exit_code={res.exit_code}): {res.error}",
             )
-        return _read_trials()
+
+    def _sweep_done() -> bool:
+        nonlocal rec
+        rec = _read_trials()
+        if rec["remaining_grid"] and len(rec["trials"]) > frozen["verified_trial_count"]:
+            _checkpoint(rec["trials"])
+        return not rec["remaining_grid"]
 
     try:
         rec = None
@@ -3059,7 +3071,8 @@ async def run_s3_integrate_and_select(
         if rec is None:
             baseline = frozen["baseline_commit_sha"]
             ic = _P_ABBA.format(baseline=baseline) if baseline else _P_ABBA_NR
-            rec = await _measure("abba", [], ic)
+            await _measure("abba", [], ic)
+            rec = _read_trials()
         if rec["remaining_grid"]:
             _checkpoint(rec["trials"])
             sw_ctx = {
@@ -3070,20 +3083,18 @@ async def run_s3_integrate_and_select(
                     "pool_config": rec["recommended_pool_config"],
                 },
             }
-            rec = await _measure(
+            await _measure(
                 "narrow_sweep",
                 [abba_p, s3_raw],
                 json.dumps(sw_ctx, ensure_ascii=False),
                 rid=f"{cdir.name}_{pfx}_s3_sweep",
+                is_done_fn=_sweep_done,
             )
     except C.GateError as exc:
         if exc.gate_code != _G15:
             raise
         return await _fail(exc.gate_code, exc.detail, "ABBA_FAIL")
 
-    if rec["remaining_grid"]:
-        _checkpoint(rec["trials"])
-        return await _fail(_G15, rec["reason"], "ABBA_FAIL")
     # Preserve the submitted trial records, including timestamps. Only Python writes derived facts.
     verdict = rec | {
         "verdict": "PASS" if rec["ok"] else "FAIL",
