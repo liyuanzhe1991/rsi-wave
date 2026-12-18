@@ -26,6 +26,7 @@ from rsi import contracts as C
 from rsi import wave_scheduler as WS
 from tests.fake_cluster_harness import (
     FakeClusterHarness,
+    make_accuracy_subset_lock,
     read_json,
     read_jsonl,
     sha256_file,
@@ -300,6 +301,98 @@ def test_agent_deadline_waits_for_lease_and_reaps_cli(tmp_path: Path, monkeypatc
     monkeypatch.setenv("RSI_AGENT_TIMEOUT_S", "0.25")
     monkeypatch.setenv("RSI_AGENT_CLI", str(cli))
     asyncio.run(asyncio.wait_for(run(), timeout=_T))
+
+
+def test_s1_profiler_retries_invalid_delivery_in_one_dispatch(tmp_path: Path) -> None:
+    attempts = []
+
+    async def run(req, orig):
+        if req["task_id"] == "s1_profiler":
+            attempts.append((req["followup_attempt"], req["resume_id"]))
+            if len(attempts) == 1:
+                write_json(h.case_dir / "cluster_model_recon.json", {"nodes": []})
+                return C.SessionResult("discard", "COMPLETED", 0, 7, True)
+        return await orig(req)
+
+    h, _, _, hooks, _ = _setup(tmp_path, "recon_retry", wrap=run)
+    step = daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=1)
+    assert asyncio.run(asyncio.wait_for(step, _T)).final_stage == C.S2_OPTIMIZE
+    assert attempts == [(0, None), (1, None)]
+    rows = read_json(h.case_dir / "agent_sessions.json")
+    (recon,) = [r for r in rows if r["role"] == C.ROLE_PROFILER]
+    assert recon["status"] == "COMPLETED" and recon["tool_calls_count"] >= 7
+    assert not WS.node_leases(h.case_dir)
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_s1_progress_without_delivery(tmp_path: Path, recover: bool) -> None:
+    local_prep = asyncio.Event()
+    calls = {"s1_e2e_y0": 50, "s1_sizing": 38}
+
+    async def run(req, orig):
+        tid = req["task_id"]
+        if tid == "s1_profiler":
+            await local_prep.wait()
+        if tid not in calls:
+            return await orig(req)
+        if req["followup_attempt"]:
+            assert req["resume_id"] == tid
+            if tid == "s1_e2e_y0":
+                assert _leases(h.case_dir) == _E2E
+                assert read_json(lock) == questions
+            if recover:
+                return await orig(req)
+        elif tid == "s1_e2e_y0":
+            assert _leases(h.case_dir) == _PROF
+            write_json(lock, questions)
+            local_prep.set()
+        else:
+            # An existing file and a backend success claim are not a workload replay.
+            write_json(h.case_dir / "workload_replay.json", {"total_requests": 53})
+        return C.SessionResult(tid, "COMPLETED", 0, calls[tid], True)
+
+    h, _, _, hooks, spy = _setup(tmp_path, "partial", wrap=run)
+    lock, questions = h.case_dir / "accuracy_subset_lock.json", make_accuracy_subset_lock()
+    step = daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=1)
+    if recover:
+        assert asyncio.run(asyncio.wait_for(step, _T)).final_stage == C.S2_OPTIMIZE
+        assert spy.dispatched.count("s1_architect") == 1
+    else:
+        with pytest.raises(RuntimeError, match="EMPTY_EXIT_EXHAUSTED"):
+            asyncio.run(asyncio.wait_for(step, _T))
+        assert "s1_architect" not in spy.dispatched
+    rows = read_json(h.case_dir / "agent_sessions.json")
+    for tid, count in calls.items():
+        assert spy.dispatched.count(tid) == (2 if recover else 1 + hooks.max_followups)
+        (row,) = [r for r in rows if r["task_id"] == tid]
+        assert row["status"] == ("COMPLETED" if recover else "EMPTY_EXIT_EXHAUSTED")
+        assert row["tool_calls_count"] >= count
+    assert len(spy.formal) == len(read_jsonl(h.case_dir / "e2e_ledger.jsonl")) == int(recover)
+    assert not WS.node_leases(h.case_dir)
+
+
+@pytest.mark.parametrize("marker, tools", [("run_invocation.json", 0), ("client_raw/part", 50)])
+def test_s1_interrupted_client_never_gets_a_followup(
+    tmp_path: Path, marker: str, tools: int
+) -> None:
+    async def run(req, orig):
+        if req["task_id"] != "s1_e2e_y0":
+            return await orig(req)
+        write_json(h.case_dir / "y0_run" / marker, {"started": True})
+        return C.SessionResult("partial", "COMPLETED", 0, tools)
+
+    h, _, _, hooks, spy = _setup(tmp_path, "started", wrap=run)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="client invocation"):
+            asyncio.run(
+                daemon.run_case_daemon(
+                    h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=1
+                )
+            )
+    rows = read_json(h.case_dir / "agent_sessions.json")
+    assert [r["status"] for r in rows if r["role"] == C.ROLE_E2E] == ["FAILED"]
+    assert spy.dispatched.count("s1_e2e_y0") == 1 and not spy.formal
+    assert not read_jsonl(h.case_dir / "e2e_ledger.jsonl") and not WS.node_leases(h.case_dir)
 
 
 @pytest.mark.parametrize("state", ["checkpoint", "client_started", "incomplete"])
@@ -832,10 +925,27 @@ def test_s2_cancel_mid_batch_keeps_finished_task_and_isolates_retry(
     fast, slow = "r1_a1_t01", "r1_a1_t02"
     delivered = asyncio.Event()
     review = {}
+    slow_sessions = []
 
     async def agent(req, orig):
         tid = req["task_id"]
+        if tid == slow:
+            slow_sessions.append(req["resume_id"])
         if tid == slow == failed and delivered.is_set():
+            if req["followup_attempt"]:
+                # An explicit negative report ends this task without PASS-only files.
+                write_json(
+                    reports[tid],
+                    {
+                        "case_id": h.case_id,
+                        "task_id": tid,
+                        "round": 1,
+                        "attempt": 1,
+                        "role": C.ROLE_WORKER,
+                        "status": "FAIL",
+                        "counter_evidence": {"observations": ["build failed before launch"]},
+                    },
+                )
             return C.SessionResult("read-only", "COMPLETED", 0, 1, False)
         result = await orig(req)
         if tid.endswith("_architect_plan"):
@@ -877,7 +987,9 @@ def test_s2_cancel_mid_batch_keeps_finished_task_and_isolates_retry(
 
     asyncio.run(asyncio.wait_for(run(), timeout=_T))
     assert spy.dispatched.count(fast) == spy.dispatched.count("r1_a1_architect_plan") == 1
-    assert spy.dispatched.count(slow) == 2 and review["failed"] == [failed]
+    # The cancelled execution and its replacement are distinct. Only the latter may resume.
+    assert slow_sessions == ([None, None, "read-only"] if failed == slow else [None, None])
+    assert review["failed"] == [failed]
     _assert_worker_handoff(h, attempt, review, slow if failed == fast else fast, failed)
 
 
@@ -987,13 +1099,15 @@ def test_s1_unleased_local_prep_early_exit_no_clean_or_late_handoff(
     asyncio.run(_run())
 
 
-@pytest.mark.parametrize("mode", ["before_handoff", "after_handoff", "stop_g03"])
+@pytest.mark.parametrize("mode", ["before_handoff", "after_handoff", "stop_g03", "stop_in_cleanup"])
 def test_s1_cancel_and_stop_leave_no_leases(tmp_path: Path, mode: str) -> None:
     """Cancellation and G03 stop clean leased nodes by owner without handoff or lease leaks."""
 
     async def _run() -> None:
         h, spec, ls, hooks, spy = _setup(
-            tmp_path, f"case_s1_cancel_{mode}", pause_clean=(mode == "before_handoff")
+            tmp_path,
+            f"case_s1_cancel_{mode}",
+            pause_clean=mode in {"before_handoff", "stop_in_cleanup"},
         )
         task, bars = await _start_s1(h, spec, ls, hooks)
         try:
@@ -1020,14 +1134,22 @@ def test_s1_cancel_and_stop_leave_no_leases(tmp_path: Path, mode: str) -> None:
                 ]
                 assert spy.clean[1][2] == _E2E
             else:
+                if mode == "stop_in_cleanup":
+                    bars["s1_profiler"][1].set()
+                    await asyncio.wait_for(spy.clean_s.wait(), timeout=_T)
                 write_json(h.case_dir / "stop_state.json", {"stopped": True, "reason": "stop S1"})
                 bars["s1_sizing"][1].set()
+                if mode == "stop_in_cleanup":
+                    await _wait_settled(h.case_dir, "s1_e2e_y0")
+                    assert _leases(h.case_dir) == _PROF
+                    spy.clean_r.set()
                 with pytest.raises(C.GateError) as exc:
                     await asyncio.wait_for(task, timeout=_T)
                 assert exc.value.gate_code == _G03
                 expected = [(f"{h.case_id}_s1_profiler", list(_NODES))]
             assert [(t, n) for t, n, _ in spy.clean] == expected
-            assert spy.formal == [] and _leases(h.case_dir) == {}
+            assert spy.formal == [] and not WS.node_leases(h.case_dir)
+            assert not ls.get("quarantined_nodes")
         finally:
             await _teardown(h, task, spy)
 

@@ -2030,12 +2030,17 @@ def matches_attempt(doc: Mapping[str, Any], case_dir: Path, directory: Path) -> 
 
 
 def module_report_matches(
-    report: Mapping[str, Any], directory: Path, case_dir: Path, role: str
+    report: Mapping[str, Any],
+    directory: Path,
+    case_dir: Path,
+    role: str,
+    *,
+    statuses: set[str] | frozenset[str] = C.MODULE_PASS_STATUSES,
 ) -> bool:
     return (
         report.get("task_id") == directory.name
         and str(report.get("role", role)).strip().lower() == role
-        and str(report.get("status", "")).strip().upper() in C.MODULE_PASS_STATUSES
+        and str(report.get("status", "")).strip().upper() in statuses
         and matches_attempt(report, case_dir, directory.parent.parent)
     )
 

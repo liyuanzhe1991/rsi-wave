@@ -43,7 +43,7 @@
 1. **减分支 = 减门禁 = 零死锁**
    将全系统收敛为严格线性的五阶段闭环：`S0_CONTRACT → S1_PREPARE → S2_OPTIMIZE → S3_INTEGRATE → S4_FORMAL`。取消一切旁路状态与多头回退边，全系统仅保留唯一一条异常回退链：`S3_INTEGRATE` 或 `S4_FORMAL` 任意环节失败时，按需经 `io_scribe` 提炼大体积异常日志（`<= 16KB` 明确报错由 Python `daemon` 直接透传）、`e2e` 签发 `failure_receipt.json`，直接回退至 `S2_OPTIMIZE`（`s2_mode = "DEBUG_FIX"`）。
 2. **契约与证据驱动收敛，废除硬卡时与硬重试上限**
-   不以卡时或重试数裁决技术方向。单个 Agent 每次派单默认执行预算 4 小时（`RSI_AGENT_TIMEOUT_S`，单位秒，非正值禁用），同一派单的空交付追问共享预算。S1 E2E 可在等待冲突租约时本地准备，从 Profiler 清场交接后开始计费；无冲突立即计时。静默时长仅供诊断，不作为任务失败的判据。单任务的推进、重测、搁置（写入 `shelved_hypotheses.json`）或跨波次接力，完全由 `architect` 依据 `worker_result.json`（含 `counter_evidence`）与真实门禁反馈自主裁决；仅由用户显式执行 `python3 -m rsi stop --case <case_id> --reason <text>`（触发 `G03_CASE_STOPPED_BY_USER`）或合同变更才能中止循环。
+   不以卡时或重试数裁决技术方向。单个 Agent 每次派单默认执行预算 4 小时（`RSI_AGENT_TIMEOUT_S`，单位秒，非正值禁用），同一派单的补交共享预算。S1 E2E 可在等待冲突租约时本地准备，从 Profiler 清场交接后开始计费；无冲突立即计时。静默时长仅供诊断，不作为任务失败的判据。单任务的推进、重测、搁置（写入 `shelved_hypotheses.json`）或跨波次接力，完全由 `architect` 依据 `worker_result.json`（含 `counter_evidence`）与真实门禁反馈自主裁决；仅由用户显式执行 `python3 -m rsi stop --case <case_id> --reason <text>`（触发 `G03_CASE_STOPPED_BY_USER`）或合同变更才能中止循环。
 3. **双指针分离：`best_champion` 与 `working_trunk`**
    在 `loop_state.json` 中显式维护两个独立演进指针：
    - **`best_champion`**：全自动保底存档指针。仅当 `S4_FORMAL` 完成零缓存正式窗口压测、通过 `auditor` 签章（`PASS`）、满足全部 SLA 且 `tok_s_per_unit` 严格优于历史最高成绩时，由微内核自动推进，确保历史最高有效成果永不丢失。
@@ -234,6 +234,10 @@ flowchart TB
 ### 3.3 零盲搜全局派单导航机制：`dispatches/<task_id>_prompt.md` 四段式信封规范
 
 信封结构见 [项目准则第 2 节](../AGENTS.md)，由 [agent_runner.build_dispatch_envelope](../rsi/agent_runner.py) 生成。派单时列出本次已存在的输入、目标输出、相应字段与工具路径。核对交接以 `dispatches/<task_id>_prompt.md` 为准，不从任务名反推章节，也不假定接收人记得上次派单。
+
+默认以 `--permission-mode autonomous --sandbox` 非交互执行。文件工具的 `Write(...)` 仅按守卫允许的本次交付路径逐文件生成，执行时仍检查冻结、工作树、角色和节点归属。不得借宿主机控制套接字、改权限或绕开守卫。
+
+进程返回成功不等于交付。首轮与补交用同一验收条件、同一执行预算；调用工具次数只作记录。缺交付时只补原任务，零记忆角色每次新开，补交耗尽记 `EMPTY_EXIT_EXHAUSTED`。已有正式客户端调用或原件时仅能核验，不可重发；有效负向报告不是漏交。停机只取消未完成分支一次，等租约持有者收日志、清场并核实回执后退出。
 
 ---
 
@@ -840,7 +844,7 @@ S3/S4 确认失败时统一经 `route_failure_to_debug_fix` 回到本轮下一�
 `8795` 端口用于展示 7 个专职角色协同的实时会话时间轴与资源消耗分布，适配如下：
 1. **三档并发泳道（Swimlanes）**：按 `heavy`（`architect` / `sizing` / `auditor`）、`medium`（`profiler` / `worker` / `e2e`）与 `light`（`io_scribe`）三条独立时间轴车道分组渲染，直观暴露是否存在高档模型被低价值搬运任务占用的异常。
 2. **上下文水位与阈值预警**：每个会话节点条实时显示当前已用上下文 Token 数及占比水位（如 `< 300k` 绿区、`300k–450k` 黄区、`>= 450k` 红区交接提示）。
-3. **耗时与事件关联**：标注每次会话的起止时间、空工具自动补续（`resume`）标记以及关联的 `task_id` / `round_id` / `attempt_id`，便于定位长尾阻塞会话。
+3. **耗时与事件关联**：标注每次会话的起止时间、未交付时的补续标记以及关联的 `task_id` / `round_id` / `attempt_id`，便于定位长尾阻塞会话。
 
 ---
 

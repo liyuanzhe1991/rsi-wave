@@ -516,7 +516,7 @@
       const u = String(st || "").toUpperCase();
       if (isRunningStatus(u)) return "accent";
       if (["PASS", "DONE", "COMPLETED"].includes(u)) return "ok";
-      if (["FAIL", "FAILED", "ERROR", "ABORTED", "TIMED_OUT"].includes(u)) return "err";
+      if (["FAIL", "FAILED", "ERROR", "ABORTED", "TIMED_OUT", "EMPTY_EXIT_EXHAUSTED"].includes(u)) return "err";
       return "";
     };
 

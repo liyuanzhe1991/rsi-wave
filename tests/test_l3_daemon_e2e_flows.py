@@ -334,7 +334,8 @@ def test_s1_reentry_uses_only_accepted_recon(tmp_path: Path, monkeypatch, first:
     assert advance() == S2_OPTIMIZE
     assert reports[-1]["reused_hardware"] == (snap["measurements"] if accepted else {})
     calls = [inv.task_id for inv in h.invocations]
-    assert calls.count("s1_profiler") == (1 if accepted else 3)
+    # A rejected report exhausts one bounded dispatch; reentry starts fresh.
+    assert calls.count("s1_profiler") == (1 if accepted else 1 + hooks.max_followups + 1)
     assert calls.count("s1_e2e_y0") == calls.count("s1_sizing") == 1
     assert len(h.s4_formal_runs) == len(read_jsonl(h.case_dir / "e2e_ledger.jsonl")) == 1
     assert not state_store.load_node_leases(h.case_dir)
