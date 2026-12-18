@@ -369,14 +369,21 @@ def _nodes(spec: dict[str, Any], recon: dict[str, Any] | None = None) -> list[st
     return contract
 
 
-def _verified_recon(cdir: Path) -> dict[str, Any] | None:
+def _verified_recon(cdir: Path, sroot: Path | None) -> dict[str, Any] | None:
     recon_p = cdir / "cluster_model_recon.json"
-    if recon_p.is_symlink() or _s1_recon_missing(recon_p):
+    if recon_p.is_symlink() or not recon_p.is_file():
         return None
-    if not _last_task_session_ok(cdir, "s1_profiler")[0]:
+    if (cdir / hardware.FILE).is_file():
+        # Only acceptance against the actual dispatch seals the report. Expiry
+        # controls new dispatches, not an already verified measurement.
+        seal = SS.verify_hmac_seal(
+            cdir, sroot or paths.DEFAULT_SEAL_ROOT, _load_ls(cdir)["case_instance_id"]
+        )
+        if recon_p.name not in seal["files_sha256"]:
+            return None
+    elif _s1_recon_missing(recon_p, {}) or not _last_task_session_ok(cdir, "s1_profiler")[0]:
         return None
-    doc = _rjson(recon_p)
-    return doc if isinstance(doc, dict) else None
+    return _rjson(recon_p)
 
 
 def _available_nodes(nodes: Sequence[str], ls: dict[str, Any]) -> list[str]:
@@ -1486,7 +1493,7 @@ async def _execute_six_step_formal_run(
     q_set = await _reprobe_quarantined_nodes(
         case_dir, spec, loop_state, rroot, hooks, elog, seal_root
     )
-    contract_nodes = _nodes(spec, _verified_recon(case_dir))
+    contract_nodes = _nodes(spec, _verified_recon(case_dir, seal_root))
     healthy_nodes = _available_nodes(contract_nodes, loop_state)
     man_nodes = V.deployment_nodes(man)
     if man_nodes:
@@ -1611,6 +1618,10 @@ def run_s0_freeze(
     spec["acceptance_policy"] = ap
     spec["case_instance_id"] = inst = str(spec.get("case_instance_id") or uuid.uuid4())
     cid = str(spec.get("case_id") or cdir.name)
+    if (cdir / "loop_state.json").exists() or (
+        paths.get_seal_dir(sroot, inst) / ".seal.json"
+    ).exists():
+        raise C.GateError(C.G01_CASE_SPEC_INVALID, f"Case {cid} already initialized; use resume")
     for sub in ("accuracy", "dispatches", "rounds", "y0_bundle", "y0_run"):
         (cdir / sub).mkdir(parents=True, exist_ok=True)
     sdir = paths.get_seal_dir(sroot, inst, create=True)
@@ -1634,9 +1645,7 @@ def run_s0_freeze(
     ls |= {"stopped_by_user": False, "updated_at": _now()}
     _wjson(cdir / "loop_state.json", ls)
     build_board_state(cdir)
-    snapshot = (
-        hardware.snapshot(hardware_recon.expanduser().resolve(), spec) if hardware_recon else None
-    )
+    snapshot = hardware.snapshot(hardware_recon, spec) if hardware_recon else None
     if snapshot:
         _wjson(cdir / hardware.FILE, snapshot)
     seal = SS.seal_case(cdir, sroot, inst, [hardware.FILE] if snapshot else [])
@@ -1688,43 +1697,33 @@ def _evaluate_y0_accuracy(cdir: Path) -> tuple[int, int] | None:
     return V.measure_y0_accuracy(fb_p, lock)
 
 
-def _detect_s1_boot_failure(y0_b: Path, res: C.SessionResult, *, case_dir=None) -> dict[str, Any]:
-    lp = ((case_dir or y0_b.parent).resolve()) / "accuracy_subset_lock.json"
-    pr, man = _rjson(y0_b / "boot_probe_result.json"), _rjson(y0_b / "handoff_manifest.json")
-    hp, hm = isinstance(pr, dict) and bool(pr), isinstance(man, dict) and bool(man)
-    stat_s = f"(status={res.status}, exit_code={res.exit_code}, error={res.error})"
-    if res.exit_code == 127 or not (lp.is_file() and lp.stat().st_size > 0) or (not hp and not hm):
-        msg = f"S1 e2e missing accuracy_subset_lock.json or Y0 probe/manifest {stat_s}"
-        raise RuntimeError(msg)
-    pd, md = (pr if hp else {}), (man if hm else {})
-    hint = str(md.get("y0_status") or pd.get("y0_status") or "").upper()
-    is_nr = hint == C.Y0_NOT_RUNNABLE or pd.get("not_runnable") is True
-    if is_nr or md.get("not_runnable") is True:
-        return {"status": C.Y0_NOT_RUNNABLE, "boot_fix_applied": False, "needs_boot_fix": False}
-    if _boot_fix_declared(md):
-        _ok(res, label="S1 e2e boot_fix")
-        return {"status": C.Y0_RUNNABLE, "boot_fix_applied": True, "needs_boot_fix": False}
-    crashed = pd.get("crashed") is True or pd.get("boot_failed") is True
-    if crashed or str(pd.get("y0_status") or "").upper() == "BOOT_CRASH":
-        return {"status": "BOOT_CRASH", "boot_fix_applied": False, "needs_boot_fix": True}
-    if res.status != "COMPLETED" or res.exit_code != 0 or not hm:
-        raise RuntimeError(f"S1 e2e failed without boot crash probe or NOT_RUNNABLE {stat_s}")
-    return {"status": C.Y0_RUNNABLE, "boot_fix_applied": False, "needs_boot_fix": False}
+def _y0_boot_status(y0_b: Path, manifest: dict[str, Any]) -> str:
+    """Interpret the same boot evidence during dispatch, handoff and settlement."""
+    probe = aiperf.as_dict(_rjson(y0_b / "boot_probe_result.json"))
+    for doc in (manifest, probe):
+        if (
+            doc.get("not_runnable") is True
+            or str(doc.get("y0_status")).strip().upper() == C.Y0_NOT_RUNNABLE
+        ):
+            return C.Y0_NOT_RUNNABLE
+    if not _boot_fix_declared(manifest) and (
+        probe.get("crashed") is True
+        or probe.get("boot_failed") is True
+        or str(probe.get("y0_status")).strip().upper() == "BOOT_CRASH"
+    ):
+        return "BOOT_CRASH"
+    return C.Y0_RUNNABLE
 
 
-def _s1_recon_missing(recon_p: Path, assigned: dict[str, Any] | None = None) -> list[str]:
+def _s1_recon_missing(recon_p: Path, assigned: dict[str, Any]) -> list[str]:
     miss: list[str] = []
     recon = _rjson(recon_p)
     if not isinstance(recon, dict) or not recon:
         miss.append(f"{recon_p.name} missing or not a non-empty JSON object")
     elif not (isinstance(recon.get("nodes"), list) and len(recon["nodes"]) > 0):
         miss.append(f"{recon_p.name} missing non-empty 'nodes' list")
-    elif assigned is not None or "reused_hardware" in recon:
-        # Check fresh deliveries against the snapshot actually dispatched. A completed
-        # recon remains evidence for later rounds when the import window has expired.
-        frozen = assigned if assigned is not None else _rjson(recon_p.parent / hardware.FILE, {})
-        if frozen or "reused_hardware" in recon:
-            miss.extend(hardware.invalid_reuse(recon, frozen))
+    elif assigned or "reused_hardware" in recon:
+        miss.extend(hardware.invalid_reuse(recon, assigned))
     return miss
 
 
@@ -1735,12 +1734,12 @@ def _s1_replay_missing(replay_p: Path) -> list[str]:
     return []
 
 
-def _s1_required_deliverables_ready(cdir: Path, *, y0_status: str | None) -> bool:
+def _s1_required_deliverables_ready(cdir: Path, sroot: Path, *, y0_status: str | None) -> bool:
     """Return True iff all required S1 deliverables exist (independent of sizing_model_state.json)."""
     st = str(y0_status or "").strip().upper()
     if st not in {C.Y0_READY, C.Y0_NOT_RUNNABLE}:
         return False
-    if _s1_recon_missing(cdir / "cluster_model_recon.json"):
+    if _verified_recon(cdir, sroot) is None:
         return False
     if _s1_replay_missing(cdir / "workload_replay.json"):
         return False
@@ -1779,6 +1778,8 @@ def _settle_y0_baseline(
     """Unified Y0 baseline settlement shared by normal S1 completion and crash recovery."""
     y0_rec_p = y0_r / "y0_record.json"
     fb_p = cdir / "accuracy" / "frozen_base.jsonl"
+    if man.get("case_id", cdir.name) != cdir.name or _y0_boot_status(y0_b, man) != C.Y0_RUNNABLE:
+        raise C.GateError(_G15, "Y0 measurement conflicts with the handoff or boot probe")
     bf_applied = asha is not None or _y0_requires_boot_fix_audit(spec, y0_b, man, sha)
     if bf_applied:
         signed = _verify_y0_boot_fix_audit(y0_b, sha)
@@ -1852,7 +1853,7 @@ def _settle_y0_baseline(
         )
     ls["formal_run_in_flight"] = None
     if advance_if_ready:
-        if _s1_required_deliverables_ready(cdir, y0_status=C.Y0_READY):
+        if _s1_required_deliverables_ready(cdir, sroot, y0_status=C.Y0_READY):
             ls |= {"stage": C.S2_OPTIMIZE, "s2_mode": C.S2_MODE_DEV_OPT}
             ls |= {"current_round": 1, "current_attempt": 1}
         else:
@@ -1927,7 +1928,7 @@ async def run_s1_prepare(
     arch_md, elog = cdir / "s1_architecture.md", y0_r / "engine_logs"
     y0_rec_p, fb_p = y0_r / "y0_record.json", cdir / "accuracy/frozen_base.jsonl"
     lock_p = cdir / "accuracy_subset_lock.json"
-    recon = _verified_recon(cdir)
+    recon = _verified_recon(cdir, sroot)
     await _reprobe_quarantined_nodes(
         cdir, spec, loop_state, rroot, hooks, cdir / "reprobe_logs", sroot
     )
@@ -1981,23 +1982,22 @@ async def run_s1_prepare(
 
     y0_outs = [y0_b / n for n in C.HANDOFF_FILES] + [lock_p, fb_p]
 
+    def _boot_result(res: C.SessionResult) -> str:
+        md = aiperf.as_dict(_rjson(y0_b / "handoff_manifest.json"))
+        status = _y0_boot_status(y0_b, md)
+        if res.exit_code == 127 or not lock_p.is_file() or not lock_p.stat().st_size:
+            raise RuntimeError(f"S1 e2e missing accuracy_subset_lock.json or failed: {res.error}")
+        if status == C.Y0_RUNNABLE:
+            _ok(res, y0_b / "handoff_manifest.json", jdict=True, label="S1 e2e")
+        return status
+
     def _s1_e2e_done() -> bool:
-        l_ok = lock_p.is_file() and lock_p.stat().st_size > 0
-        pr = _rjson(y0_b / "boot_probe_result.json")
-        md = _rjson(y0_b / "handoff_manifest.json")
-        if isinstance(pr, dict) and (
-            str(pr.get("y0_status") or "").upper() in {C.Y0_NOT_RUNNABLE, "BOOT_CRASH"}
-            or pr.get("not_runnable") is True
-            or pr.get("crashed") is True
-            or pr.get("boot_failed") is True
-        ):
-            return l_ok
-        if isinstance(md, dict) and (
-            str(md.get("y0_status") or "").upper() == C.Y0_NOT_RUNNABLE
-            or md.get("not_runnable") is True
-        ):
-            return l_ok
-        if not l_ok or not _fb_ready() or not isinstance(md, dict):
+        if not lock_p.is_file() or not lock_p.stat().st_size:
+            return False
+        md = aiperf.as_dict(_rjson(y0_b / "handoff_manifest.json"))
+        if _y0_boot_status(y0_b, md) != C.Y0_RUNNABLE:
+            return True
+        if not _fb_ready():
             return False
         try:
             V.verified_bundle_scripts(y0_b, md)
@@ -2054,6 +2054,8 @@ async def run_s1_prepare(
             _ok(pres, recon_p, jdict=True, label="S1 profiler")
             if pmiss := _s1_recon_missing(recon_p, assigned):
                 raise RuntimeError(f"S1 profiler missing required core keys: {'; '.join(pmiss)}")
+            if hw.is_file():
+                ctx.save(extra=[recon_p.name])
         finally:
 
             def _handoff() -> tuple[str, str] | None:
@@ -2066,7 +2068,7 @@ async def run_s1_prepare(
                 return None
 
             await ctx.finish_lease("s1_profiler", prof_tag, prof_elog, handoff=_handoff)
-            ctx.nodes = _available_nodes(_nodes(spec, _verified_recon(cdir)), loop_state)
+            ctx.nodes = _available_nodes(_nodes(spec, _verified_recon(cdir, sroot)), loop_state)
 
     async def _sizing_branch() -> None:
         ok, sid = _last_task_session_ok(cdir, "s1_sizing")
@@ -2126,6 +2128,21 @@ async def run_s1_prepare(
             e2e_active = False
             await ctx.finish_lease("s1_e2e_y0", e2e_rid, elog)
 
+    async def _prepare_if_needed() -> C.SessionResult:
+        ok, sid = _last_task_session_ok(cdir, "s1_e2e_y0")
+        if ok and _s1_e2e_done():
+            return C.SessionResult(sid, "COMPLETED", 0, 1, True)
+        had_base = _fb_ready()
+        try:
+            return await _prepare_y0()
+        except TimeoutError:
+            if had_base or _formal_client_invoked(y0_r) or _evaluate_y0_accuracy(cdir) is None:
+                raise
+            ctx.save(extra=[str(p.relative_to(cdir)) for p in _accuracy_inputs(cdir)])
+            res = await _prepare_y0()
+            SS.verify_hmac_seal(cdir, sroot, loop_state["case_instance_id"])
+            return res
+
     async def _y0_branch() -> C.S1Outcome:
         y0_st = str(loop_state.get("y0_status") or "").strip().upper()
         existing_y0 = _rjson(y0_rec_p)
@@ -2140,30 +2157,75 @@ async def run_s1_prepare(
                 y0_st, y0_rec_p, fb_p if (y0_st == C.Y0_READY and _fb_ready()) else None
             )
 
-        ok_e2e, prev_e2e_sid = _last_task_session_ok(cdir, "s1_e2e_y0")
-        if _s1_e2e_done() and ok_e2e:
-            eres = C.SessionResult(prev_e2e_sid, "COMPLETED", 0, 1, True, None, 0.0)
-        else:
-            if _formal_client_invoked(y0_r):
-                raise RuntimeError("Interrupted Y0 client invocation; refusing a second dispatch")
-            had_base = _fb_ready()
-            try:
-                eres = await _prepare_y0()
-            except TimeoutError:
-                # Resume only on a new verified checkpoint, after cleanup, never after scoring.
-                if had_base or _formal_client_invoked(y0_r) or _evaluate_y0_accuracy(cdir) is None:
-                    raise
-                ctx.save(extra=[str(p.relative_to(cdir)) for p in _accuracy_inputs(cdir)])
-                eres = await _prepare_y0()
-                SS.verify_hmac_seal(cdir, sroot, loop_state["case_instance_id"])
+        asha: str | None = None
+        y0_rid = f"{cdir.name}_y0_formal"
+
+        def _settle(sha: str, man: dict[str, Any], vres: C.BundleVerificationResult) -> C.S1Outcome:
+            out_y0 = _settle_y0_baseline(
+                cdir,
+                sroot,
+                spec,
+                loop_state,
+                y0_b=y0_b,
+                y0_r=y0_r,
+                y0_rid=y0_rid,
+                sha=sha,
+                man=man,
+                measurement=vres,
+                asha=asha,
+                recovered_from_raw=False,
+                advance_if_ready=False,
+            )
+            ctx.save()
+            return out_y0
+
+        def _try_reuse_valid_y0() -> C.S1Outcome | None:
+            if not _fb_ready() or not _formal_client_invoked(y0_r):
+                return None
+            ev = V.verify_bundle(y0_r, spec, loop_state, mode="formal_e2e", case_dir=cdir)
+            if not ev.passed:
+                return None
+            man = V._load_obj_strict(y0_b / "handoff_manifest.json", "Y0 handoff")
+            sha = V.resolve_manifest_commit(man)
+            V.verified_bundle_scripts(y0_b, man)
+            meta = V._load_obj_strict(y0_r / "meta_and_git.json", "Y0 metadata")
+            inv = V._load_obj_strict(y0_r / "run_invocation.json", "Y0 invocation")
+            if not inv.get("run_id") or inv["run_id"] != meta.get("run_id"):
+                raise C.GateError(_G15, "Y0 invocation does not match the measured run")
+            for doc in (meta, inv):
+                commits = {
+                    str(doc[k]).strip().lower() for k in ("commit_c", "commit_sha") if k in doc
+                }
+                if doc.get("case_id") != cdir.name or commits != {sha}:
+                    raise C.GateError(_G15, "Y0 case or commit differs from the handoff")
+            return _settle(sha, man, ev)
+
+        def _agent_delivery() -> C.S1Outcome | None:
+            # Once a client ran, only the original measurement can settle this case.
+            if not _formal_client_invoked(y0_r):
+                return None
+            if ready := _try_reuse_valid_y0():
+                return ready
+            raise RuntimeError("Interrupted Y0 client invocation; refusing a second dispatch")
+
+        if ready := _agent_delivery():
+            return ready
+        try:
+            eres = await _prepare_if_needed()
+        except TimeoutError:
+            if ready := _try_reuse_valid_y0():
+                return ready
+            raise
+        if ready := _agent_delivery():
+            return ready
 
         ctx.raw = y0_r / "client_raw"
         e2e_sid = eres.session_id
-        bst = _detect_s1_boot_failure(y0_b, eres, case_dir=cdir)
+        bst = _boot_result(eres)
 
         # Remote work starts after the profiler has returned or transferred its leases.
         await asyncio.wait((t_prof,))
-        if bst["needs_boot_fix"]:
+        if bst == "BOOT_CRASH":
             bf_in = [sp, y0_b / "boot_probe_result.json"]
             bkw = {
                 "res": e2e_sid or None,
@@ -2172,16 +2234,17 @@ async def run_s1_prepare(
                 "is_done_fn": _s1_e2e_done,
             }
             fres = await ctx.run(C.ROLE_E2E, "s1_e2e_boot_fix", bf_in, y0_outs, **bkw)
+            if ready := _agent_delivery():
+                return ready
             if fres.session_id:
                 e2e_sid = fres.session_id
-            bst = _detect_s1_boot_failure(y0_b, fres, case_dir=cdir)
-            if bst["status"] == "BOOT_CRASH":
+            bst = _boot_result(fres)
+            if bst == "BOOT_CRASH":
                 raise RuntimeError("S1 e2e boot_fix failed to recover from BOOT_CRASH")
 
-        if bst["status"] == C.Y0_NOT_RUNNABLE:
+        if bst == C.Y0_NOT_RUNNABLE:
             return _finalize_y0_not_runnable()
 
-        asha: str | None = None
         spec_base_sha = str((spec.get("target") or {}).get("base_commit") or "").strip()
 
         async def _audit_boot_fix_if_needed() -> None:
@@ -2202,7 +2265,6 @@ async def run_s1_prepare(
             asha = _verify_y0_boot_fix_audit(y0_b, csha)
 
         await _audit_boot_fix_if_needed()
-        y0_rid = f"{cdir.name}_y0_formal"
 
         async def _run_y0_once() -> tuple[
             bool, str, dict[str, Any], C.BundleVerificationResult | None, str, Exception | None
@@ -2252,57 +2314,20 @@ async def run_s1_prepare(
                 )
             return True, s_sha, s_man, s_vres, "", None
 
-        def _try_reuse_valid_y0() -> tuple[
-            bool, str, dict[str, Any], C.BundleVerificationResult | None
-        ]:
-            if not _fb_ready():
-                return False, "", {}, None
-            ev = V.verify_bundle(y0_r, spec, loop_state, mode="formal_e2e", case_dir=cdir)
-            if not ev.passed:
-                return False, "", {}, None
-            man_cur = _rjson(y0_b / "handoff_manifest.json", {}) or {}
-            exp_sha = str(man_cur.get("commit_sha") or man_cur.get("commit_c") or "").strip()
-            if exp_sha and ev.commit_c and ev.commit_c.lower() != exp_sha.lower():
-                return False, "", {}, None
-            return True, ev.commit_c or exp_sha, man_cur, ev
-
-        reused_ok, r_sha, r_man, r_vres = _try_reuse_valid_y0()
-        first_client_invoked = False
-        if reused_ok:
-            y0_ok, sha, man, vres = True, r_sha, r_man, r_vres
-            err1 = err2 = ""
-            exc1 = exc2 = None
-        elif _formal_client_invoked(y0_r):
-            y0_ok, sha, man, vres = False, "", {}, None
-            first_client_invoked = True
-            err1 = (
-                "Existing incomplete Y0 client_raw/run_invocation.json detected in y0_run; "
-                "refusing automatic second Y0 formal client invocation in S1"
-            )
-            err2, exc1, exc2 = err1, RuntimeError(err1), RuntimeError(err1)
-        else:
-            y0_ok, sha, man, vres, err1, exc1 = await _run_y0_once()
-            err2, exc2 = err1, exc1
-            if not y0_ok:
-                reused_ok, r_sha, r_man, r_vres = _try_reuse_valid_y0()
-                if reused_ok:
-                    y0_ok, sha, man, vres = True, r_sha, r_man, r_vres
-                    err1 = err2 = ""
-                    exc1 = exc2 = None
-            if not y0_ok:
-                first_client_invoked = _formal_client_invoked(y0_r)
+        y0_ok, sha, man, vres, err1, exc1 = await _run_y0_once()
+        err2, exc2 = err1, exc1
+        if not y0_ok and (ready := _try_reuse_valid_y0()):
+            return ready
+        first_client_invoked = _formal_client_invoked(y0_r)
 
         if not y0_ok and first_client_invoked:
-            if err2 == err1 and not err1.startswith("Existing incomplete Y0 "):
-                err2 = (
-                    f"Y0 formal client was already invoked in attempt 1 ({err1}); "
-                    "refusing second Y0 formal run in S1 to preserve raw evidence"
-                )
-                exc2 = (
-                    exc1
-                    if isinstance(exc1, (C.GateError, FileNotFoundError))
-                    else RuntimeError(err2)
-                )
+            err2 = (
+                f"Y0 formal client was already invoked in attempt 1 ({err1}); "
+                "refusing second Y0 formal run in S1 to preserve raw evidence"
+            )
+            exc2 = (
+                exc1 if isinstance(exc1, (C.GateError, FileNotFoundError)) else RuntimeError(err2)
+            )
         elif not y0_ok:
             # Level 1 fallback: client never invoked in attempt 1 -> repair on same s1_e2e session.
             elog_tail = _tail_elog_stderr(elog)
@@ -2341,6 +2366,8 @@ async def run_s1_prepare(
                 ic=fix_ic,
                 is_done_fn=_s1_e2e_done,
             )
+            if ready := _agent_delivery():
+                return ready
             if fix_res.exit_code == 127:
                 raise RuntimeError(f"S1 e2e Y0 repair crashed (exit_code=127): {fix_res.error}")
             fix_failed = fix_res.status != "COMPLETED" or fix_res.exit_code != 0
@@ -2353,24 +2380,9 @@ async def run_s1_prepare(
                 exc2 = RuntimeError(err2)
             else:
                 await _audit_boot_fix_if_needed()
-                reused_ok, r_sha, r_man, r_vres = _try_reuse_valid_y0()
-                if reused_ok:
-                    y0_ok, sha, man, vres = True, r_sha, r_man, r_vres
-                    err2, exc2 = "", None
-                elif _formal_client_invoked(y0_r):
-                    first_client_invoked = True
-                    err2 = (
-                        "Y0 client_raw/run_invocation.json became non-empty without valid export "
-                        "during s1_e2e_y0_fix; refusing duplicate Y0 formal run"
-                    )
-                    exc2 = RuntimeError(err2)
-                else:
-                    y0_ok, sha, man, vres, err2, exc2 = await _run_y0_once()
-                    if not y0_ok:
-                        reused_ok, r_sha, r_man, r_vres = _try_reuse_valid_y0()
-                        if reused_ok:
-                            y0_ok, sha, man, vres = True, r_sha, r_man, r_vres
-                            err2, exc2 = "", None
+                y0_ok, sha, man, vres, err2, exc2 = await _run_y0_once()
+                if not y0_ok and (ready := _try_reuse_valid_y0()):
+                    return ready
 
         if not y0_ok:
             # Level 2 fallback: serialize escalation with s1_architect on the single arch session.
@@ -2469,23 +2481,7 @@ async def run_s1_prepare(
             raise RuntimeError(fail_msg) from exc2
 
         assert vres is not None
-        out_y0 = _settle_y0_baseline(
-            cdir,
-            sroot,
-            spec,
-            loop_state,
-            y0_b=y0_b,
-            y0_r=y0_r,
-            y0_rid=y0_rid,
-            sha=sha,
-            man=man,
-            measurement=vres,
-            asha=asha,
-            recovered_from_raw=False,
-            advance_if_ready=False,
-        )
-        ctx.save()
-        return out_y0
+        return _settle(sha, man, vres)
 
     t_prof = asyncio.create_task(_profiler_branch(), name=f"s1-profiler-{cdir.name}")
     t_sz = asyncio.create_task(_sizing_branch(), name=f"s1-sizing-{cdir.name}")
@@ -2533,7 +2529,7 @@ async def run_s1_prepare(
         raise branch_errors[0]
 
     outcome = t_y0.result()
-    if not _s1_required_deliverables_ready(cdir, y0_status=outcome.y0_status):
+    if not _s1_required_deliverables_ready(cdir, sroot, y0_status=outcome.y0_status):
         raise RuntimeError(
             f"S1_PREPARE finished with incomplete required deliverables (y0_status={outcome.y0_status})"
         )
@@ -2564,7 +2560,7 @@ async def run_s2_wave(
         or _pos_int((spec.get("cluster") or {}).get("devices_per_node"))
         or 1
     )
-    recon = _verified_recon(cdir) or {}
+    recon = _verified_recon(cdir, sroot) or {}
     allowed = _nodes(spec, recon)
     recon["devices_per_node"] = recon.get("devices_per_node") or dpn_s
     recon["nodes"] = [
@@ -2906,7 +2902,7 @@ async def run_s3_integrate_and_select(
     existing_wt = paths.task_worktree(cdir, merge_id)
     s3_wt: Path | None = existing_wt if existing_wt.is_dir() else None
     await _reprobe_quarantined_nodes(cdir, spec, ls, rroot, hooks, s3_log, sroot)
-    anodes = _available_nodes(_nodes(spec, _verified_recon(cdir)), ls)
+    anodes = _available_nodes(_nodes(spec, _verified_recon(cdir, sroot)), ls)
     ctx = _Ctx(
         cdir, rroot, sroot, hooks, C.S3_INTEGRATE, ls, s3_wt, anodes, s3_log, s3_raw, spec=spec
     )

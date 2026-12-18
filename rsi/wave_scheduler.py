@@ -797,21 +797,22 @@ async def finish_node_lease(
         atomic_write_json(path, current)
 
 
-def counter_evidence(path: Path, role: str, report: Any) -> dict[str, Any] | None:
-    def observed(value: Any) -> bool:
-        if isinstance(value, dict):
-            return any(map(observed, value.values()))
-        if isinstance(value, list):
-            return any(map(observed, value))
-        # Zero is a measurement. A false flag alone is not a finding.
-        return value is True or is_number(value) or (isinstance(value, str) and bool(value.strip()))
+def has_observation(value: Any) -> bool:
+    if isinstance(value, dict):
+        return any(map(has_observation, value.values()))
+    if isinstance(value, list):
+        return any(map(has_observation, value))
+    # Zero is a measurement. A false flag alone is not a finding.
+    return value is True or is_number(value) or (isinstance(value, str) and bool(value.strip()))
 
+
+def counter_evidence(path: Path, role: str, report: Any) -> dict[str, Any] | None:
     ce = report.get("counter_evidence") if isinstance(report, dict) else None
     if (
         isinstance(role, str)
         and role in C.COUNTER_EVIDENCE_ROLES
         and isinstance(ce, dict)
-        and observed(ce)
+        and has_observation(ce)
     ):
         return {**ce, "task_id": path.parent.name, "role": role, "result_path": str(path)}
     return None

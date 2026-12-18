@@ -34,11 +34,8 @@ _G10, _G11 = C.G10_SUBAGENT_NESTING_BLOCKED, C.G11_DESTRUCTIVE_CMD_FORBIDDEN
 _ALLOW = C.GuardDecision(allowed=True, gate_code=None, message="")
 
 _SUB_TOOLS = {"run_subagent", "task", "dispatch_agent", "spawn_subagent", "agent", "subagent"}
-_READ_TOOLS = {
-    "read",
-    "read_file",
-    "view",
-    "grep",
+_FILE_READS = {"read", "read_file", "view", "grep"}
+_READ_TOOLS = _FILE_READS | {
     "search",
     "find_file_by_name",
     "glob",
@@ -47,7 +44,7 @@ _READ_TOOLS = {
     "notebook_read",
     "code_search",
 }
-_WRITE_TOOLS = {
+_FILE_WRITES = {
     "write",
     "write_file",
     "edit",
@@ -56,12 +53,10 @@ _WRITE_TOOLS = {
     "patch",
     "apply_patch",
     "create_file",
-    "delete",
-    "delete_file",
-    "remove",
-    "notebook_edit",
 }
-_EXEC = {"exec", "bash", "shell", "run_command", "terminal", "ssh", "remote_exec", "cluster_exec"}
+_WRITE_TOOLS = _FILE_WRITES | {"delete", "delete_file", "remove", "notebook_edit"}
+_LOCAL_EXEC = {"exec", "bash", "shell", "run_command", "terminal"}
+_REMOTE_EXEC = {"ssh", "remote_exec", "cluster_exec"}
 _PROT = {
     "case_spec.json",
     "loop_state.json",
@@ -796,7 +791,8 @@ def _design_command(command: Any) -> bool:
             )
             for part in lines[0].split("&&")
         )
-    if not lines or lines[0] != "python3 - <<'PY'" or lines[-1] != "PY" or "PY" in lines[1:-1]:
+    header = re.fullmatch(r"python3\s+-\s*<<\s*'([A-Za-z_]\w*)'", lines[0]) if lines else None
+    if not header or lines[-1] != header[1] or header[1] in lines[1:-1]:
         return False
     try:
         tree = ast.parse("\n".join(lines[1:-1]))
@@ -876,6 +872,7 @@ def check_pre_tool_use(event: dict[str, Any]) -> C.GuardDecision:
         "seal_root": sr,
         "worktree": wt,
     }
+    raw_cmd = targs.get("argv") or targs.get("command") or targs.get("cmd")
     design = role == C.ROLE_ARCHITECT and (
         tid == "s1_architect" or (stage == C.S1_PREPARE and tid != "s1_architect_y0_escalation")
     )
@@ -884,11 +881,11 @@ def check_pre_tool_use(event: dict[str, Any]) -> C.GuardDecision:
             return _ALLOW
         cwd = targs.get("workdir") or targs.get("cwd") or cd
         if (
-            tl != "exec"
+            tl not in _LOCAL_EXEC
             or not cwd
             or _res(cwd) not in {cd, rr}
             or targs.get("argv")
-            or not _design_command(targs.get("command"))
+            or not _design_command(raw_cmd)
         ):
             return _deny(
                 _G06,
@@ -899,12 +896,7 @@ def check_pre_tool_use(event: dict[str, Any]) -> C.GuardDecision:
         ps.extend(targs["paths"] if isinstance(targs.get("paths"), (list, tuple)) else ())
         files = [os.fspath(x) for x in ps if isinstance(x, (str, Path)) and str(x).strip()]
         if design:
-            if (
-                not files
-                or not cd
-                or not rr
-                or tl not in {"read", "read_file", "grep", "write", "edit", "multi_edit"}
-            ):
+            if not files or not cd or not rr or tl not in _FILE_READS | _FILE_WRITES:
                 return _deny(
                     _G06,
                     "S1 design requires explicit input or delivery paths; no repository searches.",
@@ -916,6 +908,8 @@ def check_pre_tool_use(event: dict[str, Any]) -> C.GuardDecision:
                 if tl in _WRITE_TOOLS:
                     return _deny(_G05, "S1 design may write only the two assigned deliverables.")
                 if path.parent == cd and path.name in C.S1_DESIGN_INPUTS:
+                    continue
+                if is_readonly_overflow_path(raw) and path.is_file():
                     continue
                 if path == cd / "dispatches/s1_architect_prompt.md":
                     continue
@@ -931,15 +925,14 @@ def check_pre_tool_use(event: dict[str, Any]) -> C.GuardDecision:
 
     nkeys = ("target_nodes", "nodes", "hosts", "node", "host")
     exp_nodes = [n for k in nkeys for n in _parse_nodes(targs.get(k))]
-    raw_cmd = targs.get("argv") or targs.get("command") or targs.get("cmd")
     segs = _split_segments(raw_cmd) if raw_cmd else []
-    if tl in _EXEC or segs or exp_nodes:
+    if tl in _LOCAL_EXEC | _REMOTE_EXEC or segs or exp_nodes:
         wd = targs.get("workdir") or targs.get("cwd")
         cwd = _res(str(wd)) if isinstance(wd, (str, Path)) and str(wd).strip() else None
         if not (sd := _inspect_segments(segs, cwd=cwd, ctx=ctx)).allowed:
             return sd
         ext = [_extract_nodes(seg) for seg in segs]
-        if tl in {"ssh", "remote_exec", "cluster_exec"} or exp_nodes or any(f for f, _ in ext):
+        if tl in _REMOTE_EXEC or exp_nodes or any(f for f, _ in ext):
             nodes = [*exp_nodes, *(n for _, ns in ext for n in ns)]
             if is_sub and (role == C.ROLE_IO_SCRIBE or tier == C.TIER_LIGHT):
                 return _deny(_G05, "Light/io_scribe role cannot connect to cluster nodes")

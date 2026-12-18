@@ -9,7 +9,7 @@ from typing import Any
 
 from rsi.contracts import json_equal
 from rsi.state_store import _sha256_file
-from rsi.wave_scheduler import extract_node_ids
+from rsi.wave_scheduler import extract_node_ids, has_observation
 
 FILE = "hardware_recon.json"
 _IDENTITY = ("device_model", "device_memory_mib", "cpu_model", "driver_version")
@@ -27,7 +27,7 @@ def _verified(root: Path, row: dict[str, Any], run_tag: str) -> bool:
     # A successful wrapper does not imply every subtest succeeded. Require both.
     if row.get("status") != "PASS" or row.get("source_tag") != "[MEASURED]":
         return False
-    if not isinstance(row.get("values"), dict) or not row["values"]:
+    if not isinstance(row.get("values"), dict) or not has_observation(row["values"]):
         return False
     # Bind each participant to its own managed_cluster_exec output, not just
     # any non-empty log next to a successful receipt.
@@ -64,6 +64,7 @@ def _verified(root: Path, row: dict[str, Any], run_tag: str) -> bool:
 def snapshot(source: Path, spec: dict[str, Any]) -> dict[str, Any] | None:
     """Check the archive once, before sealing the eligible rows inside the new case."""
     try:
+        source = source.expanduser().resolve()
         doc = json.loads(source.read_bytes())
         target, cluster = spec["target"], spec.get("cluster", {})
         nodes = set(extract_node_ids(spec, "target", "cluster", "hardware"))
@@ -72,16 +73,20 @@ def snapshot(source: Path, spec: dict[str, Any]) -> dict[str, Any] | None:
             and current(doc)
             and doc["run_tag"]
             and doc["hardware_pool"] == target["hardware_pool"]
-            and doc["devices_per_node"] == target["devices_per_node"]
+            and json_equal(doc["devices_per_node"], target["devices_per_node"])
             and nodes
             and len(nodes) == target["node_count"]
             and target["physical_device_count"] == len(nodes) * doc["devices_per_node"]
         ):
             return None
+        dpn = target["devices_per_node"]
         identity = {
-            node: fields | {"devices_per_node": doc["devices_per_node"]}
+            node: {"devices_per_node": dpn} | fields
             for node, fields in doc["identity"].items()
-            if node in nodes and isinstance(fields, dict) and all(fields.get(k) for k in _IDENTITY)
+            if node in nodes
+            and isinstance(fields, dict)
+            and all(fields.get(k) for k in _IDENTITY)
+            and json_equal(fields.get("devices_per_node", dpn), dpn)
         }
         network = {k: cluster.get(k) for k in ("rdma_devices", "exclude_rdma_devices")}
         rows = {}
@@ -131,7 +136,10 @@ def invalid_reuse(report: dict[str, Any], frozen: dict[str, Any]) -> list[str]:
             or not json_equal(row, original)
             or not all(
                 live.get(n, {}).get("healthy") is True
-                and frozen["identity"][n].items() <= live[n].items()
+                and all(
+                    key in live[n] and json_equal(live[n][key], value)
+                    for key, value in frozen["identity"][n].items()
+                )
                 for n in original["nodes"]
             )
         ):

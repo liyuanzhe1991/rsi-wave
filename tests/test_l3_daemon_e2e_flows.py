@@ -149,7 +149,7 @@ def _init_harness_case(
     return harness, init_res["case_spec"], init_res["loop_state"], hooks
 
 
-def test_s0_hardware_reuse_is_per_measurement_and_profiler_still_runs(tmp_path: Path) -> None:
+def _hardware_case(tmp_path: Path):
     h = FakeClusterHarness(tmp_path, node_ids=("n1", "n2"))
     seed = h.build_seed_spec_file()
     spec = read_json(seed)
@@ -193,6 +193,7 @@ def test_s0_hardware_reuse_is_per_measurement_and_profiler_still_runs(tmp_path: 
         "device_memory_mib": 100,
         "cpu_model": "host",
         "driver_version": "1",
+        "topology": {"devices": [1, 2]},
     }
     now = datetime.now(UTC)
     archive = {
@@ -211,19 +212,27 @@ def test_s0_hardware_reuse_is_per_measurement_and_profiler_still_runs(tmp_path: 
             "missing_peer": link | {"evidence": local["evidence"]},
         },
     }
-    source = write_json(tmp_path / hardware.FILE, archive)
+    return h, seed, write_json(tmp_path / hardware.FILE, archive)
+
+
+def test_s0_hardware_reuse_is_per_measurement_and_profiler_still_runs(tmp_path: Path) -> None:
+    h, seed, source = _hardware_case(tmp_path)
+    spec, archive = read_json(seed), read_json(source)
     init = daemon.run_s0_freeze(h.case_dir, seed, h.seal_root, hardware_recon=source)
     assert init["hardware_candidates"] == ["link", "memory"]
     assert hardware.FILE in init["seal"]["files_sha256"]
     frozen = h.case_dir / hardware.FILE
     snapshot = read_json(frozen)
     assert snapshot["reprobe"] == ["missing_peer", "subtest"]
+    alias = tmp_path / "archive"
+    alias.symlink_to(source.parent, target_is_directory=True)
+    assert hardware.snapshot(alias / source.name, spec) == snapshot
     # A later archive change affects new imports only. Bad links do not discard local evidence.
     changed = spec | {"cluster": {"exclude_rdma_devices": {"n1": ["port"]}}}
     assert list(hardware.snapshot(source, changed)["measurements"]) == ["memory"]
-    outputs[1].write_text("corrupt")
+    (tmp_path / f"cmd_n2_{archive['run_tag']}.stdout.log").write_text("corrupt")
     assert list(hardware.snapshot(source, spec)["measurements"]) == ["memory"]
-    write_json(source, archive | {"valid_until": now.isoformat()})
+    write_json(source, archive | {"valid_until": datetime.now(UTC).isoformat()})
     assert hardware.snapshot(source, spec) is None
 
     hooks = h.make_daemon_hooks()
@@ -235,7 +244,7 @@ def test_s0_hardware_reuse_is_per_measurement_and_profiler_still_runs(tmp_path: 
             assert frozen in _required_input_paths(req["envelope_path"])
             recon = h.cluster_recon()
             for node in recon["nodes"]:
-                node.update(identity)
+                node.update(snapshot["identity"][node["node_id"]])
             recon["reused_hardware"] = snapshot["measurements"]
             write_json(h.case_dir / "cluster_model_recon.json", recon)
         else:
@@ -250,10 +259,85 @@ def test_s0_hardware_reuse_is_per_measurement_and_profiler_still_runs(tmp_path: 
     assert sum(i.task_id == "s1_profiler" for i in h.invocations) == 1
     assert not state_store.load_node_leases(h.case_dir)
     recon = read_json(h.case_dir / "cluster_model_recon.json")
-    recon["nodes"][1]["driver_version"] = "changed"
+    recon["nodes"][1]["topology"]["devices"][0] = True
     assert [m.split(":")[0] for m in hardware.invalid_reuse(recon, snapshot)] == ["link"]
     recon["reused_hardware"]["memory"]["values"]["bandwidth_gb_s"] += 1
     assert len(hardware.invalid_reuse(recon, snapshot)) == 2
+
+
+def test_hardware_excludes_conflicting_identity_and_missing_values(tmp_path: Path) -> None:
+    h, seed, source = _hardware_case(tmp_path)
+    doc = read_json(source)
+    doc["identity"]["n2"]["devices_per_node"] = h.devices_per_node // 2
+    rows = doc["measurements"]
+    rows["absent"] = rows["memory"] | {"values": {"latency_us": None}}
+    rows["zero"] = rows["memory"] | {"values": {"errors": 0}}
+    snap = hardware.snapshot(write_json(source, doc), read_json(seed))
+    assert set(snap["measurements"]) == {"memory", "zero"}
+
+
+def test_s0_no_reinitialization_over_frozen_case(tmp_path: Path) -> None:
+    h, seed, source = _hardware_case(tmp_path)
+    init = daemon.run_s0_freeze(h.case_dir, seed, h.seal_root, hardware_recon=source)
+    write_json(seed, read_json(seed) | {"cluster": {"exclude_rdma_devices": {"n1": ["port"]}}})
+    with pytest.raises(GateError, match="already initialized"):
+        daemon.run_s0_freeze(h.case_dir, seed, h.seal_root)
+    inst = init["case_spec"]["case_instance_id"]
+    assert state_store.verify_hmac_seal(h.case_dir, h.seal_root, inst) == init["seal"]
+
+
+@pytest.mark.parametrize("first", ["expired", "omitted", "accepted"])
+def test_s1_reentry_uses_only_accepted_recon(tmp_path: Path, monkeypatch, first: str) -> None:
+    h, seed, source = _hardware_case(tmp_path)
+    daemon.run_s0_freeze(h.case_dir, seed, h.seal_root, hardware_recon=source)
+    frozen = h.case_dir / hardware.FILE
+    snap = read_json(frozen)
+    hooks = h.make_daemon_hooks()
+    run = hooks.backend_runner
+    reports = []
+    second = False
+
+    async def dispatch(req):
+        tid = req["task_id"]
+        path = h.case_dir / "cluster_model_recon.json"
+        if tid == "s1_architect":
+            reports.append(read_json(path))
+            if not second:
+                raise RuntimeError("interrupt architecture")
+        res = await run(req)
+        if tid == "s1_profiler":
+            assert (frozen in _required_input_paths(req["envelope_path"])) == (first != "expired")
+            doc = read_json(path)
+            for node in doc["nodes"]:
+                node.update(snap["identity"][node["node_id"]])
+            if first != "omitted" or second:
+                doc["reused_hardware"] = {} if second else snap["measurements"]
+            write_json(path, doc)
+        return res
+
+    def advance():
+        run_case = daemon.run_case_daemon(
+            h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=1
+        )
+        return asyncio.run(run_case).final_stage
+
+    hooks.backend_runner = dispatch
+    if first == "expired":
+        monkeypatch.setattr(hardware, "current", lambda _: False)
+    accepted = first == "accepted"
+    with pytest.raises(RuntimeError, match="interrupt architecture" if accepted else "hardware"):
+        advance()
+    assert len(reports) == int(accepted)
+    if accepted:
+        monkeypatch.setattr(hardware, "current", lambda _: False)
+    second = True
+    assert advance() == S2_OPTIMIZE
+    assert reports[-1]["reused_hardware"] == (snap["measurements"] if accepted else {})
+    calls = [inv.task_id for inv in h.invocations]
+    assert calls.count("s1_profiler") == (1 if accepted else 3)
+    assert calls.count("s1_e2e_y0") == calls.count("s1_sizing") == 1
+    assert len(h.s4_formal_runs) == len(read_jsonl(h.case_dir / "e2e_ledger.jsonl")) == 1
+    assert not state_store.load_node_leases(h.case_dir)
 
 
 # ---------------------------------------------------------------------------

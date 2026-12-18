@@ -440,6 +440,10 @@ def test_l2_hooks_allow_devin_overflows(case_dir: Path, repo_root: Path, seal_ro
         assert isinstance(decision, GuardDecision)
         assert decision.allowed is True
         assert decision.gate_code is None
+        event.update(role=ROLE_ARCHITECT, tier=TIER_HEAVY, stage=S1_PREPARE, task_id="s1_architect")
+        assert hooks_guard.check_pre_tool_use(event).allowed
+        event["tool_name"] = "edit_file"
+        assert not hooks_guard.check_pre_tool_use(event).allowed
     finally:
         shutil.rmtree(overflow_root, ignore_errors=True)
 
@@ -476,8 +480,14 @@ def test_s1_architect_design_reads_only_evidence_and_can_still_model(
         repo_root / "kb/data/topics/prefill.parallelism.json",
     ):
         assert check("read", file_path=str(path)).allowed
-    assert check("write", file_path=str(case_dir / "s1_architecture.md")).allowed
+    assert check("view", path=str(case_dir / "workload_replay.json")).allowed
+    for tool in ("write", "write_file", "edit_file", "create_file", "apply_patch"):
+        assert check(tool, file_path=str(case_dir / "s1_architecture.md")).allowed
+        assert not check(tool, file_path=str(engine)).allowed
     assert check("exec", command="python3 -m rsi kb show prefill.parallelism").allowed
+    for tool in ("bash", "shell", "run_command"):
+        assert check(tool, command="python3 - << 'EOF'\nprint(6 * 7)\nEOF").allowed
+        assert not check(tool, command="python3 - << 'EOF'\nimport os\nEOF").allowed
     assert check(
         "exec",
         command="python3 - <<'PY'\nimport math\nprint([math.ceil(8/i) for i in range(1, 5)])\nPY",
@@ -492,6 +502,8 @@ def test_s1_architect_design_reads_only_evidence_and_can_still_model(
         assert check("read", file_path=str(path)).gate_code == G06_KERNEL_SOURCE_READ_BLOCKED
     for tool, args in [
         ("grep", {}),
+        ("apply_patch", {}),
+        ("remote_exec", {"command": "python3 -m rsi kb find ep"}),
         ("find_file_by_name", {"path": str(repo_root)}),
         ("code_search", {"search_folder_absolute_uri": str(engine.parent)}),
         ("read", {"paths": [str(case_dir / "case_spec.json"), str(engine)]}),

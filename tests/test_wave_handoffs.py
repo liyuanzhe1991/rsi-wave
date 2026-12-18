@@ -352,6 +352,101 @@ def test_e2e_timeout_after_accuracy_checkpoint(tmp_path: Path, state: str) -> No
     assert any(r["status"] == "TIMED_OUT" and r["exit_code"] == 124 for r in rows)
 
 
+@pytest.mark.parametrize(
+    "status, conflict",
+    [(status, None) for status in ("COMPLETED", "TIMED_OUT", "FAILED", "ABORTED")]
+    + [
+        ("TIMED_OUT", key)
+        for key in ("case_id", "commit_c", "run_id", "script", "probe", "audit", "accuracy")
+    ],
+)
+def test_single_cold_start_settles_only_verified_delivery(
+    tmp_path: Path, status: str, conflict: str | None
+) -> None:
+    transferred = asyncio.Event()
+
+    async def deliver(req, orig):
+        if req["task_id"] == "s1_architect":
+            transferred.set()
+        if req["task_id"] != "s1_e2e_y0":
+            return await orig(req)
+        await transferred.wait()
+        assert _leases(h.case_dir) == _E2E
+        result = await orig(req)
+        h.run_formal_six_step_sim(
+            h.case_dir / "y0_bundle",
+            h.case_dir / "y0_run",
+            spec=spec,
+            commit_c=h.base_commit,
+            run_id=req["env"]["RSI_RUN_ID"],
+            tok_s_per_unit=h.y0_throughput,
+            concurrency=16,
+            skip_cleanup=True,
+        )
+        if conflict in {"case_id", "commit_c", "run_id"}:
+            path = h.case_dir / "y0_run/run_invocation.json"
+            write_json(path, read_json(path) | {conflict: "e" * 40})
+        elif conflict == "script":
+            (h.case_dir / "y0_bundle/client_bench.sh").write_text("changed")
+        elif conflict == "probe":
+            write_json(h.case_dir / "y0_bundle/boot_probe_result.json", {"not_runnable": True})
+        elif conflict == "audit":
+            path = h.case_dir / "y0_bundle/handoff_manifest.json"
+            write_json(path, read_json(path) | {"boot_fix_applied": True})
+        elif conflict == "accuracy":
+            path = h.case_dir / "accuracy/frozen_base.jsonl"
+            path.write_text(path.read_text().splitlines()[0] + "\n")
+        if status == "ABORTED":
+            raise asyncio.CancelledError
+        code = {"COMPLETED": 0, "TIMED_OUT": 124, "FAILED": 1}[status]
+        return dataclasses.replace(result, status=status, exit_code=code)
+
+    h, spec, _, hooks, spy = _setup(tmp_path, "one_boot", wrap=deliver)
+
+    def advance():
+        run = daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=1)
+        return asyncio.run(asyncio.wait_for(run, timeout=_T)).final_stage
+
+    if status == "ABORTED":
+        with pytest.raises(asyncio.CancelledError):
+            advance()
+        assert not read_jsonl(h.case_dir / "e2e_ledger.jsonl")
+    if conflict:
+        for _ in range(2):  # Same evidence on re-entry must not trigger another dispatch.
+            with pytest.raises(C.GateError):
+                advance()
+            assert read_json(h.case_dir / "loop_state.json")["stage"] == C.S1_PREPARE
+            assert not read_jsonl(h.case_dir / "e2e_ledger.jsonl")
+    else:
+        assert advance() == C.S2_OPTIMIZE
+        (entry,) = read_jsonl(h.case_dir / "e2e_ledger.jsonl")
+        assert entry["entry_type"] == "Y0_BASELINE" and entry["accuracy_score"] == 1.0
+        assert entry["commit_sha"] == h.base_commit and entry["tok_s_per_unit"] == h.y0_throughput
+    assert spy.dispatched.count("s1_e2e_y0") == 1 and not spy.formal
+    assert not WS.node_leases(h.case_dir) and all(node.is_clean() for node in h.nodes.values())
+    rows = read_json(h.case_dir / "agent_sessions.json")
+    assert [r["status"] for r in rows if r["task_id"] == "s1_e2e_y0"] == [status]
+
+
+def test_s1_unaudited_boot_fix_cannot_replay_client(tmp_path: Path) -> None:
+    async def deliver(req, orig):
+        result = await orig(req)
+        if req["task_id"] == "s1_e2e_boot_fix":
+            write_json(
+                h.case_dir / "y0_run/run_invocation.json", {"run_id": req["env"]["RSI_RUN_ID"]}
+            )
+        return result
+
+    h, _, _, hooks, spy = _setup(tmp_path, "early_client", wrap=deliver)
+    h.boot_crash_mode = "boot_fix"
+    with pytest.raises(RuntimeError, match="client invocation"):
+        asyncio.run(
+            daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=1)
+        )
+    assert not spy.formal and "s1_auditor_boot_fix" not in spy.dispatched
+    assert not read_jsonl(h.case_dir / "e2e_ledger.jsonl") and not WS.node_leases(h.case_dir)
+
+
 @pytest.mark.parametrize("owner", ["s1_profiler", "s1_e2e_y0"])
 def test_s1_resume_during_preparation_cleanup(tmp_path: Path, monkeypatch, owner: str) -> None:
     transferred = asyncio.Event()

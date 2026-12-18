@@ -46,6 +46,7 @@
 3. **题库锁定、单次冷启动 `Y0` 闭合与设备归零**：
    - 锁定 `cases/<case_id>/accuracy_subset_lock.json`；
    - **单次冷启动高效闭合规程（免除大模型二次重启）**：当原装零改码可运行时（无需 `boot_fix`），可在**同一次服务驻留周期**内依次完成：① 采集 `cases/<case_id>/accuracy/frozen_base.jsonl` → ② 调用服务端清缓存接口（`/flush_cache` 或 `/reset_cache`）并实测 `/metrics` 确认缓存严格归 `0`，如实写入 `cases/<case_id>/y0_run/pre_score_cache_zero.json` → ③ 以 `RSI_DISABLE_CLIENT_WARMUP=1`（严格关闭客户端预热，参数写法见 `docs/tools/aiperf.md` 第 6 节）在同一服务实例上完成正式窗口 `Y0` 测量，落盘合规的 `y0_run/{meta_and_git.json, run_invocation.json, client_raw/}` 及可复现的 `y0_bundle/{handoff_manifest.json, engine_launch.sh, client_bench.sh}` → ④ 通过 `tools/managed_cluster_exec.py` 回收日志并清场验设备 `0 MiB`（`daemon` 验真 `y0_run/` 合规后将直接采信入账，不再二次冷启动大模型；若实施了 `boot_fix`，则只交付 `y0_bundle/` 与 `frozen_base.jsonl`，待零记忆 `auditor` 签章后再执行正式 `Y0`）。
+   - 单次冷启动时，`meta_and_git.json` 与 `run_invocation.json` 均写入本案 `case_id`、同一 `run_id` 和与 `handoff_manifest.json.commit_sha` 一致的 `commit_c`。在启动正式客户端前落盘 `run_invocation.json`。清场后由控制面验收原件，不能因会话中断而重发。
 
 ### 3.2 `S3_INTEGRATE` 合流、验证与独立可核对 `trials` 实测
 1. **合流与标准化脚本组装**：
