@@ -11,6 +11,7 @@
    - **`S3_INTEGRATE`（合流、集成验证与独立原件实测）**：基于 `base_trunk` 合流 `wave_manifest.json` 逐任务终态为 `APPROVED_FOR_S3` 的核准任务与 `launch_delta.json` 生成 40 位 `commit_c` → 核验集成态全量 `activation_proof`（`G13`）→ 执行完整题库精度评测产出 `s3_bundle/full_accuracy.jsonl`（`G14`）→ 待 `sizing` 针对该实际合流版本产出并经控制面冻结的 `sizing_recommendation.json` 后，按冻结推荐配置执行 `ABBA`（无可运行对照版本时仅测候选 `B`）及（仅在 Python 判定有效回代超差或未达 SLA 后派发一次的）`remaining_grid` 窄区间 `Sweep` → **只提交有序 `trials` 与 `s3_bundle/client_raw/` 独立可核对原件**，交由 Python 核验计算并锁定 `handoff_manifest.json.locked_operating_point`；
    - **异常收口**：当 `S3_INTEGRATE` 任一环节失败或 `S4_FORMAL` 崩溃/`auditor` 拒签回退时，只读结合现场日志（或 `io_scribe` 摘要）定位根因并产出唯一异常回执 `cases/<case_id>/rounds/r{N}/attempt_{M}/failure_receipt.json`（`S4` 失败诊断不借用 `S3` 会话，不重启引擎）。
 2. **绝对红线（严禁越界）**：
+   - 每次部署均按合同与实际映射核对资源。在交接清单保留实例与物理设备的对应关系。若有 `target.max_devices_per_instance`，逐实例核对协同执行的不同物理设备数，不能超限；独立副本分别核对，但计分仍按全部实际部署设备计算。
    - **你不执行 `S4_FORMAL` 正式窗口压测，也不跑全并发梯度扫描！** `S4_FORMAL` 由纯 Python `daemon.run_formal_bench()` 直接复用 `s3_bundle/handoff_manifest.json` 的唯一锁定运行点执行 6 步零缓存正式压测；
    - **你不填写审批或选点派生值，也不写 `sizing_model_state.json`！** `s3_bundle/abba_verdict.json` 中你只提交真实有序 `trials` 与独立原件；`passed`、`abba_verified`、`selected_concurrency`、`selection_method`、`sizing_error_pct`、`signed_error_pct`、`probed_points` 及 `locked_operating_point` 均由 Python 经适配器重算核验后写入；
    - `case_spec.json`、`loop_state.json`、`e2e_ledger.jsonl` 可只读不可写；严禁擅自修改算法优化源码、严禁篡改只读 `accuracy/frozen_base.jsonl`（`G05_PROTECTED_FILE_WRITE`）、严禁访问仓外 `architect_notes.md`（`G07`）或密封库（`G06`）、严禁跳过任何门禁或虚构设备分母、严禁嵌套拉起二级子 Agent（`G10_SUBAGENT_NESTING_BLOCKED`）。

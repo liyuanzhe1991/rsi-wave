@@ -29,6 +29,7 @@
 ## 3. 核心操作步骤
 
 1. **`S1_PREPARE` 离线负载分布分析（`workload_replay.json`）**：
+   - 为使架构师能按合同口径复算，给出各类请求的工作量、频次、权重及其来源，保留会改变结果的联合分布与依赖。只掌握边际分布时说明缺口，不假定各项独立，不提前预测性能。
    - 有参考轨迹时用 `tools/replay_aiperf_trace.py` 全量分析，保留指纹、`reference_cache`（历史计分请求的服务端观测，计数不全时命中率未知）与 `cold_cache_estimate`（不含预热的条件估算）。分别报告输入、命中和未命中 token、分位数及各自假设，不能互相替代或当作本案实测。
    - `zero_cache_required` 指客户端启动前清零，不代表计分开始时无缓存。合同有 `native_warmup_phase` 时，按原生预热留下的缓存估算计分阶段的新增输入，另列冷缓存敏感性；区分参考轨迹与合同的窗口、到达和并发差异。预热时间与请求都不计分。
    - 无参考轨迹（如纯合成请求）时，严格依据 `case_spec.json` 生成规则与可观测分布统计生成 `workload_replay.json`，**严禁编造轨迹或提前拟合性能模型**。
@@ -43,6 +44,7 @@
 4. **`S3_INTEGRATE` 针对实际合流版本冻结预判（`sizing_recommendation.json`）**：
    - 结合实际合流后的 `handoff_manifest.json`、部署拓扑、本轮全部已核验单压与适用已发布模型（若尚无已发布模型则直接依据可用实测做有依据的预判），在实测前原子写入 `cases/<case_id>/rounds/r{N}/attempt_{M}/sizing_recommendation.json`；
    - 给出合同 SLA 约束下预估最优的分池配置 `pool_config`、正整数目标并发 `concurrency_c_star`、正有限浮点数 `predicted_tok_s_per_unit`，以及备用 `narrow_sweep_grid`（支持正整数或 `{"concurrency": <int>, "pool_config": {...}}` 对象列表，允许空列表 `[]`）；
+   - 按实际设备映射分别核对推荐点及每个备选点的单实例协同规模与部署总量。合同给出 `target.max_devices_per_instance` 时，独立实例分别受限，不能以总设备数或平均数代替逐实例核对。
    - 若合同 `benchmark.formal_window_spec.concurrency_levels` 指定了允许并发集合，推荐点与 `narrow_sweep_grid` 的全部候选点**必须严格落在合同集合内**，严禁推荐合同外并发。
 
 ---

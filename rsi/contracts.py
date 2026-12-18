@@ -382,7 +382,10 @@ DELIVERABLE_SCHEMAS: dict[str, dict[str, Any]] = {
             "schema_version": "str ('rsi.case_spec.v1')",
             "framework_version": "str ('v3')",
             "case_id": "str",
-            "target": "dict (engine_repo_url, base_commit, node_count, devices_per_node, physical_device_count, allowed_nodes)",
+            "target": (
+                "dict (engine_repo_url, base_commit, node_count, devices_per_node, physical_device_count, "
+                "allowed_nodes, optional max_devices_per_instance: int >0)"
+            ),
             "benchmark": (
                 "dict (tool, scenario, formal_window_spec [optional zero_cache_required: bool, "
                 "native_warmup_phase: str (scenario-generated, before profiling), concurrency_levels: "

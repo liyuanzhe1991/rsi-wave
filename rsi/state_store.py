@@ -205,6 +205,12 @@ def load_case_spec(case_dir: Path) -> dict[str, Any]:
         if (sv := spec.get(nm)) is not None:
             if not isinstance(sv, dict):
                 _fail(_G01, f"'{nm}' must be an object")
+            if (
+                nm == "target"
+                and "max_devices_per_instance" in sv
+                and not _is_pos(sv["max_devices_per_instance"])
+            ):
+                _fail(_G01, "target.max_devices_per_instance must be a positive integer")
             if nm in ("target", "cluster", "hardware"):
                 secs.append((f"{nm}.", sv))
     if isinstance(ap := spec.get("acceptance_policy"), dict) and (

@@ -15,7 +15,7 @@
 
 | 档位 | 角色标识符 | 核心职责边界 | 记忆策略 | 权限红线 |
 |---|---|---|---|---|
-| `heavy` | `architect` | S1 设计仅凭合同、勘察、负载和知识库建模（`s1_architecture.md`，禁读实现，`G06`）；S2 对照实际提交复算 P、D 与 Serving、指定 `base_trunk`、拆解 `wave_manifest.json`、管理 `shelved_hypotheses.json`；评审逐任务给出 `APPROVED_FOR_S3` / `SHELVED` 终态（唯一合流批准源）；排单与评审不以 `sizing_model_state.json` 为输入前提 | 同案跨轮唯一会话（`resume`），按任务仅注入 `architect.md` 的 `## Common` + 专项段，辅以仓外 `architect_notes.md` | 合同/状态/账本只读不可改；仅 `RSI_ROLE=architect` 可经 `arch-note` 读写 `architect_notes.md`（`G07_ARCH_NOTE_ISOLATION`）；不改源码、不连集群 |
+| `heavy` | `architect` | S1 设计仅凭合同、勘察、负载和知识库建模（`s1_architecture.md`，禁读实现，`G06`）；S2 对照实际提交复算，先搭建目标路径、验证后再调优，在 `wave_manifest.json` 指定基座、意图与任务，维护 `shelved_hypotheses.json`；评审独立判断路线去留，并逐个 `worker` 给出 `APPROVED_FOR_S3` / `SHELVED` 终态（唯一合流批准源）；排单与评审不以 `sizing_model_state.json` 为输入前提 | 同案跨轮唯一会话（`resume`），按任务仅注入 `architect.md` 的 `## Common` + 专项段，辅以仓外 `architect_notes.md` | 合同/状态/账本只读不可改；仅 `RSI_ROLE=architect` 可经 `arch-note` 读写 `architect_notes.md`（`G07_ARCH_NOTE_ISOLATION`）；可设计引擎源码重构并交由 `worker` 在隔离工作树实现，架构师本人不改源码、不连集群 |
 | `heavy` | `sizing` | `S1_PREPARE` 仅离线分析测试集/合同分布产出 `workload_replay.json`（不要求拟合文件）；`S2_OPTIMIZE` 每 `round_id` 与开发并行在线调优仿真（不阻塞评审或阶段推进），吸收上轮推荐/同点残差与已核验实测并原子发布 `sizing_model_state.json`；`S3_INTEGRATE` 针对实际合流版本产出 `sizing_recommendation.json`（不写模型文件） | 同案跨轮保存 `resume`，辅以 `sizing_model_state.json`（同一会话不并发续用） | 离线工作；严禁修改引擎源码、严禁占集群压测、不提交路线 `counter_evidence` |
 | `heavy` | `auditor` | `S4_FORMAL` 正式压测完赛后、写入真账前（`AWAITING_AUDIT`）独立盲审产物与日志并调用 `rsi audit-sign` 签发 `audit_receipt.json`；及 `S1` `boot_fix` 核验 | **永久零记忆新开，硬禁 `resume`** | 只读审查；必须凭一次性 `--audit-token` 签章，不读私有笔记或开发争辩 |
 | `medium` | `profiler` | `S1_PREPARE` 复用经核对的硬件项，其余勘察照常，产出 `cluster_model_recon.json`（不再产出 `workload_replay.json`）；`S2_OPTIMIZE` 专项标定与热点剖析（只读观测，不合流进 `S3`） | 每次零记忆新开 | 仅在核准节点租约内只读探测；严禁改业务源码、不进 `S3` 合流 |
@@ -41,7 +41,7 @@
 
 `rsi/agent_runner.py` 的 `build_dispatch_envelope` 为每次任务生成 `cases/<case_id>/dispatches/<task_id>_prompt.md`。先按本次信封工作，不靠任务名、旧会话或搜索其他轮次猜测职责和路径。
 
-1. **任务与交付**：角色、阶段、目标、必读输入、输出路径和适用字段。`architect` 只注入 `architect.md` 的 `Common` 和调度器指定的一个专项章节，其他章节按需查阅；其余角色按信封提供的唯一本角色任务书路径阅读。
+1. **任务与交付**：角色、阶段、目标、必读输入、输出路径和适用字段。`architect` 只注入 `architect.md` 的 `Common` 和调度器指定的一个专项章节，按本案事实查阅知识库，不预选技术路线或专题；其余角色按信封提供的唯一本角色任务书路径阅读。
 2. **执行边界**：环境变量、工作树、节点、记忆与权限。节点必须同时在 `RSI_ALLOWED_NODES` 内且由 `node_leases.json` 确认当前任务持有。
 3. **上下文与工具**：内联事实或摘要、知识库路径与查询、当前任务所需的工具文档。
 4. **完成与异常**：交付检查、可用的自检命令和异常留证要求。`verify-bundle --schema` 只显示契约；实际核验须提供 `--case`、`--mode` 和 `--dir`，不加 `--schema`。

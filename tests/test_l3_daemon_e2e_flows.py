@@ -682,6 +682,8 @@ def test_l3_cross_generation_dual_pointer_evolution(tmp_path: Path) -> None:
     for r_idx, (exp_champ, exp_trunk) in enumerate(
         zip(expected_champions, expected_trunks), start=1
     ):
+        # A completed run does not establish that the target architecture is ready.
+        assert read_json(harness.case_dir / "loop_state.json")["round_intent"] is None
         s2_out = asyncio.run(
             daemon.run_s2_wave(
                 harness.case_dir,
@@ -694,6 +696,7 @@ def test_l3_cross_generation_dual_pointer_evolution(tmp_path: Path) -> None:
             )
         )
         wm = read_json(s2_out.wave_manifest_path)
+        assert read_json(harness.case_dir / "loop_state.json")["round_intent"] == wm["round_intent"]
         if r_idx >= 2:
             # Architect autonomously selected previous round's working_trunk (80 -> 115), NOT blocked by positive-gain gate!
             assert wm["base_trunk"]["pointer_type"] == "working_trunk"
@@ -1166,7 +1169,8 @@ def test_l3_counter_evidence_and_brief_routing(tmp_path: Path) -> None:
     assert arch_r2.prompt_text is not None
     assert "kv_cache_fits_single_pool" in arch_r2.prompt_text
     assert "SIZING_MUST_BE_IGNORED" not in arch_r2.prompt_text
-    assert worker in _required_input_paths(arch_r2.envelope_path)
+    previous_review = harness.case_dir / "rounds/r1/attempt_1/wave_manifest.json"
+    assert {worker, previous_review} <= _required_input_paths(arch_r2.envelope_path)
     assert fake_sizing_dir / "worker_result.json" not in _required_input_paths(
         arch_r2.envelope_path
     )
@@ -1206,7 +1210,8 @@ def test_l3_counter_evidence_and_brief_routing(tmp_path: Path) -> None:
     assert "worker_result.json" in brief_text
 
     arch_r2_a2 = next(r for r in harness.invocations if r.task_id == "r2_a2_architect_plan")
-    assert {profiler, brief_path} <= _required_input_paths(arch_r2_a2.envelope_path)
+    last_review = harness.case_dir / "rounds/r2/attempt_1/wave_manifest.json"
+    assert {profiler, brief_path, last_review} <= _required_input_paths(arch_r2_a2.envelope_path)
     review = next(i for i in harness.invocations if i.task_id == "r2_a2_architect_review")
     assert '"counter_evidences": []' in review.prompt_text
 
@@ -1268,6 +1273,7 @@ def test_l3_s3_smoke_fail_routes_to_debug_fix_and_recovers(tmp_path: Path) -> No
     ls_mid = read_json(harness.case_dir / "loop_state.json")
     assert ls_mid["stage"] == S2_OPTIMIZE
     assert ls_mid["s2_mode"] == S2_MODE_DEBUG_FIX
+    assert ls_mid["round_intent"] is None
     assert ls_mid["current_round"] == 1
     assert ls_mid["current_attempt"] == 2
     assert ls_mid["active_failure_receipt"]["present"] is True

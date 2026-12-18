@@ -494,7 +494,7 @@ def compute_board_state(case_dir: Path) -> dict[str, Any]:
         "s2_mode": str(ls.get("s2_mode") or C.S2_MODE_DEV_OPT),
     }
     out |= {
-        "round_intent": str(ls.get("round_intent") or C.INTENT_PERF_OPT),
+        "round_intent": ls.get("round_intent"),
         "round_id": rid,
         "attempt_id": aid,
     }

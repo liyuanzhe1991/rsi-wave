@@ -585,18 +585,6 @@ def _default_role_kb_and_docs(
             for rel in ("kb/data/principles.json", "kb/data/index.json")
             if (p := rroot / rel).is_file()
         ]
-        if role == C.ROLE_ARCHITECT:
-            topics = (
-                "prefill.parallelism",
-                "decode.parallelism",
-                "serving.architecture",
-                "serving.routing",
-                "comm.interconnect_runtime",
-                "sizing.capacity_and_pd_planning",
-                "kvcache.tiering_offload",
-                "specdec.viability_and_calibration",
-            )
-            base_f.extend(_resolve_kb_domain_files(rroot, topics))
         return {"topic_files": base_f}, docs
     doms = _ROLE_DEFAULT_DOMAINS.get(role, ())
     tfiles = _resolve_kb_domain_files(rroot, doms) if doms else []
@@ -643,9 +631,7 @@ def should_invoke_io_scribe(
 class _RoundContext:
     raw_ctx: str
     raw_dirs: list[Path]
-    ce_paths: list[Path]
-    failure_receipt_paths: list[Path]
-    feedback_paths: list[Path]
+    evidence_paths: list[Path]
     ce_summary: str
     ledger_tail: str
 
@@ -657,7 +643,7 @@ def _collect_round_context(cdir: Path, rid: int, aid: int, ls: dict[str, Any]) -
     wt = json.dumps(ls.get("working_trunk"), ensure_ascii=False)
     parts: list[str] = [hdr, f"best_champion={bc}", f"working_trunk={wt}"]
     raw_dirs: list[Path] = []
-    ce_paths: list[Path] = []
+    evidence: list[Path] = []
     fr_paths: list[Path] = []
     fb_paths: list[Path] = []
     ce_lines: list[str] = []
@@ -667,6 +653,11 @@ def _collect_round_context(cdir: Path, rid: int, aid: int, ls: dict[str, Any]) -
         ledger_tail = "Recent e2e_ledger entries:\n" + "\n".join(lns[-5:])
         parts.append(ledger_tail)
     for pd in _prev_attempt_dirs(cdir, rid, aid):
+        # Review decisions live on the tasks, not in the scheduler's outcome summary.
+        manifest = None
+        if (wave := pd / "wave_manifest.json").is_file() and not wave.is_symlink():
+            evidence.append(wave)
+            manifest = _rjson(wave)
         if (fr := pd / "failure_receipt.json").is_file():
             fr_paths.append(fr)
             parts.append(f"Previous failure_receipt ({fr}):\n{fr.read_text('utf-8')}")
@@ -677,7 +668,6 @@ def _collect_round_context(cdir: Path, rid: int, aid: int, ls: dict[str, Any]) -
             if (sd := pd / sub).exists():
                 raw_dirs.append(sd)
         if (mr := pd / "module_runs").is_dir() and not mr.is_symlink():
-            manifest = _rjson(pd / "wave_manifest.json")
             tasks = V._task_map(manifest)
             for td in sorted(p for p in mr.iterdir() if p.is_dir() and not p.is_symlink()):
                 wp = td / "worker_result.json"
@@ -686,7 +676,7 @@ def _collect_round_context(cdir: Path, rid: int, aid: int, ls: dict[str, Any]) -
                 if manifest is None:
                     role = aiperf.as_dict(wr).get("role", C.ROLE_WORKER)
                 if ce := WS.counter_evidence(wp, role, wr):
-                    ce_paths.append(wp)
+                    evidence.append(wp)
                     line = f"counter_evidence: {json.dumps(ce, ensure_ascii=False)}"
                     ce_lines.append(line)
                     parts.append(line)
@@ -715,9 +705,7 @@ def _collect_round_context(cdir: Path, rid: int, aid: int, ls: dict[str, Any]) -
     return _RoundContext(
         "\n\n".join(parts),
         paths.dedup_paths(raw_dirs),
-        paths.dedup_paths(ce_paths),
-        paths.dedup_paths(fr_paths),
-        paths.dedup_paths(fb_paths),
+        [*fr_paths, *fb_paths, *evidence],
         ce_summary,
         ledger_tail,
     )
@@ -747,10 +735,7 @@ def _s2_architect_common_inputs(
         path = cdir / name
         if path.is_file() and not path.is_symlink():
             items.append(path)
-    items.extend(rc.failure_receipt_paths)
-    items.extend(rc.feedback_paths)
-    items.extend(rc.ce_paths)
-    return paths.dedup_paths(items)
+    return paths.dedup_paths([*items, *rc.evidence_paths])
 
 
 def _ledger_rows(cdir: Path) -> Iterator[dict[str, Any]]:
@@ -1589,7 +1574,7 @@ def _commit_y0_ready(cdir, ls, yp, bpath, rec, *, write_rec=True, **kw):
         doc |= {"sla_satisfied": sla, "operating_point": op, "metrics": m, "recorded_at": ts}
         _wjson(yp, doc | kw)
     wt = _ptr(sha, bpath, op, tps, ts, source_round=0)
-    ls.update(y0_status=C.Y0_READY, working_trunk=wt, round_intent=C.INTENT_PERF_OPT)
+    ls.update(y0_status=C.Y0_READY, working_trunk=wt, round_intent=None)
     if sla and rec["eligible"]:
         ls["best_champion"] = _ptr(sha, bpath, op, tps, ts, ledger_run_id=rid)
     elif "best_champion" not in ls or ls.get("y0_status") != C.Y0_READY:
@@ -2379,13 +2364,9 @@ async def run_s1_prepare(
             )
             esc_ic = (
                 f"{esc_hdr}\n"
-                f"- Attempt 1 error: {err1}\n"
-                f"- Attempt 2 error: {err2}\n"
-                f"- Engine logs dir: {elog}\n"
-                f'Write `{esc_p}` with `{{"y0_status": "NOT_RUNNABLE", "reason": "..."}}` '
-                "if baseline cannot run and should proceed via Round-1 bringup "
-                "(requires existing accuracy_subset_lock.json), or update s1_architecture.md "
-                'and record `{{"y0_status": "FAILED", "reason": "..."}}`.'
+                f"- Initial error: {err1}\n"
+                f"- Recovery outcome: {err2}\n"
+                f"- Engine logs dir: {elog}"
             )
             if elog_tail:
                 esc_ic = f"{esc_ic}\n\nRecent engine stderr:\n{elog_tail}"
@@ -2398,6 +2379,7 @@ async def run_s1_prepare(
                             recon_p,
                             replay_p,
                             arch_md,
+                            lock_p,
                             y0_b / "handoff_manifest.json",
                             y0_b / "boot_probe_result.json",
                             y0_r / "run_invocation.json",
@@ -2830,6 +2812,7 @@ async def run_s2_wave(
             ls["last_s2_feedback"] = fb_doc
             ls |= {
                 "stage": C.S2_OPTIMIZE,
+                "round_intent": None,
                 "current_round": round_id,
                 "current_attempt": attempt_id + 1,
             }
@@ -3456,7 +3439,7 @@ async def _project_s4_terminal(ctx: _Ctx, entry: dict[str, Any]) -> C.FormalOutc
     if new_ch:
         ls["best_champion"] = _ptr(*args, ledger_run_id=rid)
     ls["active_failure_receipt"] = dict(_NO_FAIL)
-    ls |= {"stage": C.S2_OPTIMIZE, "s2_mode": C.S2_MODE_DEV_OPT, "round_intent": C.INTENT_PERF_OPT}
+    ls |= {"stage": C.S2_OPTIMIZE, "s2_mode": C.S2_MODE_DEV_OPT, "round_intent": None}
     ls |= {"current_round": rnd + 1, "current_attempt": 1}
     ctx.save(extra=[str(ar_p.relative_to(cdir))])
     return C.FormalOutcome(digest, "PASS", new_ch, first_reference)
@@ -3774,7 +3757,7 @@ async def route_failure_to_debug_fix(
     afr = {"present": True, "gate_code": gate_code, "source_stage": failed_stage}
     afr |= {"summary": error_summary[:500], "receipt_path": str(rcpt_p.relative_to(cdir))}
     ls |= {"stage": C.S2_OPTIMIZE, "s2_mode": C.S2_MODE_DEBUG_FIX, "current_round": round_id}
-    ls |= {"current_attempt": attempt_id + 1, "active_failure_receipt": afr}
+    ls |= {"current_attempt": attempt_id + 1, "active_failure_receipt": afr, "round_intent": None}
     ctx.save()
     return rcpt_p
 

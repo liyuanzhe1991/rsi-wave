@@ -87,6 +87,10 @@ def _case_spec_schema() -> dict[str, Any]:
     tp: dict[str, Any] = {"engine_repo_url": s, "model_identifier": s, "hardware_pool": s}
     tp |= {"base_commit": {**s, "pattern": "^[0-9a-fA-F]{40}$"}, "node_count": i1}
     tp |= {"devices_per_node": i1, "physical_device_count": i1}
+    tp["max_devices_per_instance"] = {
+        **i1,
+        "description": "Limit on distinct physical devices cooperating in one model instance, not across independent replicas.",
+    }
     tp |= {"allowed_nodes": {"type": "array", "items": s}}
     tp["memory_bandwidth_gb_s"] = {"type": "number", "exclusiveMinimum": 0}
     b = {"type": "boolean"}

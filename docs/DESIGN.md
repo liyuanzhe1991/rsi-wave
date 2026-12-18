@@ -292,11 +292,11 @@ stateDiagram-v2
   - **可运行与语义等价 `boot_fix` 路径**：若原装引擎仅因启动参数/环境适配无法直接拉起，`e2e` 实施最小语义等价 `boot_fix`（严禁夹带性能优化）并登记于 `y0_bundle/handoff_manifest.json`、交零记忆 `auditor` 签章核验；原装即使慢、未达目标 SLA，只要真实跑通仍是 `RUNNABLE`（微内核如实标注 `sla_satisfied: false`、`best_champion: null`）；探活通过后冻结 `cases/<case_id>/accuracy/frozen_base.jsonl`。
   - **原装不可运行（`NOT_RUNNABLE`）路径**：严禁把原装慢、客户端配置错误、未交卷或临时资源不可用当作 `NOT_RUNNABLE`；仅在原装确实无法运行并有客观证据时标为 `y0_status = "NOT_RUNNABLE"`（**不以 `0` 冒充测得零吞吐**）；此时 `accuracy/frozen_base.jsonl` 暂不生成，系统凭 `accuracy_subset_lock.json` 推进至 `S2_OPTIMIZE`（初始 `round_intent = "architecture_bringup"`），待首个可运行版本通过 `S4_FORMAL` 与 `auditor` 签章后再固化 `frozen_base.jsonl`。
 - **Step 1.3 架构首次建模（`s1_architect`）与正式 `Y0` 入账**：
-  - **`s1_architect`** 仅依赖 `cluster_model_recon.json` 与 `workload_replay.json`（无需等待 `Y0` 完赛），控制面按章节注入 `rsi/handbook/architect.md` 的 `## Common` + `## Design`，产出 `cases/<case_id>/s1_architecture.md`、`cases/<case_id>/shelved_hypotheses.json`。设计只用合同、勘察、负载与方法知识库，不读源码。独立推演 Prefill、Decode 并行与 Serving 组合，同口径建模和反证；到 S2 Plan 再对照实际代码与 Y0 复算。
+  - **`s1_architect`** 读 `case_spec.json`、`cluster_model_recon.json` 与 `workload_replay.json`，不等 `Y0`。控制面注入 `rsi/handbook/architect.md` 的 `## Common` + `## Design`，产出 `cases/<case_id>/s1_architecture.md`、`cases/<case_id>/shelved_hypotheses.json`。逐候选由负载和模型结构推导工作量，按硬件映射估算端到端表现，对同一工作点逐项核对全部 SLA，并给出覆盖和排除依据。知识库辅助查漏；S1 不读源码，不按现有实现剪枝，到 S2 Plan 再对照所选提交与实测复算。
   - 当 `y0_status == "RUNNABLE"` 时，由控制面按合同执行（或核验并采信同次冷启动的原件）完成 `y0_run/` 并追加写入 `e2e_ledger.jsonl`（初始化 `working_trunk`，满足 SLA 且有完整精度证据时才初始化 `best_champion`）；当 `y0_status == "NOT_RUNNABLE"` 时记入 `y0_run/y0_record.json`（`best_champion = null`，`working_trunk = null`）。全部完备后（不要求 S1 存在 `sizing_model_state.json`）推进至 `S2_OPTIMIZE`（`s2_mode = "DEV_OPT"`）。
 
 #### 阶段 2：`S2_OPTIMIZE`（`sizing_online` 与研发并行、架构师按章节排单评审与单一批准源）
-本阶段按轮次目录 `cases/<case_id>/rounds/r{N}/attempt_{M}/` 组织运行，`s2_mode` 仅有两个合法值：`"DEV_OPT"`（常规优化/架构演进）或 `"DEBUG_FIX"`（来自 `S3_INTEGRATE`/`S4_FORMAL` 的异常回退修复）；`round_intent` 仅有两个合法值：`"architecture_bringup"` 或 `"perf_optimization"`。
+本阶段按轮次目录 `cases/<case_id>/rounds/r{N}/attempt_{M}/` 组织运行，`s2_mode` 仅有两个合法值：`"DEV_OPT"`（常规优化/架构演进）或 `"DEBUG_FIX"`（来自 `S3_INTEGRATE`/`S4_FORMAL` 的异常回退修复）；`round_intent` 表示工单意图，排单时只选 `architecture_bringup` 或 `perf_optimization`。尚未确定时为 `null`，不能因原装可运行或上轮完赛而推定进入调优。
 
 - **Step 2.1 启动每轮并行 `sizing_online`（`rsi/sizing.py` `RoundSizing`）**：
   - 每个 `round_id` 在排单之前最多启动一次逻辑调优运行 `r{r}_a{a}_sizing_online`，由 `rsi.sizing.sizing_inputs` 汇总合同、勘察、分布、账本、有效 `Y0`、适用的已发布模型、全部已核验单压与前轮推荐/ABBA-Sweep 试次及同点带符号残差（每条试次只校准一次）。
@@ -304,13 +304,13 @@ stateDiagram-v2
   - 候选结果写入 `rounds/r{N}/attempt_{M}/sizing_model_state.json`，由控制面核验 case、递增版本与内容后原子发布至 `cases/<case_id>/sizing_model_state.json`（旧版本、超时或失败不得覆盖有效发布版本）；其中可选的 P/D 单压参考建议不是排单或审批前提。
 - **Step 2.2 按需轮次上下文提炼与架构师按章节排单（`architect`）**：
   - 若上轮结果或报错精简（`<= 16KB`），Python `daemon.py` 直接内联拼入 `dispatches/<task_id>_prompt.md`；仅当存在大体积原始日志或多目录长文需要提纯时，才由控制面按需拉起 `io_scribe` 产出 `round_context_brief.md`。
-  - 控制面按任务仅向 `architect` 注入 `rsi/handbook/architect.md` 的 `## Common` 与对应章节（`## Plan` 或 `### DEBUG_FIX`）。`architect` 全权指定 `base_trunk` 与 `round_intent`（强耦合改动合卡交单个 `worker` 多节点闭环），产出 `rounds/r{N}/attempt_{M}/wave_manifest.json`（排单不等待本轮 `sizing_online` 完成）。
+  - 控制面按任务仅向 `architect` 注入 `rsi/handbook/architect.md` 的 `## Common` 与对应章节（`## Plan` 或 `### DEBUG_FIX`）。`architect` 选定 `base_trunk`，按目标路径的实际就绪证据确定 `round_intent`。缺少必要能力或验证时先搭建；目标路径已贯通、正确且有可比基准才调优。同批任务不保证串行，不能独立验收的改动合卡。产出 `rounds/r{N}/attempt_{M}/wave_manifest.json`（排单不等待本轮 `sizing_online` 完成）。
 - **Step 2.3 波次调度、隔离执行与单点核验（`wave_scheduler` + `worker` / `profiler`）**：
   - `rsi/wave_scheduler.py` 为每个 `task_id` 分配独占节点租约 `RSI_ALLOWED_NODES`（`worker` 另分隔离工作树 `cases/<case_id>/wt_<task_id>/`）并发执行；`worker` 自调编译/实现/OOM，核验 `activation_proof`（`G13`）与（`pixelwise_exact: false` 时）`accuracy_min.jsonl`（`G14`，支持 `NOT_RUNNABLE` 首轮对照客观标准答案）；提前技术失败允许提交 `status: "FAIL"` 的完整负向报告与 `counter_evidence`（严禁虚构指标），`profiler` 仅做只读标定与剖析、绝不进入 `S3`。
   - 产出 `module_runs/<task_id>/{worker_result.json, launch_delta.json, client_raw/, accuracy_min.jsonl, engine_logs/}`，由微内核核验 `verify-bundle --mode module_bench`（**`worker` 自评 `PASS` 不授予合流资格**）。
 - **Step 2.4 架构师按章节评审与逐任务单一批准源**：
-  - 控制面注入 `## Common` + `## Review`，`architect` 审阅已核验波次结果与 `counter_evidence`（不等待在途 `sizing_online`），在 `wave_manifest.json` 为每个任务明确写下终态（`APPROVED_FOR_S3` / `SHELVED` 等）并同步备忘至 `shelved_hypotheses.json`。
-  - `verifier.resolve_approved_task_ids` 以 `wave_manifest.json` 逐任务终态为**唯一批准真源**（仅允许已核验通过的 `worker` 获批，`profiler` 与未核验/失败任务永不可获批；`shelved_hypotheses.json` 仅作跨轮架构备忘，绝不覆盖显式 `APPROVED_FOR_S3`），确认合流集合后 `daemon.py` 立即推进至 `S3_INTEGRATE`。
+  - 控制面注入 `## Common` + `## Review`，`architect` 审阅已核验结果与 `counter_evidence`（不等待在途 `sizing_online`），在 `wave_manifest.json` 逐任务给出终态与依据。任务未合流不等于长期假设失效。
+  - `verifier.resolve_approved_task_ids` 以 `wave_manifest.json` 逐任务终态为**唯一批准真源**（仅允许已核验通过的 `worker` 获批，`profiler` 与未核验/失败任务永不可获批；`shelved_hypotheses.json` 仅作跨轮架构备忘，绝不覆盖显式 `APPROVED_FOR_S3`），有获批任务才进入 `S3_INTEGRATE`；否则保留评审结果，回到同轮下一次排单。
 
 #### 阶段 3：`S3_INTEGRATE`（合流验证 → 针对实际合流版本预判 → E2E 独立原件实测 → Python 核验锁点）
 - **Step 3.1 合流组装、`activation_proof` 集成复核与完整题库精度（`e2e`）**：
@@ -364,7 +364,7 @@ stateDiagram-v2
 
 ### 5.1 案例、执行与恢复
 
-- `case_spec.json`：S0 校验并密封。`target` 是可用资源上限，不是每次测量的计分分母。`benchmark.formal_window_spec` 规定正式窗口、负载和合法并发；`acceptance_policy.sizing_abba_error_tolerance_pct` 只控制同点预测误差回退，不降低原件要求。
+- `case_spec.json`：S0 校验并密封。`target.physical_device_count` 是授权总量，非计分分母。可选正整数 `target.max_devices_per_instance` 限制单个模型实例协同执行的物理设备数，独立副本分别核算，无全局默认值。S0 验证字段，设计和执行按设备映射核对；不能用租约节点数或整池占用推断单实例规模。`benchmark.formal_window_spec` 规定正式窗口、负载和合法并发；`acceptance_policy.sizing_abba_error_tolerance_pct` 只控制同点预测误差回退，不降低原件要求。
 - `loop_state.json`：控制面维护当前阶段、轮次、尝试、双指针与 `active_agent_sessions`。`formal_run_in_flight` 记录在途正式窗口；已有完整原件而未签章的 S4 保持 `AWAITING_AUDIT`，不重测。会话范围见 7.1。
 - `frozen_attempt_contracts` 由控制面按 `paths.attempt_key` 保存。补测、正式前后复核和下轮 Sizing 读取同次冻结的对照提交、精度依据、推荐、试次与清单摘要。不能用后来的 `working_trunk` 或新基线反评旧尝试。
 
@@ -467,17 +467,19 @@ python3 -m rsi verify-bundle --case <case_id> --mode <mode> --dir <run_dir>
 
 ### 7.2 架构师的分章节派单
 
-`daemon` 在调用位置传入 `architect_section`，`agent_runner` 从同一份 [架构师任务书](../rsi/handbook/architect.md) 注入 `Common` 与一个专项章节。章节隔离不切断模型会话、架构知识或实验证据。
+`daemon` 在调用位置传入 `architect_section`，`agent_runner` 从同一份 [架构师任务书](../rsi/handbook/architect.md) 注入 `Common` 与一个专项章节。知识库导航只给原则与索引，不固定技术专题。章节隔离不切断模型会话、架构知识或实验证据。
 
 | 任务 | 专项章节 | 依据与决定 |
 |---|---|---|
 | S1 设计 | `design` | 仅合同、勘察、负载分布和知识库；禁止读实现，不等待 Y0 |
 | S1 异常裁决 | `y0_escalation` | 按已调用窗口与修复证据裁决，不再压测 |
-| S2 排单 | `plan` | 读选定提交源码，用实际 workload 和现有测量复核 S1 候选与遗漏，确定工单及判据；不等候 Sizing |
-| S2 故障修复 | `debug_fix` | 只针对失败回执安排最小修复 |
+| S2 排单 | `plan` | 读选定提交，对照目标与已验证能力，先搭建后调优；不等候 Sizing |
+| S2 故障修复 | `debug_fix` | 限定在失败回执所指问题，按原件安排修复或区分原因的对照，不自行改线 |
 | S2 评审 | `review` | 对照冻结工单和实测，分别判断是否合流、下一步工程动作和架构去留 |
 
-排单与评审共享合同、公开架构、账本与历史反证。评审不能事后修改工单判据。只有逐任务 `status` 决定批准集合，不另设批准列表，也不把工程失败自动记为架构证伪。
+架构师可以设计引擎重构，改码和验证由 `worker` 在隔离工作树完成。排单与评审共享合同、公开架构、账本与历史反证。评审不能事后修改工单判据；只有逐任务 `status` 决定批准集合。
+
+架构师不在 S3 现场改线。S3 失败后按 `failure_receipt.json` 回到 S2 定向修复，正常完赛后按账本定位同次合流与正式原件。评审先判断任务是否可合流，再按[架构师任务书](../rsi/handbook/architect.md)独立判断路线。可修复或不影响决策的问题不换线；证据不足就明确补证与判据；独立证明目标不可行，或已排除实现干扰且结构性代价足以稳定改变决策时，必须当次更新公开目标，由后续排单落实。
 
 ---
 
@@ -687,7 +689,7 @@ python3 -m rsi verify-bundle --case <case_id> --mode <mode> --dir <run_dir>
 | 3 | 公共接口设计或任务拆解错误 | `architect` 调整接口契约与任务卡。 |
 | 4 | 合流冲突、目标能力未生效 | `e2e` 定位并生成 `failure_receipt.json`，`architect` 在 `DEBUG_FIX` 安排修复。 |
 | 5 | Agent 无有效产出退出 | Python `agent_runner` 自动 `-r` 接续或重新派发（超上限后反馈 `architect` 重派或搁置）。 |
-| 6 | 非必要任务失败 | `architect` 决定是否搁置入 `shelved_hypotheses.json`，其余健康任务继续推进。 |
+| 6 | 非必要任务失败 | `architect` 评审该任务，其他可独立验收的任务继续推进；跨轮假设另行判断。 |
 
 #### 9.1.2 运行期恢复
 
@@ -744,7 +746,7 @@ S3/S4 确认失败时统一经 `route_failure_to_debug_fix` 回到本轮下一�
 
 1. **面板 ①：五阶段与 `DEV_OPT / DEBUG_FIX` 状态条**
    - 顶部横向展示 `S0_CONTRACT → S1_PREPARE → S2_OPTIMIZE → S3_INTEGRATE → S4_FORMAL` 主状态机进度条。
-   - 在 `S2_OPTIMIZE` 与回退环路中，高亮显示当前子模式徽章 `s2_mode`（`DEV_OPT` 或 `DEBUG_FIX`）及 `round_intent`（`architecture_bringup` 或 `perf_optimization`），并展示当前轮次 `round_id`、尝试序号 `attempt_id` 与当前 `commit_c` 短哈希。
+   - 在 `S2_OPTIMIZE` 与回退环路中，显示当前子模式 `s2_mode`、轮次 `round_id`、尝试序号 `attempt_id` 与当前 `commit_c` 短哈希。仅在已确定时显示 `round_intent` 徽章；值为 `null` 时隐藏，不沿用上次意图。
 2. **面板 ②：双指针对比卡（`best_champion` vs `working_trunk`）**
    - 并排对比两个独立演进指针，彻底解决“跨代架构切换初期性能暂时低于老架构冠军”导致的误判：
      - **`best_champion`**：历史已通过 `S4_FORMAL` 完整门禁与 `auditor` 签章的最高性能存档（记录 `commit`、`round_id`、`arch_label`、各自最优点并发 `optimal_concurrency`、单设备吞吐 `tok_s_per_unit` 与理论上限余量百分比）。
@@ -770,7 +772,7 @@ S3/S4 确认失败时统一经 `route_failure_to_debug_fix` 回到本轮下一�
   "updated_at": "<ISO-8601>",
   "stage": "S0_CONTRACT | S1_PREPARE | S2_OPTIMIZE | S3_INTEGRATE | S4_FORMAL",
   "s2_mode": "DEV_OPT | DEBUG_FIX",
-  "round_intent": "architecture_bringup | perf_optimization",
+  "round_intent": "architecture_bringup | perf_optimization | null",
   "round_id": 0,
   "attempt_id": 1,
   "commit_c": "<40-char-sha1>",

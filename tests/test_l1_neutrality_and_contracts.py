@@ -613,6 +613,9 @@ def test_all_roles_kb_and_path_mounting_and_shelved_decoupling(tmp_path: Path) -
             )
 
         kb_names = {p.name for p in kb_paths}
+        if role == C.ROLE_ARCHITECT:
+            # Let the case determine which topics to investigate.
+            assert kb_names == set(expected_kb_markers[role])
         for req_m in expected_kb_markers[role]:
             assert req_m in kb_names, f"{role} ({tid}) missing expected KB {req_m}; got {kb_names}"
         doc_names = {p.name for p in doc_paths}
@@ -959,6 +962,9 @@ def test_l1_schemas_and_normalized_export_workload(capsys: pytest.CaptureFixture
 
     assert cli.main(["init", "--schema"]) == 0
     props = json.loads(capsys.readouterr().out)["properties"]
+    target = props["target"]
+    assert "max_devices_per_instance" not in target["required"]
+    assert "default" not in target["properties"]["max_devices_per_instance"]
     tol_p = props["acceptance_policy"]["properties"]["sizing_abba_error_tolerance_pct"]
     assert tol_p == {"type": "number", "minimum": 0, "default": 10.0}
     fws_p = props["benchmark"]["properties"]["formal_window_spec"]["properties"]
@@ -993,12 +999,15 @@ def test_l1_case_spec_window_and_tolerance_g01(tmp_path: Path) -> None:
     legacy = build_case_spec(case_id="ok_legacy")
     legacy.pop("acceptance_policy", None)
     legacy["benchmark"]["formal_window_spec"].pop("concurrency_levels", None)
-    fws_leg = _load("ok_legacy", legacy)["benchmark"]["formal_window_spec"]
+    loaded = _load("ok_legacy", legacy)
+    assert "max_devices_per_instance" not in loaded["target"]
+    fws_leg = loaded["benchmark"]["formal_window_spec"]
     for k in ("concurrency_levels", "workload", "streaming", "token_count_source"):
         assert k not in fws_leg
 
     # Valid declared optional fields.
     full = build_case_spec(case_id="ok_full", concurrency_levels=[1, 8, 32])
+    full["target"]["max_devices_per_instance"] = full["target"]["devices_per_node"]
     full["acceptance_policy"]["sizing_abba_error_tolerance_pct"] = 0
     full["benchmark"]["formal_window_spec"].update(
         {
@@ -1014,7 +1023,9 @@ def test_l1_case_spec_window_and_tolerance_g01(tmp_path: Path) -> None:
             "token_count_source": "server",
         }
     )
-    fws_ok = _load("ok_full", full)["benchmark"]["formal_window_spec"]
+    loaded = _load("ok_full", full)
+    assert loaded["target"] == full["target"]
+    fws_ok = loaded["benchmark"]["formal_window_spec"]
     assert fws_ok["streaming"] is True and fws_ok["token_count_source"] == "server"
 
     alt = build_case_spec(case_id="ok_alt", concurrency_levels=[4])
@@ -1031,6 +1042,9 @@ def test_l1_case_spec_window_and_tolerance_g01(tmp_path: Path) -> None:
         return lambda d: d["benchmark"]["formal_window_spec"].__setitem__(k, v)
 
     bad_mutators = (
+        ("instance_bool", lambda d: d["target"].update(max_devices_per_instance=True)),
+        ("instance_zero", lambda d: d["target"].update(max_devices_per_instance=0)),
+        ("instance_null", lambda d: d["target"].update(max_devices_per_instance=None)),
         ("tol_neg", _tol(-0.1)),
         ("tol_bool", _tol(True)),
         ("tol_str", _tol("10.0")),
