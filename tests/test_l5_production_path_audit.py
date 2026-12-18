@@ -37,7 +37,14 @@ from rsi.contracts import (
     SessionResult,
 )
 from tests.conftest import build_subset_lock, make_accuracy_records, write_jsonl
-from tests.fake_cluster_harness import FakeNodeState, write_aiperf_export, write_s3_trial
+from tests.fake_cluster_harness import (
+    FakeNodeState,
+    model_inputs,
+    workload_inputs,
+    write_aiperf_export,
+    write_s1_design,
+    write_s3_trial,
+)
 
 
 def _valid_workload_replay() -> dict[str, Any]:
@@ -46,7 +53,7 @@ def _valid_workload_replay() -> dict[str, Any]:
         "total_requests": 128,
         "input_len_quantiles": {"p50": 1024, "p90": 2048, "p99": 4096, "max": 8192},
         "output_len_quantiles": {"p50": 256, "p90": 512, "p99": 1024, "max": 2048},
-        "generation_rule": {"source": "contract_synthetic_distribution"},
+        **workload_inputs(),
     }
 
 
@@ -1639,7 +1646,11 @@ def test_rev08_full_s0_to_s4_e2e_with_all_default_executors(tmp_path: Path) -> N
                     {
                         "schema_version": "rsi.cluster_model_recon.v1",
                         "case_id": "rev08_e2e",
-                        "nodes": [{"node_id": "node-0"}, {"node_id": "node-1"}],
+                        **model_inputs(),
+                        "nodes": [
+                            {"node_id": n, "devices_per_node": 1, "healthy": True}
+                            for n in ("node-0", "node-1")
+                        ],
                         "node_count": 2,
                         "devices_per_node": 1,
                         "physical_device_count": 2,
@@ -1656,9 +1667,7 @@ def test_rev08_full_s0_to_s4_e2e_with_all_default_executors(tmp_path: Path) -> N
                 return SessionResult("sz-1", "COMPLETED", 0, 1, True)
 
             if tid == "s1_architect":
-                (case_dir / "s1_architecture.md").write_text(
-                    "# Target Architecture\n", encoding="utf-8"
-                )
+                write_s1_design(case_dir)
                 state_store.atomic_write_json(
                     case_dir / "shelved_hypotheses.json",
                     {
@@ -2361,7 +2370,11 @@ def test_r2_03_y0_round0_recovery_never_routes_to_s4(tmp_path: Path) -> None:
                 {
                     "schema_version": "rsi.cluster_model_recon.v1",
                     "case_id": cid,
-                    "nodes": [{"node_id": "node-0"}, {"node_id": "node-1"}],
+                    **model_inputs(),
+                    "nodes": [
+                        {"node_id": n, "devices_per_node": 8, "healthy": True}
+                        for n in ("node-0", "node-1")
+                    ],
                     "node_count": 2,
                     "devices_per_node": 8,
                     "physical_device_count": 16,
@@ -2370,7 +2383,7 @@ def test_r2_03_y0_round0_recovery_never_routes_to_s4(tmp_path: Path) -> None:
             state_store.atomic_write_json(
                 case_dir / "workload_replay.json", _valid_workload_replay()
             )
-            (case_dir / "s1_architecture.md").write_text("# S1 Arch\n", encoding="utf-8")
+            write_s1_design(case_dir)
             lock = build_subset_lock(full_count=8, min_count=4, long_ctx_count=2)
             state_store.atomic_write_json(case_dir / "accuracy_subset_lock.json", lock)
             rows = [

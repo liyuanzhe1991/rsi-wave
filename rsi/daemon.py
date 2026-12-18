@@ -370,9 +370,14 @@ def _nodes(spec: dict[str, Any], recon: dict[str, Any] | None = None) -> list[st
     return contract
 
 
+def _s1_doc(path: Path) -> dict[str, Any]:
+    return {} if path.is_symlink() else V._load_obj(path)[0] or {}
+
+
 def _verified_recon(cdir: Path, sroot: Path | None) -> dict[str, Any] | None:
     recon_p = cdir / "cluster_model_recon.json"
-    if recon_p.is_symlink() or not recon_p.is_file():
+    recon = _s1_doc(recon_p)
+    if not isinstance(recon.get("nodes"), list) or not recon["nodes"]:
         return None
     if (cdir / hardware.FILE).is_file():
         # Only acceptance against the actual dispatch seals the report. Expiry
@@ -382,9 +387,9 @@ def _verified_recon(cdir: Path, sroot: Path | None) -> dict[str, Any] | None:
         )
         if recon_p.name not in seal["files_sha256"]:
             return None
-    elif _s1_recon_missing(recon_p, {}) or not _last_task_session_ok(cdir, "s1_profiler")[0]:
+    elif "reused_hardware" in recon and hardware.invalid_reuse(recon, {}):
         return None
-    return _rjson(recon_p)
+    return recon if _last_task_session_ok(cdir, "s1_profiler")[0] else None
 
 
 def _available_nodes(nodes: Sequence[str], ls: dict[str, Any]) -> list[str]:
@@ -520,13 +525,14 @@ def _resolve_kb_domain_files(rroot: Path, doms: Sequence[str]) -> list[str]:
 
 
 def _sizing_kb_nav(rroot: Path, phase: Literal["s1", "s2", "s3"]) -> dict[str, Any]:
+    if phase == "s1":
+        topic = "sizing.workload_and_calibration"
+        return {
+            "topic_files": _resolve_kb_domain_files(rroot, (topic,)),
+            "entry_ids": [f"{topic}.trace_replay_and_arrival_modeling", "P08"],
+        }
     topics = ("sizing.workload_and_calibration", "sizing.capacity_and_pd_planning")
     methods = {
-        "s1": (
-            "sizing.workload_and_calibration.trace_replay_and_arrival_modeling",
-            "sizing.workload_and_calibration.controlled_pd_stress_calibration",
-            "sizing.capacity_and_pd_planning.five_ceilings_and_kv_capacity",
-        ),
         "s2": (
             "sizing.workload_and_calibration.backsub_error_gate",
             "sizing.capacity_and_pd_planning.five_ceilings_and_kv_capacity",
@@ -1685,29 +1691,16 @@ def _y0_boot_status(y0_b: Path, manifest: dict[str, Any]) -> str:
     return C.Y0_RUNNABLE
 
 
-def _s1_recon_missing(recon_p: Path, assigned: dict[str, Any]) -> list[str]:
-    miss: list[str] = []
-    if not AR.has_output(recon_p) or not (recon := aiperf.as_dict(_rjson(recon_p))):
-        miss.append(f"{recon_p.name} missing or not a non-empty JSON object")
-    elif not (isinstance(recon.get("nodes"), list) and len(recon["nodes"]) > 0):
-        miss.append(f"{recon_p.name} missing non-empty 'nodes' list")
-    elif assigned or "reused_hardware" in recon:
-        miss.extend(hardware.invalid_reuse(recon, assigned))
-    return miss
-
-
-def _s1_replay_ready(path: Path) -> bool:
-    if not AR.has_output(path):
-        return False
-    replay = aiperf.as_dict(_rjson(path))
-    required = C.DELIVERABLE_SCHEMAS[path.name]["required"]
-    return (
-        all(replay.get(key) for key in required) and _pos_int(replay["total_requests"]) is not None
-    )
-
-
-def _s1_design_ready(cdir: Path) -> bool:
-    return all(AR.has_output(cdir / name) for name in C.S1_DESIGN_OUTPUTS)
+def _s1_design_inputs(cdir: Path, sroot: Path) -> dict[str, Any] | None:
+    """Read the same accepted inputs for design, normal advancement and Y0 recovery."""
+    spec = SS.load_case_spec(cdir)
+    recon = _verified_recon(cdir, sroot)
+    if recon is None or hardware.recon_errors(recon, spec):
+        return None
+    replay = _s1_doc(cdir / "workload_replay.json")
+    if not _last_task_session_ok(cdir, "s1_sizing")[0] or SZ.replay_errors(replay, spec):
+        return None
+    return dict(zip(C.S1_DESIGN_INPUTS, (spec, recon, replay), strict=True))
 
 
 def _s1_required_deliverables_ready(cdir: Path, sroot: Path, *, y0_status: str | None) -> bool:
@@ -1715,9 +1708,12 @@ def _s1_required_deliverables_ready(cdir: Path, sroot: Path, *, y0_status: str |
     st = str(y0_status or "").strip().upper()
     if st not in {C.Y0_READY, C.Y0_NOT_RUNNABLE}:
         return False
-    if _verified_recon(cdir, sroot) is None:
-        return False
-    if not _s1_replay_ready(cdir / "workload_replay.json") or not _s1_design_ready(cdir):
+    inputs = _s1_design_inputs(cdir, sroot)
+    if (
+        not inputs
+        or not _last_task_session_ok(cdir, "s1_architect")[0]
+        or V.s1_design_errors(cdir, inputs)
+    ):
         return False
     if not AR.has_output(cdir / "accuracy_subset_lock.json"):
         return False
@@ -1897,6 +1893,9 @@ async def run_s1_prepare(
     y0_rec_p, fb_p = y0_r / "y0_record.json", cdir / "accuracy/frozen_base.jsonl"
     lock_p = cdir / "accuracy_subset_lock.json"
     recon = _verified_recon(cdir, sroot)
+    # A partial inventory must not narrow the lease for its own repair.
+    if recon is not None and hardware.recon_errors(recon, spec):
+        recon = None
     await _reprobe_quarantined_nodes(
         cdir, spec, loop_state, rroot, hooks, cdir / "reprobe_logs", sroot
     )
@@ -1999,10 +1998,8 @@ async def run_s1_prepare(
                 [recon_p],
                 leased=True,
                 elog=prof_elog,
-                is_done_fn=lambda: not _s1_recon_missing(recon_p, assigned),
+                is_done_fn=lambda: hardware.recon_errors(_s1_doc(recon_p), spec, assigned),
             )
-            if pmiss := _s1_recon_missing(recon_p, assigned):
-                raise RuntimeError(f"S1 profiler ({pres.status}): {'; '.join(pmiss)}")
             _ok(pres, label="S1 profiler")
             if hw.is_file():
                 ctx.save(extra=[recon_p.name])
@@ -2022,9 +2019,9 @@ async def run_s1_prepare(
 
     async def _sizing_branch() -> None:
         ok, sid = _last_task_session_ok(cdir, "s1_sizing")
-        if ok and _s1_replay_ready(replay_p):
-            if sid and not sessions.get("sizing_session_id"):
-                sessions["sizing_session_id"] = sid
+        if sid and not sessions.get("sizing_session_id"):
+            sessions["sizing_session_id"] = sid
+        if ok and not SZ.replay_errors(_s1_doc(replay_p), spec):
             return
         sres = await ctx.run(
             C.ROLE_SIZING,
@@ -2032,28 +2029,33 @@ async def run_s1_prepare(
             [sp],
             [replay_p],
             sess="sizing",
-            is_done_fn=lambda: _s1_replay_ready(replay_p),
+            is_done_fn=lambda: SZ.replay_errors(_s1_doc(replay_p), spec),
         )
         _ok(sres, label="S1 sizing")
 
     async def _arch_branch() -> None:
-        ok, sid = _last_task_session_ok(cdir, "s1_architect")
-        if ok and _s1_design_ready(cdir):
-            if sid and not sessions.get("architect_session_id"):
-                sessions["architect_session_id"] = sid
-            return
+        # A repair can change either input even when a previous design exists.
         await asyncio.wait((t_prof, t_sz))
         if t_prof.exception() or t_sz.exception():
+            return
+        inputs = _s1_design_inputs(cdir, sroot)
+        if inputs is None:
+            raise RuntimeError("S1 design inputs changed after delivery")
+        ok, sid = _last_task_session_ok(cdir, "s1_architect")
+        if ok and not V.s1_design_errors(cdir, inputs):
+            if sid and not sessions.get("architect_session_id"):
+                sessions["architect_session_id"] = sid
             return
         ares = await ctx.run(
             C.ROLE_ARCHITECT,
             "s1_architect",
-            [cdir / name for name in C.S1_DESIGN_INPUTS],
+            [cdir / name for name in inputs],
             [cdir / name for name in C.S1_DESIGN_OUTPUTS],
             sess="arch",
             res=None,
             architect_section="design",
-            is_done_fn=lambda: _s1_design_ready(cdir),
+            ic=json.dumps({"inputs_sha256": SS.canonical_digest(inputs)}),
+            is_done_fn=lambda: V.s1_design_errors(cdir, inputs),
         )
         _ok(ares, label="S1 architect")
 

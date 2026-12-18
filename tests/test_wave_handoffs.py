@@ -579,6 +579,108 @@ def test_agent_deadline_waits_for_lease_and_reaps_cli(tmp_path: Path, monkeypatc
     asyncio.run(asyncio.wait_for(run(), timeout=_T))
 
 
+def test_s1_repairs_incomplete_design_inputs_and_report_before_s2(tmp_path: Path) -> None:
+    async def run(req, orig):
+        tid = req["task_id"]
+        result = await orig(req)
+        if tid == "s1_profiler":
+            path = h.case_dir / "cluster_model_recon.json"
+            if not req["followup_attempt"]:
+                write_json(path, {"nodes": read_json(path)["nodes"]})
+            else:
+                assert not req["resume_id"] and "model_recon" in req["prompt_text"]
+        elif tid == "s1_sizing":
+            path = h.case_dir / "workload_replay.json"
+            if not req["followup_attempt"]:
+                doc = read_json(path)
+                keys = (
+                    "schema_version",
+                    "total_requests",
+                    "input_len_quantiles",
+                    "output_len_quantiles",
+                )
+                write_json(path, {key: doc[key] for key in keys})
+            else:
+                assert req["resume_id"] and "joint_distributions" in req["prompt_text"]
+        elif tid == "s1_architect":
+            assert "model_recon" in read_json(h.case_dir / "cluster_model_recon.json")
+            assert "joint_distributions" in read_json(h.case_dir / "workload_replay.json")
+            if not req["followup_attempt"]:
+                inputs = {name: read_json(h.case_dir / name) for name in C.S1_DESIGN_INPUTS}
+                assert state_store.canonical_digest(inputs) in req["prompt_text"]
+                (h.case_dir / "s1_architecture.md").write_text("x")
+            else:
+                assert req["resume_id"] and "comparisons" in req["prompt_text"]
+        return result
+
+    h, _, _, hooks, spy = _setup(tmp_path, "partial_inputs", wrap=run)
+    step = daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=1)
+    assert asyncio.run(asyncio.wait_for(step, _T)).final_stage == C.S2_OPTIMIZE
+    assert spy.dispatched.count("s1_profiler") == spy.dispatched.count("s1_sizing") == 2
+    assert spy.dispatched.count("s1_architect") == 2
+    assert len(spy.formal) == 1 and not WS.node_leases(h.case_dir)
+
+
+def test_s1_requires_resolvable_evidence_not_a_winning_prediction(tmp_path: Path) -> None:
+    async def run(req, orig):
+        result = await orig(req)
+        if req["task_id"] != "s1_architect":
+            return result
+        path = h.case_dir / "s1_architecture.md"
+        heading, block = path.read_text().split("```json\n")
+        summary = json.loads(block.split("```")[0])
+        point = summary["comparisons"][0]
+        point.pop("reason")
+        point["operating_point"] = {"concurrency": 8}
+        point["metrics"] = {"tok_s_per_unit": 5, "ttft_ms": 9999, "itl_ms": 20, "error_rate": 0}
+        if req["followup_attempt"] == 0:
+            point["workload_key"] = "joint_distributions.groups.missing.input_tokens"
+            point["hardware_key"] = "new_measurements.local_probe.status"
+        elif req["followup_attempt"] == 1:
+            assert all(k in req["prompt_text"] for k in ("workload_key", "hardware_key"))
+            del point["metrics"]["itl_ms"]
+        else:
+            assert "itl_ms" in req["prompt_text"]
+        path.write_text(f"{heading}```json\n{json.dumps(summary)}\n```\n")
+        return result
+
+    h, _, _, hooks, spy = _setup(tmp_path, "evidence_keys", wrap=run)
+    step = daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=1)
+    assert asyncio.run(asyncio.wait_for(step, _T)).final_stage == C.S2_OPTIMIZE
+    assert spy.dispatched.count("s1_architect") == 3 and len(spy.formal) == 1
+
+
+@pytest.mark.parametrize("changed", ["workload_replay.json", "cluster_model_recon.json", None])
+def test_s1_reentry_reuses_only_design_for_current_inputs(tmp_path, monkeypatch, changed):
+    h, _, _, hooks, spy = _setup(tmp_path, "design_recovery")
+
+    def advance():
+        step = daemon.run_case_daemon(
+            h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=1
+        )
+        return asyncio.run(asyncio.wait_for(step, _T)).final_stage
+
+    # Stop at the last S1 checkpoint, with a completed design and Y0 already settled.
+    with monkeypatch.context() as patch:
+        patch.setattr(daemon, "_s1_required_deliverables_ready", lambda *a, **kw: False)
+        with pytest.raises(RuntimeError, match="incomplete required deliverables"):
+            advance()
+    report = h.case_dir / "s1_architecture.md"
+    previous = report.read_bytes()
+    path = h.case_dir / (changed or "workload_replay.json")
+    data = read_json(path)
+    if changed:
+        data["boundary_notes"] = "Updated evidence after verification"
+    # Same JSON, different serialization is not a new measurement.
+    path.write_text(json.dumps(data, sort_keys=True))
+    spy.dispatched.clear()
+    assert advance() == C.S2_OPTIMIZE
+    assert spy.dispatched == (["s1_architect"] if changed else [])
+    assert (previous != report.read_bytes()) == bool(changed)
+    assert len(spy.formal) == len(read_jsonl(h.case_dir / "e2e_ledger.jsonl")) == 1
+    assert not WS.node_leases(h.case_dir)
+
+
 def test_s1_profiler_retries_invalid_delivery_in_one_dispatch(tmp_path: Path) -> None:
     attempts = []
 

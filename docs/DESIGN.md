@@ -297,7 +297,9 @@ stateDiagram-v2
   - **可运行与语义等价 `boot_fix` 路径**：若原装引擎仅因启动参数/环境适配无法直接拉起，`e2e` 实施最小语义等价 `boot_fix`（严禁夹带性能优化）并登记于 `y0_bundle/handoff_manifest.json`、交零记忆 `auditor` 签章核验；原装即使慢、未达目标 SLA，只要真实跑通仍是 `RUNNABLE`（微内核如实标注 `sla_satisfied: false`、`best_champion: null`）；探活通过后冻结 `cases/<case_id>/accuracy/frozen_base.jsonl`。
   - **原装不可运行（`NOT_RUNNABLE`）路径**：严禁把原装慢、客户端配置错误、未交卷或临时资源不可用当作 `NOT_RUNNABLE`；仅在原装确实无法运行并有客观证据时标为 `y0_status = "NOT_RUNNABLE"`（**不以 `0` 冒充测得零吞吐**）；此时 `accuracy/frozen_base.jsonl` 暂不生成，系统凭 `accuracy_subset_lock.json` 推进至 `S2_OPTIMIZE`（初始 `round_intent = "architecture_bringup"`），待首个可运行版本通过 `S4_FORMAL` 与 `auditor` 签章后再固化 `frozen_base.jsonl`。
 - **Step 1.3 架构首次建模（`s1_architect`）与正式 `Y0` 入账**：
+  - 按派单契约检查勘察和负载。勘察须可定位到模型结构、软件环境、计算、存储与通信的测量或缺口，获派标定逐键对账。负载须有发放规则、联合分布、观察与条件供给，证据不足注明原因和适用范围。缺交只补缺项：Sizing 接续，Profiler 零记忆。补交仍不合格则留在 S1。
   - **`s1_architect`** 读 `case_spec.json`、`cluster_model_recon.json` 与 `workload_replay.json`，不等 `Y0`。控制面注入 `rsi/handbook/architect.md` 的 `## Common` + `## Design`，产出 `cases/<case_id>/s1_architecture.md`、`cases/<case_id>/shelved_hypotheses.json`。逐候选由负载和模型结构推导工作量，按硬件映射估算端到端表现，对同一工作点逐项核对全部 SLA，并给出覆盖和排除依据。知识库辅助查漏；S1 不读源码，不按现有实现剪枝，到 S2 Plan 再对照所选提交与实测复算。
+  - 交付与恢复共用同一检查。两份数据就绪后，控制面对按文件名组成的三份 JSON 做规范化摘要，随派单给出 `inputs_sha256`。架构报告首个 `json` 代码块携带该摘要和 `comparisons`，引用实际负载与硬件键，列出同点预测或无法估算的原因。输入变化或报告不完整时重派设计，纯排版变化不重派。中断恢复已完成的 Y0 不再发压；只有设计与当前输入一致才可进入 S2。
   - 当 `y0_status == "RUNNABLE"` 时，由控制面按合同执行（或核验并采信同次冷启动的原件）完成 `y0_run/` 并追加写入 `e2e_ledger.jsonl`（初始化 `working_trunk`，满足 SLA 且有完整精度证据时才初始化 `best_champion`）；当 `y0_status == "NOT_RUNNABLE"` 时记入 `y0_run/y0_record.json`（`best_champion = null`，`working_trunk = null`）。全部完备后（不要求 S1 存在 `sizing_model_state.json`）推进至 `S2_OPTIMIZE`（`s2_mode = "DEV_OPT"`）。
 
 #### 阶段 2：`S2_OPTIMIZE`（`sizing_online` 与研发并行、架构师按章节排单评审与单一批准源）
@@ -590,7 +592,7 @@ python3 -m rsi verify-bundle --case <case_id> --mode <mode> --dir <run_dir>
 
 #### 工具 3：`tools/replay_aiperf_trace.py`
 
-- **用途**：通用离线流量轨迹（Trace）分析与受控回放生成器。在 `S1_PREPARE` 阶段产出 `cases/<case_id>/workload_replay.json`，提供时间单位校验、前缀缓存块对齐（Block-aligned）、输入/输出/未命中长度分位数统计，分别报告历史计分请求的缓存观测与从空缓存开始的离线估算。
+- **用途**：通用离线流量轨迹（Trace）分析与受控回放生成器。为 `workload_replay.json` 提供时间单位校验、前缀缓存块对齐、输入/输出/未命中长度分位数、历史缓存观测和冷缓存估算。工具只提供轨迹统计，`s1_sizing` 依据合同和原始事件在同一文件内补全其余字段。
 - **完整 CLI 参数**：
   - `--trace <path>`：原始轨迹 JSONL 文件路径。
   - `--time-unit <ms|us|s|ns|auto>`：时间轴物理单位（`auto` 时必须从每条记录或文件头 `unit` 字段显式读取，缺失则失败）。
@@ -602,7 +604,7 @@ python3 -m rsi verify-bundle --case <case_id> --mode <mode> --dir <run_dir>
   - `--run-tag <tag>`：作用域标签。
 - **输入文件格式**：
   - `--trace` JSONL：`{"request_id": "<str>", "arrival_offset": <float>, "unit": "<ms|us|s|ns>", "input_tokens": <int>, "prompt_token_ids": [<int>], "output_tokens": <int>, "session_id": "<str|null>"}`。
-- **输出文件精确字段（`workload_replay.json`）**：
+- **工具输出字段（不是 S1 全部交付字段）**：
   - `schema_version` (`str`)、`source_trace_sha256` (`str`)、`detected_time_unit` (`str`)、`normalized_duration_s` (`float`)、`block_size` (`int`)、`total_requests` (`int`)、`input_len_quantiles` (`{p50, p90, p99, max}`)、`output_len_quantiles` (`{p50, p90, p99, max}`)、`reference_cache`（历史服务端观测与覆盖率）、`cold_cache_estimate`（空缓存条件估算）、`boundary_notes`（口径和假设）。
 - **异常退出作用域清理保证**：
   - 全程以只读方式流式读取 `--trace`，所有输出先写入 `<path>.<run_tag>.tmp`，完结后原子 `os.replace`；异常中断时清理 `.tmp` 残片，绝不污染原 Trace 或目标文件。

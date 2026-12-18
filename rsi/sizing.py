@@ -21,6 +21,7 @@ from rsi import paths
 from rsi import state_store as SS
 from rsi import verifier as V
 from rsi import wave_scheduler as WS
+from rsi.adapters.aiperf import as_dict
 from rsi.adapters.aiperf import is_number as _is_finite_num
 
 _SIZING_MODEL_SCHEMA = "rsi.sizing_model_state.v1"
@@ -52,6 +53,115 @@ def _has_non_finite(obj: Any) -> bool:
     if isinstance(obj, (list, tuple)):
         return any(_has_non_finite(it) for it in obj)
     return False
+
+
+def _gap(section: dict[str, Any]) -> bool:
+    return all(isinstance(v := section.get(k), str) and v.strip() for k in ("reason", "scope"))
+
+
+def _quantiles(value: Any) -> bool:
+    vals = [as_dict(value).get(k) for k in ("p50", "p90", "p99", "max")]
+    return all(_is_finite_num(x) and x >= 0 for x in vals) and vals == sorted(vals)
+
+
+def _token_totals(row: dict[str, Any]) -> bool:
+    return all(
+        _is_nonneg_int(row.get(k)) for k in ("input_tokens", "hit_tokens", "miss_tokens")
+    ) and (row["hit_tokens"] + row["miss_tokens"] == row["input_tokens"])
+
+
+def _cache_totals(row: dict[str, Any]) -> bool:
+    if not _token_totals(row) or not _quantiles(row.get("uncached_miss_len_quantiles")):
+        return False
+    if row["input_tokens"] == 0:
+        return "hit_rate" in row and row["hit_rate"] is None
+    return _is_finite_num(row.get("hit_rate")) and math.isclose(
+        row["hit_rate"], row["hit_tokens"] / row["input_tokens"]
+    )
+
+
+def replay_errors(doc: dict[str, Any], spec: dict[str, Any]) -> list[str]:
+    """Validate the architect's offline inputs, not a fitted performance model."""
+    required = C.DELIVERABLE_SCHEMAS["workload_replay.json"]["required"]
+    if missing := [k for k in required if k not in doc]:
+        return missing
+    total = doc["total_requests"]
+    if not _is_pos_int(total) or _has_non_finite(doc):
+        return ["positive integer total_requests and finite values required"]
+    errors = []
+    if (
+        doc["schema_version"] != "rsi.workload_replay.v1"
+        or doc.get("case_id", spec["case_id"]) != spec["case_id"]
+    ):
+        errors.append("schema_version or case_id")
+    for key in ("input_len_quantiles", "output_len_quantiles"):
+        if not _quantiles(doc[key]):
+            errors.append(key)
+    if not isinstance(doc["boundary_notes"], str) or not doc["boundary_notes"].strip():
+        errors.append("boundary_notes")
+    rule = as_dict(doc["generation_rule"])
+    errors.extend(
+        f"generation_rule.{k}"
+        for k in C.S1_GENERATION_FIELDS
+        if not WS.has_observation(rule.get(k))
+    )
+    joint = as_dict(doc["joint_distributions"])
+    groups = as_dict(joint.get("groups")).values()
+    if not _gap(joint) and (
+        not all(
+            isinstance(g, dict)
+            and _is_pos_int(g.get("requests"))
+            and _token_totals(g)
+            and _is_nonneg_int(g.get("output_tokens"))
+            for g in groups
+        )
+        or sum(g["requests"] for g in groups) != total
+    ):
+        errors.append("joint_distributions: partition total_requests or explain reason and scope")
+    obs = as_dict(doc["observed_supply"])
+    if not _gap(obs) and not (
+        all(_is_finite_num(obs.get(k)) and obs[k] >= 0 for k in C.S1_SUPPLY_FIELDS)
+        and obs["window_s"] > 0
+        and obs["idle_s"] <= obs["window_s"]
+        and _is_nonneg_int(obs["unfinished_requests"])
+    ):
+        errors.append("observed_supply: same-window statistics or reason and scope")
+    cond = as_dict(doc["conditional_supply"])
+    if not _gap(cond) and not all(
+        WS.has_observation(cond.get(k)) for k in ("conditions", "supply")
+    ):
+        errors.append("conditional_supply: conditions and supply or reason and scope")
+
+    # Reference usage counters and the cold replay have different denominators.
+    ref = as_dict(doc.get("reference_cache"))
+    if "source_trace_sha256" in doc or "reference_cache" in doc or "cold_cache_estimate" in doc:
+        digest = doc.get("source_trace_sha256")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+            errors.append("source_trace_sha256")
+        if (
+            doc.get("detected_time_unit") not in ("s", "ms", "us", "ns")
+            or not _is_finite_num(doc.get("normalized_duration_s"))
+            or doc["normalized_duration_s"] < 0
+            or not _is_pos_int(doc.get("block_size"))
+        ):
+            errors.append("detected_time_unit, normalized_duration_s, block_size")
+        seen = ref.get("observed_requests")
+        if not (
+            _is_nonneg_int(ref.get("warmup_request_count"))
+            and _is_nonneg_int(seen)
+            and seen <= total
+            and (
+                _cache_totals(ref)
+                if seen == total
+                else "hit_rate" in ref and ref["hit_rate"] is None
+            )
+        ):
+            errors.append("reference_cache: incomplete coverage requires null hit_rate")
+        if not _cache_totals(as_dict(doc.get("cold_cache_estimate"))):
+            errors.append("cold_cache_estimate")
+    elif spec["benchmark"].get("trace_path") and not _gap(as_dict(doc.get("trace_gap"))):
+        errors.append("reference trace replay or trace_gap with reason and scope")
+    return errors
 
 
 def _env_sizing_timeout_s() -> float | None:

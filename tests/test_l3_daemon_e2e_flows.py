@@ -247,6 +247,9 @@ def test_s0_hardware_reuse_is_per_measurement_and_profiler_still_runs(tmp_path: 
             for node in recon["nodes"]:
                 node.update(snapshot["identity"][node["node_id"]])
             recon["reused_hardware"] = snapshot["measurements"]
+            recon["missing_or_unmeasured_items"] = [
+                {"item": name, "reason": "No matching peer"} for name in snapshot["reprobe"]
+            ]
             write_json(h.case_dir / "cluster_model_recon.json", recon)
         else:
             assert frozen not in _required_input_paths(req["envelope_path"])
@@ -318,6 +321,42 @@ def test_s0_no_reinitialization_over_frozen_case(tmp_path: Path) -> None:
     assert state_store.verify_hmac_seal(h.case_dir, h.seal_root, inst) == init["seal"]
 
 
+def test_s1_dropped_calibration_needs_an_explicit_disposition(tmp_path: Path) -> None:
+    h, seed, source = _hardware_case(tmp_path)
+    daemon.run_s0_freeze(h.case_dir, seed, h.seal_root, hardware_recon=source)
+    snap = read_json(h.case_dir / hardware.FILE)
+    hooks = h.make_daemon_hooks()
+    orig = hooks.backend_runner
+    path = h.case_dir / "cluster_model_recon.json"
+    attempts = []
+
+    async def dispatch(req):
+        if req["task_id"] == "s1_architect":
+            assert attempts == [0, 1]
+            assert "link" in {row["item"] for row in read_json(path)["missing_or_unmeasured_items"]}
+        res = await orig(req)
+        if req["task_id"] == "s1_profiler":
+            attempts.append(req["followup_attempt"])
+            report = read_json(path)
+            for node in report["nodes"]:
+                node.update(snap["identity"][node["node_id"]])
+            report["reused_hardware"] = {"memory": snap["measurements"]["memory"]}
+            missing = list(snap["reprobe"])
+            if req["followup_attempt"]:
+                assert req["resume_id"] is None and "link" in req["followup_prompt"]
+                missing.append("link")
+            report["missing_or_unmeasured_items"] = [
+                {"item": k, "reason": "Placement cannot be reproduced"} for k in missing
+            ]
+            write_json(path, report)
+        return res
+
+    hooks.backend_runner = dispatch
+    step = daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=1)
+    assert asyncio.run(step).final_stage == S2_OPTIMIZE
+    assert len(h.s4_formal_runs) == 1 and not state_store.load_node_leases(h.case_dir)
+
+
 @pytest.mark.parametrize("first", ["expired", "omitted", "accepted"])
 def test_s1_reentry_uses_only_accepted_recon(tmp_path: Path, monkeypatch, first: str) -> None:
     h, seed, source = _hardware_case(tmp_path)
@@ -344,6 +383,11 @@ def test_s1_reentry_uses_only_accepted_recon(tmp_path: Path, monkeypatch, first:
                 node.update(snap["identity"][node["node_id"]])
             if first != "omitted" or second:
                 doc["reused_hardware"] = {} if second else snap["measurements"]
+            if first != "expired":
+                unmeasured = [*snap["reprobe"], *(snap["measurements"] if second else [])]
+                doc["missing_or_unmeasured_items"] = [
+                    {"item": name, "reason": "Placement differs"} for name in unmeasured
+                ]
             write_json(path, doc)
         return res
 

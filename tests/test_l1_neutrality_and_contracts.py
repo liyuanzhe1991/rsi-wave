@@ -613,11 +613,15 @@ def test_all_roles_kb_and_path_mounting_and_shelved_decoupling(tmp_path: Path) -
             )
 
         kb_names = {p.name for p in kb_paths}
-        if role == C.ROLE_ARCHITECT:
+        if tid == "t_sz_s1":
+            assert kb_names == {"sizing.workload_and_calibration.json"}
+            assert "controlled_pd_stress_calibration" not in txt
+            assert "trace_replay_and_arrival_modeling" in txt
+        elif role == C.ROLE_ARCHITECT:
             # Let the case determine which topics to investigate.
             assert kb_names == set(expected_kb_markers[role])
-        for req_m in expected_kb_markers[role]:
-            assert req_m in kb_names, f"{role} ({tid}) missing expected KB {req_m}; got {kb_names}"
+        else:
+            assert set(expected_kb_markers[role]) <= kb_names, (role, tid, kb_names)
         doc_names = {p.name for p in doc_paths}
         assert doc_names == expected_doc_names[role], (
             f"{role} ({tid}) wrong tool_docs: got {doc_names}, expected {expected_doc_names[role]}"

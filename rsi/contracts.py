@@ -139,6 +139,20 @@ SCHEMA_UNIT_MISSING = "SCHEMA_UNIT_MISSING"
 DEFAULT_SIZING_ABBA_ERROR_TOLERANCE_PCT = 10.0
 S1_DESIGN_INPUTS = ("case_spec.json", "cluster_model_recon.json", "workload_replay.json")
 S1_DESIGN_OUTPUTS = ("s1_architecture.md", "shelved_hypotheses.json")
+S1_MODEL_FIELDS = ("shapes", "precision", "shared_state")
+S1_CALIBRATIONS = ("compute", "memory", "communication")
+S1_GENERATION_FIELDS = ("source", "window", "concurrency", "start_spread", "release", "refill")
+S1_SUPPLY_FIELDS = (
+    "window_s",
+    "in_flight",
+    "waiting_first_token",
+    "after_first_token",
+    "issued_per_s",
+    "completed_per_s",
+    "idle_s",
+    "unfinished_requests",
+)
+_S1_GAP = "or {reason, scope} if not observable"
 HANDOFF_SCRIPTS = (
     ("launch_script", "engine_launch", "engine_launch.sh"),
     ("bench_script", "client_bench", "client_bench.sh"),
@@ -405,6 +419,11 @@ DELIVERABLE_SCHEMAS: dict[str, dict[str, Any]] = {
             "node_count",
             "devices_per_node",
             "physical_device_count",
+            "model_recon",
+            "software_stack",
+            "hardware_summary",
+            "new_measurements",
+            "missing_or_unmeasured_items",
         ],
         "types": {
             "schema_version": "str ('rsi.cluster_model_recon.v1')",
@@ -414,7 +433,12 @@ DELIVERABLE_SCHEMAS: dict[str, dict[str, Any]] = {
             "devices_per_node": "int (>0)",
             "physical_device_count": "int (>0)",
             "memory_bandwidth_gb_s": "float (optional, [MEASURED])",
+            "model_recon": f"dict ({', '.join(S1_MODEL_FIELDS)}; include repetition counts)",
+            "software_stack": "dict (live software identity)",
+            "hardware_summary": f"dict ({', '.join(S1_CALIBRATIONS)}: lists of measurement or gap keys)",
             "reused_hardware": "dict (when assigned, unchanged measurements matching live nodes)",
+            "new_measurements": "dict (name -> status=PASS, source_tag=[MEASURED], values with units, evidence; {} if none)",
+            "missing_or_unmeasured_items": "list[dict] (item, reason; account for every assigned measurement and reprobe by original key)",
         },
     },
     "workload_replay.json": {
@@ -423,19 +447,29 @@ DELIVERABLE_SCHEMAS: dict[str, dict[str, Any]] = {
             "total_requests",
             "input_len_quantiles",
             "output_len_quantiles",
+            "generation_rule",
+            "joint_distributions",
+            "observed_supply",
+            "conditional_supply",
+            "boundary_notes",
         ],
         "types": {
             "schema_version": "str ('rsi.workload_replay.v1')",
             "total_requests": "int (>0)",
             "input_len_quantiles": "dict (p50, p90, p99, max)",
             "output_len_quantiles": "dict (p50, p90, p99, max)",
+            "generation_rule": f"dict ({', '.join(S1_GENERATION_FIELDS)})",
+            "joint_distributions": f"dict (groups: name -> requests, input_tokens, hit_tokens, miss_tokens, output_tokens; sums by group) {_S1_GAP}",
+            "observed_supply": f"dict ({', '.join(S1_SUPPLY_FIELDS)}; time-weighted means) {_S1_GAP}",
+            "conditional_supply": f"dict (conditions, supply; vary concurrency and service time) {_S1_GAP}",
+            "boundary_notes": "str (scope, cache assumptions and differences from the contract)",
+            "trace_gap": "dict (reason and scope if a contract trace cannot be read)",
             "source_trace_sha256": "str (64-hex, optional; required when replaying a reference trace)",
             "detected_time_unit": "str ('s'|'ms'|'us'|'ns', optional; trace replay)",
-            "normalized_duration_s": "float (>0, optional; trace replay)",
+            "normalized_duration_s": "float (>=0, optional; trace replay)",
             "block_size": "int (>0, optional; trace replay)",
             "reference_cache": "dict (trace usage: warmup_request_count, observed_requests, hit_rate or null)",
             "cold_cache_estimate": "dict (cold replay: input_tokens, hit_tokens, miss_tokens, hit_rate, uncached_miss_len_quantiles)",
-            "generation_rule": "dict (optional; contract generation rule when no reference trace)",
         },
     },
     "accuracy_subset_lock.json": {

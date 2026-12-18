@@ -179,6 +179,78 @@ def _dot(data: Any, path: str) -> tuple[bool, Any]:
     return True, cur
 
 
+def s1_design_errors(cdir: Path, inputs: dict[str, Any]) -> list[str]:
+    """Check the comparison data in the report, not the architect's prose or choice."""
+    report, shelved = (cdir / name for name in C.S1_DESIGN_OUTPUTS)
+    if report.is_symlink() or shelved.is_symlink():
+        return ["S1 design outputs cannot be symlinks"]
+    errors = []
+    ledger, _ = _load_obj(shelved)
+    if not (
+        ledger
+        and ledger.get("case_id") == inputs["case_spec.json"]["case_id"]
+        and ledger.get("schema_version") == "rsi.shelved_hypotheses.v1"
+        and isinstance(ledger.get("hypotheses"), list)
+    ):
+        errors.append("shelved_hypotheses.json: case identity and hypotheses list")
+    try:
+        body = report.read_text("utf-8").partition("```json\n")[2]
+        payload, end, _ = body.partition("\n```")
+        summary = as_dict(json.loads(payload)) if end else {}
+    except (ValueError, OSError):
+        summary = {}
+    if summary.get("inputs_sha256") != SS.canonical_digest(inputs):
+        errors.append("recompute comparisons using the current dispatch inputs_sha256")
+    rows = summary.get("comparisons")
+    if not isinstance(rows, list) or not rows:
+        return [*errors, "s1_architecture.md: first json block needs comparisons"]
+    sources = {
+        "workload_key": (
+            inputs["workload_replay.json"],
+            C.DELIVERABLE_SCHEMAS["workload_replay.json"]["types"],
+        ),
+        "hardware_key": (
+            inputs["cluster_model_recon.json"],
+            ("hardware_summary", "reused_hardware", "new_measurements"),
+        ),
+    }
+    for i, row in enumerate(rows):
+        label = f"comparisons[{i}]"
+        if (
+            not isinstance(row, dict)
+            or not isinstance(row.get("candidate"), str)
+            or not row["candidate"].strip()
+        ):
+            errors.append(f"{label}.candidate")
+            continue
+        for field, (source, roots) in sources.items():
+            key = row.get(field)
+            root, _, path = (key if isinstance(key, str) else "").partition(".")
+            data = as_dict(source.get(root)) if root in roots else {}
+            # A run status or log path isn't a measurement. Use the original
+            # calibration name verbatim, including any dots in it.
+            if root in ("reused_hardware", "new_measurements"):
+                name, _, path = path.partition(".values.")
+                data = as_dict(as_dict(data.get(name)).get("values"))
+            if not path or _dot(data, path)[1] in (None, "", [], {}):
+                errors.append(f"{label}.{field} must resolve to supplied evidence")
+        if "metrics" not in row and isinstance(row.get("reason"), str) and row["reason"].strip():
+            continue
+        metrics = as_dict(row.get("metrics"))
+        # A losing point is still a comparison. Only missing metrics need repair.
+        _, missing, _ = _inspect_sla_tiers(metrics, inputs["case_spec.json"])
+        errors.extend(f"{label}: {msg}" for msg in missing)
+        if (
+            not row.get("operating_point")
+            or not _num(metrics.get("tok_s_per_unit"))
+            or metrics["tok_s_per_unit"] < 0
+        ):
+            errors.append(
+                f"{label}: operating_point and metrics (tok_s_per_unit, all SLA) or reason"
+            )
+    return errors
+
+
 def _find_rec(data: Any, key: str) -> list[Any]:
     out = [data[key]] if isinstance(data, dict) and key in data else []
     vals = data.values() if isinstance(data, dict) else (data if isinstance(data, list) else ())

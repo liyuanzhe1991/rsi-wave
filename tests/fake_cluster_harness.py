@@ -51,6 +51,7 @@ from rsi.contracts import (
     ROLE_PROFILER,
     ROLE_SIZING,
     ROLE_WORKER,
+    S1_DESIGN_INPUTS,
     S1_PREPARE,
     S2_MODE_DEV_OPT,
     S2_OPTIMIZE,
@@ -237,6 +238,73 @@ def make_case_spec(
         },
         "acceptance_policy": acceptance_policy,
     }
+
+
+def model_inputs() -> dict[str, Any]:
+    return {
+        "model_recon": {
+            "shapes": {"layers": 4, "width": 512},
+            "precision": "fp16",
+            "shared_state": "per request",
+        },
+        "software_stack": {"driver": "simulated"},
+        "hardware_summary": {k: ["local_probe"] for k in ("compute", "memory", "communication")},
+        "new_measurements": {
+            "local_probe": {
+                "status": "PASS",
+                "source_tag": "[MEASURED]",
+                "values": {"compute_tflops": 100, "memory_gb_s": 800, "transfer_us": 8},
+                "evidence": {"probe.log": sha256_bytes(b"synthetic probe")},
+            }
+        },
+        "missing_or_unmeasured_items": [],
+    }
+
+
+def workload_inputs() -> dict[str, Any]:
+    return {
+        "generation_rule": {
+            "source": "synthetic sessions",
+            "window": "scoring only",
+            "concurrency": "sessions",
+            "start_spread": 0,
+            "release": "prior completion",
+            "refill": "immediate",
+        },
+        "joint_distributions": {
+            "groups": {
+                "scored": {
+                    "requests": 128,
+                    "input_tokens": 500000,
+                    "hit_tokens": 360000,
+                    "miss_tokens": 140000,
+                    "output_tokens": 65000,
+                },
+            },
+        },
+        "observed_supply": {"reason": "no first-token events", "scope": "lengths only"},
+        "conditional_supply": {"reason": "missing predecessor IDs", "scope": "recorded order only"},
+        "boundary_notes": "Cold replay excludes warmup and eviction; no live measurement.",
+    }
+
+
+def write_s1_design(case_dir: Path) -> None:
+    inputs = {name: read_json(case_dir / name) for name in S1_DESIGN_INPUTS}
+    summary = {
+        "inputs_sha256": state_store.canonical_digest(inputs),
+        "comparisons": [
+            {
+                "candidate": "synthetic",
+                "workload_key": "joint_distributions.groups.scored.input_tokens",
+                "hardware_key": "new_measurements.local_probe.values.memory_gb_s",
+                "reason": "No observed service times; compare bounds only",
+            }
+        ],
+    }
+    (case_dir / "s1_architecture.md").write_text(
+        f"# S1 Architecture Model\n\n- [PHY_BOUND] synthetic roofline established.\n\n```json\n{json.dumps(summary)}\n```\n",
+        encoding="utf-8",
+    )
 
 
 def make_accuracy_subset_lock(
@@ -1085,6 +1153,7 @@ class FakeClusterHarness:
     def cluster_recon(self) -> dict[str, Any]:
         return {
             "schema_version": "rsi.cluster_model_recon.v1",
+            **model_inputs(),
             "case_id": self.case_id,
             "hardware_pool": "pool-synthetic",
             "nodes": [
@@ -1546,10 +1615,13 @@ class FakeClusterHarness:
                 "hit_rate": None,
             },
             "cold_cache_estimate": {
+                "input_tokens": 500000,
+                "hit_tokens": 360000,
+                "miss_tokens": 140000,
                 "hit_rate": 0.72,
                 "uncached_miss_len_quantiles": {"p50": 512, "p90": 2048, "p99": 8192, "max": 16384},
             },
-            "boundary_notes": "Cold replay excludes warmup and eviction; no live measurement.",
+            **workload_inputs(),
         }
 
     @staticmethod
@@ -1929,10 +2001,7 @@ class FakeClusterHarness:
     def _default_architect(self, case_dir: Path, stage: str, ctx: dict[str, Any]) -> dict[str, Any]:
         extra = ctx["extra"]
         if stage == S1_PREPARE:
-            (case_dir / "s1_architecture.md").write_text(
-                "# S1 Architecture Model\n\n- [PHY_BOUND] synthetic roofline established.\n",
-                encoding="utf-8",
-            )
+            write_s1_design(case_dir)
             write_json(
                 case_dir / "shelved_hypotheses.json",
                 {
