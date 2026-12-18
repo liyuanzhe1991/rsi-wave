@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """
 [Purpose & Supported Protocols]
-  Generic offline trace JSONL analyzer & replay generator with O(total blocks) Radix Tree prefix cache bounds (nested AIPerf & flat JSONL).
+  Offline trace analyzer & replay generator with server observations and cold prefix estimates (nested AIPerf & flat JSONL).
 [CLI Flags, Config JSON & Units]
   --trace / --time-unit <ns|us|ms|s|auto> / --block-size (>0) / --scale / --max-requests / --out (--out-json) / --emit-replay-jsonl / --run-tag
 [Output Files & Exact Schema]
   <out>: {schema_version, source_trace_sha256, detected_time_unit, normalized_duration_s, block_size, total_requests,
-    input_len_quantiles, output_len_quantiles, uncached_miss_len_quantiles ({p50,p90,p99,max}),
-    block_aligned_prefix_hit_upper_bound, infinite_cache_reuse_upper_bound, boundary_notes}
+    input_len_quantiles, output_len_quantiles, reference_cache, cold_cache_estimate, boundary_notes}
 [Timeout/Signal Handling & --run-tag Scoped Cleanup]
   Streams --trace read-only; atomically replaces via .<run-tag>.tmp; cleans only .<run-tag>.tmp on SIGTERM/SIGINT.
 """
@@ -63,18 +62,46 @@ def _resolve_sid(srcs: tuple[dict[str, Any], ...]) -> str | None:
     return f"session_{sn.strip() if isinstance(sn, str) else sn}" if ok else None
 
 
-def _skip_aiperf(rec: dict[str, Any], meta: dict[str, Any]) -> bool:
-    if meta.get("cancellation_time_ns") is not None:
-        return True
-    for s in (meta, rec):
-        ph, st = _pick((s,), ("benchmark_phase", "phase_kind", "phase")), s.get("status")
-        if ph is not None and str(ph).strip().lower() != "profiling":
-            return True
+def _request_phase(rec: Any, idx: int) -> str | None:
+    if not isinstance(rec, dict) or "aiperf_version" in rec:
+        raise _TraceError(idx, error="invalid per-request trace record")
+    meta = rec.get("metadata")
+    sources = (meta, rec) if isinstance(meta, dict) else (rec,)
+    phases = set()
+    for s in sources:
+        st = s.get("status")
+        if s.get("cancellation_time_ns") is not None:
+            return None
         if isinstance(st, str) and st.strip().lower() not in _OK_STATUS:
-            return True
+            return None
         if s.get("error") not in (None, False, "") or any(s.get(k) for k in _SKIP_K + _ERR_K):
-            return True
-    return False
+            return None
+        if (ph := _pick((s,), ("benchmark_phase", "phase_kind", "phase"))) is not None:
+            phases.add(str(ph).strip().lower())
+    if not phases:
+        return "profiling"
+    return phases.pop() if len(phases) == 1 else None
+
+
+def _cache_summary(prompt_tokens: int, misses: list[int]) -> dict[str, Any]:
+    miss_tokens = sum(misses)
+    hits = prompt_tokens - miss_tokens
+    return {
+        "input_tokens": prompt_tokens,
+        "hit_tokens": hits,
+        "miss_tokens": miss_tokens,
+        "hit_rate": hits / prompt_tokens if prompt_tokens else None,
+        "uncached_miss_len_quantiles": _quantiles(misses),
+    }
+
+
+def _usage_tokens(metrics: dict[str, Any], key: str) -> int | None:
+    metric = metrics.get(key)
+    if isinstance(metric, dict) and metric.get("unit") == "tokens":
+        value = metric.get("value")
+        if type(value) is int and value >= 0:
+            return value
+    return None
 
 
 def _walk_radix(root: dict[Any, Any], blocks: list[Any], extra_output_blocks: list[Any]) -> int:
@@ -93,15 +120,11 @@ def _walk_radix(root: dict[Any, Any], blocks: list[Any], extra_output_blocks: li
 
 
 def _parse_record(
-    rec: Any, idx: int, tu: str, bs: int, scale: float, base_ns: list[int | None]
-) -> tuple[str, float, int, int, list[Any], list[Any], str | None, str, bool] | None:
-    if not isinstance(rec, dict) or "aiperf_version" in rec:
-        raise _TraceError(idx, error="invalid per-request trace record")
+    rec: dict[str, Any], idx: int, tu: str, bs: int, scale: float, base_ns: list[int | None]
+) -> tuple[str, float, int, int, list[Any], list[Any], str | None, str, bool]:
     meta, metrics = rec.get("metadata"), rec.get("metrics")
     is_n = isinstance(meta, dict) and isinstance(metrics, dict)
     if is_n:
-        if _skip_aiperf(rec, meta):
-            return None
         srcs: tuple[dict[str, Any], ...] = (rec, meta)
         start_ns = meta.get("request_start_ns")
         rec_u = "ns" if (start_ns is not None or tu == "auto") else None
@@ -181,7 +204,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         detected, radix, base_ns = (None if tu == "auto" else tu), {}, [None]
         in_lens, out_lens, miss_lens, replay = [], [], [], []
-        tot_in, tot_hit, min_s, max_s = 0, 0, None, None
+        min_s, max_s = None, None
+        warmup, observed_input, observed_misses = 0, 0, []
         with args.trace.open("rb") as fbin:
             trace_sha = hashlib.file_digest(fbin, "sha256").hexdigest()
         with args.trace.open("r", encoding="utf-8") as fh:
@@ -192,10 +216,20 @@ def main(argv: list[str] | None = None) -> int:
                     break
                 if not line.strip():
                     continue
-                parsed = _parse_record(json.loads(line), idx, tu, bs, scale, base_ns)
-                if parsed is None:
+                rec = json.loads(line)
+                phase = _request_phase(rec, idx)
+                if phase == "warmup":
+                    warmup += 1
+                if phase != "profiling":
                     continue
+                parsed = _parse_record(rec, idx, tu, bs, scale, base_ns)
                 u_use, off_s, in_len, out_len, blocks, extra, sid, req_id, is_n = parsed
+                if is_n:
+                    prompt = _usage_tokens(rec["metrics"], "usage_prompt_tokens")
+                    cached = _usage_tokens(rec["metrics"], "usage_prompt_cache_read_tokens")
+                    if prompt is not None and cached is not None and cached <= prompt:
+                        observed_input += prompt
+                        observed_misses.append(prompt - cached)
                 detected = detected or u_use
                 min_s = off_s if min_s is None else min(min_s, off_s)
                 max_s = off_s if max_s is None else max(max_s, off_s)
@@ -203,13 +237,19 @@ def main(argv: list[str] | None = None) -> int:
                 in_lens.append(in_len)
                 out_lens.append(out_len)
                 miss_lens.append(max(0, in_len - hit_tok))
-                tot_in, tot_hit = tot_in + in_len, tot_hit + hit_tok
                 if args.emit_replay_jsonl is not None:
                     replay.append((is_n, off_s, req_id, in_len, out_len, sid))
         dur_s = (max_s - min_s) if (min_s is not None and max_s is not None) else 0.0
-        hit_ub = (tot_hit / tot_in) if tot_in > 0 else 0.0
+        # A partial set of usage counters is not a measurement of the trace's hit rate.
+        reference = {
+            "warmup_request_count": warmup,
+            "observed_requests": len(observed_misses),
+            "hit_rate": None,
+        }
+        if observed_misses and len(observed_misses) == len(in_lens):
+            reference.update(_cache_summary(observed_input, observed_misses))
         summary = {
-            "schema_version": "v3",
+            "schema_version": "rsi.workload_replay.v1",
             "source_trace_sha256": trace_sha,
             "detected_time_unit": detected or tu,
             "normalized_duration_s": round(dur_s, 6),
@@ -217,12 +257,13 @@ def main(argv: list[str] | None = None) -> int:
             "total_requests": len(in_lens),
             "input_len_quantiles": _quantiles(in_lens),
             "output_len_quantiles": _quantiles(out_lens),
-            "uncached_miss_len_quantiles": _quantiles(miss_lens),
-            "block_aligned_prefix_hit_upper_bound": round(hit_ub, 6),
-            "infinite_cache_reuse_upper_bound": round(hit_ub, 6),
+            "reference_cache": reference,
+            "cold_cache_estimate": _cache_summary(sum(in_lens), miss_lens),
             "boundary_notes": (
-                "Offline infinite-capacity KV prefix reuse upper bound assuming zero eviction "
-                "and ideal block alignment; online capacity-constrained hit rate is strictly lower."
+                "Reference usage describes only the recorded profiling requests. Cold replay "
+                "excludes warmup, assumes sequential reuse without eviction, and infers prefixes "
+                "from session lengths when block hashes and token IDs are absent. Neither rate "
+                "bounds or measures a new run."
             ),
         }
         rl: list[str] = []

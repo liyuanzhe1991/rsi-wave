@@ -346,6 +346,8 @@
       const inL = rp.mean_input_tokens ?? rp.avg_input_len ?? rp.input_tokens_p50;
       const outL = rp.mean_output_tokens ?? rp.avg_output_len ?? rp.output_tokens_p50;
       if (rcN != null) accParts.push(`回放 ${rcN} 请求`);
+      if (isNum(rp.reference_cache?.hit_rate)) accParts.push(`参考轨迹命中 ${fmtNum(100 * rp.reference_cache.hit_rate)}%`);
+      if (isNum(rp.cold_cache_estimate?.hit_rate)) accParts.push(`冷缓存估算 ${fmtNum(100 * rp.cold_cache_estimate.hit_rate)}%`);
       if (inL != null || outL != null) accParts.push(`in/out ${inL ?? "—"}/${outL ?? "—"}`);
       if (rp.trace_path || rp.dataset) accParts.push(String(rp.dataset || rp.trace_path).split("/").pop());
     }

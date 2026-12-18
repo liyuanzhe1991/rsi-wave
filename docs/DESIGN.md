@@ -583,7 +583,7 @@ python3 -m rsi verify-bundle --case <case_id> --mode <mode> --dir <run_dir>
 
 #### 工具 3：`tools/replay_aiperf_trace.py`
 
-- **用途**：通用离线流量轨迹（Trace）分析与受控回放生成器。在 `S1_PREPARE` 阶段产出 `cases/<case_id>/workload_replay.json`，提供时间单位校验、前缀缓存块对齐（Block-aligned）、输入/输出/未命中长度分位数统计，以及“条件无限缓存复用上界”与真实运行命中率的物理边界说明。
+- **用途**：通用离线流量轨迹（Trace）分析与受控回放生成器。在 `S1_PREPARE` 阶段产出 `cases/<case_id>/workload_replay.json`，提供时间单位校验、前缀缓存块对齐（Block-aligned）、输入/输出/未命中长度分位数统计，分别报告历史计分请求的缓存观测与从空缓存开始的离线估算。
 - **完整 CLI 参数**：
   - `--trace <path>`：原始轨迹 JSONL 文件路径。
   - `--time-unit <ms|us|s|ns|auto>`：时间轴物理单位（`auto` 时必须从每条记录或文件头 `unit` 字段显式读取，缺失则失败）。
@@ -596,7 +596,7 @@ python3 -m rsi verify-bundle --case <case_id> --mode <mode> --dir <run_dir>
 - **输入文件格式**：
   - `--trace` JSONL：`{"request_id": "<str>", "arrival_offset": <float>, "unit": "<ms|us|s|ns>", "input_tokens": <int>, "prompt_token_ids": [<int>], "output_tokens": <int>, "session_id": "<str|null>"}`。
 - **输出文件精确字段（`workload_replay.json`）**：
-  - `schema_version` (`str`)、`source_trace_sha256` (`str`)、`detected_time_unit` (`str`)、`normalized_duration_s` (`float`)、`block_size` (`int`)、`total_requests` (`int`)、`input_len_quantiles` (`{p50, p90, p99, max}`)、`output_len_quantiles` (`{p50, p90, p99, max}`)、`uncached_miss_len_quantiles` (`{p50, p90, p99, max}`)、`block_aligned_prefix_hit_upper_bound` (`float`)、`infinite_cache_reuse_upper_bound` (`float`)、`boundary_notes` (`str`，明确标注无限缓存假设与真实容量受限驱逐命中率的物理上界差异)。
+  - `schema_version` (`str`)、`source_trace_sha256` (`str`)、`detected_time_unit` (`str`)、`normalized_duration_s` (`float`)、`block_size` (`int`)、`total_requests` (`int`)、`input_len_quantiles` (`{p50, p90, p99, max}`)、`output_len_quantiles` (`{p50, p90, p99, max}`)、`reference_cache`（历史服务端观测与覆盖率）、`cold_cache_estimate`（空缓存条件估算）、`boundary_notes`（口径和假设）。
 - **异常退出作用域清理保证**：
   - 全程以只读方式流式读取 `--trace`，所有输出先写入 `<path>.<run_tag>.tmp`，完结后原子 `os.replace`；异常中断时清理 `.tmp` 残片，绝不污染原 Trace 或目标文件。
 
@@ -662,7 +662,7 @@ python3 -m rsi verify-bundle --case <case_id> --mode <mode> --dir <run_dir>
 `docs/tools/trace_replay.md` 规范轨迹分析与回放工具的通用协议：
 1. **轨迹时间单位核验**：强制解析并校验每条记录的时间戳物理单位（`ms`/`us`/`s`/`ns`），禁止静默按单一单位硬算。
 2. **块大小对齐与长度分位数**：按目标系统缓存块粒度（`block_size`）对齐前缀序列，统一输出输入长度、目标输出长度及未命中残余长度（`uncached_miss_len`）的 `p50 / p90 / p99 / max` 分位数至 `workload_replay.json`。
-3. **条件无限缓存复用上界 vs 真实运行命中率边界说明**：明确指出离线 Trace 统计给出的仅是“无限 KV 容量假设下的前缀复用理论上界”，真实多并发运行中受限于显存/内存容量驱逐与请求交错时序，实际前缀命中率必低于该上界；禁止将离线理论上界直接当作在线实测命中率。
+3. **缓存命中率口径**：计分请求的历史服务端缓存计数须完整，缺失时不报命中率。冷缓存离线估算排除预热，缺少块哈希或 token ID 时按会话长度推断。两者都不是本次部署的实测或物理上限。
 
 #### 8.2.4 `docs/tools/cluster_exec.md` 通用说明架构
 

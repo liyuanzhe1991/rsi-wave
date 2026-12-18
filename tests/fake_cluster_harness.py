@@ -1538,15 +1538,16 @@ class FakeClusterHarness:
             "total_requests": 128,
             "input_len_quantiles": {"p50": 1024, "p90": 4096, "p99": 16384, "max": 32768},
             "output_len_quantiles": {"p50": 256, "p90": 1024, "p99": 2048, "max": 4096},
-            "uncached_miss_len_quantiles": {
-                "p50": 512,
-                "p90": 2048,
-                "p99": 8192,
-                "max": 16384,
+            "reference_cache": {
+                "warmup_request_count": 0,
+                "observed_requests": 0,
+                "hit_rate": None,
             },
-            "block_aligned_prefix_hit_upper_bound": 0.72,
-            "infinite_cache_reuse_upper_bound": 0.75,
-            "boundary_notes": "Offline infinite-cache upper bound; live hit rate is strictly lower.",
+            "cold_cache_estimate": {
+                "hit_rate": 0.72,
+                "uncached_miss_len_quantiles": {"p50": 512, "p90": 2048, "p99": 8192, "max": 16384},
+            },
+            "boundary_notes": "Cold replay excludes warmup and eviction; no live measurement.",
         }
 
     @staticmethod

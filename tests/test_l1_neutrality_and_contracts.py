@@ -352,7 +352,7 @@ def test_l1_docs_tools_neutrality_and_sections() -> None:
             (
                 ("--time-unit", "unit"),
                 ("--block-size", "p50", "p90", "p99", "max"),
-                ("infinite_cache_reuse_upper_bound",),
+                ("reference_cache", "cold_cache_estimate"),
             ),
         ),
         "cluster_exec.md": (
