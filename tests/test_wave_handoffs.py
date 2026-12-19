@@ -929,14 +929,23 @@ def test_s1_managed_measurement_survives_real_lease_cleanup(tmp_path):
     assert len(h.s4_formal_runs) == 1 and not WS.node_leases(h.case_dir)
 
 
-def test_s1_rechecks_unusable_inventory_after_repair(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "mid_fault", ["still_unhealthy", "crash_before_write", "missing_model_recon"]
+)
+def test_s1_rechecks_unusable_inventory_after_repair(tmp_path, monkeypatch, mid_fault):
+    phase = "initial"
+
     async def run(req, orig):
+        if req["task_id"] == "s1_profiler" and phase == "mid" and mid_fault == "crash_before_write":
+            return C.SessionResult("prof-crash", "FAILED", 1, 1, False, error="profiler exited 1")
         result = await orig(req)
         if req["task_id"] == "s1_profiler":
             path = h.case_dir / "cluster_model_recon.json"
             report = read_json(path)
             for n in report["nodes"]:
-                n["healthy"] = repaired and n["node_id"] == _NODES[0]
+                n["healthy"] = phase == "repaired" and n["node_id"] == _NODES[0]
+            if phase == "mid" and mid_fault == "missing_model_recon":
+                report.pop("model_recon", None)
             write_json(path, report)
         return result
 
@@ -946,25 +955,32 @@ def test_s1_rechecks_unusable_inventory_after_repair(tmp_path, monkeypatch):
         )
         return asyncio.run(step).final_stage
 
-    h, _, _, hooks, spy = _setup(tmp_path, "repair", wrap=run)
+    h, _, _, hooks, spy = _setup(tmp_path, f"repair_{mid_fault}", wrap=run)
+    hooks.max_followups = 0
     monkeypatch.setenv("RSI_REPO_ROOT", str(h.repo_root))
     monkeypatch.setenv("RSI_SEAL_ROOT", str(h.seal_root))
     monkeypatch.delenv(C.ENV_ROLE, raising=False)
-    repaired = False
     for n in _NODES:
         h.set_node_dirty(n, health_ok=False)
-    for attempt in (1, 2):
-        with pytest.raises(C.GateError) as err:
-            advance()
-        assert err.value.gate_code == C.G12_POSTRUN_DEVICE_NOT_IDLE
-        assert not spy.formal and spy.dispatched.count("s1_profiler") == attempt
-        assert cli.main(["stop", "--case", h.case_id, "--reason", "repair"]) == 0
-        for n in _NODES:
-            h.set_node_clean(n)  # Idle does not mean that Profiler approves the node.
-        assert cli.main(["resume", "--case", h.case_id]) == 0
-    repaired = True
+    with pytest.raises(C.GateError) as err:
+        advance()
+    assert err.value.gate_code == C.G12_POSTRUN_DEVICE_NOT_IDLE
+    assert not spy.formal and not read_jsonl(h.case_dir / "e2e_ledger.jsonl")
+    assert cli.main(["stop", "--case", h.case_id, "--reason", "repair"]) == 0
+    for n in _NODES:
+        h.set_node_clean(n)  # Idle does not mean that Profiler approves the node.
+    assert cli.main(["resume", "--case", h.case_id]) == 0
+
+    phase = "mid"
+    with pytest.raises(C.GateError if mid_fault == "still_unhealthy" else RuntimeError):
+        advance()
+    assert not spy.formal and not read_jsonl(h.case_dir / "e2e_ledger.jsonl")
+    assert spy.dispatched.count("s1_profiler") == 2
+
+    phase = "repaired"
     assert advance() == C.S2_OPTIMIZE
     assert [nodes for _, nodes, _ in spy.formal] == [[_NODES[0]]]
+    assert len(read_jsonl(h.case_dir / "e2e_ledger.jsonl")) == 1
     assert not WS.node_leases(h.case_dir)
 
 
@@ -1356,21 +1372,23 @@ def test_s3_each_measurement_uses_its_own_grant(tmp_path, fault):
 
 
 @pytest.mark.parametrize(
-    "winner, trial_nodes, recover, omit_man_nodes",
+    "scenario",
     [
-        (20, False, False, False),
-        (20, False, True, False),
-        (20, False, True, True),
-        (16, False, True, False),
-        (16, True, True, False),
+        "sweep_eff_quarantined",
+        "sweep_eff_recovered",
+        "sweep_implicit_quarantined",
+        "sweep_implicit_recovered",
+        "sweep_tp4_full8",
+        "sweep_tp4_partial4",
+        "abba_wins_recovered",
+        "conflict_trial_vs_eff_nodes",
     ],
 )
-def test_s3_selected_deployment_carries_into_formal_s4(
-    tmp_path: Path, winner: int, trial_nodes: bool, recover: bool, omit_man_nodes: bool
-) -> None:
+def test_s3_selected_deployment_carries_into_formal_s4(tmp_path: Path, scenario: str) -> None:
     plan = copy.deepcopy(_SWEEP_PLAN)
-    plan[0]["pool_config"] = {"tp": 8}
-    if winner == 16:
+    is_tp4 = scenario in {"sweep_tp4_full8", "sweep_tp4_partial4"}
+    plan[0]["pool_config"] = {"tp": 4} if is_tp4 else {"tp": 8}
+    if scenario == "abba_wins_recovered":
         plan[0]["abba_b_trials"] = [120.0, 120.0]
         plan[0]["sweep_points"] = [
             {"concurrency": 12, "tok_s_per_unit": 95.0, "sla_met": True},
@@ -1380,50 +1398,82 @@ def test_s3_selected_deployment_carries_into_formal_s4(
     async def run(req, orig):
         result = await orig(req)
         tid = req["task_id"]
-        if tid.endswith("_s3_merge") and not omit_man_nodes:
+        if tid.endswith("_s3_merge"):
             path = bundle / "handoff_manifest.json"
-            write_json(path, read_json(path) | {"nodes": list(_NODES)})
+            extra: dict[str, Any] = {"nodes": list(_NODES)}
+            if is_tp4:
+                extra["used_gpus"] = 12
+            write_json(path, read_json(path) | extra)
         elif tid.endswith("_s3_abba"):
+            if is_tp4:
+                doc = read_json(verdict)
+                for i, tr in enumerate(doc["trials"]):
+                    tps = 100.0 if tr["arm"] == "A" else 90.0
+                    doc["trials"][i] = _s3_trial(
+                        bundle, tr, physical_device_count=12, tok_s_per_unit=tps
+                    )
+                write_json(verdict, doc)
             h.set_node_dirty("node-02", persist_after_cleanup=True)
         elif tid.endswith("_s3_narrow_sweep"):
             assert req["env"][C.ENV_ALLOWED_NODES] == "node-01"
             doc = read_json(verdict)
-            for trial in doc["trials"]:
-                if trial["arm"] == "sweep":
-                    if trial_nodes:
-                        trial["nodes"] = ["node-01"]
-                    elif not omit_man_nodes:
-                        raw = bundle / trial["client_raw_dir"]
-                        write_json(
-                            raw / "effective_config.json",
-                            {
-                                "nodes": ["node-01"],
-                                "used_gpus": 8,
-                                "pool_config": trial["pool_config"],
-                            },
-                        )
+            for i, trial in enumerate(doc["trials"]):
+                if trial["arm"] != "sweep":
+                    continue
+                if scenario == "sweep_tp4_partial4":
+                    tps = 125.0 if trial["concurrency"] == 12 else 150.0
+                    trial = _s3_trial(bundle, trial, physical_device_count=4, tok_s_per_unit=tps)
+                    doc["trials"][i] = trial
+                raw = bundle / trial["client_raw_dir"]
+                if scenario == "conflict_trial_vs_eff_nodes" and trial["concurrency"] == 20:
+                    trial["nodes"] = ["node-02"]
+                    write_json(
+                        raw / "effective_config.json",
+                        {"nodes": ["node-01"], "used_gpus": 8, "pool_config": trial["pool_config"]},
+                    )
+                elif scenario in {
+                    "sweep_eff_quarantined",
+                    "sweep_eff_recovered",
+                    "sweep_tp4_full8",
+                    "sweep_tp4_partial4",
+                    "abba_wins_recovered",
+                }:
+                    gpus = 4 if scenario == "sweep_tp4_partial4" else 8
+                    write_json(
+                        raw / "effective_config.json",
+                        {
+                            "nodes": ["node-01"],
+                            "used_gpus": gpus,
+                            "pool_config": trial["pool_config"],
+                        },
+                    )
             write_json(verdict, doc)
         return result
 
-    cid = f"s3_s4_{winner}_{int(trial_nodes)}_{int(recover)}_{int(omit_man_nodes)}"
-    h, _, _, hooks, spy = _setup(tmp_path, cid, plan=plan, wrap=run)
+    h, _, _, hooks, spy = _setup(tmp_path, f"s3_s4_{scenario}", plan=plan, wrap=run)
     attempt = h.case_dir / "rounds/r1/attempt_1"
     bundle = attempt / "s3_bundle"
     verdict = bundle / "abba_verdict.json"
     kw = {"hooks": hooks, "seal_root": h.seal_root, "repo_root": h.repo_root}
     res_s3 = asyncio.run(daemon.run_case_daemon(h.case_dir, max_steps=3, **kw))
+    if scenario == "conflict_trial_vs_eff_nodes":
+        assert res_s3.final_stage == C.S2_OPTIMIZE
+        assert len(spy.formal) == len(read_jsonl(h.case_dir / "e2e_ledger.jsonl")) == 1
+        assert read_json(attempt / "failure_receipt.json")["triggered_gate_id"] == _G15
+        return
     assert res_s3.final_stage == C.S4_FORMAL
-    if recover:
+    if scenario.endswith("recovered") or is_tp4:
         h.set_node_clean("node-02")
     res_s4 = asyncio.run(daemon.run_case_daemon(h.case_dir, max_steps=1, **kw))
     assert res_s4.final_stage == C.S2_OPTIMIZE and not _leases(h.case_dir)
-    exp_nodes = list(_NODES) if winner == 16 else ["node-01"]
-    exp_gpus = 16 if winner == 16 else 8
+    abba_won = scenario == "abba_wins_recovered"
+    exp_nodes = list(_NODES) if abba_won else ["node-01"]
+    exp_gpus = 16 if abba_won else (4 if scenario == "sweep_tp4_partial4" else 8)
     assert spy.formal[-1][1] == exp_nodes
     ledger = read_jsonl(h.case_dir / "e2e_ledger.jsonl")
     assert len(ledger) == 2 and ledger[-1]["entry_type"] == "S4_FORMAL_PASS"
     assert ledger[-1]["physical_device_count"] == exp_gpus
-    assert h.s4_formal_runs[-1]["concurrency"] == winner
+    assert h.s4_formal_runs[-1]["concurrency"] == (16 if abba_won else 20)
 
 
 def test_s4_retry_only_before_client_invocation(tmp_path: Path) -> None:
@@ -2314,6 +2364,11 @@ def test_s3_sweep_deployment_and_formal_denominator(tmp_path: Path, source: str)
     asyncio.run(daemon.run_case_daemon(h.case_dir, max_steps=3, **kw))
     state = read_json(h.case_dir / "loop_state.json")
     if state["stage"] == C.S4_FORMAL:
+        if source == "changed_before_launch":
+            recon_p = h.case_dir / "cluster_model_recon.json"
+            recon = read_json(recon_p)
+            recon["nodes"][1]["healthy"] = False
+            write_json(recon_p, recon)
         asyncio.run(daemon.run_case_daemon(h.case_dir, max_steps=1, **kw))
     assert spy.dispatched.count("r1_a1_s3_narrow_sweep") == 1 and _leases(h.case_dir) == {}
     assert originals and all(sha256_file(p) == digest for p, digest in originals.items())

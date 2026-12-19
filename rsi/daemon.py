@@ -407,6 +407,24 @@ def _verified_recon(
     return recon
 
 
+def _approved_recon(cdir: Path, sroot: Path | None, spec: dict[str, Any]) -> dict[str, Any] | None:
+    """Use the latest verified inventory, or retain any prior node vetoes until a valid re-probe."""
+    if verified := _verified_recon(cdir, sroot, design_spec=spec):
+        return verified
+    vetoed: set[str] = set()
+    found = False
+    for path in (
+        cdir / "cluster_model_recon.json",
+        *sorted(cdir.glob("cluster_model_recon.*.json")),
+    ):
+        if inv := WS.node_inventory(_s1_doc(path)):
+            found = True
+            vetoed.update(nid for nid, node in inv.items() if not WS.node_healthy(node))
+    if not found:
+        return None
+    return {"nodes": [{"node_id": n, "healthy": n not in vetoed} for n in C.contract_nodes(spec)]}
+
+
 def _available_nodes(nodes: Sequence[str], ls: dict[str, Any]) -> list[str]:
     quarantined = set(ls.get("quarantined_nodes") or ())
     available = [n for n in nodes if n not in quarantined]
@@ -1473,7 +1491,9 @@ async def _execute_six_step_formal_run(
     q_set = await _reprobe_quarantined_nodes(
         case_dir, spec, loop_state, rroot, hooks, elog, seal_root
     )
-    available = _available_nodes(_nodes(spec, _verified_recon(case_dir, seal_root)), loop_state)
+    available = _available_nodes(
+        _nodes(spec, _approved_recon(case_dir, seal_root, spec)), loop_state
+    )
     decl_src = V.formal_deployment_spec(man)
     lop_d = (
         man.get("locked_operating_point")
@@ -1990,7 +2010,9 @@ async def run_s1_prepare(
             if hw.name in sealed and hardware.current(doc := _rjson(hw, {})):
                 inputs.append(hw)
                 assigned = doc
-        WS.claim_node_leases(cdir, "s1_profiler", prof_tag, ctx.nodes)
+        prof_nodes = list(ctx.nodes)
+        approved_nodes: list[str] = []
+        WS.claim_node_leases(cdir, "s1_profiler", prof_tag, prof_nodes)
         try:
             pres = await ctx.run(
                 C.ROLE_PROFILER,
@@ -1998,28 +2020,34 @@ async def run_s1_prepare(
                 inputs,
                 [recon_p],
                 leased=True,
+                nodes=prof_nodes,
                 elog=prof_elog,
                 is_done_fn=lambda: hardware.recon_errors(
-                    _s1_doc(recon_p), spec, cdir, ctx.nodes, assigned
+                    _s1_doc(recon_p), spec, cdir, prof_nodes, assigned
                 ),
             )
             _ok(pres, label="S1 profiler")
+            delivered = _s1_doc(recon_p)
+            if errs := hardware.recon_errors(delivered, spec, cdir, prof_nodes, assigned):
+                raise RuntimeError(f"S1 profiler delivery invalid: {'; '.join(errs)}")
             if hw.is_file():
                 ctx.save(extra=[recon_p.name])
+            approved_nodes = _nodes(spec, delivered)
         finally:
 
             def _handoff() -> tuple[str, str, list[str]] | None:
-                ctx.nodes = _nodes(spec, _verified_recon(cdir, sroot))
+                ctx.nodes = list(approved_nodes)
                 if (
-                    e2e_active
+                    approved_nodes
+                    and e2e_active
                     and not SS.stop_reason(cdir)
                     and not asyncio.current_task().cancelling()
                 ):
-                    return "s1_e2e_y0", e2e_rid, ctx.nodes
+                    return "s1_e2e_y0", e2e_rid, approved_nodes
                 return None
 
             await ctx.finish_lease("s1_profiler", prof_tag, prof_elog, handoff=_handoff)
-            ctx.nodes = _available_nodes(ctx.nodes, loop_state)
+            ctx.nodes = _available_nodes(approved_nodes, loop_state)
 
     async def _sizing_branch() -> None:
         if (session := _completed_session(cdir, "s1_sizing")) is not None:
@@ -2068,10 +2096,8 @@ async def run_s1_prepare(
         # While the profiler holds the pool, only local preparation is allowed.
         check_stop_state(cdir)
         e_in = [sp, *(p for p in _accuracy_inputs(cdir) if p.is_file())]
-        if t_prof.done():
-            # A cancelled profiler may still own its lease. Propagate cancellation first.
-            if not t_prof.exception():
-                e_in.append(recon_p)
+        if t_prof.done() and not t_prof.exception():
+            e_in.append(recon_p)
             WS.claim_node_leases(
                 cdir, "s1_e2e_y0", e2e_rid, _available_nodes(ctx.nodes, loop_state)
             )
@@ -2186,8 +2212,12 @@ async def run_s1_prepare(
         e2e_sid = eres.session_id
         bst = _boot_result(eres)
 
-        # Remote work starts after the profiler has returned or transferred its leases.
+        # Remote work starts only after the profiler has validated a healthy inventory.
         await asyncio.wait((t_prof,))
+        if t_prof.cancelled():
+            raise asyncio.CancelledError
+        if exc := t_prof.exception():
+            raise exc
         if bst == "BOOT_CRASH":
             bf_in = [sp, y0_b / "boot_probe_result.json"]
             bkw = {
@@ -2527,7 +2557,7 @@ async def run_s2_wave(
         ctx.save()
         await run_s1_prepare(cdir, spec, ls, repo_root=rroot, seal_root=sroot, hooks=hooks)
 
-    recon = _verified_recon(cdir, sroot) or {}
+    recon = _approved_recon(cdir, sroot, spec) or {}
     q_set = await _reprobe_quarantined_nodes(
         cdir, spec, ls, rroot, hooks, rdir / "reprobe_logs", sroot
     )
@@ -2921,7 +2951,7 @@ async def run_s3_integrate_and_select(
         return C.S3Outcome(True, s3_b, checked.commit_c, frozen["locked_operating_point"])
 
     await _reprobe_quarantined_nodes(cdir, spec, ls, rroot, hooks, s3_log, sroot)
-    ctx.nodes = _nodes(spec, _verified_recon(cdir, sroot))
+    ctx.nodes = _nodes(spec, _approved_recon(cdir, sroot, spec))
     prior_merge = "s3_merge_commit_sha" in frozen
     if prior_merge or man_p.is_file():
         man, merged = V.verify_s3_merge(s3_b, spec, ls, case_dir=cdir)
@@ -3147,19 +3177,15 @@ async def run_s3_integrate_and_select(
 
     sel_c, sel_pool = int(rec["selected_concurrency"]), dict(rec["selected_pool_config"])
     sel_nodes = list(rec.get("selected_nodes") or ())
-    sel_pdc = int(rec["selected_physical_device_count"])
     lop = dict(man.get("locked_operating_point") or {}) | {
         "candidate_concurrency": sel_c,
         "concurrency": sel_c,
         "selection_method": str(rec["selection_method"]),
         "pool_config": sel_pool,
+        "used_gpus": int(rec["selected_physical_device_count"]),
     }
     if sel_nodes:
         lop["nodes"] = sel_nodes
-        if sel_pdc < len(sel_nodes) * (C.devices_per_node(spec) or 1):
-            lop["used_gpus"] = sel_pdc
-        else:
-            lop.pop("used_gpus", None)
     else:
         lop.pop("nodes", None)
     for k in ("split_config", "topology"):

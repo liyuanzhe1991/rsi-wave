@@ -1134,7 +1134,10 @@ def resolve_used_device_count(
             count = _fpos(rows, "used_gpus deployed_gpus physical_device_count")
             group_min += max([count or 0, *bounds])
         min_req = max(min_req, group_min)
-    used_nodes = deployment_nodes(*rt_maps) or deployment_nodes(*decl_maps)
+    node_lists = [ns for m in (*rt_maps, *decl_maps) if (ns := deployment_nodes(m))]
+    if len({frozenset(ns) for ns in node_lists}) > 1 and violations is not None:
+        violations.append(f"conflicting deployed nodes: {node_lists}")
+    used_nodes = node_lists[0] if node_lists else []
     if allowed and violations is not None:
         maps = rt_maps + decl_maps + instance_maps
         if outside := {n for m in maps for n in deployment_nodes(m)} - allowed:
@@ -3432,25 +3435,49 @@ def _evaluate_s3_selection_impl(
         if pool_v:
             raise C.GateError(_G15, f"{lbl} pool_config conflict: {'; '.join(pool_v)}")
 
-        # Resolve each trial from its own runtime/trial deployment and grant; use merge manifest only inside that grant.
+        # Check every explicit claim on this trial against its batch grant; inherit merge defaults only when unscoped and within grant.
         rt_sources = (*deployment, raw_payload, exp_meta, exp_ic)
-        rt_maps = _deployment_maps(rt_sources)
+        tr_decl = {k: v for k, v in tr.items() if k != "physical_device_count"}
+        own_maps = _deployment_maps((tr_decl, t_pool, *rt_sources))
+        own_nodes = deployment_nodes(*own_maps)
         man_nodes = deployment_nodes(manifest)
-        use_man = not allowed_nodes or set(man_nodes) <= set(allowed_nodes)
-        explicit_nodes = deployment_nodes(*rt_maps) or deployment_nodes(tr, t_pool)
-        trial_nodes = explicit_nodes or (man_nodes if use_man else list(allowed_nodes))
+        use_man_nodes = bool(man_nodes) and (
+            not allowed_nodes or set(man_nodes) <= set(allowed_nodes)
+        )
+        dpn = C.devices_per_node(spec) or 1
+        fallback: dict[str, Any] = {"pool_config": t_pool}
+        if not own_nodes:
+            if use_man_nodes:
+                fallback["nodes"] = man_nodes
+            elif allowed_nodes:
+                fallback["nodes"] = list(allowed_nodes)
+        eff_nodes = own_nodes or fallback.get("nodes") or []
+        own_exact = any(
+            _pool_gpu_bounds(m)[0] is not None
+            or any(
+                _pos_int(m.get(k)) is not None
+                for k in (
+                    "used_gpus",
+                    "deployed_gpus",
+                    "physical_device_count",
+                    "physical_device_count_bench",
+                )
+            )
+            for m in own_maps
+        )
         man_gpus = _pos_int(manifest.get("used_gpus"))
-        trial_decl: dict[str, Any] = {"pool_config": t_pool}
-        if trial_nodes:
-            trial_decl["nodes"] = trial_nodes
-        if man_gpus is not None and (
-            not allowed_nodes or man_gpus <= len(allowed_nodes) * (C.devices_per_node(spec) or 1)
+        if (
+            not own_exact
+            and man_gpus is not None
+            and (not man_nodes or set(man_nodes) <= set(eff_nodes))
+            and (not eff_nodes or man_gpus <= len(eff_nodes) * dpn)
         ):
-            trial_decl["used_gpus"] = man_gpus
+            fallback["used_gpus"] = man_gpus
         dv: list[str] = []
         resolved_dev = resolve_used_device_count(
             spec,
-            trial_decl,
+            tr_decl,
+            fallback,
             allowed_nodes=allowed_nodes,
             runtime_sources=rt_sources,
             violations=dv,
@@ -3493,12 +3520,20 @@ def _evaluate_s3_selection_impl(
                 raise C.GateError(_G15, f"{lbl} timestamp precedes earlier trial in sequence")
             prev_trial_ts = ts_start
 
+        det_nodes = (
+            own_nodes
+            or (man_nodes if use_man_nodes else [])
+            or (
+                list(allowed_nodes)
+                if allowed_nodes and (man_nodes or tpdc > (len(allowed_nodes) - 1) * dpn)
+                else []
+            )
+        )
         verified_item = {
             "concurrency": tc,
             "pool_config": t_pool,
             "physical_device_count": tpdc,
-            "nodes": explicit_nodes
-            or (list(allowed_nodes) if allowed_nodes and not man_nodes else []),
+            "nodes": det_nodes,
             "tok_s_per_unit": parsed.tok_s_per_unit,
             "metrics": t_metrics,
         }
