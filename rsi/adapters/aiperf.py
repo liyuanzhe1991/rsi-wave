@@ -543,6 +543,8 @@ def _parse_aiperf_log(raw_dir: Path, allowed: frozenset[str] | None = None) -> d
     if not base.is_dir():
         return {}
     found = _iter_files(base, ".log", allowed, include_logs=True)
+    if logs_dir := {k: v for k, v in found.items() if k.startswith("logs/")}:
+        found = logs_dir
 
     def _nat(s: str) -> tuple[tuple[int, int | str], ...]:
         parts = re.split(r"(\d+)", s)
