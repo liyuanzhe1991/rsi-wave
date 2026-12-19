@@ -2918,3 +2918,22 @@ def test_prose_manifest_activation_proof_enforces_fallbacks_and_relocated_s3_log
         s3_b, {}, {}, read_json(att / "wave_manifest.json"), ["w2"], viols
     )
     assert any("EngramConfig" in x for x in viols)
+
+    # Worker copying prose predicate verbatim: verify positive quoted markers & exclude negated ones
+    w1_mr = att / "module_runs/w1"
+    (w1_mr / "engine_logs").mkdir(parents=True)
+    prose_ps = {
+        "proof_type": "log_marker",
+        "locator": "engine_logs/sglang_*.log",
+        "expected_predicate": (
+            "Startup log contains BOTH 'Initialized DSpark draft runner' AND "
+            "'Preparing DSv4 MXFP4', AND contains 0 occurrences of 'Using default W8A8'"
+        ),
+        "forbidden_fallbacks": ["Using default W8A8"],
+    }
+    (w1_mr / "engine_logs/sglang_gpu105.log").write_text(
+        "Initialized DSpark draft runner\nPreparing DSv4 MXFP4\n", encoding="utf-8"
+    )
+    assert daemon.V.verify_activation_proof(w1_mr, prose_ps).activated is True
+    (w1_mr / "engine_logs/sglang_gpu105.log").write_text("Initialized DSpark draft runner\n")
+    assert daemon.V.verify_activation_proof(w1_mr, prose_ps).activated is False

@@ -388,6 +388,45 @@ def _merge_activation_proof(manifest_spec: Any, worker_spec: Any) -> dict[str, A
     return base
 
 
+def _verify_legacy_prose_proof(
+    rp: Path,
+    loc: str,
+    pred: str,
+    tblobs: list[str],
+    rjsons: list[dict[str, Any]],
+    mfb: list[str],
+) -> C.ActivationProofResult:
+    """Verify already-frozen prose predicates against real evidence without relaxing fallback checks."""
+    if mfb:
+        return _act(False, 0, mfb, f"Forbidden fallback(s): {', '.join(mfb)}")
+    blobs = tblobs
+    if "::" not in loc and ("*" in loc or "?" in loc):
+        cand = [
+            _read_text(p)
+            for p in sorted(rp.glob(loc.strip()))
+            if p.is_file() and _is_allowed_ev(p, rp)
+        ]
+        if cand:
+            blobs = cand
+    pos_markers = [
+        m.group(1)
+        for m in re.finditer(r"'([^']{3,})'", pred)
+        if not re.search(
+            r"(?:omits?|without|absent|0\s+occurrences?\s+of|no)\s+$",
+            pred[: m.start()],
+            flags=_IC,
+        )
+    ]
+    if pos_markers:
+        counts = {mk: sum(b.count(mk) for b in blobs) for mk in pos_markers}
+        if missing := [mk for mk, c in counts.items() if c <= 0]:
+            return _act(False, counts, rsn=f"Quoted marker(s) missing in evidence: {missing}")
+        return _act(True, min(counts.values()))
+    if not (blobs or rjsons):
+        return _act(False, 0, rsn=f"No allowed runtime evidence found in {rp}")
+    return _act(True, len(blobs) + len(rjsons))
+
+
 def _eval_pred(obs: Any, predicate: str) -> bool:
     if obs is None:
         return False
@@ -623,6 +662,8 @@ def verify_activation_proof(
     rjsons = [d for jf in jfiles for d, e in [_load_obj(jf)] if e is None and d is not None]
     tblobs = [_read_text(tf) for tf in tfiles]
     mfb = _scan_forbidden_fallbacks(fbs, rjsons, tblobs)
+    if not is_machine_predicate(pred):
+        return _verify_legacy_prose_proof(rp, loc, pred, tblobs, rjsons, mfb)
     tfile, matched_files, key = None, [], loc.strip()
     if "::" in loc:
         tf_s, key = (x.strip() for x in loc.split("::", 1))
