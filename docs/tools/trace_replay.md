@@ -42,6 +42,8 @@
 2. `cold_cache_estimate`：只将计分请求按轨迹顺序加入空的前缀树，不做预热或驱逐，按相同字段报告估算。优先用块哈希或 token ID；仅有会话标识与长度时只能推测同一会话的前缀延续，无法判断跨会话共享或改写。未提供可比前缀的请求不假设命中。旧字段 `infinite_cache_reuse_upper_bound` 与 `block_aligned_prefix_hit_upper_bound` 不再输出，估算不是物理上界。
 3. 两组数据都不代表本次部署。合同要求在客户端启动前清空缓存时，场景仍可在计分前执行已声明的原生预热；模型应考虑保留的 KV、并发、路由、容量、驱逐和窗口差异。本案命中率必须取自本案实际请求，不可用参考轨迹或冷缓存估算作为 `activation_proof`。
 
+**S1 交付**：工具输出不是完整的 `workload_replay.json`。`normalized_duration_s` 是首末发送时间之差，不能代替计分窗长。按派单在同一文件中补 `generation_rule`、`joint_distributions`、`observed_supply`、`conditional_supply` 和适用边界。轨迹不能支持某项推导时，保留可核实的数据并注明 `reason`、`scope`；`--scale` 缩放到达时间不等于重放闭环补位。
+
 ---
 
 ## 4. 只读流式处理与原子落盘规范

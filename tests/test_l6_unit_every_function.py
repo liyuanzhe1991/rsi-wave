@@ -43,7 +43,7 @@ import pytest
 from rsi import __main__ as cli
 from rsi import agent_runner as AR
 from rsi import contracts as C
-from rsi import daemon
+from rsi import daemon, sizing
 from rsi import hooks_guard as HG
 from rsi import kb as kb_mod
 from rsi import state_store as SS
@@ -61,7 +61,14 @@ from tests.conftest import (
     write_formal_run_bundle,
     write_jsonl,
 )
-from tests.fake_cluster_harness import FakeClusterHarness, read_json, read_jsonl, write_s3_trial
+from tests.fake_cluster_harness import (
+    FakeClusterHarness,
+    read_json,
+    read_jsonl,
+    workload_inputs,
+    write_s1_design,
+    write_s3_trial,
+)
 from tools import managed_cluster_exec as mce
 from tools import openai_accuracy_harness as oah
 from tools import replay_aiperf_trace as rat
@@ -3048,6 +3055,37 @@ class TestReplayAiperfTraceUnit:
         assert partial["reference_cache"]["observed_requests"] == 1
         assert partial["reference_cache"]["hit_rate"] is None
         assert partial["cold_cache_estimate"] == result["cold_cache_estimate"]
+
+        # Raw tool output is a starting point, not the Sizing handoff. Incomplete
+        # counters are valid if the reference hit rate remains unknown.
+        spec = {"case_id": "trace", "benchmark": {"trace_path": str(tmp_path / "trace.jsonl")}}
+        assert "observed_supply" in sizing.replay_errors(result, spec)
+        extra = workload_inputs()
+        extra["joint_distributions"] = {"reason": "Missing turn IDs", "scope": "marginals"}
+        extra["observed_supply"] = {
+            "window_s": 4,
+            "in_flight": 1,
+            "waiting_first_token": 0.25,
+            "after_first_token": 0.75,
+            "issued_per_s": 0.5,
+            "completed_per_s": 0.5,
+            "idle_s": 0,
+            "unfinished_requests": 0,
+        }
+        assert not sizing.replay_errors(result | extra, spec)
+        assert not sizing.replay_errors(partial | extra, spec)
+        obs = extra["observed_supply"]
+        for inconsistent in (
+            {"in_flight": 0.5},
+            {"after_first_token": 0},
+            {"unfinished_requests": 3},
+        ):
+            doc = result | extra | {"observed_supply": obs | inconsistent}
+            assert any("observed_supply" in e for e in sizing.replay_errors(doc, spec))
+        partial["reference_cache"]["hit_rate"] = 0
+        assert sizing.replay_errors(partial | extra, spec)
+        extra["conditional_supply"] = {"reason": ""}
+        assert sizing.replay_errors(result | extra, spec)
 
     def test_quantiles_pick_resolve_sid_phase_and_walk_radix_three_sources(self) -> None:
         # _quantiles
@@ -6393,7 +6431,7 @@ class TestRound5And6Regressions:
                 ),
                 "utf-8",
             )
-            (h_p.case_dir / "s1_architecture.md").write_text("# Complete final arch\n", "utf-8")
+            write_s1_design(h_p.case_dir)
             return {"tool_calls_count": 2, "artifacts_ready": True}
 
         async def _spy_runner(req: dict[str, Any]) -> Any:

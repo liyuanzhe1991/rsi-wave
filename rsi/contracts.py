@@ -139,12 +139,68 @@ SCHEMA_UNIT_MISSING = "SCHEMA_UNIT_MISSING"
 DEFAULT_SIZING_ABBA_ERROR_TOLERANCE_PCT = 10.0
 S1_DESIGN_INPUTS = ("case_spec.json", "cluster_model_recon.json", "workload_replay.json")
 S1_DESIGN_OUTPUTS = ("s1_architecture.md", "shelved_hypotheses.json")
+S1_MODEL_FIELDS = ("shapes", "precision", "shared_state")
+S1_CALIBRATIONS = ("compute", "memory", "communication")
+S1_GENERATION_FIELDS = ("source", "window", "concurrency", "start_spread", "release", "refill")
+S1_SUPPLY_FIELDS = (
+    "window_s",
+    "in_flight",
+    "waiting_first_token",
+    "after_first_token",
+    "issued_per_s",
+    "completed_per_s",
+    "idle_s",
+    "unfinished_requests",
+)
+_S1_GAP = "or {reason, scope} if not observable"
 HANDOFF_SCRIPTS = (
     ("launch_script", "engine_launch", "engine_launch.sh"),
     ("bench_script", "client_bench", "client_bench.sh"),
 )
 HANDOFF_FILES = ("handoff_manifest.json", *(name for _, _, name in HANDOFF_SCRIPTS))
 FORMAL_FILES = ("meta_and_git.json", "run_invocation.json", "pre_score_cache_zero.json")
+
+
+def _topology_sections(spec: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    return [s for k in ("target", "cluster", "hardware") if isinstance(s := spec.get(k), Mapping)]
+
+
+def contract_nodes(spec: Mapping[str, Any]) -> list[str]:
+    """The authorized inventory, independent of live health or an individual lease."""
+    return list(
+        dict.fromkeys(
+            node.strip()
+            for source in (spec, *_topology_sections(spec))
+            for key in ("allowed_nodes", "nodes", "healthy_nodes")
+            if isinstance(source.get(key), list)
+            for node in source[key]
+            if isinstance(node, str) and node.strip()
+        )
+    )
+
+
+def devices_per_node(spec: Mapping[str, Any]) -> int | None:
+    for source in (*_topology_sections(spec), spec):
+        for key in ("devices_per_node", "gpus_per_node"):
+            count = source.get(key)
+            if type(count) is int and count > 0:
+                return count
+        total = source.get("physical_device_count")
+        nodes = source.get("node_count") or len(contract_nodes(spec))
+        if type(total) is int and type(nodes) is int and total >= nodes > 0 and total % nodes == 0:
+            return total // nodes
+    return None
+
+
+def device_capacity(spec: Mapping[str, Any]) -> int:
+    """Contract ceiling, not evidence of deployment."""
+    for source in (*_topology_sections(spec), spec):
+        total, nodes = source.get("physical_device_count"), source.get("node_count")
+        if type(total) is int and total > 0:
+            return total
+        if type(nodes) is int and nodes > 0 and (count := devices_per_node(spec)):
+            return nodes * count
+    return 0
 
 
 def json_equal(a: Any, b: Any) -> bool:
@@ -405,16 +461,26 @@ DELIVERABLE_SCHEMAS: dict[str, dict[str, Any]] = {
             "node_count",
             "devices_per_node",
             "physical_device_count",
+            "model_recon",
+            "software_stack",
+            "hardware_summary",
+            "new_measurements",
+            "missing_or_unmeasured_items",
         ],
         "types": {
             "schema_version": "str ('rsi.cluster_model_recon.v1')",
             "case_id": "str",
-            "nodes": "list[dict] (node_id, devices_per_node, healthy, topology_tags)",
+            "nodes": "list[dict] (one per assigned node, including unhealthy: node_id, devices_per_node, healthy, topology_tags)",
             "node_count": "int (>0)",
             "devices_per_node": "int (>0)",
             "physical_device_count": "int (>0)",
             "memory_bandwidth_gb_s": "float (optional, [MEASURED])",
+            "model_recon": f"dict ({', '.join(S1_MODEL_FIELDS)}; include repetition counts)",
+            "software_stack": "dict (live software identity)",
+            "hardware_summary": f"dict ({', '.join(S1_CALIBRATIONS)}: lists of measurement or gap keys)",
             "reused_hardware": "dict (when assigned, unchanged measurements matching live nodes)",
+            "new_measurements": "dict (name -> status=PASS, source_tag=[MEASURED], values with units, evidence: case-relative path -> SHA-256; {} if none)",
+            "missing_or_unmeasured_items": "list[dict] (item, reason; account for every assigned measurement and reprobe by original key)",
         },
     },
     "workload_replay.json": {
@@ -423,19 +489,29 @@ DELIVERABLE_SCHEMAS: dict[str, dict[str, Any]] = {
             "total_requests",
             "input_len_quantiles",
             "output_len_quantiles",
+            "generation_rule",
+            "joint_distributions",
+            "observed_supply",
+            "conditional_supply",
+            "boundary_notes",
         ],
         "types": {
             "schema_version": "str ('rsi.workload_replay.v1')",
             "total_requests": "int (>0)",
             "input_len_quantiles": "dict (p50, p90, p99, max)",
             "output_len_quantiles": "dict (p50, p90, p99, max)",
+            "generation_rule": f"dict ({', '.join(S1_GENERATION_FIELDS)})",
+            "joint_distributions": f"dict (groups: name -> requests, input_tokens, hit_tokens, miss_tokens, output_tokens; sums by group) {_S1_GAP}",
+            "observed_supply": f"dict ({', '.join(S1_SUPPLY_FIELDS)}; time-weighted means) {_S1_GAP}",
+            "conditional_supply": f"dict (conditions, supply; vary concurrency and service time) {_S1_GAP}",
+            "boundary_notes": "str (scope, cache assumptions and differences from the contract)",
+            "trace_gap": "dict (reason and scope if a contract trace cannot be read)",
             "source_trace_sha256": "str (64-hex, optional; required when replaying a reference trace)",
             "detected_time_unit": "str ('s'|'ms'|'us'|'ns', optional; trace replay)",
-            "normalized_duration_s": "float (>0, optional; trace replay)",
+            "normalized_duration_s": "float (>=0, optional; trace replay)",
             "block_size": "int (>0, optional; trace replay)",
             "reference_cache": "dict (trace usage: warmup_request_count, observed_requests, hit_rate or null)",
             "cold_cache_estimate": "dict (cold replay: input_tokens, hit_tokens, miss_tokens, hit_rate, uncached_miss_len_quantiles)",
-            "generation_rule": "dict (optional; contract generation rule when no reference trace)",
         },
     },
     "accuracy_subset_lock.json": {

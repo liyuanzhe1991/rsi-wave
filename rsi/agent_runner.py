@@ -25,6 +25,8 @@ BackendRunner = Callable[
     [dict[str, Any]],
     C.SessionResult | dict[str, Any] | Awaitable[C.SessionResult | dict[str, Any]],
 ]
+# Checks can return the outstanding fields instead of a bare readiness flag.
+DeliveryCheck = Callable[[], bool | list[str] | Awaitable[bool | list[str]]]
 
 _VALID_ST = ("COMPLETED", "FAILED", "EMPTY_EXIT_EXHAUSTED", "ABORTED", "TIMED_OUT")
 _DEFAULT_AGENT_TIMEOUT_S = 4 * 60 * 60
@@ -210,9 +212,9 @@ def _default_task_objective(
         if stage == C.S1_PREPARE:
             return (
                 "Check live node health, model weights, quantization and software stack. "
-                "If hardware_recon.json is assigned, skip matching calibrations after checking live "
-                "identity; probe only missing, expired or mismatched items. Otherwise probe all. "
-                "Deliver cluster_model_recon.json with non-empty 'nodes'; no workload replay."
+                "Derive calibration needs from the model and topology. Reuse only matching "
+                "measurements assigned in hardware_recon.json, probe uncovered conditions and "
+                "explain remaining gaps in cluster_model_recon.json; no workload replay."
             )
         return (
             f"Execute read-only cluster profiling task `{task_id}` in `{stage}` and record "
@@ -222,9 +224,9 @@ def _default_task_objective(
     if role == C.ROLE_SIZING:
         if stage == C.S1_PREPARE:
             return (
-                "Analyze contract and accessible dataset/trace offline to deliver "
-                "workload_replay.json (using contract generation rules and observed distributions "
-                "when no reference trace exists); do not fit performance models in S1."
+                "Deliver workload_replay.json from the contract and accessible dataset/trace "
+                "offline. Include joint workload, observed and conditional supply or their "
+                "evidence gaps; do not fit performance models in S1."
             )
         if stage == C.S2_OPTIMIZE:
             return (
@@ -715,7 +717,7 @@ async def _run_turns(
     req: dict[str, Any],
     runner: BackendRunner,
     default_sid: str,
-    is_done_fn: Callable[[], Awaitable[bool] | bool] | None,
+    is_done_fn: DeliveryCheck | None,
     verify_cmd: str | None,
     max_followups: int,
     lease_after: asyncio.Future[Any] | None,
@@ -743,13 +745,20 @@ async def _run_turns(
             and "ended its turn without a response" in (res.error or "").lower()
         ):
             return res
+        missing = []
         if is_done_fn is not None:
-            res.artifacts_ready = bool(await _maybe_await(is_done_fn()))
+            check = await _maybe_await(is_done_fn())
+            if isinstance(check, list):
+                missing = check
+                check = not missing
+            res.artifacts_ready = check
         if res.artifacts_ready:
             return res
 
         attempt = req["followup_attempt"] + 1
         outputs = ", ".join(req["output_paths"]) or "required deliverables"
+        if missing:
+            outputs += ": " + "; ".join(missing)
         if attempt > max_followups:
             res.status = "EMPTY_EXIT_EXHAUSTED"
             res.error = f"Incomplete delivery after {attempt - 1} follow-ups: {outputs}"
@@ -792,7 +801,7 @@ async def invoke_agent(
     engine_log_dir: Path | None = None,
     client_raw_dir: Path | None = None,
     disable_client_warmup: bool = False,
-    is_done_fn: Callable[[], Awaitable[bool] | bool] | None = None,
+    is_done_fn: DeliveryCheck | None = None,
     backend_runner: BackendRunner | None = None,
     max_followups: int = 2,
     output_paths: Sequence[str] = (),

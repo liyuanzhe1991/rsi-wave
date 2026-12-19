@@ -44,7 +44,7 @@
    - **投机生成/早退类改动**：必须显式关闭 `ignore_eos` 测量自然终止条件下的真实接受长度 $\tau$。
 5. **日志回收、设备归零与 `verify-bundle` 自检**：
    - 无论实验成败，通过 `tools/managed_cluster_exec.py` 将完整 `engine_logs/` 与 `client_raw/` 回收至 `RSI_ENGINE_LOG_DIR` 与 `RSI_CLIENT_RAW_DIR`，并校验节点全部设备归零（防触发 `G12_POSTRUN_DEVICE_NOT_IDLE`）；
-   - 在 `RSI_WORKTREE` 的当前分支提交干净代码，不自行拼接分支名，原子写入 `worker_result.json` 与 `launch_delta.json`；
+   - 在 `RSI_WORKTREE` 当前分支提交代码，不自行拼接分支名。`base_commit_sha` 取派单基座，`result_commit_sha` 取基于它的当前 `HEAD`。`git status --porcelain` 应为空（含未跟踪文件），实验原件放在派单指定目录。原子写入 `worker_result.json` 与 `launch_delta.json`；
    - 执行自检命令并确认返回退出码 `0`：
      ```bash
      python3 -m rsi verify-bundle --case <case_id> --mode module_bench --dir <task_run_dir>

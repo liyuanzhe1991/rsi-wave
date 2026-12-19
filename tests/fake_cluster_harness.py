@@ -51,6 +51,7 @@ from rsi.contracts import (
     ROLE_PROFILER,
     ROLE_SIZING,
     ROLE_WORKER,
+    S1_DESIGN_INPUTS,
     S1_PREPARE,
     S2_MODE_DEV_OPT,
     S2_OPTIMIZE,
@@ -237,6 +238,76 @@ def make_case_spec(
         },
         "acceptance_policy": acceptance_policy,
     }
+
+
+def model_inputs(case_dir: Path) -> dict[str, Any]:
+    probe = case_dir / "s1_profiler/probe.log"
+    probe.parent.mkdir(parents=True, exist_ok=True)
+    probe.write_text("compute_tflops=100 memory_gb_s=800 transfer_us=8\n")
+    return {
+        "model_recon": {
+            "shapes": {"layers": 4, "width": 512},
+            "precision": "fp16",
+            "shared_state": "per request",
+        },
+        "software_stack": {"driver": "simulated"},
+        "hardware_summary": {k: ["local_probe"] for k in ("compute", "memory", "communication")},
+        "new_measurements": {
+            "local_probe": {
+                "status": "PASS",
+                "source_tag": "[MEASURED]",
+                "values": {"compute_tflops": 100, "memory_gb_s": 800, "transfer_us": 8},
+                "evidence": {probe.relative_to(case_dir).as_posix(): sha256_file(probe)},
+            }
+        },
+        "missing_or_unmeasured_items": [],
+    }
+
+
+def workload_inputs() -> dict[str, Any]:
+    return {
+        "generation_rule": {
+            "source": "synthetic sessions",
+            "window": "scoring only",
+            "concurrency": "sessions",
+            "start_spread": 0,
+            "release": "prior completion",
+            "refill": "immediate",
+        },
+        "joint_distributions": {
+            "groups": {
+                "scored": {
+                    "requests": 128,
+                    "input_tokens": 500000,
+                    "hit_tokens": 360000,
+                    "miss_tokens": 140000,
+                    "output_tokens": 65000,
+                },
+            },
+        },
+        "observed_supply": {"reason": "no first-token events", "scope": "lengths only"},
+        "conditional_supply": {"reason": "missing predecessor IDs", "scope": "recorded order only"},
+        "boundary_notes": "Cold replay excludes warmup and eviction; no live measurement.",
+    }
+
+
+def write_s1_design(case_dir: Path) -> None:
+    inputs = {name: read_json(case_dir / name) for name in S1_DESIGN_INPUTS}
+    summary = {
+        "inputs_sha256": state_store.canonical_digest(inputs),
+        "comparisons": [
+            {
+                "candidate": "synthetic",
+                "workload_key": "joint_distributions.groups.scored.input_tokens",
+                "hardware_key": "new_measurements.local_probe.values.memory_gb_s",
+                "reason": "No observed service times; compare bounds only",
+            }
+        ],
+    }
+    (case_dir / "s1_architecture.md").write_text(
+        f"# S1 Architecture Model\n\n- [PHY_BOUND] synthetic roofline established.\n\n```json\n{json.dumps(summary)}\n```\n",
+        encoding="utf-8",
+    )
 
 
 def make_accuracy_subset_lock(
@@ -1016,7 +1087,7 @@ class FakeClusterHarness:
             gate_code=G12_POSTRUN_DEVICE_NOT_IDLE if newly_quarantined else None,
         )
         write_json(
-            engine_log_dir / "exec_receipt.json",
+            engine_log_dir / f"cleanup_receipt.{run_tag}.json",
             {
                 "schema_version": "v3",
                 "run_tag": run_tag,
@@ -1085,6 +1156,7 @@ class FakeClusterHarness:
     def cluster_recon(self) -> dict[str, Any]:
         return {
             "schema_version": "rsi.cluster_model_recon.v1",
+            **model_inputs(self.case_dir),
             "case_id": self.case_id,
             "hardware_pool": "pool-synthetic",
             "nodes": [
@@ -1199,6 +1271,8 @@ class FakeClusterHarness:
         disable_client_warmup: bool = True,
         skip_cleanup: bool = False,
         env_override: dict[str, str] | None = None,
+        leased_nodes: list[str] | None = None,
+        physical_device_count: int | None = None,
     ) -> dict[str, Any]:
         """Execute a purely local, deterministic 6-step zero-cache formal run."""
         out_run_dir.mkdir(parents=True, exist_ok=True)
@@ -1208,7 +1282,8 @@ class FakeClusterHarness:
         client_raw_dir.mkdir(parents=True, exist_ok=True)
 
         run_tag = run_id or f"formal_{self.case_id}_{int(time.time() * 1000)}"
-        phys_devices = int(spec["target"]["physical_device_count"])
+        nodes = self.node_ids if leased_nodes is None else leased_nodes
+        phys_devices = physical_device_count or int(spec["target"]["physical_device_count"])
         duration_s = float(spec["benchmark"]["formal_window_spec"]["duration_or_request_count"])
 
         # Step 2: Zero-cache cleanup & pre_score_cache_zero.json
@@ -1230,7 +1305,8 @@ class FakeClusterHarness:
                 "commit_c": commit_c,
                 "bundle_dir": str(bundle_dir),
                 "physical_device_count": phys_devices,
-                "nodes": self.node_ids,
+                "leased_nodes": nodes,
+                "used_gpus": phys_devices,
                 "recorded_at": utc_now_iso(),
             },
         )
@@ -1245,7 +1321,7 @@ class FakeClusterHarness:
                 ENV_TASK_ID: run_tag,
                 ENV_TIER: "kernel",
                 ENV_WORKTREE: str(bundle_dir),
-                ENV_ALLOWED_NODES: ",".join(self.node_ids),
+                ENV_ALLOWED_NODES: ",".join(nodes),
                 ENV_RUN_ID: run_tag,
                 ENV_ENGINE_LOG_DIR: str(engine_logs_dir),
                 ENV_CLIENT_RAW_DIR: str(client_raw_dir),
@@ -1270,12 +1346,12 @@ class FakeClusterHarness:
             },
         )
 
-        self.occupy_nodes(self.node_ids)
+        self.occupy_nodes(nodes)
         try:
             if crash:
                 self.register_remote_process(
                     run_tag,
-                    self.node_ids,
+                    nodes,
                     alive=False,
                     exit_code=137,
                     crashed=True,
@@ -1319,7 +1395,7 @@ class FakeClusterHarness:
         finally:
             if not skip_cleanup:
                 # Step 5: ALWAYS pull engine logs first, then clean & verify 0 MiB
-                self.cleanup_nodes(self.node_ids, run_tag=run_tag, engine_log_dir=engine_logs_dir)
+                self.cleanup_nodes(nodes, run_tag=run_tag, engine_log_dir=engine_logs_dir)
 
     # ------------------------------------------------------------------
     # Programmable 7-Role Async Agent Runner
@@ -1546,10 +1622,13 @@ class FakeClusterHarness:
                 "hit_rate": None,
             },
             "cold_cache_estimate": {
+                "input_tokens": 500000,
+                "hit_tokens": 360000,
+                "miss_tokens": 140000,
                 "hit_rate": 0.72,
                 "uncached_miss_len_quantiles": {"p50": 512, "p90": 2048, "p99": 8192, "max": 16384},
             },
-            "boundary_notes": "Cold replay excludes warmup and eviction; no live measurement.",
+            **workload_inputs(),
         }
 
     @staticmethod
@@ -1643,6 +1722,7 @@ class FakeClusterHarness:
         attempt_id: int,
         commit_c: str,
         plan: dict[str, Any],
+        physical_device_count: int | None = None,
     ) -> list[dict[str, Any]]:
         """Write independent real ABBA (or B-only when no control trunk exists) trial exports.
 
@@ -1745,7 +1825,7 @@ class FakeClusterHarness:
                 commit_sha=sha,
                 concurrency=c_star,
                 pool_config=pool_cfg,
-                physical_device_count=self.physical_device_count,
+                physical_device_count=physical_device_count or self.physical_device_count,
                 tok_s_per_unit=tps,
                 **exp_kw,
             )
@@ -1772,6 +1852,7 @@ class FakeClusterHarness:
         attempt_id: int,
         commit_c: str,
         plan: dict[str, Any],
+        physical_device_count: int | None = None,
     ) -> list[dict[str, Any]]:
         """Append independent real `sweep` trials strictly for missing points, preserving ABBA trials."""
         s3_dir = round_dir / "s3_bundle"
@@ -1848,7 +1929,7 @@ class FakeClusterHarness:
                 commit_sha=commit_c,
                 concurrency=c,
                 pool_config=pc,
-                physical_device_count=self.physical_device_count,
+                physical_device_count=physical_device_count or self.physical_device_count,
                 tok_s_per_unit=pt_tps,
                 **pt_exp_kw,
             )
@@ -1929,10 +2010,7 @@ class FakeClusterHarness:
     def _default_architect(self, case_dir: Path, stage: str, ctx: dict[str, Any]) -> dict[str, Any]:
         extra = ctx["extra"]
         if stage == S1_PREPARE:
-            (case_dir / "s1_architecture.md").write_text(
-                "# S1 Architecture Model\n\n- [PHY_BOUND] synthetic roofline established.\n",
-                encoding="utf-8",
-            )
+            write_s1_design(case_dir)
             write_json(
                 case_dir / "shelved_hypotheses.json",
                 {
@@ -2414,7 +2492,7 @@ class FakeClusterHarness:
         env: dict[str, str],
     ) -> dict[str, Any]:
         """Injected `daemon.FormalExecFn` running purely local 6-step formal artifacts."""
-        _ = (launch_script, bench_script, nodes, physical_device_count)
+        _ = (launch_script, bench_script)
         spec = self._read_json_if_exists(case_dir / "case_spec.json", {}) or {}
         locked_op = manifest.get("locked_operating_point") or {}
         concurrency = int(
@@ -2462,6 +2540,8 @@ class FakeClusterHarness:
             warmup_request_count=3 if env[ENV_DISABLE_CLIENT_WARMUP] == "0" else 0,
             skip_cleanup=True,  # daemon's finally runs wave_scheduler cleanup & quarantine
             env_override=env,
+            leased_nodes=nodes,
+            physical_device_count=physical_device_count,
         )
         if should_crash:
             raise RuntimeError(res.get("error") or "synthetic engine crash during S4_FORMAL")
@@ -2787,6 +2867,10 @@ class FakeClusterHarness:
         else:
             round_id, attempt_id = self._parse_round_attempt(task_id)
         round_dir = case_dir / "rounds" / f"r{round_id}" / f"attempt_{attempt_id}"
+        devices = (
+            len(list(filter(None, env.get(ENV_ALLOWED_NODES, "").split(","))))
+            * self.devices_per_node
+        )
 
         # --- S1_PREPARE tasks ---
         if task_id == "s1_profiler":
@@ -3182,6 +3266,9 @@ class FakeClusterHarness:
                 if (worktree is not None and (worktree / ".git").exists())
                 else self.engine_repo
             )
+            base_sha = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=commit_repo, text=True
+            ).strip()
             commit_sha = commit_local_git_patch(
                 commit_repo,
                 f"opt_{task_id}.py",
@@ -3193,7 +3280,6 @@ class FakeClusterHarness:
                 f"[{task_id}] ACTIVATION_HIT=128 FALLBACK_TRIGGERED=0\n",
                 encoding="utf-8",
             )
-            devices = len(env["RSI_ALLOWED_NODES"].split(",")) * self.devices_per_node
             cand_tps = self._throughput_for_round(round_id)
             write_aiperf_export(
                 task_run_dir / "client_raw",
@@ -3240,6 +3326,7 @@ class FakeClusterHarness:
                     "round": round_id,
                     "attempt": attempt_id,
                     "status": "PASSED",
+                    "base_commit_sha": base_sha,
                     "result_commit_sha": commit_sha,
                     "pixelwise_exact": pixelwise_exact,
                     "activation_verified": True,
@@ -3436,6 +3523,7 @@ class FakeClusterHarness:
                 attempt_id=attempt_id,
                 commit_c=commit_c,
                 plan=plan,
+                physical_device_count=devices,
             )
             return {"tool_calls_count": 3, "artifacts_ready": True}
 
@@ -3451,6 +3539,7 @@ class FakeClusterHarness:
                 attempt_id=attempt_id,
                 commit_c=commit_c,
                 plan=plan,
+                physical_device_count=devices,
             )
             return {"tool_calls_count": 3, "artifacts_ready": True}
 

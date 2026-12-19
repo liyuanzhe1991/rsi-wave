@@ -306,6 +306,12 @@ def seal_case(
         if not rf.is_file():
             _fail(_G02, f"Sealed path is not a regular file: {rel}")
         files_sha[rel] = _sha256_file(rf)
+    return _write_seal(sp, key, case_instance_id, files_sha)
+
+
+def _write_seal(
+    sp: Path, key: bytes, case_instance_id: str, files_sha: dict[str, str]
+) -> dict[str, Any]:
     body = {"schema_version": "rsi.seal.v1", "case_instance_id": case_instance_id}
     body |= {"sealed_at": _utc_now_iso(), "files_sha256": files_sha}
     doc = {**body, "hmac_hex": _manifest_hmac(key, body)}
@@ -341,6 +347,29 @@ def verify_hmac_seal(case_dir: Path, seal_root: Path, case_instance_id: str) -> 
         if not hmac.compare_digest(act := _sha256_file(fp), exp):
             _fail(_G02, f"SHA-256 mismatch for {rel}", file=rel, expected=exp, actual=act)
     return doc
+
+
+def prepare_recon_delivery(
+    case_dir: Path, seal_root: Path, case_instance_id: str
+) -> dict[str, str]:
+    """Retain the verified original under its digest before reopening the S1 delivery slot."""
+    files = verify_hmac_seal(case_dir, seal_root, case_instance_id)["files_sha256"]
+    name = "cluster_model_recon.json"
+    if digest := files.pop(name, None):
+        state = _read_json(case_dir / "loop_state.json", _G02, "loop state")
+        if state["stage"] != C.S1_PREPARE or state.get("frozen_attempt_contracts"):
+            _fail(_G02, "Cannot replace an inventory used for a frozen plan")
+        archive = case_dir / f"cluster_model_recon.{digest}.json"
+        if not archive.exists():
+            _atomic_write_bytes(archive, (case_dir / name).read_bytes())
+        if archive.is_symlink() or not archive.is_file() or _sha256_file(archive) != digest:
+            _fail(_G02, "Cannot preserve the sealed inventory")
+        # Publish the new inventory atomically. At any interruption either the
+        # original or the copy is still sealed, never an unverified replacement.
+        files[archive.name] = digest
+        sdir = get_seal_dir(seal_root, case_instance_id, create=False)
+        _write_seal(sdir / _SEAL_FILE, _hmac_key(sdir, create=False), case_instance_id, files)
+    return files
 
 
 def stop_reason(case_dir: Path) -> str | None:

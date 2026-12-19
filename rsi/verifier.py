@@ -158,6 +158,32 @@ def _fnum(srcs: Iterable[Any], keys: str | Iterable[str], dft: float | None = No
     return next((float(v) for s in ms for k in ks if _num(v := s.get(k))), dft)
 
 
+def formal_deployment_spec(manifest: Mapping[str, Any]) -> dict[str, Any]:
+    """Prefer locked selection deployment over merge-time defaults without losing other manifest fields."""
+    lop = manifest.get("locked_operating_point")
+    if not isinstance(lop, Mapping):
+        return dict(manifest)
+    drop: set[str] = set()
+    if deployment_nodes(lop):
+        drop.update(("nodes", "used_nodes"))
+    if any(lop.get(k) is not None for k in ("used_gpus", "physical_device_count")):
+        drop.add("used_gpus")
+    return {k: v for k, v in manifest.items() if k not in drop}
+
+
+def _export_commit_errors(raw: Mapping[str, Any], commit: str, label: str) -> list[str]:
+    if not commit:
+        return []
+    expected = commit.lower()
+    return [
+        f"{label} export {name}.{key}={val!r} != commit_sha={expected}"
+        for name in ("metadata", "run_info")
+        for key in ("commit_sha", "commit_c")
+        if (val := as_dict(raw.get(name)).get(key)) is not None
+        and str(val).strip().lower() != expected
+    ]
+
+
 def _req_hex40(d: Mapping[str, Any], keys: str, lbl: str, v: list[str]) -> str:
     rc = next((str(d[k]).strip() for k in keys.split() if d.get(k)), "")
     if _HEX40.match(rc):
@@ -177,6 +203,78 @@ def _dot(data: Any, path: str) -> tuple[bool, Any]:
             return False, None
         cur = cur[p]
     return True, cur
+
+
+def s1_design_errors(cdir: Path, inputs: dict[str, Any]) -> list[str]:
+    """Check the comparison data in the report, not the architect's prose or choice."""
+    report, shelved = (cdir / name for name in C.S1_DESIGN_OUTPUTS)
+    if report.is_symlink() or shelved.is_symlink():
+        return ["S1 design outputs cannot be symlinks"]
+    errors = []
+    ledger, _ = _load_obj(shelved)
+    if not (
+        ledger
+        and ledger.get("case_id") == inputs["case_spec.json"]["case_id"]
+        and ledger.get("schema_version") == "rsi.shelved_hypotheses.v1"
+        and isinstance(ledger.get("hypotheses"), list)
+    ):
+        errors.append("shelved_hypotheses.json: case identity and hypotheses list")
+    try:
+        body = report.read_text("utf-8").partition("```json\n")[2]
+        payload, end, _ = body.partition("\n```")
+        summary = as_dict(json.loads(payload)) if end else {}
+    except (ValueError, OSError):
+        summary = {}
+    if summary.get("inputs_sha256") != SS.canonical_digest(inputs):
+        errors.append("recompute comparisons using the current dispatch inputs_sha256")
+    rows = summary.get("comparisons")
+    if not isinstance(rows, list) or not rows:
+        return [*errors, "s1_architecture.md: first json block needs comparisons"]
+    sources = {
+        "workload_key": (
+            inputs["workload_replay.json"],
+            C.DELIVERABLE_SCHEMAS["workload_replay.json"]["types"],
+        ),
+        "hardware_key": (
+            inputs["cluster_model_recon.json"],
+            ("hardware_summary", "reused_hardware", "new_measurements"),
+        ),
+    }
+    for i, row in enumerate(rows):
+        label = f"comparisons[{i}]"
+        if (
+            not isinstance(row, dict)
+            or not isinstance(row.get("candidate"), str)
+            or not row["candidate"].strip()
+        ):
+            errors.append(f"{label}.candidate")
+            continue
+        for field, (source, roots) in sources.items():
+            key = row.get(field)
+            root, _, path = (key if isinstance(key, str) else "").partition(".")
+            data = as_dict(source.get(root)) if root in roots else {}
+            # A run status or log path isn't a measurement. Use the original
+            # calibration name verbatim, including any dots in it.
+            if root in ("reused_hardware", "new_measurements"):
+                name, _, path = path.partition(".values.")
+                data = as_dict(as_dict(data.get(name)).get("values"))
+            if not path or _dot(data, path)[1] in (None, "", [], {}):
+                errors.append(f"{label}.{field} must resolve to supplied evidence")
+        if "metrics" not in row and isinstance(row.get("reason"), str) and row["reason"].strip():
+            continue
+        metrics = as_dict(row.get("metrics"))
+        # A losing point is still a comparison. Only missing metrics need repair.
+        _, missing, _ = _inspect_sla_tiers(metrics, inputs["case_spec.json"])
+        errors.extend(f"{label}: {msg}" for msg in missing)
+        if (
+            not row.get("operating_point")
+            or not _num(metrics.get("tok_s_per_unit"))
+            or metrics["tok_s_per_unit"] < 0
+        ):
+            errors.append(
+                f"{label}: operating_point and metrics (tok_s_per_unit, all SLA) or reason"
+            )
+    return errors
 
 
 def _find_rec(data: Any, key: str) -> list[Any]:
@@ -924,39 +1022,34 @@ def check_client_start(
     return errors
 
 
-def _exp_devs(spec: dict[str, Any]) -> int:
-    t = as_dict(spec.get("target"))
-    if (pdc := _pos_int(t.get("physical_device_count"))) is not None:
-        return pdc
-    n, p = _pos_int(t.get("node_count")), _pos_int(t.get("devices_per_node"))
-    return (n * p) if (n and p) else 0
+_POOL_EXTRA_KEYS = ("p_gpus", "prefill_gpus", "d_gpus", "decode_gpus", "replica_count", "replicas")
 
 
-def _flat_maps(items: Sequence[Any]) -> list[Mapping[str, Any]]:
-    out: list[Mapping[str, Any]] = []
-    sub_ks = (
+def _deployment_maps(items: Sequence[Any]) -> list[Mapping[str, Any]]:
+    """Read hosts, exact counts and topology from the same deployment descriptions."""
+    points = (
         "locked_operating_point",
         "operating_point",
         "selected_operating_point",
         "recommended_operating_point",
         "performance_summary",
     )
-    for s in items:
-        if isinstance(s, Mapping):
-            out.append(s)
-            for k in sub_ks:
-                if isinstance(sub := s.get(k), Mapping):
-                    out.append(sub)
-    return out
+    rows = [item for item in items if isinstance(item, Mapping)]
+    rows.extend(
+        sub for row in tuple(rows) for k in points if isinstance(sub := row.get(k), Mapping)
+    )
+    pools = []
+    for row in rows:
+        candidates, _ = _extract_all_pool_candidates(row, extra_keys=_POOL_EXTRA_KEYS)
+        pools.extend(pool for _, pool, _ in candidates)
+        if isinstance(locked := row.get("locked_pool_config"), Mapping):
+            pools.append(_norm_pool_map(locked))
+    if env_pool := _resolve_locked_pool(*rows):
+        pools.append(_norm_pool_map(env_pool))
+    return rows + pools
 
 
-_POOL_EXTRA_KEYS = ("p_gpus", "prefill_gpus", "d_gpus", "decode_gpus", "replica_count", "replicas")
-
-
-def _pool_gpu_bounds(pool: Mapping[str, Any] | None) -> tuple[int | None, int | None]:
-    if not isinstance(pool, Mapping) or not pool:
-        return None, None
-    norm = _norm_pool_map(pool)
+def _pool_gpu_bounds(norm: Mapping[str, Any]) -> tuple[int | None, int | None]:
     pg = _pos_int(norm.get("p_gpus") or norm.get("prefill_gpus"))
     dg = _pos_int(norm.get("d_gpus") or norm.get("decode_gpus"))
     if pg is not None or dg is not None:
@@ -969,18 +1062,6 @@ def _pool_gpu_bounds(pool: Mapping[str, Any] | None) -> tuple[int | None, int | 
     pp = _pos_int(norm.get("pp")) or 1
     rep = _pos_int(norm.get("replicas") or norm.get("replica_count")) or 1
     return None, max(tp or 1, ep or 1) * pp * rep
-
-
-def _extract_pools_from_maps(maps: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
-    for m in maps:
-        cands, _ = _extract_all_pool_candidates(m, extra_keys=_POOL_EXTRA_KEYS)
-        out.extend(cmap for _, cmap, _ in cands if cmap)
-        if isinstance(lpc := m.get("locked_pool_config"), Mapping) and lpc:
-            out.append(_norm_pool_map(lpc))
-    if (env_pc := _resolve_locked_pool(*maps)) is not None:
-        out.append(_norm_pool_map(env_pc))
-    return out
 
 
 def deployment_nodes(*sources: Any) -> list[str]:
@@ -1021,6 +1102,132 @@ def _instances(source: Any) -> list[Mapping[str, Any]]:
     )
 
 
+def resolve_deployment(
+    spec: Mapping[str, Any],
+    *sources: Any,
+    allowed_nodes: Sequence[str] | None = None,
+    max_gpus: int | None = None,
+    runtime_sources: Sequence[Any] = (),
+    fallback_sources: Sequence[Any] = (),
+    violations: list[str] | None = None,
+) -> tuple[int, list[str]]:
+    """Resolve `(used_gpus, deployed_nodes)` once: check primary/runtime claims first, then defaults."""
+    dpn = C.devices_per_node(spec) or 1
+    contract = C.contract_nodes(spec)
+    contract_set = set(contract)
+    allowed_list = (
+        list(
+            dict.fromkeys(
+                str(n).strip() for n in allowed_nodes if isinstance(n, str) and str(n).strip()
+            )
+        )
+        if allowed_nodes is not None
+        else contract
+    )
+    allowed = set(allowed_list)
+    if contract_set and (not allowed or not allowed <= contract_set) and violations is not None:
+        violations.append(f"invalid leased nodes for contract: {sorted(allowed)}")
+    limits = (C.device_capacity(spec), len(allowed) * dpn, max_gpus or 0)
+    ceiling = min((n for n in limits if n > 0), default=0)
+
+    decl_maps, rt_maps = _deployment_maps(sources), _deployment_maps(runtime_sources)
+    instance_maps = []
+    inst_node_lists: list[list[str]] = []
+    min_req = 0
+    for source in runtime_sources:
+        group = _instances(source)
+        group_min = 0
+        group_nodes: list[str] = []
+        all_inst_named = bool(group)
+        for instance in group:
+            rows = _deployment_maps([instance])
+            instance_maps.extend(rows)
+            if len(group) == 1:
+                rt_maps.extend(rows)
+            inst_ns = [n for r in rows for n in deployment_nodes(r)]
+            if inst_ns:
+                group_nodes.extend(inst_ns)
+            else:
+                all_inst_named = False
+            bounds = [_pool_gpu_bounds(row)[1] or 0 for row in rows]
+            count = _fpos(rows, "used_gpus deployed_gpus physical_device_count")
+            group_min += max([count or 0, *bounds])
+        if len(group) > 1 and all_inst_named and group_nodes:
+            inst_node_lists.append(list(dict.fromkeys(group_nodes)))
+        min_req = max(min_req, group_min)
+
+    node_lists = [
+        ns for m in (*rt_maps, *decl_maps) if (ns := deployment_nodes(m))
+    ] + inst_node_lists
+    if len({frozenset(ns) for ns in node_lists}) > 1 and violations is not None:
+        violations.append(f"conflicting deployed nodes: {node_lists}")
+    explicit_nodes = node_lists[0] if node_lists else []
+    if allowed and violations is not None:
+        maps = rt_maps + decl_maps + instance_maps
+        if outside := {n for m in maps for n in deployment_nodes(m)} - allowed:
+            violations.append(f"used nodes outside allowed ceiling: {sorted(outside)}")
+
+    # Explicit counts and complete P+D splits are exact totals, not a priority list.
+    totals: dict[int, str] = {}
+    for label, maps, count_key in (
+        ("runtime", rt_maps, "physical_device_count"),
+        ("declared", decl_maps, "physical_device_count_bench"),
+    ):
+        for m in maps:
+            total, lower = _pool_gpu_bounds(m)
+            min_req = max(min_req, lower or 0)
+            if total is not None:
+                totals.setdefault(total, f"{label}_p_plus_d")
+            for key in ("used_gpus", "deployed_gpus", count_key):
+                if (count := _pos_int(m.get(key))) is not None:
+                    totals.setdefault(count, f"{label}.{key}")
+    if len(totals) > 1 and violations is not None:
+        desc = ", ".join(f"{label}={count}" for count, label in totals.items())
+        violations.append(f"conflicting exact GPU totals: {desc}")
+
+    # Consult merge-level fallback defaults only when this run left nodes or exact GPUs unspecified.
+    fb_maps = _deployment_maps(fallback_sources) if fallback_sources else []
+    fb_nodes = deployment_nodes(*fb_maps)
+    use_fb_nodes = (
+        not explicit_nodes and bool(fb_nodes) and (not allowed or set(fb_nodes) <= allowed)
+    )
+    used_nodes = explicit_nodes or (fb_nodes if use_fb_nodes else [])
+
+    # A smaller deployment is valid. Only infer full occupancy when no exact total exists.
+    count = len(used_nodes) or _fpos(decl_maps, "used_node_count node_count_requested")
+    node_cap = count * dpn if count else ceiling
+    cap = min(node_cap, ceiling) if ceiling else node_cap
+
+    if (
+        not totals
+        and fb_maps
+        and (not fb_nodes or set(fb_nodes) <= set(used_nodes or allowed_list))
+    ):
+        for m in fb_maps:
+            total, lower = _pool_gpu_bounds(m)
+            if total is not None and (not cap or total <= cap):
+                min_req = max(min_req, lower or 0)
+                totals.setdefault(total, "fallback_p_plus_d")
+            for key in ("used_gpus", "deployed_gpus", "physical_device_count_bench"):
+                if (fc := _pos_int(m.get(key))) is not None and (not cap or fc <= cap):
+                    totals.setdefault(fc, f"fallback.{key}")
+
+    eff = next(iter(totals), node_cap)
+    if (low_v := min(totals, default=eff)) < min_req and violations is not None:
+        violations.append(f"used GPUs ({low_v}) < deployed topology GPUs ({min_req})")
+    if cap > 0 and (high_v := max(totals, default=eff)) > cap and violations is not None:
+        violations.append(f"used GPUs ({high_v}) exceeds allowed capacity ({cap})")
+
+    det_nodes = used_nodes or (
+        allowed_list
+        if allowed_nodes is not None
+        and allowed_list
+        and (fb_nodes or eff > (len(allowed_list) - 1) * dpn)
+        else []
+    )
+    return eff, det_nodes
+
+
 def resolve_used_device_count(
     spec: Mapping[str, Any],
     *sources: Any,
@@ -1030,74 +1237,14 @@ def resolve_used_device_count(
     violations: list[str] | None = None,
 ) -> int:
     """Single-source denominator enforcing `min_topology_gpus <= used_gpus <= allowed_cap_gpus`."""
-    spec_d = dict(spec) if isinstance(spec, Mapping) else {}
-    pool_max = _exp_devs(spec_d)
-    ceil_gpus = max_gpus if (isinstance(max_gpus, int) and max_gpus > 0) else pool_max
-    t, cl = as_dict(spec_d.get("target")), as_dict(spec_d.get("cluster"))
-    dpn = _pos_int(t.get("devices_per_node")) or _pos_int(cl.get("devices_per_node"))
-    if dpn is None:
-        nc = _pos_int(t.get("node_count")) or _pos_int(cl.get("node_count"))
-        dpn = (pool_max // nc) if (nc and pool_max >= nc and pool_max % nc == 0) else 1
-    raw_al = (
-        allowed_nodes
-        if allowed_nodes is not None
-        else (t.get("allowed_nodes") or cl.get("allowed_nodes") or ())
-    )
-    allowed_pool = [str(n).strip() for n in raw_al if isinstance(n, str) and str(n).strip()]
-
-    decl_maps, rt_maps = _flat_maps(sources), _flat_maps(runtime_sources)
-    instances = [_instances(src) for src in runtime_sources]
-    rt_maps.extend(group[0] for group in instances if len(group) == 1)
-    rt_nodes, decl_nodes = deployment_nodes(*rt_maps), deployment_nodes(*decl_maps)
-    used_nodes = rt_nodes or decl_nodes
-    if allowed_pool:
-        allowed_set = set(allowed_pool)
-        for label, maps in (("runtime", rt_maps), ("declared", decl_maps)):
-            bad_n = sorted({n for m in maps for n in deployment_nodes(m)} - allowed_set)
-            if bad_n and violations is not None:
-                violations.append(f"{label} used nodes outside allowed ceiling: {bad_n}")
-                break
-
-    req_nc = _fpos(decl_maps, "used_node_count node_count_requested")
-    node_cap = (
-        len(used_nodes) * dpn
-        if used_nodes
-        else (int(req_nc) * dpn if req_nc is not None else ceil_gpus)
-    )
-    cap = min((x for x in (node_cap, ceil_gpus) if x > 0), default=0)
-
-    # Explicit counts and complete P+D splits are exact totals, not a priority list.
-    totals: dict[int, str] = {}
-    min_req = 0
-    for label, maps, count_key in (
-        ("runtime", rt_maps, "physical_device_count"),
-        ("declared", decl_maps, "physical_device_count_bench"),
-    ):
-        for pool in _extract_pools_from_maps(maps):
-            total, lower = _pool_gpu_bounds(pool)
-            min_req = max(min_req, lower or 0)
-            if total is not None:
-                totals.setdefault(total, f"{label}_p_plus_d")
-        for m in maps:
-            for key in ("used_gpus", "deployed_gpus", count_key):
-                if (count := _pos_int(m.get(key))) is not None:
-                    totals.setdefault(count, f"{label}.{key}")
-    for group in instances:
-        instances_min = 0
-        for instance in group:
-            bounds = [_pool_gpu_bounds(p)[1] or 0 for p in _extract_pools_from_maps([instance])]
-            count = _fpos((instance,), "used_gpus deployed_gpus physical_device_count")
-            instances_min += max([count or 0, *bounds])
-        min_req = max(min_req, instances_min)
-    if len(totals) > 1 and violations is not None:
-        desc = ", ".join(f"{label}={count}" for count, label in totals.items())
-        violations.append(f"conflicting exact GPU totals: {desc}")
-    eff = next(iter(totals), node_cap)
-    if (low_v := min(totals, default=eff)) < min_req and violations is not None:
-        violations.append(f"used GPUs ({low_v}) < deployed topology GPUs ({min_req})")
-    if cap > 0 and (high_v := max(totals, default=eff)) > cap and violations is not None:
-        violations.append(f"used GPUs ({high_v}) exceeds allowed capacity ({cap})")
-    return eff
+    return resolve_deployment(
+        spec,
+        *sources,
+        allowed_nodes=allowed_nodes,
+        max_gpus=max_gpus,
+        runtime_sources=runtime_sources,
+        violations=violations,
+    )[0]
 
 
 def _chk_mismatch_conc(comp: dict[str, Any] | None) -> list[str]:
@@ -1681,7 +1828,7 @@ def _scoring_window_errors(
 
 
 def verify_formal_contract(
-    export: C.NormalizedBenchExport,
+    export: C.NormalizedBenchExport | None,
     pre_score_cache_zero: dict[str, Any] | None,
     spec: dict[str, Any],
     *,
@@ -1692,12 +1839,36 @@ def verify_formal_contract(
     baseline_comparison: dict[str, Any] | None = None,
     run_dir: Path | None = None,
 ) -> C.BundleVerificationResult:
-    """Verify formal benchmark contract authenticity (`G15_FORMAL_CONTRACT_VIOLATION`)."""
+    """Resolve the formal deployment once, then parse or check the supplied export."""
     v: list[str] = []
     rt_srcs = runtime_deployment(run_dir, v) if run_dir is not None else ()
+    meta, invocation = as_dict(meta_data), as_dict(run_invocation)
+    leased = meta.get("leased_nodes")
+    env_nodes = as_dict(invocation.get("env")).get(C.ENV_ALLOWED_NODES)
+    if leased is not None:
+        if not isinstance(leased, list) or not all(
+            isinstance(n, str) and n.strip() for n in leased
+        ):
+            return _bres(["invalid leased_nodes"], _G15)
+        if env_nodes is not None and env_nodes != ",".join(leased):
+            v.append("run_invocation allowed nodes differ from the recorded lease")
     exp_dev = resolve_used_device_count(
-        spec, meta_data, run_invocation, runtime_sources=rt_srcs, violations=v
+        spec, meta, invocation, allowed_nodes=leased, runtime_sources=rt_srcs, violations=v
     )
+    if exp_dev <= 0:
+        return _bres(v + ["physical_device_count must be > 0"], _G15)
+    if export is None:
+        if run_dir is None:
+            raise ValueError("An export or its run directory is required")
+        raw = run_dir / "client_raw"
+        try:
+            export = parse_aiperf_export(
+                raw if raw.is_dir() else run_dir,
+                physical_device_count=exp_dev,
+                allowed_rel_files=_audited_client_raw_files(run_dir),
+            )
+        except C.AdapterSchemaError as exc:
+            return _bres(v + [f"adapter error ({exc.code}): {exc.detail}"], _G15, dev=exp_dev)
     v.extend(_export_consistency(export, exp_dev))
     formal_wl, wl_errs = _verify_export_workload(export, spec)
     v.extend(wl_errs)
@@ -1718,11 +1889,13 @@ def verify_formal_contract(
             v.append("formal window rejected: submission_valid is False")
         v.extend(_scoring_window_errors(export, spec, obs_rc))
     v.extend(check_client_start(spec, pre_score_cache_zero, run_invocation))
-    ri_d = as_dict(run_invocation).get("physical_device_count")
-    ri_i = ri_d if isinstance(ri_d, int) and not isinstance(ri_d, bool) else None
-    rep_dev = reported_device_count if reported_device_count is not None else ri_i
-    if exp_dev > 0 and rep_dev is not None and rep_dev != exp_dev:
-        v.append(f"physical_device_count mismatch: reported={rep_dev}, contract={exp_dev}")
+    for reported in (
+        reported_device_count,
+        meta.get("physical_device_count"),
+        invocation.get("physical_device_count"),
+    ):
+        if reported is not None and not C.json_equal(reported, exp_dev):
+            v.append(f"physical_device_count mismatch: reported={reported}, deployed={exp_dev}")
     lc_srcs: list[Any] = []
     for s in (run_invocation, meta_data):
         if isinstance(s, dict):
@@ -2176,8 +2349,9 @@ def _verify_module_bench(
     attempt = _resolve_frozen_attempt_entry(rp.parent, loop_state)
     record = SS.module_outcome(attempt[1], rp.name) if attempt else {}
     if "result_commit_sha" in record:
-        _chk_eq(wr.get("base_commit_sha"), record.get("base_commit_sha"), "worker base changed", v)
-        _chk_eq(commit_c, record["result_commit_sha"], "worker result_commit_sha changed", v)
+        for key in ("base_commit_sha", "result_commit_sha"):
+            if wr.get(key) != record.get(key):
+                v.append(f"worker {key} changed")
         try:
             verify_frozen_artifact(record, "launch_delta_sha256", rp / "launch_delta.json")
         except C.GateError as exc:
@@ -2192,14 +2366,6 @@ def _verify_module_bench(
                     parsed_al = [x.strip() for x in m_al.group(1).split(",") if x.strip()]
                     if parsed_al:
                         leased_ns = parsed_al
-    t_spec, cl_spec = as_dict(spec.get("target")), as_dict(spec.get("cluster"))
-    dpn_m = (
-        _pos_int(t_spec.get("devices_per_node")) or _pos_int(cl_spec.get("devices_per_node")) or 1
-    )
-    req_m = (
-        _pos_int((wm_t or {}).get("node_count_requested")) if isinstance(wm_t, Mapping) else None
-    )
-    ceil_m = (len(leased_ns) * dpn_m) if leased_ns else ((req_m * dpn_m) if req_m else None)
     exp_dev = resolve_used_device_count(
         spec,
         wr,
@@ -2207,7 +2373,6 @@ def _verify_module_bench(
         wm_t,
         ld[0],
         allowed_nodes=leased_ns,
-        max_gpus=ceil_m,
         runtime_sources=runtime_deployment(rp, v),
         violations=v,
     )
@@ -2227,6 +2392,8 @@ def _verify_module_bench(
     elif requires_export or any(craw.glob("*.json")):
         try:
             e = parse_aiperf_export(craw, physical_device_count=exp_dev)
+            raw_export = _load_obj(_resolve_export_path(craw))[0] or {}
+            v.extend(_export_commit_errors(raw_export, commit_c, "worker_result"))
             v.extend(_development_measurement_errors(e, exp_dev))
             for key, expected in (
                 ("concurrency", e.concurrency),
@@ -2439,13 +2606,11 @@ def _parse_sizing_recommendation(
     if not isinstance(sizing_pred, Mapping):
         raise C.GateError(_G15, "sizing_recommendation must be a JSON object")
     allowed_c: frozenset[int] | None = None
-    spec_has_cap = False
     if spec is not None:
         if not isinstance(spec, Mapping):
             raise C.GateError(_G15, "case_spec must be a JSON object")
         allowed_c = _extract_allowed_concurrencies(spec)
         _extract_spec_tolerance_pct(spec, required=False)
-        spec_has_cap = _exp_devs(spec) > 0
 
     rop = sizing_pred.get("recommended_operating_point")
     if not isinstance(rop, Mapping):
@@ -2474,13 +2639,6 @@ def _parse_sizing_recommendation(
     rec_pool = _normalize_pool_strict(
         rop.get("pool_config"), "recommended_operating_point.pool_config"
     )
-    if spec_has_cap and spec is not None:
-        dv: list[str] = []
-        resolve_used_device_count(spec, {"pool_config": rec_pool}, violations=dv)
-        if dv:
-            raise C.GateError(
-                _G15, f"recommended pool_config violates contract capacity: {'; '.join(dv)}"
-            )
 
     if "narrow_sweep_grid" not in sizing_pred or not isinstance(
         sizing_pred["narrow_sweep_grid"], list
@@ -2507,15 +2665,6 @@ def _parse_sizing_recommendation(
             pt_pool = _normalize_pool_strict(
                 entry.get("pool_config"), f"narrow_sweep_grid[{idx}].pool_config"
             )
-            if spec_has_cap and spec is not None:
-                gdv: list[str] = []
-                resolve_used_device_count(spec, {"pool_config": pt_pool}, violations=gdv)
-                if gdv:
-                    raise C.GateError(
-                        _G15,
-                        f"narrow_sweep_grid[{idx}].pool_config violates contract capacity: "
-                        f"{'; '.join(gdv)}",
-                    )
         else:
             raise C.GateError(
                 _G15,
@@ -2542,12 +2691,29 @@ def _parse_sizing_recommendation(
     }
 
 
+def check_point_capacity(
+    spec: Mapping[str, Any],
+    points: Iterable[Mapping[str, Any]],
+    allowed_nodes: Sequence[str] | None,
+) -> None:
+    for point in points:
+        errors: list[str] = []
+        resolve_used_device_count(spec, point, allowed_nodes=allowed_nodes, violations=errors)
+        if errors:
+            raise C.GateError(_G15, f"pool_config {point['pool_config']}: {'; '.join(errors)}")
+
+
 def validate_sizing_recommendation(
     sizing_pred: Mapping[str, Any],
     spec: Mapping[str, Any],
+    *,
+    allowed_nodes: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Validate S3 `sizing_recommendation.json` against contract; raise `GateError(G15)` if invalid."""
-    return _parse_sizing_recommendation(sizing_pred, spec=spec)
+    """Check every proposed operating point before any trial is dispatched."""
+    rec = _parse_sizing_recommendation(sizing_pred, spec=spec)
+    if allowed_nodes or C.device_capacity(spec):
+        check_point_capacity(spec, (rec, *rec["narrow_sweep_grid"]), allowed_nodes)
+    return rec
 
 
 def _extract_finite_metrics(raw: Any, label: str) -> tuple[dict[str, float] | None, str | None]:
@@ -2901,14 +3067,18 @@ def _load_obj_strict(path: Path, label: str) -> dict[str, Any]:
 
 def _summarize_trial_group(
     trials: Sequence[Mapping[str, Any]], *, concurrency: int, label: str
-) -> tuple[int, float, dict[str, float]]:
+) -> tuple[int, list[str], float, dict[str, float]]:
     pdcs = {int(t["physical_device_count"]) for t in trials}
     if len(pdcs) != 1:
         raise C.GateError(
             _G15, f"inconsistent physical_device_count across {label}: {sorted(pdcs)}"
         )
+    node_sets = {tuple(t.get("nodes") or ()) for t in trials if t.get("nodes")}
+    if len(node_sets) > 1:
+        raise C.GateError(_G15, f"inconsistent deployed nodes across {label}: {sorted(node_sets)}")
+    nodes = list(next(iter(node_sets), ()))
     mean_tps, mean_metrics = _mean_trial_metrics(trials, concurrency=concurrency)
-    return next(iter(pdcs)), mean_tps, mean_metrics
+    return next(iter(pdcs)), nodes, mean_tps, mean_metrics
 
 
 def _resolve_frozen_attempt_entry(
@@ -3062,7 +3232,11 @@ def _evaluate_s3_selection_impl(
         raise C.GateError(_G15, f"invalid spec sla_tiers type: {type(sla_tiers).__name__}")
     sla_spec: dict[str, Any] = {"benchmark": {"sla_tiers": sla_tiers}}
 
-    rec_info = validate_sizing_recommendation(sizing_pred, spec)
+    frozen_res = _resolve_frozen_attempt_entry(
+        rp, loop_state, manifest=manifest, round_id=round_id, attempt_id=attempt_id
+    )
+    leases = frozen_res[1].get("trial_leases", {}) if frozen_res else {}
+    rec_info = validate_sizing_recommendation(sizing_pred, spec, allowed_nodes=leases.get("0"))
     c_star: int = rec_info["concurrency_c_star"]
     rec_pool: dict[str, Any] = rec_info["pool_config"]
     grid_points: list[dict[str, Any]] = rec_info["narrow_sweep_grid"]
@@ -3076,9 +3250,6 @@ def _evaluate_s3_selection_impl(
     if not isinstance(abba_result, Mapping):
         raise C.GateError(_G15, "abba_verdict must be a JSON object")
 
-    frozen_res = _resolve_frozen_attempt_entry(
-        rp, loop_state, manifest=manifest, round_id=round_id, attempt_id=attempt_id
-    )
     if frozen_res is not None:
         point = frozen_res[1].get("locked_operating_point")
         if point is not None and not C.json_equal(point, manifest.get("locked_operating_point")):
@@ -3155,7 +3326,10 @@ def _evaluate_s3_selection_impl(
     b_trials: list[dict[str, Any]] = []
     sweep_groups: dict[tuple[int, str], list[dict[str, Any]]] = {}
 
+    # A resumed sweep may have a different grant. Never reprice a verified prefix.
+    allowed_nodes = None
     for idx, tr in enumerate(raw_trials):
+        allowed_nodes = leases.get(str(idx), allowed_nodes)
         arm = tr["arm"]
         raw_rid = tr.get("run_id")
         if not isinstance(raw_rid, str) or not (rid := raw_rid.strip()):
@@ -3273,15 +3447,8 @@ def _evaluate_s3_selection_impl(
 
         exp_meta = as_dict(raw_payload.get("metadata"))
         exp_ic = as_dict(raw_payload.get("input_config"))
-        exp_ri = as_dict(raw_payload.get("run_info"))
-
-        for src_name, src_map in (("metadata", exp_meta), ("run_info", exp_ri)):
-            for key in ("commit_sha", "commit_c"):
-                ec = src_map.get(key)
-                if ec is not None and str(ec).strip().lower() != csha:
-                    raise C.GateError(
-                        _G15, f"{lbl} export {src_name}.{key}={ec!r} != trial commit_sha={csha}"
-                    )
+        if errs := _export_commit_errors(raw_payload, csha, lbl):
+            raise C.GateError(_G15, errs[0])
         workload_sources.extend(
             ((lbl, tr), (f"{lbl}.metadata", exp_meta), (f"{lbl}.input_config", exp_ic))
         )
@@ -3342,17 +3509,17 @@ def _evaluate_s3_selection_impl(
         if pool_v:
             raise C.GateError(_G15, f"{lbl} pool_config conflict: {'; '.join(pool_v)}")
 
-        # The trial's reported denominator is a claim, not proof of its own deployment.
-        trial_decl = {
-            "pool_config": t_pool,
-            "nodes": deployment_nodes(tr, manifest),
-            "used_gpus": manifest.get("used_gpus"),
-        }
+        tr_decl = {k: v for k, v in tr.items() if k != "physical_device_count"}
         dv: list[str] = []
-        resolved_dev = resolve_used_device_count(
+        resolved_dev, det_nodes = resolve_deployment(
             spec,
-            trial_decl,
+            tr_decl,
+            {"pool_config": t_pool},
+            allowed_nodes=allowed_nodes,
             runtime_sources=(*deployment, raw_payload, exp_meta, exp_ic),
+            fallback_sources=(
+                {k: v for k, v in manifest.items() if k != "locked_operating_point"},
+            ),
             violations=dv,
         )
         if dv or resolved_dev != tpdc:
@@ -3397,6 +3564,7 @@ def _evaluate_s3_selection_impl(
             "concurrency": tc,
             "pool_config": t_pool,
             "physical_device_count": tpdc,
+            "nodes": det_nodes,
             "tok_s_per_unit": parsed.tok_s_per_unit,
             "metrics": t_metrics,
         }
@@ -3420,10 +3588,12 @@ def _evaluate_s3_selection_impl(
         ):
             raise C.GateError(_G15, f"{name}.workload_sha256 does not match export.workload")
 
-    c_star_pdc, _, _ = _summarize_trial_group(
+    c_star_pdc, _, _, _ = _summarize_trial_group(
         (*a_trials, *b_trials), concurrency=c_star, label="C* trials"
     )
-    _, b_tps, b_metrics = _summarize_trial_group(b_trials, concurrency=c_star, label="B trials")
+    _, b_nodes, b_tps, b_metrics = _summarize_trial_group(
+        b_trials, concurrency=c_star, label="B trials"
+    )
     abba_summary = {
         "concurrency": c_star,
         "pool_config": dict(rec_pool),
@@ -3433,13 +3603,15 @@ def _evaluate_s3_selection_impl(
     }
 
     pdc_by_key: dict[tuple[int, str], int] = {rec_key: c_star_pdc}
+    nodes_by_key: dict[tuple[int, str], list[str]] = {rec_key: b_nodes}
     probed_for_reconcile: list[dict[str, Any]] = []
     for skey, grp in sweep_groups.items():
         grp_c = grp[0]["concurrency"]
-        grp_pdc, s_tps, s_metrics = _summarize_trial_group(
+        grp_pdc, grp_nodes, s_tps, s_metrics = _summarize_trial_group(
             grp, concurrency=grp_c, label=f"repeated sweep trials for C={grp_c}"
         )
         pdc_by_key[skey] = grp_pdc
+        nodes_by_key[skey] = grp_nodes
         probed_for_reconcile.append(
             {
                 "concurrency": grp_c,
@@ -3469,11 +3641,13 @@ def _evaluate_s3_selection_impl(
     if result["selected_concurrency"] is not None and result["selected_pool_config"] is not None:
         sel_key = _op_point_key(result["selected_concurrency"], result["selected_pool_config"])
         result["selected_physical_device_count"] = pdc_by_key.get(sel_key, c_star_pdc)
+        result["selected_nodes"] = list(nodes_by_key.get(sel_key, b_nodes))
     else:
         result["selected_physical_device_count"] = c_star_pdc
+        result["selected_nodes"] = list(b_nodes)
 
     if requires_abba:
-        _, a_tps, _ = _summarize_trial_group(a_trials, concurrency=c_star, label="A trials")
+        _, _, a_tps, _ = _summarize_trial_group(a_trials, concurrency=c_star, label="A trials")
         result["baseline_commit_sha"] = baseline_sha
         result["baseline_tok_s_per_unit"] = a_tps
         result["gain_pct"] = _change_pct(a_tps, b_tps)
@@ -3682,6 +3856,19 @@ def _verify_s3_derived_verdict(
         str(hsel).strip().lower() != rec["selection_method"]
     ):
         v.append(f"handoff_manifest selection_method={hsel!r} != {rec['selection_method']!r}")
+    if (lgpus := lop.get("used_gpus")) is not None and _strict_pos_int(lgpus) != rec[
+        "selected_physical_device_count"
+    ]:
+        v.append(
+            f"handoff_manifest locked used_gpus={lgpus!r} != "
+            f"selected={rec['selected_physical_device_count']!r}"
+        )
+    if (
+        (lnodes := deployment_nodes(lop))
+        and rec.get("selected_nodes")
+        and lnodes != rec["selected_nodes"]
+    ):
+        v.append(f"handoff_manifest locked nodes={lnodes!r} != selected={rec['selected_nodes']!r}")
 
     if "passed" in abba and abba["passed"] is not True:
         v.append(f"abba_verdict.passed={abba['passed']!r} != True")
@@ -3852,17 +4039,18 @@ def _verify_s3_gate(
     abba, rec, sel_gate = _verify_s3_selection(rp, hm, spec, loop_state, v, metrics)
     if sel_gate is not None:
         gate = gate or sel_gate
-    rt_dev = (
-        (
-            {
-                "physical_device_count": rec["selected_physical_device_count"],
-                "pool_config": rec["selected_pool_config"],
-            },
+    if rec is not None and rec.get("selected_pool_config") is not None:
+        sel_src: dict[str, Any] = {
+            "physical_device_count": rec["selected_physical_device_count"],
+            "pool_config": rec["selected_pool_config"],
+        }
+        if rec.get("selected_nodes"):
+            sel_src["nodes"] = rec["selected_nodes"]
+        exp_dev = resolve_used_device_count(
+            spec, formal_deployment_spec(hm), runtime_sources=(sel_src,), violations=v
         )
-        if rec is not None and rec.get("selected_pool_config") is not None
-        else ()
-    )
-    exp_dev = resolve_used_device_count(spec, hm, runtime_sources=rt_dev, violations=v)
+    else:
+        exp_dev = resolve_used_device_count(spec, hm, violations=v)
     act_ok = merge.activation_ok
     if not _verify_s3_activation_proofs(rp, {}, abba, None, (), v):
         act_ok, gate = False, gate or _G13
@@ -3919,29 +4107,10 @@ def verify_formal_measurement_only(
         v.append(f"missing/invalid meta_and_git.json: {merr}")
     run_inv = _load_obj(rp / "run_invocation.json")[0]
     cache_z = _load_obj(rp / "pre_score_cache_zero.json")[0]
-    exp_dev = resolve_used_device_count(
-        spec, meta, run_inv, runtime_sources=runtime_deployment(rp, v), violations=v
+    fres = verify_formal_contract(
+        None, cache_z, spec, run_invocation=run_inv, meta_data=meta, run_dir=rp
     )
-    if exp_dev <= 0:
-        return _bres(v + ["physical_device_count must be > 0"], _G15, commit_c)
-    craw = rp / "client_raw" if (rp / "client_raw").is_dir() else rp
-    allowed_rel_files = _audited_client_raw_files(rp)
-    try:
-        export = parse_aiperf_export(
-            craw,
-            physical_device_count=exp_dev,
-            allowed_rel_files=allowed_rel_files,
-        )
-    except C.AdapterSchemaError as exc:
-        return _bres(v + [f"adapter error ({exc.code}): {exc.detail}"], _G15, commit_c, exp_dev)
-    rep_dev = _fpos((run_inv, meta), "physical_device_count")
-    fkw = {
-        "run_invocation": run_inv,
-        "meta_data": meta,
-        "reported_device_count": rep_dev,
-        "run_dir": rp,
-    }
-    fres = verify_formal_contract(export, cache_z, spec, **fkw)
+    exp_dev = fres.physical_device_count
     v.extend(fres.violations)
     if selection is not None:
         _chk_eq(commit_c.lower(), selection.commit_c.lower(), "formal commit differs from S3", v)
@@ -3950,7 +4119,7 @@ def verify_formal_measurement_only(
         if not expected_run_id or invocation.get("run_id") != expected_run_id:
             v.append("run_invocation.json does not identify this formal window")
         point = as_dict(locked_point)
-        if export.concurrency != point.get("candidate_concurrency"):
+        if fres.metrics.get("concurrency") != point.get("candidate_concurrency"):
             v.append("formal concurrency differs from S3 locked_operating_point")
         for doc in (invocation, as_dict(meta)):
             _chk_eq(doc.get("run_id"), expected_run_id, "formal run_id mismatch", v)
