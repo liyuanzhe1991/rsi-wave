@@ -2893,10 +2893,60 @@ async def run_s2_wave(
             )
 
         verified, all_fail, all_to, all_ce, mres = {}, list(unsched), [], [], []
+        sess_rows = _rjson(cdir / "agent_sessions.json")
+        sess_list = sess_rows if isinstance(sess_rows, list) else []
+        revalidated = False
         for task in tasks:
             tid = task["task_id"]
             if tid not in outcomes:
                 continue
+            rec_out = SS.module_outcome(frozen, tid)
+            if (
+                rec_out.get("status") == "failed"
+                and task.get("role") == C.ROLE_WORKER
+                and isinstance(leased_ns := rec_out.get("nodes"), list)
+                and leased_ns
+                and not q_set.intersection(leased_ns)
+            ):
+                last_s = next(
+                    (
+                        r
+                        for r in reversed(sess_list)
+                        if isinstance(r, dict) and r.get("task_id") == tid
+                    ),
+                    {},
+                )
+                if last_s.get("status") == "EMPTY_EXIT_EXHAUSTED" and last_s.get("exit_code") in (
+                    0,
+                    None,
+                ):
+                    tdir = mr_root / tid
+                    wt_rel = rec_out.get("worktree")
+                    wt_cand = (
+                        (cdir / wt_rel)
+                        if isinstance(wt_rel, str) and wt_rel
+                        else paths.task_worktree(cdir, tid)
+                    )
+                    wd_cand = _rjson(tdir / "worker_result.json")
+                    vres_cand = V.verify_bundle(
+                        tdir, spec, ls, mode="module_bench", case_dir=cdir, leased_nodes=leased_ns
+                    )
+                    if (
+                        vres_cand.passed
+                        and isinstance(wd_cand, dict)
+                        and not WS.worker_checkout_errors(wt_cand, eng_repo, base_c, wd_cand)
+                    ):
+                        outcomes[tid] = {
+                            "nodes": list(leased_ns),
+                            "base_commit_sha": base_c,
+                            "result_commit_sha": vres_cand.commit_c,
+                            "launch_delta_sha256": _sha256_file(tdir / "launch_delta.json"),
+                            "worktree": wt_cand.relative_to(cdir).as_posix()
+                            if wt_cand.is_relative_to(cdir)
+                            else str(wt_cand),
+                            "status": "succeeded",
+                        }
+                        revalidated = True
             if SS.module_outcome(frozen, tid).get("status") == "timed_out":
                 all_to.append(tid)
             elif SZ.verified_module_result(ctx, task, rdir) is not None:
@@ -2908,6 +2958,8 @@ async def run_s2_wave(
                 mres.append(wp)
                 if ce := WS.counter_evidence(wp, task["role"], _rjson(wp)):
                     all_ce.append(ce)
+        if revalidated:
+            ctx.save()
         all_ok = list(verified)
         summary = {"succeeded": all_ok, "failed": all_fail, "timed_out": all_to}
         summary |= {"quarantined_nodes": sorted(q_set), "unscheduled_insufficient_nodes": unsched}
