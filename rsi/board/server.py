@@ -422,7 +422,17 @@ def compute_board_state(case_dir: Path) -> dict[str, Any]:
     )
     afr: dict[str, Any] = dict(_NO_FAIL)
     # DEBUG_FIX advances the attempt before the failure has been resolved.
-    if isinstance(active := ls.get("active_failure_receipt"), dict):
+    if isinstance(active := ls.get("active_failure_receipt"), dict) and active.get("present"):
+        afr.update(active)
+    elif isinstance(gblk := ls.get("active_gate_block"), dict) and gblk.get("present"):
+        afr = {
+            "present": True,
+            "gate_code": gblk.get("gate_code"),
+            "source_stage": gblk.get("stage"),
+            "summary": gblk.get("message"),
+            "receipt_path": gblk.get("archived_run_dir"),
+        }
+    elif isinstance(active := ls.get("active_failure_receipt"), dict):
         afr.update(active)
     elif adir and isinstance(fr := _rjson(fr_p := adir / "failure_receipt.json"), dict):
         afr = {

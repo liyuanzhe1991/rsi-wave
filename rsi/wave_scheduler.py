@@ -740,8 +740,8 @@ def _verify_profiler_deliverable(
 
 
 def node_leases(case_dir: Path) -> dict[str, dict[str, str]]:
-    """Before the first claim there is no lease file."""
-    return load_node_leases(case_dir) if (case_dir / "node_leases.json").exists() else {}
+    """Single-source lease table accessor (empty before the first claim)."""
+    return load_node_leases(case_dir)
 
 
 def claim_node_leases(case_dir: Path, task_id: str, run_tag: str, nodes: Sequence[str]) -> None:
@@ -1022,7 +1022,9 @@ async def execute_wave(
             flt = ckw if inv_varkw else {k: v for k, v in ckw.items() if k in inv_ps}
             rr = await _maybe_await(invoke_fn(**flt) if flt else invoke_fn(task, pool))
             sess = _coerce_result(rr, default_sid="", elapsed_s=0.0) if rr is not None else None
-            ok = sess is None or (sess.status == "COMPLETED" and sess.exit_code == 0)
+            ok = sess is None or (
+                sess.status in {"COMPLETED", "EMPTY_EXIT_EXHAUSTED"} and sess.exit_code == 0
+            )
             if sess and sess.status == "TIMED_OUT":
                 to_ids.add(tid)
         except C.GateError as exc:

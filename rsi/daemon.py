@@ -9,6 +9,7 @@ import math
 import os
 import re
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -124,6 +125,8 @@ class DaemonHooks:
     heartbeat_timeout_s: float | None = None
     sizing_timeout_s: float | None = None
     max_followups: int = 2
+    resilient_gates: bool | None = None
+    gate_backoff_s: float = 5.0
 
 
 @dataclass(slots=True)
@@ -377,6 +380,46 @@ def _s1_doc(path: Path) -> dict[str, Any]:
     return {} if path.is_symlink() else V._load_obj(path)[0] or {}
 
 
+def _s1_acceptance(cdir: Path, task_id: str, *rel_names: str) -> dict[str, Any] | None:
+    """Authoritative S1 delivery acceptance stored in `loop_state.json` (fallback to legacy session log)."""
+    with contextlib.suppress(FileNotFoundError, OSError):
+        rec = (_load_ls(cdir).get("accepted_s1") or {}).get(task_id)
+        if (
+            isinstance(rec, dict)
+            and isinstance(digests := rec.get("files_sha256"), dict)
+            and digests
+            and all(
+                not (p := cdir / name).is_symlink()
+                and p.is_file()
+                and _sha256_file(p) == digests.get(name)
+                for name in rel_names
+            )
+        ):
+            return rec
+    return _completed_session(cdir, task_id)
+
+
+def _record_s1_acceptance(
+    cdir: Path,
+    ls: dict[str, Any],
+    task_id: str,
+    *rel_names: str,
+    nodes: Sequence[str] | None = None,
+    session_id: str | None = None,
+) -> None:
+    digests = {
+        name: _sha256_file(p)
+        for name in rel_names
+        if not (p := cdir / name).is_symlink() and p.is_file()
+    }
+    entry: dict[str, Any] = {"files_sha256": digests, "accepted_at": _now()}
+    if nodes is not None:
+        entry["nodes"] = list(nodes)
+    if session_id:
+        entry["session_id"] = session_id
+    ls.setdefault("accepted_s1", {})[task_id] = entry
+
+
 def _verified_recon(
     cdir: Path, sroot: Path | None, *, design_spec: dict[str, Any] | None = None
 ) -> dict[str, Any] | None:
@@ -394,7 +437,7 @@ def _verified_recon(
             return None
     elif "reused_hardware" in recon and hardware.invalid_reuse(recon, {}):
         return None
-    session = _completed_session(cdir, "s1_profiler")
+    session = _s1_acceptance(cdir, "s1_profiler", recon_p.name)
     if session is None:
         return None
     # A negative inventory governs the current handoff, but cannot serve as
@@ -1697,7 +1740,9 @@ def _s1_design_inputs(cdir: Path, sroot: Path) -> dict[str, Any] | None:
     if recon is None:
         return None
     replay = _s1_doc(cdir / "workload_replay.json")
-    if _completed_session(cdir, "s1_sizing") is None or SZ.replay_errors(replay, spec):
+    if _s1_acceptance(cdir, "s1_sizing", "workload_replay.json") is None or SZ.replay_errors(
+        replay, spec
+    ):
         return None
     return dict(zip(C.S1_DESIGN_INPUTS, (spec, recon, replay), strict=True))
 
@@ -1706,7 +1751,7 @@ def _s1_design_ready(cdir: Path, sroot: Path) -> bool:
     inputs = _s1_design_inputs(cdir, sroot)
     return (
         inputs is not None
-        and _completed_session(cdir, "s1_architect") is not None
+        and _s1_acceptance(cdir, "s1_architect", *C.S1_DESIGN_OUTPUTS) is not None
         and not V.s1_design_errors(cdir, inputs)
     )
 
@@ -2010,8 +2055,15 @@ async def run_s1_prepare(
             delivered = _s1_doc(recon_p)
             if errs := hardware.recon_errors(delivered, spec, cdir, prof_nodes, assigned):
                 raise RuntimeError(f"S1 profiler delivery invalid: {'; '.join(errs)}")
-            if hw.is_file():
-                ctx.save(extra=[recon_p.name])
+            _record_s1_acceptance(
+                cdir,
+                loop_state,
+                "s1_profiler",
+                recon_p.name,
+                nodes=prof_nodes,
+                session_id=pres.session_id,
+            )
+            ctx.save(extra=[recon_p.name] if hw.is_file() else None)
             approved_nodes = _nodes(spec, delivered)
         finally:
 
@@ -2030,7 +2082,7 @@ async def run_s1_prepare(
             ctx.nodes = _available_nodes(approved_nodes, loop_state)
 
     async def _sizing_branch() -> None:
-        if (session := _completed_session(cdir, "s1_sizing")) is not None:
+        if (session := _s1_acceptance(cdir, "s1_sizing", replay_p.name)) is not None:
             if session.get("session_id") and not sessions.get("sizing_session_id"):
                 sessions["sizing_session_id"] = session["session_id"]
             if not SZ.replay_errors(_s1_doc(replay_p), spec):
@@ -2044,6 +2096,10 @@ async def run_s1_prepare(
             is_done_fn=lambda: SZ.replay_errors(_s1_doc(replay_p), spec),
         )
         _ok(sres, label="S1 sizing")
+        _record_s1_acceptance(
+            cdir, loop_state, "s1_sizing", replay_p.name, session_id=sres.session_id
+        )
+        ctx.save()
 
     async def _arch_branch() -> None:
         # A repair can change either input even when a previous design exists.
@@ -2053,7 +2109,7 @@ async def run_s1_prepare(
         inputs = _s1_design_inputs(cdir, sroot)
         if inputs is None:
             raise RuntimeError("S1 design inputs changed after delivery")
-        session = _completed_session(cdir, "s1_architect")
+        session = _s1_acceptance(cdir, "s1_architect", *C.S1_DESIGN_OUTPUTS)
         if session is not None and not V.s1_design_errors(cdir, inputs):
             if session.get("session_id") and not sessions.get("architect_session_id"):
                 sessions["architect_session_id"] = session["session_id"]
@@ -2070,6 +2126,10 @@ async def run_s1_prepare(
             is_done_fn=lambda: V.s1_design_errors(cdir, inputs),
         )
         _ok(ares, label="S1 architect")
+        _record_s1_acceptance(
+            cdir, loop_state, "s1_architect", *C.S1_DESIGN_OUTPUTS, session_id=ares.session_id
+        )
+        ctx.save()
 
     async def _prepare_y0() -> C.SessionResult:
         nonlocal e2e_active
@@ -2287,7 +2347,45 @@ async def run_s1_prepare(
                 )
             return True, s_sha, s_man, s_vres, "", None
 
+        pending_y0_repair = loop_state.pop("y0_repair_pending", None)
+        if isinstance(pending_y0_repair, dict) and not _formal_client_invoked(y0_r):
+            prev_arch = cdir / str(pending_y0_repair.get("archived_run_dir") or "")
+            prev_elog = prev_arch / "engine_logs" if (prev_arch / "engine_logs").is_dir() else elog
+            fix_ic = (
+                f"Previous controlled Y0 run failed verification and was archived to {prev_arch}: "
+                f"{pending_y0_repair.get('error')}\n"
+                f"Fix y0_bundle scripts/handoff_manifest.json and ensure {fb_p} and {lock_p} "
+                "are valid before re-running Y0."
+            )
+            fix_in = paths.dedup_paths(
+                [
+                    sp,
+                    *(
+                        p
+                        for p in (recon_p, arch_md, y0_b / "handoff_manifest.json", prev_elog)
+                        if p.exists()
+                    ),
+                ]
+            )
+            prev_fix = await ctx.run(
+                C.ROLE_E2E,
+                "s1_e2e_y0_fix",
+                fix_in,
+                y0_outs,
+                res=e2e_sid or None,
+                rid=f"{cdir.name}_s1_e2e_y0_fix",
+                task_objective="Repair Y0 using the archived failure evidence. Preserve the locked subset.",
+                ic=fix_ic,
+                is_done_fn=_s1_e2e_done,
+            )
+            if prev_fix.session_id:
+                e2e_sid = prev_fix.session_id
+            _ok(prev_fix, label="S1 e2e Y0 repair")
+            await _audit_boot_fix_if_needed()
+
+        had_client_before_formal = _formal_client_invoked(y0_r)
         y0_ok, sha, man, vres, err1, exc1 = await _run_y0_once()
+        controlled_y0_ran = not had_client_before_formal and _formal_client_invoked(y0_r)
         err2, exc2 = err1, exc1
         if not y0_ok and (ready := _try_reuse_valid_y0()):
             return ready
@@ -2353,7 +2451,10 @@ async def run_s1_prepare(
                 exc2 = RuntimeError(err2)
             else:
                 await _audit_boot_fix_if_needed()
+                had_client_before_retry = _formal_client_invoked(y0_r)
                 y0_ok, sha, man, vres, err2, exc2 = await _run_y0_once()
+                if not had_client_before_retry and _formal_client_invoked(y0_r):
+                    controlled_y0_ran = True
                 if not y0_ok and (ready := _try_reuse_valid_y0()):
                     return ready
 
@@ -2446,6 +2547,19 @@ async def run_s1_prepare(
                     if first_client_invoked
                     else f"S1 Y0 failed after s1_e2e repair and s1_architect escalation: {err2}"
                 )
+            if controlled_y0_ran and _formal_client_invoked(y0_r):
+                # Preserve all raw Y0 evidence in a read-only archive so S1 is never permanently deadlocked.
+                arch_dir = Path(tempfile.mkdtemp(prefix="y0_run.prev.", dir=cdir))
+                arch_dir.rmdir()
+                y0_r.rename(arch_dir)
+                y0_r.mkdir(parents=True, exist_ok=True)
+                elog.mkdir(parents=True, exist_ok=True)
+                loop_state["y0_repair_pending"] = {
+                    "error": fail_msg,
+                    "archived_run_dir": arch_dir.relative_to(cdir).as_posix(),
+                    "gate_code": exc2.gate_code if isinstance(exc2, C.GateError) else None,
+                }
+                ctx.save()
             if isinstance(exc2, C.GateError):
                 raise C.GateError(exc2.gate_code, fail_msg, data=exc2.data) from exc2
             raise RuntimeError(fail_msg) from exc2
@@ -2529,7 +2643,12 @@ async def run_s2_wave(
         # Until review is sealed, the live manifest is only a draft, not the issued plan.
         _wjson(wm_p, wm)
     elif planned_p.exists() or (mr_root.is_dir() and any(mr_root.iterdir())):
-        raise C.GateError(_G15, "Cannot re-plan over existing tasks without a frozen S2 plan")
+        # `loop_state` is the single authority for frozen plans; archive unsealed interrupted drafts.
+        draft_arch = Path(tempfile.mkdtemp(prefix="unsealed_s2.prev.", dir=rdir))
+        if planned_p.exists():
+            planned_p.rename(draft_arch / planned_p.name)
+        if mr_root.is_dir() and any(mr_root.iterdir()):
+            mr_root.rename(draft_arch / mr_root.name)
     # A design is a planning input, not a condition on already-issued work.
     first_plan = not resumed and (round_id, attempt_id) == (1, 1)
     if first_plan and not _s1_design_ready(cdir, sroot):
@@ -2584,6 +2703,33 @@ async def run_s2_wave(
 
             had_prev = wm_p.is_file()
             prev_mt = wm_p.stat().st_mtime_ns if had_prev else None
+
+            def _plan_errors() -> list[str]:
+                cand = None if wm_p.is_symlink() else _rjson(wm_p)
+                if not (isinstance(cand, dict) and isinstance(cand.get("tasks"), list)):
+                    return ["wave_manifest.json missing valid tasks list"]
+                if had_prev and wm_p.stat().st_mtime_ns == prev_mt:
+                    return ["wave_manifest.json was not updated for this attempt"]
+                try:
+                    resolved = V.resolve_wave_tasks(cand)
+                    _base_commit(cand, ls, spec)
+                except C.GateError as exc:
+                    return [exc.detail]
+                errs: list[str] = []
+                for tid, t in resolved.items():
+                    if t["role"] != C.ROLE_WORKER:
+                        continue
+                    if not isinstance(t.get("pixelwise_exact"), bool):
+                        errs.append(f"Worker {tid!r} requires boolean pixelwise_exact")
+                    ap = t.get("activation_proof")
+                    if ap is not None and not V.is_machine_activation_proof(ap):
+                        errs.append(
+                            f"Worker {tid!r} activation_proof must use machine-evaluable locator "
+                            "(marker, regex:<pat>, or <rel_file>::<marker>) and operator predicate "
+                            "(e.g. '> 0', '>= 1', '== true', 'present'), not freeform prose"
+                        )
+                return errs
+
             at_p = f"{pfx}_architect_plan"
             ares = await ctx.run(
                 C.ROLE_ARCHITECT,
@@ -2593,6 +2739,7 @@ async def run_s2_wave(
                 sess="arch",
                 architect_section="debug_fix" if s2_mode == C.S2_MODE_DEBUG_FIX else "plan",
                 ic=inline_a,
+                is_done_fn=_plan_errors,
             )
             wm = None if wm_p.is_symlink() else _rjson(wm_p)
             wm_ok = isinstance(wm, dict) and isinstance(wm.get("tasks"), list)
@@ -2746,10 +2893,60 @@ async def run_s2_wave(
             )
 
         verified, all_fail, all_to, all_ce, mres = {}, list(unsched), [], [], []
+        sess_rows = _rjson(cdir / "agent_sessions.json")
+        sess_list = sess_rows if isinstance(sess_rows, list) else []
+        revalidated = False
         for task in tasks:
             tid = task["task_id"]
             if tid not in outcomes:
                 continue
+            rec_out = SS.module_outcome(frozen, tid)
+            if (
+                rec_out.get("status") == "failed"
+                and task.get("role") == C.ROLE_WORKER
+                and isinstance(leased_ns := rec_out.get("nodes"), list)
+                and leased_ns
+                and not q_set.intersection(leased_ns)
+            ):
+                last_s = next(
+                    (
+                        r
+                        for r in reversed(sess_list)
+                        if isinstance(r, dict) and r.get("task_id") == tid
+                    ),
+                    {},
+                )
+                if last_s.get("status") == "EMPTY_EXIT_EXHAUSTED" and last_s.get("exit_code") in (
+                    0,
+                    None,
+                ):
+                    tdir = mr_root / tid
+                    wt_rel = rec_out.get("worktree")
+                    wt_cand = (
+                        (cdir / wt_rel)
+                        if isinstance(wt_rel, str) and wt_rel
+                        else paths.task_worktree(cdir, tid)
+                    )
+                    wd_cand = _rjson(tdir / "worker_result.json")
+                    vres_cand = V.verify_bundle(
+                        tdir, spec, ls, mode="module_bench", case_dir=cdir, leased_nodes=leased_ns
+                    )
+                    if (
+                        vres_cand.passed
+                        and isinstance(wd_cand, dict)
+                        and not WS.worker_checkout_errors(wt_cand, eng_repo, base_c, wd_cand)
+                    ):
+                        outcomes[tid] = {
+                            "nodes": list(leased_ns),
+                            "base_commit_sha": base_c,
+                            "result_commit_sha": vres_cand.commit_c,
+                            "launch_delta_sha256": _sha256_file(tdir / "launch_delta.json"),
+                            "worktree": wt_cand.relative_to(cdir).as_posix()
+                            if wt_cand.is_relative_to(cdir)
+                            else str(wt_cand),
+                            "status": "succeeded",
+                        }
+                        revalidated = True
             if SS.module_outcome(frozen, tid).get("status") == "timed_out":
                 all_to.append(tid)
             elif SZ.verified_module_result(ctx, task, rdir) is not None:
@@ -2761,6 +2958,8 @@ async def run_s2_wave(
                 mres.append(wp)
                 if ce := WS.counter_evidence(wp, task["role"], _rjson(wp)):
                     all_ce.append(ce)
+        if revalidated:
+            ctx.save()
         all_ok = list(verified)
         summary = {"succeeded": all_ok, "failed": all_fail, "timed_out": all_to}
         summary |= {"quarantined_nodes": sorted(q_set), "unscheduled_insufficient_nodes": unsched}
@@ -3859,6 +4058,39 @@ async def run_case_daemon(
             return _exit(rec_action)
     rsz = SZ.RoundSizing()
     steps = 0
+    resilient = (
+        hooks.resilient_gates
+        if (hooks and hooks.resilient_gates is not None)
+        else (max_steps is None)
+    )
+    backoff_s = max(0.0, float(hooks.gate_backoff_s if hooks else 5.0))
+
+    def _record_gate_block(stage: str, gate_code: str | None, msg: str) -> None:
+        cur = _load_ls(cdir)
+        prev = (
+            cur.get("active_gate_block") if isinstance(cur.get("active_gate_block"), dict) else {}
+        )
+        same = (
+            prev.get("present")
+            and prev.get("stage") == stage
+            and prev.get("gate_code") == gate_code
+        )
+        count = int(prev.get("consecutive_blocks") or 0) + 1 if same else 1
+        blk: dict[str, Any] = {
+            "present": True,
+            "stage": stage,
+            "gate_code": gate_code or "STAGE_BLOCKED",
+            "message": msg[:1000],
+            "consecutive_blocks": count,
+            "first_blocked_at": prev.get("first_blocked_at") if same else _now(),
+            "updated_at": _now(),
+        }
+        if isinstance(y0_rep := cur.get("y0_repair_pending"), dict) and y0_rep.get(
+            "archived_run_dir"
+        ):
+            blk["archived_run_dir"] = y0_rep["archived_run_dir"]
+        cur["active_gate_block"] = blk
+        _save_seal(cdir, cur, sroot)
 
     try:
         while True:
@@ -3895,7 +4127,29 @@ async def run_case_daemon(
                 if exc.gate_code == _G03:
                     ls = _load_ls(cdir)
                     return _exit(_G03)
-                raise
-            steps, ls = steps + 1, _load_ls(cdir)
+                if exc.gate_code in {C.G01_CASE_SPEC_INVALID, _G02}:
+                    raise
+                _record_gate_block(st, exc.gate_code, exc.detail)
+                if not resilient:
+                    raise
+                steps, ls = steps + 1, _load_ls(cdir)
+                if backoff_s > 0 and (max_steps is None or steps < max_steps):
+                    await asyncio.sleep(backoff_s)
+                continue
+            except (RuntimeError, TimeoutError) as exc:
+                msg = str(exc)
+                if "exit_code=127" in msg:
+                    raise
+                _record_gate_block(st, None, msg)
+                if not resilient:
+                    raise
+                steps, ls = steps + 1, _load_ls(cdir)
+                if backoff_s > 0 and (max_steps is None or steps < max_steps):
+                    await asyncio.sleep(backoff_s)
+                continue
+            ls = _load_ls(cdir)
+            if ls.pop("active_gate_block", None) is not None:
+                _save_seal(cdir, ls, sroot)
+            steps += 1
     finally:
         await rsz.close()

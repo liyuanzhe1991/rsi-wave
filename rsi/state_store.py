@@ -349,27 +349,33 @@ def verify_hmac_seal(case_dir: Path, seal_root: Path, case_instance_id: str) -> 
     return doc
 
 
+def reopen_delivery_slot(
+    case_dir: Path, seal_root: Path, case_instance_id: str, rel_path: str
+) -> dict[str, str]:
+    """Archive a previously sealed S1/stage deliverable under its digest so a fresh dispatch can write cleanly."""
+    cr = _res(case_dir)
+    files = verify_hmac_seal(cr, seal_root, case_instance_id)["files_sha256"]
+    if digest := files.pop(rel_path, None):
+        state = _read_json(cr / "loop_state.json", _G02, "loop state")
+        if state["stage"] != C.S1_PREPARE or state.get("frozen_attempt_contracts"):
+            _fail(_G02, f"Cannot replace sealed artifact {rel_path!r} used for a frozen plan")
+        src = cr / rel_path
+        archive = src.with_name(f"{src.stem}.{digest}{src.suffix}")
+        if not archive.exists():
+            _atomic_write_bytes(archive, src.read_bytes())
+        if archive.is_symlink() or not archive.is_file() or _sha256_file(archive) != digest:
+            _fail(_G02, f"Cannot preserve sealed artifact {rel_path!r}")
+        files[archive.relative_to(cr).as_posix()] = digest
+        sdir = get_seal_dir(seal_root, case_instance_id, create=False)
+        _write_seal(sdir / _SEAL_FILE, _hmac_key(sdir, create=False), case_instance_id, files)
+    return files
+
+
 def prepare_recon_delivery(
     case_dir: Path, seal_root: Path, case_instance_id: str
 ) -> dict[str, str]:
     """Retain the verified original under its digest before reopening the S1 delivery slot."""
-    files = verify_hmac_seal(case_dir, seal_root, case_instance_id)["files_sha256"]
-    name = "cluster_model_recon.json"
-    if digest := files.pop(name, None):
-        state = _read_json(case_dir / "loop_state.json", _G02, "loop state")
-        if state["stage"] != C.S1_PREPARE or state.get("frozen_attempt_contracts"):
-            _fail(_G02, "Cannot replace an inventory used for a frozen plan")
-        archive = case_dir / f"cluster_model_recon.{digest}.json"
-        if not archive.exists():
-            _atomic_write_bytes(archive, (case_dir / name).read_bytes())
-        if archive.is_symlink() or not archive.is_file() or _sha256_file(archive) != digest:
-            _fail(_G02, "Cannot preserve the sealed inventory")
-        # Publish the new inventory atomically. At any interruption either the
-        # original or the copy is still sealed, never an unverified replacement.
-        files[archive.name] = digest
-        sdir = get_seal_dir(seal_root, case_instance_id, create=False)
-        _write_seal(sdir / _SEAL_FILE, _hmac_key(sdir, create=False), case_instance_id, files)
-    return files
+    return reopen_delivery_slot(case_dir, seal_root, case_instance_id, "cluster_model_recon.json")
 
 
 def stop_reason(case_dir: Path) -> str | None:
@@ -400,12 +406,16 @@ def module_outcome(frozen: Mapping[str, Any], task_id: str) -> dict[str, Any]:
 
 
 def load_node_leases(case_dir: Path) -> dict[str, dict[str, str]]:
-    """Strictly load ``<case_dir>/node_leases.json``."""
+    """Strictly load ``<case_dir>/node_leases.json`` (absent file defaults to empty ``{}``)."""
     lp = _res(case_dir) / "node_leases.json"
     if lp.is_symlink():
         raise C.GateError(C.G08_NODE_LEASE_VIOLATION, "node_leases.json must not be a symlink")
+    if not lp.exists():
+        return {}
     if not lp.is_file():
-        raise C.GateError(C.G08_NODE_LEASE_VIOLATION, f"Missing node_leases.json in {case_dir}")
+        raise C.GateError(
+            C.G08_NODE_LEASE_VIOLATION, f"Invalid node_leases.json path in {case_dir}"
+        )
     raw = _read_json(lp, C.G08_NODE_LEASE_VIOLATION, "node_leases.json")
     if not isinstance(raw, dict):
         raise C.GateError(C.G08_NODE_LEASE_VIOLATION, "node_leases.json root must be a JSON object")
@@ -441,7 +451,7 @@ def locked_node_leases(case_dir: Path) -> Iterator[dict[str, dict[str, str]]]:
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         path = case_dir / "node_leases.json"
-        original = load_node_leases(case_dir) if path.exists() else {}
+        original = load_node_leases(case_dir)
         leases = {node: row.copy() for node, row in original.items()}
         yield leases
         if leases != original:
