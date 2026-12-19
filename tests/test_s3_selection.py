@@ -1195,11 +1195,26 @@ def test_evaluate_s3_selection_mean_sweep_and_candidate_only(tmp_path: Path) -> 
 
     b_co = tmp_path / "s3_co"
     t_co = [_trial(b_co, "B", "co_b1", c=16, pool=pool_16, pdc=16, tps=149.0)]
-    r_co = V.evaluate_s3_selection(
-        b_co, spec, {"working_trunk": None}, rec_sw, {"trials": t_co}, man
-    )
-    assert r_co["ok"] is True and r_co["abba_verified"] is False
-    assert r_co["baseline_comparison_mode"] == "candidate_only" and "gain_pct" not in r_co
+    for state_doc in ({"working_trunk": None}, ls):
+        r_co = V.evaluate_s3_selection(b_co, spec, state_doc, rec_sw, {"trials": t_co}, man)
+        assert r_co["ok"] is True and r_co["abba_verified"] is False
+        assert r_co["baseline_comparison_mode"] == "candidate_only" and "gain_pct" not in r_co
+    b_bad = tmp_path / "s3_bad_seq"
+    t_bad = [
+        _trial(
+            b_bad,
+            "A",
+            "bad_a1",
+            sha=ls["working_trunk"]["commit"],
+            c=16,
+            pool=pool_16,
+            pdc=16,
+            tps=100.0,
+        ),
+        _trial(b_bad, "B", "bad_b1", c=16, pool=pool_16, pdc=16, tps=149.0),
+    ]
+    with pytest.raises(C.GateError, match="S3 trials prefix"):
+        V.evaluate_s3_selection(b_bad, spec, ls, rec_sw, {"trials": t_bad}, man)
 
 
 @pytest.mark.parametrize(

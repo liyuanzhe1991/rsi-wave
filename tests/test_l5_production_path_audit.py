@@ -1034,10 +1034,10 @@ def test_rev04_s3_abba_no_bypass_and_s4_concurrency_duration_enforced(tmp_path: 
     assert ev_miss["signed_error_pct"] == pytest.approx(-40.0)
     assert ev_miss["remaining_grid"] == [{"concurrency": 12, "pool_config": pool_cfg}]
 
-    # Broken ABBA evidence: candidate-only when working_trunk exists, bad order, or tampered raw_sha256 -> G15
-    b_cand_only_illegal = tmp_path / "s3_illegal_no_a"
+    # Candidate-only B trial is valid even when working_trunk exists (no forced legacy arm A)
+    b_cand_only = tmp_path / "s3_cand_only_b"
     t_b_only = write_s3_trial(
-        b_cand_only_illegal,
+        b_cand_only,
         arm="B",
         run_id="only_b1",
         commit_sha=cand_sha,
@@ -1050,16 +1050,15 @@ def test_rev04_s3_abba_no_bypass_and_s4_concurrency_duration_enforced(tmp_path: 
         duration_s=12.0,
         scenario="synthetic_chat_v1",
     )
-    with pytest.raises(GateError) as exc_no_a:
-        verifier.evaluate_s3_selection(
-            b_cand_only_illegal,
-            spec,
-            ls_with_trunk,
-            sizing_pred,
-            {"trials": [t_b_only]},
-            manifest_s3,
-        )
-    assert exc_no_a.value.gate_code == G15_FORMAL_CONTRACT_VIOLATION
+    ev_cand_only = verifier.evaluate_s3_selection(
+        b_cand_only,
+        spec,
+        ls_with_trunk,
+        sizing_pred,
+        {"trials": [t_b_only]},
+        manifest_s3,
+    )
+    assert ev_cand_only["ok"] is True and ev_cand_only["abba_verified"] is False
 
     # Bad order (A, A, B, B) -> G15
     bad_order = [trials_miss[0], trials_miss[3], trials_miss[1], trials_miss[2]]
@@ -1106,7 +1105,7 @@ def test_rev04_s3_abba_no_bypass_and_s4_concurrency_duration_enforced(tmp_path: 
 
     # Candidate-only when no runnable working_trunk exists -> ok=True, abba_verified=False
     ev_no_trunk = verifier.evaluate_s3_selection(
-        b_cand_only_illegal,
+        b_cand_only,
         spec,
         {"working_trunk": None},
         sizing_pred,
