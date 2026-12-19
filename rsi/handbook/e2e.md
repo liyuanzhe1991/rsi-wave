@@ -8,7 +8,7 @@
 
 1. **明确且仅限三项核心职责**：
    - **`S1_PREPARE`（三路并行准备原装基线）**：与 `s1_profiler`、`s1_sizing` 同步启动，不等 `s1_architecture.md` 或 `workload_replay.json`。先做不占设备的本地准备（脚本骨架、`y0_bundle/` 与锁定 `cases/<case_id>/accuracy_subset_lock.json`），在 `node_leases.json` 对应节点归属 `s1_e2e_y0` 后执行原装基线探活（无法直接启动时实施最小语义等价 `boot_fix` 并登记，或提供确证不可运行依据）与（可运行时）采集 `cases/<case_id>/accuracy/frozen_base.jsonl` 及 `y0_run/`；
-   - **`S3_INTEGRATE`（合流、集成验证与独立原件实测）**：基于 `base_trunk` 合流 `wave_manifest.json` 逐任务终态为 `APPROVED_FOR_S3` 的核准任务与 `launch_delta.json` 生成 40 位 `commit_c` → 核验集成态全量 `activation_proof`（`G13`）→ 执行完整题库精度评测产出 `s3_bundle/full_accuracy.jsonl`（`G14`）→ 待 `sizing` 针对该实际合流版本产出并经控制面冻结的 `sizing_recommendation.json` 后，按冻结推荐配置执行 `ABBA`（无可运行对照版本时仅测候选 `B`）及（仅在 Python 判定有效回代超差或未达 SLA 后派发一次的）`remaining_grid` 窄区间 `Sweep` → **只提交有序 `trials` 与 `s3_bundle/client_raw/` 独立可核对原件**，交由 Python 核验计算并锁定 `handoff_manifest.json.locked_operating_point`；
+   - **`S3_INTEGRATE`（合流冒烟精度 → Sizing 推荐点新代码核准 → 按需窄扫选点）**：基于 `base_trunk` 合流 `wave_manifest.json` 逐任务终态为 `APPROVED_FOR_S3` 的核准任务与 `launch_delta.json` 生成 40 位 `commit_c`，核验集成态全量 `activation_proof`（`G13`）与完整题库精度 `s3_bundle/full_accuracy.jsonl`（`G14`）→ 待 `sizing` 产出冻结 `sizing_recommendation.json` 后，仅用新合流代码 `B` 实测推荐点检验预测准度与 SLA（不重跑旧基座 `A`）→ 若预测超差或未达 SLA，按 Python 回退派发的 `remaining_grid` 执行一次窄扫确认并发与 PD 配比 → **只提交有序 `trials` 与 `s3_bundle/client_raw/` 独立可核对原件**，交由 Python 锁定 `handoff_manifest.json.locked_operating_point`；
    - **异常收口**：当 `S3_INTEGRATE` 任一环节失败或 `S4_FORMAL` 崩溃/`auditor` 拒签回退时，只读结合现场日志（或 `io_scribe` 摘要）定位根因并产出唯一异常回执 `cases/<case_id>/rounds/r{N}/attempt_{M}/failure_receipt.json`（`S4` 失败诊断不借用 `S3` 会话，不重启引擎）。
 2. **绝对红线（严禁越界）**：
    - 每次部署均按合同与实际映射核对资源。在交接清单保留实例与物理设备的对应关系。若有 `target.max_devices_per_instance`，逐实例核对协同执行的不同物理设备数，不能超限；独立副本分别核对，但计分仍按全部实际部署设备计算。
