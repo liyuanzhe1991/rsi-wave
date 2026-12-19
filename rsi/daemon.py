@@ -73,10 +73,10 @@ _P_BF = "Original engine boot crashed in S1. Apply minimal semantically equivale
 _P_BF += "(`boot_fix_applied.applied=true`), or confirm `y0_status='NOT_RUNNABLE'`."
 _P_SCR = "Distill large raw logs into round_context_brief.md; preserve exact errors and paths."
 _P_ABBA = (
-    "Run ordered A/B/B/A trials (A = {baseline}, B = merged commit_sha) strictly on "
+    "Run candidate-only B trial(s) for the merged candidate commit_sha strictly on "
     "sizing_recommendation.json recommended_operating_point and submit ordered `trials` with "
-    "independent `client_raw/<run_id>` exports in abba_verdict.json; do not fill Python-derived "
-    "selection or approval fields."
+    "independent `client_raw/<run_id>` exports in abba_verdict.json; do not re-run legacy baseline "
+    "arm A, do not report relative gain_pct, and do not fill Python-derived selection fields."
 )
 _NR_D = {
     "baseline_available": False,

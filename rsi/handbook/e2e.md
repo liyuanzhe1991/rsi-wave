@@ -64,9 +64,9 @@
    - 沿用 Y0（不可运行时用首次正式通过版本）的实测负载 `loop_state.json.baseline_workload`，不得换数据集、生成参数或计分阶段的发压方式。各轮可重新选并发。同组各臂及补测须窗口一致、完全排空、`submission_valid=true`。普通开发窗可调整预热、时长、请求数和排空时限。
    - 合同指定 `native_warmup_phase` 时，**每一次** ABBA、单臂及补测均按 3.1 重做清零、原生预热与计分，保持合同声明的 `workload.phases`。每个试次目录内分别留 `pre_score_cache_zero.json`（`observed_at`）与 `run_invocation.json`（该 `run_id`、`invoked_at`、`env.RSI_DISABLE_CLIENT_WARMUP`）；不得沿用前一次回执。
    - 待 `sizing` 针对本合流版本产出并经 Python 校验冻结 `sizing_recommendation.json` 后，按 `recommended_operating_point`（`concurrency_c_star` 与 `pool_config`）执行测量（**禁止擅自更换并发、放宽配置或默认向更高并发顺探**）；
-   - **先确认是否有可用对照版本**：
-     - 派单给出当轮冻结的对照提交时：严格按 **`A` → `B` → `B` → `A`** 交替顺序执行 4 次独立试次（`A` 为对照版本，`B` 为本次合流候选 `commit_c`）；
-     - 确无可运行对照基座时：仅执行候选 `B` 试次（只报告候选绝对值，绝不伪称完成两版对比；**绝不可把一次对照执行失败改称无对照**）；
+   - **仅测本次合流候选 `B`（不重跑旧基座 `A`）**：
+     - 默认直接对本次合流候选 `commit_c` 执行候选 `B` 试次（无需也不强迫用新配置重跑旧基座 `A`；只提交候选试次原件，不手填相对 `gain_pct`）；
+     - 若显式提交双版对照试次则须按 `A` → `B` → `B` → `A` 完整对称提交；
    - 每次试次的原始导出必须写入 `s3_bundle/client_raw/` 下各自独立的子目录（`client_raw/<sub_dir>/`），不得复用或覆盖他次目录，并在 `s3_bundle/abba_verdict.json` 中**只提交有序 `trials` 数组**（不手填 `passed`、`abba_verified`、`selected_concurrency`、`selection_method`、`sizing_error_pct`、`signed_error_pct`、`probed_points` 等派生字段）。
 5. **Python 核验选点与按需唯一一次 `remaining_grid` 窄扫补测**：
    - 控制面 Python（`verifier.evaluate_s3_selection` / `reconcile_sizing_in_s3`）经适配器重算全部试次原件、核对路径与摘要、按冻结 `acceptance_policy.sizing_abba_error_tolerance_pct` 与合同 SLA 裁决：

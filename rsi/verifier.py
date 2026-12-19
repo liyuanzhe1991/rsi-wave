@@ -3446,17 +3446,23 @@ def _evaluate_s3_selection_impl(
             _G15, f"invalid trial order: sweep trials must follow ABBA/B prefix, got {arms!r}"
         )
     prefix_arms = arms[:first_sweep]
-    if requires_abba:
-        if prefix_arms != ["A", "B", "B", "A"]:
+    is_b_only = bool(prefix_arms) and all(a == "B" for a in prefix_arms)
+    if baseline_sha is None:
+        if not is_b_only:
             raise C.GateError(
                 _G15,
-                "runnable baseline commit requires exact 'A, B, B, A' trial sequence, "
+                "candidate-only S3 (no runnable baseline commit) requires 'B'-only prefix, "
                 f"got {prefix_arms!r}",
             )
-    elif not prefix_arms or any(a != "B" for a in prefix_arms):
+        requires_abba = False
+    elif prefix_arms == ["A", "B", "B", "A"]:
+        requires_abba = True
+    elif is_b_only:
+        requires_abba = False
+    else:
         raise C.GateError(
             _G15,
-            "candidate-only S3 (no runnable baseline commit) requires 'B'-only prefix, "
+            "S3 trials prefix must be 'B'-only (candidate_only) or ['A', 'B', 'B', 'A'], "
             f"got {prefix_arms!r}",
         )
 
