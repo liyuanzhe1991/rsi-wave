@@ -2687,3 +2687,147 @@ def test_s3_partial_sweep_resume_and_completed_reentry_noop(tmp_path: Path) -> N
         assert sha256_file(abba_p) == abba_sha and sha256_file(man_p) == man_sha
 
     asyncio.run(_run())
+
+
+def test_resilient_daemon_y0_postrun_gate_archives_and_recovers_without_exit(
+    tmp_path: Path,
+) -> None:
+    """Controlled Y0 gate failure must hold stage at S1_PREPARE, archive raw evidence, and self-heal."""
+    h, _, _, hooks, spy = _setup(tmp_path, "resilient_y0")
+    hooks.resilient_gates = True
+    hooks.gate_backoff_s = 0.0
+    orig_formal = hooks.formal_exec_fn
+    assert orig_formal is not None
+    y0_attempts = 0
+
+    async def inject_first_y0_short_window(**kw: Any) -> Any:
+        nonlocal y0_attempts
+        res = await daemon._maybe_await(orig_formal(**kw))
+        if Path(kw["run_dir"]).name == "y0_run":
+            y0_attempts += 1
+            if y0_attempts == 1:
+                ep = Path(kw["run_dir"]) / "client_raw/profile_export_aiperf.json"
+                doc = read_json(ep)
+                doc["benchmark_duration"]["avg"] = 10.0
+                write_json(ep, doc)
+        return res
+
+    hooks.formal_exec_fn = inject_first_y0_short_window
+    # Step 1: Y0 fails G15 -> daemon does NOT crash; case stays in S1_PREPARE with archived y0_run.prev.*
+    s1_blocked = asyncio.run(
+        daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=1)
+    )
+    assert s1_blocked.final_stage == C.S1_PREPARE
+    ls1 = read_json(h.case_dir / "loop_state.json")
+    assert ls1["active_gate_block"]["present"] is True
+    assert ls1["active_gate_block"]["gate_code"] == _G15
+    assert not read_jsonl(h.case_dir / "e2e_ledger.jsonl")
+    (archived,) = h.case_dir.glob("y0_run.prev.*")
+    assert (archived / "client_raw/profile_export_aiperf.json").is_file()
+    board = read_json(h.case_dir / "board_state.json")
+    assert board["active_failure_receipt"]["present"] is True
+
+    # Step 2: Re-entry reuses accepted S1 profiler/sizing/architect, runs s1_e2e_y0_fix, settles Y0 -> S2
+    s1_recovered = asyncio.run(
+        daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=1)
+    )
+    assert s1_recovered.final_stage == C.S2_OPTIMIZE
+    ls2 = read_json(h.case_dir / "loop_state.json")
+    assert "active_gate_block" not in ls2
+    assert spy.dispatched.count("s1_profiler") == 1
+    assert spy.dispatched.count("s1_sizing") == 1
+    assert spy.dispatched.count("s1_architect") == 1
+    assert "s1_e2e_y0_fix" in spy.dispatched
+    ledger = read_jsonl(h.case_dir / "e2e_ledger.jsonl")
+    assert len(ledger) == 1 and ledger[0]["entry_type"] == "Y0_BASELINE"
+
+
+def test_resilient_daemon_g12_quarantine_blocks_stage_then_recovers_on_clean(
+    tmp_path: Path,
+) -> None:
+    h, _, _, hooks, spy = _setup(tmp_path, "resilient_g12")
+    hooks.resilient_gates = True
+    hooks.gate_backoff_s = 0.0
+    for n in _NODES:
+        h.set_node_dirty(n, health_ok=False)
+
+    out1 = asyncio.run(
+        daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=1)
+    )
+    assert out1.final_stage == C.S1_PREPARE
+    blk = read_json(h.case_dir / "loop_state.json")["active_gate_block"]
+    assert blk["gate_code"] == C.G12_POSTRUN_DEVICE_NOT_IDLE and blk["consecutive_blocks"] == 1
+    assert not spy.formal
+
+    for n in _NODES:
+        h.set_node_clean(n)
+    out2 = asyncio.run(
+        daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=1)
+    )
+    assert out2.final_stage == C.S2_OPTIMIZE
+    assert "active_gate_block" not in read_json(h.case_dir / "loop_state.json")
+    assert len(spy.formal) == 1
+
+
+def test_s2_unsealed_draft_and_followup_pixelwise_exact_self_heal(tmp_path: Path) -> None:
+    plan_turns = 0
+
+    async def agent(req, orig):
+        nonlocal plan_turns
+        res = await orig(req)
+        if req["task_id"].endswith("_architect_plan"):
+            plan_turns += 1
+            if plan_turns == 1:
+                path = Path(req["output_paths"][0])
+                plan = read_json(path)
+                plan["tasks"][0].pop("pixelwise_exact", None)
+                write_json(path, plan)
+        return res
+
+    h, _, _, hooks, _ = _setup(tmp_path, "s2_self_heal", wrap=agent)
+    assert (
+        asyncio.run(
+            daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=1)
+        ).final_stage
+        == C.S2_OPTIMIZE
+    )
+    # Append a failed session row for s1_sizing: loop_state.accepted_s1 remains authoritative!
+    sessions_p = h.case_dir / "agent_sessions.json"
+    rows = read_json(sessions_p)
+    rows.append({"task_id": "s1_sizing", "role": "sizing", "status": "ABORTED"})
+    write_json(sessions_p, rows)
+
+    # Plant unsealed interrupted draft artifacts in r1/attempt_1 before freezing
+    rdir = h.case_dir / "rounds/r1/attempt_1"
+    write_json(rdir / "wave_manifest.planned.json", {"stale": True})
+    (rdir / "module_runs/stale_task").mkdir(parents=True, exist_ok=True)
+    (rdir / "module_runs/stale_task/note.txt").write_text("interrupted\n")
+
+    out = asyncio.run(
+        daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=1)
+    )
+    assert out.final_stage == C.S3_INTEGRATE
+    assert plan_turns == 2
+    (draft_arch,) = rdir.glob("unsealed_s2.prev.*")
+    assert (draft_arch / "wave_manifest.planned.json").is_file()
+    assert (draft_arch / "module_runs/stale_task/note.txt").is_file()
+
+
+def test_verify_effective_pool_config_ignores_freeform_engine_log_braces(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    elog = run_dir / "engine_logs"
+    elog.mkdir(parents=True)
+    (elog / "sglang.log").write_text(
+        '2026-12-19 08:00:01 INFO DraftMTP sub-config: {"tp": 1, "ep": 8}\n'
+        '2026-12-19 08:00:02 INFO Health ready {"status": "ok"}\n',
+        encoding="utf-8",
+    )
+    write_json(elog / "cleanup_receipt.xyz.json", {"tp": 1})
+    assert daemon.V.verify_effective_pool_config(run_dir, locked_pool={"tp": 8, "dp": 2}) == []
+
+    (elog / "startup.jsonl").write_text(
+        json.dumps({"event": "engine_boot", "pool_config": {"tp": 4, "dp": 2}}) + "\n",
+        encoding="utf-8",
+    )
+    errs = daemon.V.verify_effective_pool_config(run_dir, locked_pool={"tp": 8, "dp": 2})
+    assert errs and any("pool_config" in e for e in errs)

@@ -740,8 +740,8 @@ def _verify_profiler_deliverable(
 
 
 def node_leases(case_dir: Path) -> dict[str, dict[str, str]]:
-    """Before the first claim there is no lease file."""
-    return load_node_leases(case_dir) if (case_dir / "node_leases.json").exists() else {}
+    """Single-source lease table accessor (empty before the first claim)."""
+    return load_node_leases(case_dir)
 
 
 def claim_node_leases(case_dir: Path, task_id: str, run_tag: str, nodes: Sequence[str]) -> None:

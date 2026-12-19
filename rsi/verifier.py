@@ -1522,19 +1522,34 @@ def verify_effective_pool_config(
     elog = rp / "engine_logs"
     if elog.is_dir():
         for lf in sorted(elog.rglob("*")):
-            if not lf.is_file() or lf.name.lower() in _FORBIDDEN_EV:
+            lfn = lf.name.lower()
+            if (
+                not lf.is_file()
+                or lfn in _FORBIDDEN_EV
+                or lfn == "exec_receipt.json"
+                or lfn.startswith(("exec_receipt.json.", "cleanup_receipt.", "tunnel_"))
+            ):
                 continue
             if lf.suffix.lower() not in (_TEXT_EXT | {".json", ".jsonl"}):
                 continue
             rel = lf.relative_to(rp).as_posix()
             for line in _read_text(lf).splitlines():
                 s = line.strip()
-                if (b0 := s.find("{")) >= 0 and (b1 := s.rfind("}")) > b0:
-                    with contextlib.suppress(json.JSONDecodeError):
-                        if isinstance(
-                            parsed := json.loads(s[b0 : b1 + 1]), dict
-                        ) and _check_pool_dict(rel, parsed, locked_norm, extra_keys, v):
-                            break
+                if not (s.startswith("{") and s.endswith("}")):
+                    continue
+                with contextlib.suppress(json.JSONDecodeError):
+                    if not isinstance(parsed := json.loads(s), dict):
+                        continue
+                hit = False
+                for pk in ("pool_config", "effective_pool_config", "observed_pool_config"):
+                    if (
+                        isinstance(sub_pc := parsed.get(pk), Mapping)
+                        and sub_pc
+                        and _check_pool_dict(rel, {pk: sub_pc}, locked_norm, extra_keys, v)
+                    ):
+                        hit = True
+                if hit:
+                    break
 
     return v
 
