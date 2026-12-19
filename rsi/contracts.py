@@ -623,7 +623,11 @@ DELIVERABLE_SCHEMAS: dict[str, dict[str, Any]] = {
             "status": "str ('PASS'|'FAIL')",
             "pixelwise_exact": "bool",
             "activation_verified": "bool",
-            "activation_proof": "dict (proof_type, locator, expected_predicate, forbidden_fallbacks)",
+            "activation_proof": (
+                "dict (proof_type ['metric_counter'|'log_marker'|'profiler_symbol'], "
+                "locator ['<marker>'|'regex:<pat>'|'<rel_file>::<marker>'], "
+                "expected_predicate ['> 0'|'>= N'|'== true'|'present'], forbidden_fallbacks: list[str])"
+            ),
             "performance_summary": (
                 "dict (non-empty measured metrics, e.g. concurrency, measured_tok_s_per_unit; "
                 "required for performance claims and profiler measurements)"

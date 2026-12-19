@@ -2715,11 +2715,20 @@ async def run_s2_wave(
                     _base_commit(cand, ls, spec)
                 except C.GateError as exc:
                     return [exc.detail]
-                return [
-                    f"Worker {tid!r} requires boolean pixelwise_exact"
-                    for tid, t in resolved.items()
-                    if t["role"] == C.ROLE_WORKER and not isinstance(t.get("pixelwise_exact"), bool)
-                ]
+                errs: list[str] = []
+                for tid, t in resolved.items():
+                    if t["role"] != C.ROLE_WORKER:
+                        continue
+                    if not isinstance(t.get("pixelwise_exact"), bool):
+                        errs.append(f"Worker {tid!r} requires boolean pixelwise_exact")
+                    ap = t.get("activation_proof")
+                    if ap is not None and not V.is_machine_activation_proof(ap):
+                        errs.append(
+                            f"Worker {tid!r} activation_proof must use machine-evaluable locator "
+                            "(marker, regex:<pat>, or <rel_file>::<marker>) and operator predicate "
+                            "(e.g. '> 0', '>= 1', '== true', 'present'), not freeform prose"
+                        )
+                return errs
 
             at_p = f"{pfx}_architect_plan"
             ares = await ctx.run(

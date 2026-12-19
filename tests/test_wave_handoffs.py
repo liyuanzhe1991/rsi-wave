@@ -2831,3 +2831,90 @@ def test_verify_effective_pool_config_ignores_freeform_engine_log_braces(tmp_pat
     )
     errs = daemon.V.verify_effective_pool_config(run_dir, locked_pool={"tp": 8, "dp": 2})
     assert errs and any("pool_config" in e for e in errs)
+
+
+def test_prose_manifest_activation_proof_enforces_fallbacks_and_relocated_s3_logs(
+    tmp_path: Path,
+) -> None:
+    """Legacy prose manifest proof merges forbidden_fallbacks with worker machine proof; new plans self-heal."""
+    plan_turns = 0
+
+    async def agent(req, orig):
+        nonlocal plan_turns
+        res = await orig(req)
+        if req["task_id"].endswith("_architect_plan"):
+            plan_turns += 1
+            if plan_turns == 1:
+                path = Path(req["output_paths"][0])
+                plan = read_json(path)
+                plan["tasks"][0]["activation_proof"] = {
+                    "proof_type": "log_marker",
+                    "locator": "engine_logs/sglang_*.log",
+                    "expected_predicate": "Startup log contains replication=per_node on 16 GPUs",
+                    "forbidden_fallbacks": ["EngramConfig(placement='gpu'"],
+                }
+                write_json(path, plan)
+        return res
+
+    h, _, _, hooks, _ = _setup(tmp_path, "prose_proof", wrap=agent)
+    out = asyncio.run(
+        daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=2)
+    )
+    assert out.final_stage == C.S3_INTEGRATE and plan_turns == 2
+
+    # Direct verifier check on an already-frozen legacy prose manifest + worker machine proof + S3 relocation
+    att = tmp_path / "legacy_att"
+    mr = att / "module_runs/w2"
+    (mr / "engine_logs").mkdir(parents=True)
+    (mr / "engine_logs/node0_gpu108.log").write_text(
+        "replication=per_node\n" * 16, encoding="utf-8"
+    )
+    write_json(
+        att / "wave_manifest.json",
+        {
+            "tasks": [
+                {
+                    "task_id": "w2",
+                    "role": "worker",
+                    "activation_proof": {
+                        "proof_type": "log_marker",
+                        "locator": "engine_logs/sglang_*.log",
+                        "expected_predicate": "Startup log contains replication=per_node",
+                        "forbidden_fallbacks": ["EngramConfig(placement='gpu'"],
+                    },
+                }
+            ]
+        },
+    )
+    write_json(
+        mr / "worker_result.json",
+        {
+            "task_id": "w2",
+            "activation_proof": {
+                "proof_type": "log_marker",
+                "locator": "engine_logs/node0_gpu108.log::replication=per_node",
+                "expected_predicate": ">= 16",
+                "forbidden_fallbacks": [],
+            },
+        },
+    )
+    assert daemon.V.verify_activation_proof(mr).activated is True
+
+    # S3 integrated bundle uses a different log filename, still finds the marker and blocks manifest fallbacks
+    s3_b = att / "s3_bundle"
+    (s3_b / "engine_logs").mkdir(parents=True)
+    (s3_b / "engine_logs/merged_d16.log").write_text(
+        "replication=per_node\n" * 16, encoding="utf-8"
+    )
+    viols: list[str] = []
+    assert daemon.V._verify_s3_activation_proofs(
+        s3_b, {}, {}, read_json(att / "wave_manifest.json"), ["w2"], viols
+    )
+    assert not viols
+    (s3_b / "engine_logs/merged_d16.log").write_text(
+        "replication=per_node\n" * 16 + "EngramConfig(placement='gpu'\n", encoding="utf-8"
+    )
+    assert not daemon.V._verify_s3_activation_proofs(
+        s3_b, {}, {}, read_json(att / "wave_manifest.json"), ["w2"], viols
+    )
+    assert any("EngramConfig" in x for x in viols)

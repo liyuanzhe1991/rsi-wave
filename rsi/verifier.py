@@ -305,6 +305,89 @@ def _is_allowed_ev(path: Path, run_dir: Path) -> bool:
     return False
 
 
+def is_machine_predicate(predicate: Any) -> bool:
+    """Return True iff `predicate` uses the deterministic operator grammar evaluated by `_eval_pred`."""
+    if not isinstance(predicate, str) or not predicate.strip():
+        return False
+    parts = [
+        p.strip() for p in re.split(r"\s+(?:and|&&)\s+", predicate.strip(), flags=_IC) if p.strip()
+    ]
+    if not parts:
+        return False
+    for s in parts:
+        if s.lower() in {
+            "exists",
+            "present",
+            "true",
+            "nonempty",
+            "matched",
+            "false",
+            "absent",
+            "zero",
+        }:
+            continue
+        m = re.match(r"^(?:[A-Za-z_][A-Za-z0-9_.:-]*\s*)?(>=|<=|==|!=|>|<)\s*(.+)$", s)
+        if not m:
+            return False
+        op, rhs = m.group(1), m.group(2).strip()
+        if rhs.lower() in {"true", "false"}:
+            if op not in {"==", "!="}:
+                return False
+            continue
+        try:
+            float(rhs)
+        except ValueError:
+            if op not in {"==", "!="} or len(rhs.split()) > 4:
+                return False
+    return True
+
+
+def is_machine_activation_proof(pspec: Any) -> bool:
+    if not isinstance(pspec, Mapping):
+        return False
+    ptype, loc = pspec.get("proof_type"), pspec.get("locator")
+    pred, fbs = pspec.get("expected_predicate"), pspec.get("forbidden_fallbacks")
+    if (
+        ptype not in _PROOF_TYPES
+        or not isinstance(loc, str)
+        or not (ls := loc.strip())
+        or not is_machine_predicate(pred)
+        or not isinstance(fbs, list)
+        or not all(isinstance(x, str) for x in fbs)
+    ):
+        return False
+    if "::" in ls:
+        tf_s, key = (x.strip() for x in ls.split("::", 1))
+        return bool(tf_s and key)
+    # A bare wildcard path without `::marker` locates files, not a counter or marker symbol.
+    return not ("*" in ls and ("/" in ls or ls.endswith(tuple(_TEXT_EXT - {""}))))
+
+
+def _merge_activation_proof(manifest_spec: Any, worker_spec: Any) -> dict[str, Any] | None:
+    """Enforce manifest `forbidden_fallbacks` while falling back to worker's machine locator when manifest used prose."""
+    m_ok = isinstance(manifest_spec, Mapping)
+    w_ok = isinstance(worker_spec, Mapping)
+    if m_ok and is_machine_activation_proof(manifest_spec):
+        base = dict(manifest_spec)
+    elif w_ok and is_machine_activation_proof(worker_spec):
+        base = dict(worker_spec)
+    elif m_ok:
+        base = dict(manifest_spec)
+    elif w_ok:
+        base = dict(worker_spec)
+    else:
+        return None
+    fbs: list[str] = []
+    for src in (manifest_spec, worker_spec):
+        if isinstance(src, Mapping) and isinstance(raw := src.get("forbidden_fallbacks"), list):
+            for item in raw:
+                if isinstance(item, str) and item not in fbs:
+                    fbs.append(item)
+    if fbs or isinstance(base.get("forbidden_fallbacks"), list):
+        base["forbidden_fallbacks"] = fbs
+    return base
+
+
 def _eval_pred(obs: Any, predicate: str) -> bool:
     if obs is None:
         return False
@@ -492,7 +575,10 @@ def check_forbidden_fallbacks_only(
 
 
 def verify_activation_proof(
-    run_dir: Path | dict[str, Any], proof_spec: dict[str, Any] | None = None
+    run_dir: Path | dict[str, Any],
+    proof_spec: dict[str, Any] | None = None,
+    *,
+    allow_bundle_relocation: bool = False,
 ) -> C.ActivationProofResult:
     """Verify `{proof_type, locator, expected_predicate, forbidden_fallbacks}` against evidence."""
     if isinstance(run_dir, dict) and proof_spec is None:
@@ -513,13 +599,13 @@ def verify_activation_proof(
         return _act(ok, hits, mfb, None if ok else "Activation unmet or fallback hit")
     rp = Path(run_dir)
     if proof_spec is None:
-        if (wm_t := _load_wave_task(rp)) and wm_t.get("activation_proof") is not None:
-            proof_spec = wm_t["activation_proof"]
-        else:
-            wr, err = _load_obj(rp / "worker_result.json")
-            if err is not None or wr is None:
-                return _act(False, rsn=f"Missing proof_spec & worker_result.json: {err}")
-            proof_spec = wr.get("activation_proof")
+        wm_t = _load_wave_task(rp)
+        wr, err = _load_obj(rp / "worker_result.json")
+        wm_ps = wm_t.get("activation_proof") if isinstance(wm_t, dict) else None
+        wr_ps = wr.get("activation_proof") if isinstance(wr, dict) else None
+        proof_spec = _merge_activation_proof(wm_ps, wr_ps)
+        if proof_spec is None and err is not None:
+            return _act(False, rsn=f"Missing proof_spec & worker_result.json: {err}")
     if not isinstance(proof_spec, dict):
         return _act(False, rsn="activation_proof must be a JSON object")
     ptype, loc = proof_spec.get("proof_type"), proof_spec.get("locator")
@@ -537,14 +623,25 @@ def verify_activation_proof(
     rjsons = [d for jf in jfiles for d, e in [_load_obj(jf)] if e is None and d is not None]
     tblobs = [_read_text(tf) for tf in tfiles]
     mfb = _scan_forbidden_fallbacks(fbs, rjsons, tblobs)
-    tfile, key = (None, loc.strip())
+    tfile, matched_files, key = None, [], loc.strip()
     if "::" in loc:
         tf_s, key = (x.strip() for x in loc.split("::", 1))
-        tfile = rp / tf_s
+        if "*" in tf_s or "?" in tf_s:
+            matched_files = [
+                p for p in sorted(rp.glob(tf_s)) if p.is_file() and _is_allowed_ev(p, rp)
+            ]
+        else:
+            cand_f = rp / tf_s
+            if (cand_f.is_file() and _is_allowed_ev(cand_f, rp)) or not allow_bundle_relocation:
+                tfile = cand_f
     obs: Any = None
     if ptype == "log_marker":
-        ok_t = tfile is not None and tfile.is_file() and _is_allowed_ev(tfile, rp)
-        blobs = ([_read_text(tfile)] if ok_t else []) if tfile is not None else tblobs
+        if matched_files:
+            blobs = [_read_text(p) for p in matched_files]
+        elif tfile is not None:
+            blobs = [_read_text(tfile)] if (tfile.is_file() and _is_allowed_ev(tfile, rp)) else []
+        else:
+            blobs = tblobs
         pat = re.compile(key[6:]) if key.startswith("regex:") else None
         obs = sum(len(pat.findall(b)) if pat else b.count(key) for b in blobs)
     elif ptype == "profiler_symbol":
@@ -2391,8 +2488,10 @@ def _verify_module_bench(
         runtime_sources=runtime_deployment(rp, v),
         violations=v,
     )
-    has_wm = isinstance(wm_t, dict) and wm_t.get("activation_proof") is not None
-    pspec = wm_t["activation_proof"] if has_wm else wr.get("activation_proof")
+    pspec = _merge_activation_proof(
+        wm_t.get("activation_proof") if isinstance(wm_t, dict) else None,
+        wr.get("activation_proof"),
+    )
     if not (ares := verify_activation_proof(rp, pspec)).activated:
         act_ok, gate = False, gate or _G13
         v.append(ares.reason or "activation_proof unmet")
@@ -3995,10 +4094,10 @@ def _verify_s3_activation_proofs(
     merged_ids: Iterable[str],
     v: list[str],
 ) -> bool:
-    proofs: list[dict[str, Any]] = []
+    proofs: list[tuple[dict[str, Any], bool]] = []
     seen_p: set[str] = set()
 
-    def _add_p(src: Any) -> None:
+    def _add_p(src: Any, *, relocated: bool = False) -> None:
         if isinstance(src, Mapping):
             pl = src.get("activation_proofs")
             for ps in [src.get("activation_proof"), *(pl if isinstance(pl, list) else ())]:
@@ -4006,19 +4105,24 @@ def _verify_s3_activation_proofs(
                     k = json.dumps(ps, sort_keys=True, ensure_ascii=False)
                     if k not in seen_p:
                         seen_p.add(k)
-                        proofs.append(ps)
+                        proofs.append((ps, relocated))
 
     _add_p(hm)
     _add_p(abba)
     wt_map = _task_map(wm)
     for tid in merged_ids:
         wr_m, werr_m = _load_obj(rp.parent / "module_runs" / tid / "worker_result.json")
-        if werr_m is None:
-            _add_p(wr_m)
-        _add_p(wt_map.get(tid))
+        wm_ps = (wt_map.get(tid) or {}).get("activation_proof")
+        wr_ps = (
+            wr_m.get("activation_proof") if (werr_m is None and isinstance(wr_m, dict)) else None
+        )
+        if merged_ps := _merge_activation_proof(wm_ps, wr_ps):
+            _add_p({"activation_proof": merged_ps}, relocated=True)
     act_ok = True
-    for pspec in proofs:
-        if not (ares := verify_activation_proof(rp, pspec)).activated:
+    for pspec, relocated in proofs:
+        if not (
+            ares := verify_activation_proof(rp, pspec, allow_bundle_relocation=relocated)
+        ).activated:
             act_ok = False
             v.append(ares.reason or "s3 activation_proof unmet")
     return act_ok

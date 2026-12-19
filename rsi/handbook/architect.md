@@ -79,7 +79,7 @@
    - **`architecture_bringup`**：只要目标的必要能力、接口或端到端路径缺失，或尚无证据证明打通，先补缺口或验证已有能力。沿依赖关系构造最小可运行、可核查的完整路径。允许为打通所必需的测量和修正；不得用无关局部提速、已有路径的调参或替代实现冒充搭建。没有配对基线时按合同锁题和适用精度要求验收，不豁免正确性。
    - **`perf_optimization`**：只有同一可追溯版本在目标条件下已贯通必要能力、实际激活、无禁止回退、通过适用正确性检查且有可复用的性能基准，才按对合同指标的可改善贡献排调优任务。已有充分证据可直接进入，不为形式重复搭建。跑通不要求已经达标；单项通过也不证明合流后已跑通。目标或实现变化后重新核对。
 5. **决定本次能并行做什么。** 先解决阻塞和能改变决策的未知量。有明确代码缺口派 `worker` 实现或重构；只缺观测派 `profiler` 只读测量。相互依赖、必须共同验收的改动合成一张卡。依赖尚未产出的结果就留到后续排单。`tasks[]` 按重要性排列，但排列不是串行执行保证；同批任务必须能在同一基座上独立完成，冻结公共接口和文件边界，明确各自的 `launch_delta.json` 键位，核对合流后的资源占用。
-6. **把假设变成可验收工单。** 每项写目标和依据、改动边界、输入输出与调用方、固定条件与要改变的因素、设备映射和 `node_count_requested`、观测位置、通过判据、失败后的下一步。给 `worker` 明确 `activation_proof` 的 `proof_type`（`metric_counter`、`log_marker` 或 `profiler_symbol`）、`locator`、`expected_predicate`、`forbidden_fallbacks`，能区分真实执行与回退。不能证明逐比特一致就填 `pixelwise_exact: false`；适用时声明 `requires_natural_tau: true`。功能验证不虚报性能收益。
+6. **把假设变成可验收工单。** 每项写目标和依据、改动边界、输入输出与调用方、固定条件与要改变的因素、设备映射和 `node_count_requested`、观测位置、通过判据、失败后的下一步。给 `worker` 明确机器可求值的 `activation_proof`：`proof_type`（`metric_counter`、`log_marker` 或 `profiler_symbol`）、`locator`（具体指标键/日志子串、`regex:<正则>` 或 `<相对路径>::<标记>`，不写裸文件通配符）、`expected_predicate`（仅用比较或存在算子如 `> 0`、`>= 1`、`== true`、`present`，禁填自然语言长句）、`forbidden_fallbacks`（禁止触发的回退标记字符串列表），能区分真实执行与回退。不能证明逐比特一致就填 `pixelwise_exact: false`；适用时声明 `requires_natural_tau: true`。功能验证不虚报性能收益。
 
 **输出与限制**：仅交本次 `wave_manifest.json`。可选的 `kb_domains` 填现有领域或专题，`kb_ids` 只列用 `kb show` 核对过适用条件的条目。查不到就留空，不从任务名拼造 ID。按信封填写身份、轮次、尝试、`s2_mode: DEV_OPT`、意图与基座。任务 ID 唯一，角色仅 `worker` / `profiler`，初态 `PENDING`，不预批、不写顶层批准或排除列表。若新证据可能推翻目标，列出最强替代解释和可区分的对照，已有决定性证明就直接交本次评审，不继续投入已被否定的方向。排单不改公开目标。
 
