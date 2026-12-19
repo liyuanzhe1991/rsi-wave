@@ -397,9 +397,11 @@ def _verified_recon(
     session = _completed_session(cdir, "s1_profiler")
     if session is None:
         return None
-    # Revalidate the design against its dispatch, not today's quarantine list.
-    if design_spec is not None and hardware.recon_errors(
-        recon, design_spec, cdir, session.get("nodes")
+    # A negative inventory governs the current handoff, but cannot serve as
+    # a reusable design input: only a fresh profiler dispatch can clear it.
+    if design_spec is not None and (
+        hardware.recon_errors(recon, design_spec, cdir, session.get("nodes"))
+        or not any(map(WS.node_healthy, recon["nodes"]))
     ):
         return None
     return recon
@@ -1326,7 +1328,8 @@ async def _default_formal_script_runner(
     eff_fenv.setdefault("RSI_EFFECTIVE_CONFIG_FILE", str(eff_f))
     penv = {**os.environ, **eff_fenv}
     timeout_s = _formal_script_timeout_s(spec)
-    decl_un = V.deployment_nodes(manifest)
+    decl_src = V.formal_deployment_spec(manifest)
+    decl_un = V.deployment_nodes(lop_d, decl_src)
     meta: dict[str, Any] = {"run_id": run_id, "case_id": case_dir.name, "commit_c": commit_c}
     meta |= {"commit_sha": commit_c, "leased_nodes": nodes}
     if physical_device_count is not None:
@@ -1345,7 +1348,7 @@ async def _default_formal_script_runner(
     rt_v.extend(V.verify_effective_pool_config(run_dir, lop_d, deployment=deployment))
     rt_pdc = V.resolve_used_device_count(
         spec,
-        manifest,
+        decl_src,
         allowed_nodes=nodes,
         runtime_sources=deployment,
         violations=rt_v,
@@ -1471,7 +1474,13 @@ async def _execute_six_step_formal_run(
         case_dir, spec, loop_state, rroot, hooks, elog, seal_root
     )
     available = _available_nodes(_nodes(spec, _verified_recon(case_dir, seal_root)), loop_state)
-    anodes = V.deployment_nodes(man) or available
+    decl_src = V.formal_deployment_spec(man)
+    lop_d = (
+        man.get("locked_operating_point")
+        if isinstance(man.get("locked_operating_point"), dict)
+        else {}
+    )
+    anodes = V.deployment_nodes(lop_d, decl_src) or available
     if q_hit := sorted(q_set.intersection(anodes)):
         raise C.GateError(
             _G12,
@@ -1479,7 +1488,7 @@ async def _execute_six_step_formal_run(
             data={"quarantined_nodes": q_hit},
         )
     pdc_v: list[str] = []
-    pdc = V.resolve_used_device_count(spec, man, allowed_nodes=available, violations=pdc_v)
+    pdc = V.resolve_used_device_count(spec, decl_src, allowed_nodes=available, violations=pdc_v)
     if selection is not None and pdc != selection.physical_device_count:
         pdc_v.append(f"Formal device count {pdc} != S3 selection {selection.physical_device_count}")
     if pdc_v:
@@ -2865,8 +2874,15 @@ async def run_s3_integrate_and_select(
     s3_raw.mkdir(parents=True, exist_ok=True)
     eng_repo, base_c = _resolve_engine_repo(spec, cdir, hooks), _base_commit(wm, ls, spec)
     merge_id = f"{pfx}_s3_merge"
-    existing_wt = paths.task_worktree(cdir, merge_id)
-    s3_wt: Path | None = existing_wt if existing_wt.is_dir() else None
+    rec_wt = frozen.get("s3_merge_worktree")
+    existing_wt = (
+        (cdir / rec_wt)
+        if isinstance(rec_wt, str) and rec_wt
+        else paths.task_worktree(cdir, merge_id)
+    )
+    s3_wt: Path | None = (
+        existing_wt if existing_wt.is_dir() and not existing_wt.is_symlink() else None
+    )
     ctx = _Ctx(
         cdir, rroot, sroot, hooks, C.S3_INTEGRATE, ls, s3_wt, elog=s3_log, raw=s3_raw, spec=spec
     )
@@ -2919,11 +2935,19 @@ async def run_s3_integrate_and_select(
             if eb and _has_sha(eng_repo, eb):
                 s3_wt = WS.prepare_task_worktree(cdir, eng_repo, task_id=merge_id, base_commit=eb)
                 ctx.wt = s3_wt
+                _update_frozen_attempt(
+                    ls, round_id, attempt_id, s3_merge_worktree=s3_wt.relative_to(cdir).as_posix()
+                )
         m_in = [sp, cdir / "loop_state.json", wm_p, *_accuracy_inputs(cdir)]
         for tid in app_ids:
             module = rdir / "module_runs" / tid
             m_in.extend([module / "worker_result.json", module / "launch_delta.json"])
-            worktree = paths.task_worktree(cdir, tid)
+            wt_rel = SS.module_outcome(frozen, tid).get("worktree")
+            worktree = (
+                (cdir / wt_rel)
+                if isinstance(wt_rel, str) and wt_rel
+                else paths.task_worktree(cdir, tid)
+            )
             if worktree.is_dir() and not worktree.is_symlink():
                 m_in.append(worktree)
         mres = await ctx.run(
@@ -3122,12 +3146,22 @@ async def run_s3_integrate_and_select(
         return await _fail(_G15, rec["reason"], "ABBA_FAIL")
 
     sel_c, sel_pool = int(rec["selected_concurrency"]), dict(rec["selected_pool_config"])
+    sel_nodes = list(rec.get("selected_nodes") or ())
+    sel_pdc = int(rec["selected_physical_device_count"])
     lop = dict(man.get("locked_operating_point") or {}) | {
         "candidate_concurrency": sel_c,
         "concurrency": sel_c,
         "selection_method": str(rec["selection_method"]),
         "pool_config": sel_pool,
     }
+    if sel_nodes:
+        lop["nodes"] = sel_nodes
+        if sel_pdc < len(sel_nodes) * (C.devices_per_node(spec) or 1):
+            lop["used_gpus"] = sel_pdc
+        else:
+            lop.pop("used_gpus", None)
+    else:
+        lop.pop("nodes", None)
     for k in ("split_config", "topology"):
         if k in sel_pool:
             lop[k] = sel_pool[k]
@@ -3313,7 +3347,12 @@ async def run_formal_bench(
         s4_r / "client_raw",
         s4_log,
     ]
-    merge_wt = paths.task_worktree(cdir, f"{paths.attempt_key(round_id, attempt_id)}_s3_merge")
+    rec_wt = frozen.get("s3_merge_worktree")
+    merge_wt = (
+        (cdir / rec_wt)
+        if isinstance(rec_wt, str) and rec_wt
+        else paths.task_worktree(cdir, f"{paths.attempt_key(round_id, attempt_id)}_s3_merge")
+    )
     for path in (merge_wt, s4_r / "effective_config.json"):
         if path.exists() and not path.is_symlink():
             aud_in.append(path)

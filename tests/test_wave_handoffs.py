@@ -881,6 +881,93 @@ def test_s1_profiler_repairs_the_dispatched_inventory_before_two_node_wave(tmp_p
     assert len(spy.formal) == 1 and not WS.node_leases(h.case_dir)
 
 
+def test_s1_managed_measurement_survives_real_lease_cleanup(tmp_path):
+    h = FakeClusterHarness(tmp_path, node_ids=_NODES)
+    seed = h.build_seed_spec_file()
+    devices = [{"device_index": i, "mem_used_mib": 0} for i in range(h.devices_per_node)]
+    probe = f"echo '{json.dumps(devices)}'"
+    cluster = {"device_probe_cmd": probe, "active_probe_cmd": "echo false"}
+    write_json(seed, read_json(seed) | {"cluster": cluster})
+    daemon.run_s0_freeze(h.case_dir, seed, h.seal_root)
+    hooks = h.make_daemon_hooks()
+    hooks.cluster_exec_fn = None
+    original = hooks.backend_runner
+    evidence = {}
+
+    async def run(req):
+        result = await original(req)
+        if req["task_id"] == "s1_profiler":
+            logs = Path(req["env"][C.ENV_ENGINE_LOG_DIR])
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable,
+                mce.__file__,
+                "--cmd",
+                "echo memory_gb_s=800",
+                "--idle-probe-cmd",
+                probe,
+                "--active-probe-cmd",
+                "echo false",
+                env=os.environ | req["env"],
+            )
+            assert await proc.wait() == 0
+            files = [logs / "exec_receipt.json", *logs.glob("*.stdout.log")]
+            assert len(files) == 1 + len(_NODES)
+            evidence.update({p.relative_to(h.case_dir).as_posix(): sha256_file(p) for p in files})
+            path = h.case_dir / "cluster_model_recon.json"
+            report = read_json(path)
+            report["new_measurements"]["local_probe"]["evidence"] = evidence
+            write_json(path, report)
+        return result
+
+    hooks.backend_runner = run
+    root = Path(mce.__file__).resolve().parents[1]
+    step = daemon.run_case_daemon(h.case_dir, root, h.seal_root, hooks=hooks, max_steps=2)
+    assert asyncio.run(step).final_stage == C.S3_INTEGRATE
+    assert all(sha256_file(h.case_dir / name) == sha for name, sha in evidence.items())
+    assert read_json(h.case_dir / "loop_state.json")["y0_status"] == C.Y0_READY
+    assert [i.task_id for i in h.invocations].count("s1_profiler") == 1
+    assert len(h.s4_formal_runs) == 1 and not WS.node_leases(h.case_dir)
+
+
+def test_s1_rechecks_unusable_inventory_after_repair(tmp_path, monkeypatch):
+    async def run(req, orig):
+        result = await orig(req)
+        if req["task_id"] == "s1_profiler":
+            path = h.case_dir / "cluster_model_recon.json"
+            report = read_json(path)
+            for n in report["nodes"]:
+                n["healthy"] = repaired and n["node_id"] == _NODES[0]
+            write_json(path, report)
+        return result
+
+    def advance():
+        step = daemon.run_case_daemon(
+            h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=1
+        )
+        return asyncio.run(step).final_stage
+
+    h, _, _, hooks, spy = _setup(tmp_path, "repair", wrap=run)
+    monkeypatch.setenv("RSI_REPO_ROOT", str(h.repo_root))
+    monkeypatch.setenv("RSI_SEAL_ROOT", str(h.seal_root))
+    monkeypatch.delenv(C.ENV_ROLE, raising=False)
+    repaired = False
+    for n in _NODES:
+        h.set_node_dirty(n, health_ok=False)
+    for attempt in (1, 2):
+        with pytest.raises(C.GateError) as err:
+            advance()
+        assert err.value.gate_code == C.G12_POSTRUN_DEVICE_NOT_IDLE
+        assert not spy.formal and spy.dispatched.count("s1_profiler") == attempt
+        assert cli.main(["stop", "--case", h.case_id, "--reason", "repair"]) == 0
+        for n in _NODES:
+            h.set_node_clean(n)  # Idle does not mean that Profiler approves the node.
+        assert cli.main(["resume", "--case", h.case_id]) == 0
+    repaired = True
+    assert advance() == C.S2_OPTIMIZE
+    assert [nodes for _, nodes, _ in spy.formal] == [[_NODES[0]]]
+    assert not WS.node_leases(h.case_dir)
+
+
 def test_s1_profiler_retries_invalid_delivery_in_one_dispatch(tmp_path: Path) -> None:
     attempts = []
 
@@ -1268,6 +1355,77 @@ def test_s3_each_measurement_uses_its_own_grant(tmp_path, fault):
         ).ok
 
 
+@pytest.mark.parametrize(
+    "winner, trial_nodes, recover, omit_man_nodes",
+    [
+        (20, False, False, False),
+        (20, False, True, False),
+        (20, False, True, True),
+        (16, False, True, False),
+        (16, True, True, False),
+    ],
+)
+def test_s3_selected_deployment_carries_into_formal_s4(
+    tmp_path: Path, winner: int, trial_nodes: bool, recover: bool, omit_man_nodes: bool
+) -> None:
+    plan = copy.deepcopy(_SWEEP_PLAN)
+    plan[0]["pool_config"] = {"tp": 8}
+    if winner == 16:
+        plan[0]["abba_b_trials"] = [120.0, 120.0]
+        plan[0]["sweep_points"] = [
+            {"concurrency": 12, "tok_s_per_unit": 95.0, "sla_met": True},
+            {"concurrency": 20, "tok_s_per_unit": 100.0, "sla_met": True},
+        ]
+
+    async def run(req, orig):
+        result = await orig(req)
+        tid = req["task_id"]
+        if tid.endswith("_s3_merge") and not omit_man_nodes:
+            path = bundle / "handoff_manifest.json"
+            write_json(path, read_json(path) | {"nodes": list(_NODES)})
+        elif tid.endswith("_s3_abba"):
+            h.set_node_dirty("node-02", persist_after_cleanup=True)
+        elif tid.endswith("_s3_narrow_sweep"):
+            assert req["env"][C.ENV_ALLOWED_NODES] == "node-01"
+            doc = read_json(verdict)
+            for trial in doc["trials"]:
+                if trial["arm"] == "sweep":
+                    if trial_nodes:
+                        trial["nodes"] = ["node-01"]
+                    elif not omit_man_nodes:
+                        raw = bundle / trial["client_raw_dir"]
+                        write_json(
+                            raw / "effective_config.json",
+                            {
+                                "nodes": ["node-01"],
+                                "used_gpus": 8,
+                                "pool_config": trial["pool_config"],
+                            },
+                        )
+            write_json(verdict, doc)
+        return result
+
+    cid = f"s3_s4_{winner}_{int(trial_nodes)}_{int(recover)}_{int(omit_man_nodes)}"
+    h, _, _, hooks, spy = _setup(tmp_path, cid, plan=plan, wrap=run)
+    attempt = h.case_dir / "rounds/r1/attempt_1"
+    bundle = attempt / "s3_bundle"
+    verdict = bundle / "abba_verdict.json"
+    kw = {"hooks": hooks, "seal_root": h.seal_root, "repo_root": h.repo_root}
+    res_s3 = asyncio.run(daemon.run_case_daemon(h.case_dir, max_steps=3, **kw))
+    assert res_s3.final_stage == C.S4_FORMAL
+    if recover:
+        h.set_node_clean("node-02")
+    res_s4 = asyncio.run(daemon.run_case_daemon(h.case_dir, max_steps=1, **kw))
+    assert res_s4.final_stage == C.S2_OPTIMIZE and not _leases(h.case_dir)
+    exp_nodes = list(_NODES) if winner == 16 else ["node-01"]
+    exp_gpus = 16 if winner == 16 else 8
+    assert spy.formal[-1][1] == exp_nodes
+    ledger = read_jsonl(h.case_dir / "e2e_ledger.jsonl")
+    assert len(ledger) == 2 and ledger[-1]["entry_type"] == "S4_FORMAL_PASS"
+    assert ledger[-1]["physical_device_count"] == exp_gpus
+    assert h.s4_formal_runs[-1]["concurrency"] == winner
+
+
 def test_s4_retry_only_before_client_invocation(tmp_path: Path) -> None:
     h, _, _, hooks, spy = _setup(tmp_path, "retry")
     clean = hooks.cluster_exec_fn
@@ -1423,6 +1581,162 @@ def test_s2_worker_repairs_only_missing_official_evidence(tmp_path: Path, missin
     assert spy.dispatched.count(tid) == 2
     assert result.final_stage == C.S3_INTEGRATE
     assert len(spy.formal) == 1 and not _leases(h.case_dir)
+
+
+@pytest.mark.parametrize("mode", ["fix_report", "stale_export", "no_export_commit"])
+def test_s2_worker_cannot_claim_old_measurement_from_new_head(tmp_path: Path, mode: str) -> None:
+    tid = "r1_a1_t01"
+    measured = None
+    commits = []
+
+    async def run(req, orig):
+        nonlocal measured
+        if req["task_id"].endswith("_architect_plan"):
+            result = await orig(req)
+            plan = read_json(manifest)
+            plan["tasks"].append(dict(plan["tasks"][0], task_id="r1_a1_t02"))
+            write_json(manifest, plan)
+            return result
+        if req["task_id"] != tid:
+            return await orig(req)
+        wt = Path(req["env"][C.ENV_WORKTREE])
+        if not req["followup_attempt"]:
+            measured = await orig(req)
+            first = read_json(report)["result_commit_sha"]
+            commits.append(first)
+            export = directory / "client_raw/profile_export_aiperf.json"
+            data = read_json(export)
+            if mode != "no_export_commit":
+                data.setdefault("metadata", {})["commit_sha"] = first
+            write_json(export, data)
+            write_json(report, read_json(report) | {"result_commit_sha": "0" * 40})
+        else:
+            if mode == "fix_report":
+                write_json(report, read_json(report) | {"result_commit_sha": commits[0]})
+            else:
+                (wt / "opt.py").write_text("NEW_CODE = 1\n")
+                assert WS._git(wt, "add", "opt.py").returncode == 0
+                assert (
+                    WS._git(
+                        wt, "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-m", "new"
+                    ).returncode
+                    == 0
+                )
+                second = WS._git(wt, "rev-parse", "HEAD").stdout.strip()
+                commits.append(second)
+                write_json(report, read_json(report) | {"result_commit_sha": second})
+        return measured
+
+    h, _, _, hooks, _ = _setup(tmp_path, mode, wrap=run)
+    h.shelve_task_ids.add(tid if mode == "stale_export" else "")
+    attempt = h.case_dir / "rounds/r1/attempt_1"
+    manifest = attempt / "wave_manifest.json"
+    directory = attempt / "module_runs" / tid
+    report = directory / "worker_result.json"
+    result = asyncio.run(
+        daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=3)
+    )
+    assert result.final_stage == C.S4_FORMAL and not _leases(h.case_dir)
+    outcome = read_json(h.case_dir / "loop_state.json")["frozen_attempt_contracts"]["r1_a1"][
+        "module_outcomes"
+    ][tid]
+    merged = read_json(attempt / "s3_bundle/handoff_manifest.json")["merged_task_ids"]
+    if mode == "stale_export":
+        assert outcome["status"] == "failed" and tid not in merged and merged == ["r1_a1_t02"]
+    else:
+        assert outcome["status"] == "succeeded" and outcome["result_commit_sha"] == commits[-1]
+        assert set(merged) == {tid, "r1_a1_t02"}
+
+
+def test_s2_redispatch_preserves_submodules_and_uses_fresh_worktree(tmp_path: Path) -> None:
+    tid = "r1_a1_t01"
+    sub = tmp_path / "submodule"
+    sub.mkdir()
+    assert WS._git(sub, "init", "-q").returncode == 0
+    (sub / "sub.py").write_text("SUB = 1\n")
+    assert WS._git(sub, "add", "sub.py").returncode == 0
+    assert (
+        WS._git(sub, "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-m", "sub").returncode
+        == 0
+    )
+    h = FakeClusterHarness(tmp_path / "submod", case_id="submod", node_ids=_NODES)
+    assert (
+        WS._git(
+            h.engine_repo,
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            str(sub),
+            "third_party/sub",
+        ).returncode
+        == 0
+    )
+    assert (
+        WS._git(
+            h.engine_repo, "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-m", "add sub"
+        ).returncode
+        == 0
+    )
+    h.base_commit = WS._git(h.engine_repo, "rev-parse", "HEAD").stdout.strip()
+    daemon.run_s0_freeze(h.case_dir, h.build_seed_spec_file(), h.seal_root)
+    hooks = h.make_daemon_hooks()
+    directory = h.case_dir / "rounds/r1/attempt_1/module_runs" / tid
+    ready = asyncio.Event()
+    worktrees = []
+
+    async def agent(req, orig):
+        if req["task_id"] == tid:
+            wt = Path(req["env"][C.ENV_WORKTREE])
+            worktrees.append(wt)
+            assert len(worktrees) <= 2
+            if len(worktrees) == 1:
+                assert (
+                    WS._git(
+                        wt,
+                        "-c",
+                        "protocol.file.allow=always",
+                        "submodule",
+                        "update",
+                        "--init",
+                        "-q",
+                    ).returncode
+                    == 0
+                )
+                (wt / "engine_core.py").write_text("unsaved\n")
+                (directory / "engine_logs/old.log").write_text("first\n")
+                ready.set()
+                await asyncio.Event().wait()
+            assert not (wt / "third_party/sub/sub.py").exists()
+        if req["task_id"].endswith("_s3_merge"):
+            text = req["prompt_text"]
+            assert f"`{worktrees[-1]}`" in text and f"`{worktrees[0]}`" not in text
+        return await orig(req)
+
+    h = dataclasses.replace(h) if False else h
+    orig = hooks.backend_runner
+    hooks.backend_runner = lambda req: agent(req, orig)
+
+    async def run():
+        args = (h.case_dir, h.repo_root, h.seal_root)
+        first = asyncio.create_task(daemon.run_case_daemon(*args, hooks=hooks, max_steps=2))
+        await ready.wait()
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert not read_json(h.case_dir / "loop_state.json")["frozen_attempt_contracts"]["r1_a1"][
+            "module_outcomes"
+        ]
+        result = await daemon.run_case_daemon(*args, hooks=hooks, max_steps=2)
+        assert result.final_stage == C.S4_FORMAL
+
+    asyncio.run(asyncio.wait_for(run(), timeout=_T))
+    assert len(worktrees) == 2 and worktrees[0] != worktrees[1]
+    assert (worktrees[0] / "third_party/sub/sub.py").read_text() == "SUB = 1\n"
+    assert (worktrees[0] / "engine_core.py").read_text() == "unsaved\n"
+    assert not WS._git(worktrees[1], "status", "--porcelain").stdout
+    assert not WS.node_leases(h.case_dir)
 
 
 @pytest.mark.parametrize("fault", ["failed_worker", "review_exit", "review_change"])
@@ -1739,16 +2053,19 @@ def test_s2_cancel_mid_batch_keeps_finished_task_and_isolates_retry(
         assert sha256_file(reports[fast]) == before[fast]
         (archive,) = attempt.glob("module_runs.prev.*")
         old_report = archive / slow / "worker_result.json"
-        old = archive / wt.name
         assert sha256_file(old_report) == before[slow]
         assert (
-            WS._git(old, "rev-parse", "HEAD").stdout.strip()
+            WS._git(wt, "rev-parse", "HEAD").stdout.strip()
             == read_json(old_report)["result_commit_sha"]
         )
-        assert WS._git(old, "show", ":engine_core.py").stdout == "staged\n"
-        assert (old / "engine_core.py").read_bytes() == b"unstaged\n"
-        assert (old / "local.bin").read_bytes() == b"\x00\xff"
-        assert not (wt / "local.bin").exists() and not WS._git(wt, "status", "--porcelain").stdout
+        assert WS._git(wt, "show", ":engine_core.py").stdout == "staged\n"
+        assert (wt / "engine_core.py").read_bytes() == b"unstaged\n"
+        assert (wt / "local.bin").read_bytes() == b"\x00\xff"
+        (new_wt,) = (p for p in h.case_dir.glob(f"{wt.name}.*") if p != wt)
+        assert (
+            not (new_wt / "local.bin").exists()
+            and not WS._git(new_wt, "status", "--porcelain").stdout
+        )
 
     asyncio.run(asyncio.wait_for(run(), timeout=_T))
     assert spy.dispatched.count(fast) == spy.dispatched.count("r1_a1_architect_plan") == 1

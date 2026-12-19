@@ -158,6 +158,32 @@ def _fnum(srcs: Iterable[Any], keys: str | Iterable[str], dft: float | None = No
     return next((float(v) for s in ms for k in ks if _num(v := s.get(k))), dft)
 
 
+def formal_deployment_spec(manifest: Mapping[str, Any]) -> dict[str, Any]:
+    """Prefer locked selection deployment over merge-time defaults without losing other manifest fields."""
+    lop = manifest.get("locked_operating_point")
+    if not isinstance(lop, Mapping):
+        return dict(manifest)
+    drop: set[str] = set()
+    if deployment_nodes(lop):
+        drop.update(("nodes", "used_nodes"))
+    if any(lop.get(k) is not None for k in ("used_gpus", "physical_device_count")):
+        drop.add("used_gpus")
+    return {k: v for k, v in manifest.items() if k not in drop}
+
+
+def _export_commit_errors(raw: Mapping[str, Any], commit: str, label: str) -> list[str]:
+    if not commit:
+        return []
+    expected = commit.lower()
+    return [
+        f"{label} export {name}.{key}={val!r} != commit_sha={expected}"
+        for name in ("metadata", "run_info")
+        for key in ("commit_sha", "commit_c")
+        if (val := as_dict(raw.get(name)).get(key)) is not None
+        and str(val).strip().lower() != expected
+    ]
+
+
 def _req_hex40(d: Mapping[str, Any], keys: str, lbl: str, v: list[str]) -> str:
     rc = next((str(d[k]).strip() for k in keys.split() if d.get(k)), "")
     if _HEX40.match(rc):
@@ -2289,6 +2315,8 @@ def _verify_module_bench(
     elif requires_export or any(craw.glob("*.json")):
         try:
             e = parse_aiperf_export(craw, physical_device_count=exp_dev)
+            raw_export = _load_obj(_resolve_export_path(craw))[0] or {}
+            v.extend(_export_commit_errors(raw_export, commit_c, "worker_result"))
             v.extend(_development_measurement_errors(e, exp_dev))
             for key, expected in (
                 ("concurrency", e.concurrency),
@@ -2962,14 +2990,18 @@ def _load_obj_strict(path: Path, label: str) -> dict[str, Any]:
 
 def _summarize_trial_group(
     trials: Sequence[Mapping[str, Any]], *, concurrency: int, label: str
-) -> tuple[int, float, dict[str, float]]:
+) -> tuple[int, list[str], float, dict[str, float]]:
     pdcs = {int(t["physical_device_count"]) for t in trials}
     if len(pdcs) != 1:
         raise C.GateError(
             _G15, f"inconsistent physical_device_count across {label}: {sorted(pdcs)}"
         )
+    node_sets = {tuple(t.get("nodes") or ()) for t in trials if t.get("nodes")}
+    if len(node_sets) > 1:
+        raise C.GateError(_G15, f"inconsistent deployed nodes across {label}: {sorted(node_sets)}")
+    nodes = list(next(iter(node_sets), ()))
     mean_tps, mean_metrics = _mean_trial_metrics(trials, concurrency=concurrency)
-    return next(iter(pdcs)), mean_tps, mean_metrics
+    return next(iter(pdcs)), nodes, mean_tps, mean_metrics
 
 
 def _resolve_frozen_attempt_entry(
@@ -3338,15 +3370,8 @@ def _evaluate_s3_selection_impl(
 
         exp_meta = as_dict(raw_payload.get("metadata"))
         exp_ic = as_dict(raw_payload.get("input_config"))
-        exp_ri = as_dict(raw_payload.get("run_info"))
-
-        for src_name, src_map in (("metadata", exp_meta), ("run_info", exp_ri)):
-            for key in ("commit_sha", "commit_c"):
-                ec = src_map.get(key)
-                if ec is not None and str(ec).strip().lower() != csha:
-                    raise C.GateError(
-                        _G15, f"{lbl} export {src_name}.{key}={ec!r} != trial commit_sha={csha}"
-                    )
+        if errs := _export_commit_errors(raw_payload, csha, lbl):
+            raise C.GateError(_G15, errs[0])
         workload_sources.extend(
             ((lbl, tr), (f"{lbl}.metadata", exp_meta), (f"{lbl}.input_config", exp_ic))
         )
@@ -3407,18 +3432,27 @@ def _evaluate_s3_selection_impl(
         if pool_v:
             raise C.GateError(_G15, f"{lbl} pool_config conflict: {'; '.join(pool_v)}")
 
-        # The trial's reported denominator is a claim, not proof of its own deployment.
-        trial_decl = {
-            "pool_config": t_pool,
-            "nodes": deployment_nodes(tr, manifest),
-            "used_gpus": manifest.get("used_gpus"),
-        }
+        # Resolve each trial from its own runtime/trial deployment and grant; use merge manifest only inside that grant.
+        rt_sources = (*deployment, raw_payload, exp_meta, exp_ic)
+        rt_maps = _deployment_maps(rt_sources)
+        man_nodes = deployment_nodes(manifest)
+        use_man = not allowed_nodes or set(man_nodes) <= set(allowed_nodes)
+        explicit_nodes = deployment_nodes(*rt_maps) or deployment_nodes(tr, t_pool)
+        trial_nodes = explicit_nodes or (man_nodes if use_man else list(allowed_nodes))
+        man_gpus = _pos_int(manifest.get("used_gpus"))
+        trial_decl: dict[str, Any] = {"pool_config": t_pool}
+        if trial_nodes:
+            trial_decl["nodes"] = trial_nodes
+        if man_gpus is not None and (
+            not allowed_nodes or man_gpus <= len(allowed_nodes) * (C.devices_per_node(spec) or 1)
+        ):
+            trial_decl["used_gpus"] = man_gpus
         dv: list[str] = []
         resolved_dev = resolve_used_device_count(
             spec,
             trial_decl,
             allowed_nodes=allowed_nodes,
-            runtime_sources=(*deployment, raw_payload, exp_meta, exp_ic),
+            runtime_sources=rt_sources,
             violations=dv,
         )
         if dv or resolved_dev != tpdc:
@@ -3463,6 +3497,8 @@ def _evaluate_s3_selection_impl(
             "concurrency": tc,
             "pool_config": t_pool,
             "physical_device_count": tpdc,
+            "nodes": explicit_nodes
+            or (list(allowed_nodes) if allowed_nodes and not man_nodes else []),
             "tok_s_per_unit": parsed.tok_s_per_unit,
             "metrics": t_metrics,
         }
@@ -3486,10 +3522,12 @@ def _evaluate_s3_selection_impl(
         ):
             raise C.GateError(_G15, f"{name}.workload_sha256 does not match export.workload")
 
-    c_star_pdc, _, _ = _summarize_trial_group(
+    c_star_pdc, _, _, _ = _summarize_trial_group(
         (*a_trials, *b_trials), concurrency=c_star, label="C* trials"
     )
-    _, b_tps, b_metrics = _summarize_trial_group(b_trials, concurrency=c_star, label="B trials")
+    _, b_nodes, b_tps, b_metrics = _summarize_trial_group(
+        b_trials, concurrency=c_star, label="B trials"
+    )
     abba_summary = {
         "concurrency": c_star,
         "pool_config": dict(rec_pool),
@@ -3499,13 +3537,15 @@ def _evaluate_s3_selection_impl(
     }
 
     pdc_by_key: dict[tuple[int, str], int] = {rec_key: c_star_pdc}
+    nodes_by_key: dict[tuple[int, str], list[str]] = {rec_key: b_nodes}
     probed_for_reconcile: list[dict[str, Any]] = []
     for skey, grp in sweep_groups.items():
         grp_c = grp[0]["concurrency"]
-        grp_pdc, s_tps, s_metrics = _summarize_trial_group(
+        grp_pdc, grp_nodes, s_tps, s_metrics = _summarize_trial_group(
             grp, concurrency=grp_c, label=f"repeated sweep trials for C={grp_c}"
         )
         pdc_by_key[skey] = grp_pdc
+        nodes_by_key[skey] = grp_nodes
         probed_for_reconcile.append(
             {
                 "concurrency": grp_c,
@@ -3535,11 +3575,13 @@ def _evaluate_s3_selection_impl(
     if result["selected_concurrency"] is not None and result["selected_pool_config"] is not None:
         sel_key = _op_point_key(result["selected_concurrency"], result["selected_pool_config"])
         result["selected_physical_device_count"] = pdc_by_key.get(sel_key, c_star_pdc)
+        result["selected_nodes"] = list(nodes_by_key.get(sel_key, b_nodes))
     else:
         result["selected_physical_device_count"] = c_star_pdc
+        result["selected_nodes"] = list(b_nodes)
 
     if requires_abba:
-        _, a_tps, _ = _summarize_trial_group(a_trials, concurrency=c_star, label="A trials")
+        _, _, a_tps, _ = _summarize_trial_group(a_trials, concurrency=c_star, label="A trials")
         result["baseline_commit_sha"] = baseline_sha
         result["baseline_tok_s_per_unit"] = a_tps
         result["gain_pct"] = _change_pct(a_tps, b_tps)
@@ -3748,6 +3790,19 @@ def _verify_s3_derived_verdict(
         str(hsel).strip().lower() != rec["selection_method"]
     ):
         v.append(f"handoff_manifest selection_method={hsel!r} != {rec['selection_method']!r}")
+    if (lgpus := lop.get("used_gpus")) is not None and _strict_pos_int(lgpus) != rec[
+        "selected_physical_device_count"
+    ]:
+        v.append(
+            f"handoff_manifest locked used_gpus={lgpus!r} != "
+            f"selected={rec['selected_physical_device_count']!r}"
+        )
+    if (
+        (lnodes := deployment_nodes(lop))
+        and rec.get("selected_nodes")
+        and lnodes != rec["selected_nodes"]
+    ):
+        v.append(f"handoff_manifest locked nodes={lnodes!r} != selected={rec['selected_nodes']!r}")
 
     if "passed" in abba and abba["passed"] is not True:
         v.append(f"abba_verdict.passed={abba['passed']!r} != True")
@@ -3918,17 +3973,18 @@ def _verify_s3_gate(
     abba, rec, sel_gate = _verify_s3_selection(rp, hm, spec, loop_state, v, metrics)
     if sel_gate is not None:
         gate = gate or sel_gate
-    rt_dev = (
-        (
-            {
-                "physical_device_count": rec["selected_physical_device_count"],
-                "pool_config": rec["selected_pool_config"],
-            },
+    if rec is not None and rec.get("selected_pool_config") is not None:
+        sel_src: dict[str, Any] = {
+            "physical_device_count": rec["selected_physical_device_count"],
+            "pool_config": rec["selected_pool_config"],
+        }
+        if rec.get("selected_nodes"):
+            sel_src["nodes"] = rec["selected_nodes"]
+        exp_dev = resolve_used_device_count(
+            spec, formal_deployment_spec(hm), runtime_sources=(sel_src,), violations=v
         )
-        if rec is not None and rec.get("selected_pool_config") is not None
-        else ()
-    )
-    exp_dev = resolve_used_device_count(spec, hm, runtime_sources=rt_dev, violations=v)
+    else:
+        exp_dev = resolve_used_device_count(spec, hm, violations=v)
     act_ok = merge.activation_ok
     if not _verify_s3_activation_proofs(rp, {}, abba, None, (), v):
         act_ok, gate = False, gate or _G13

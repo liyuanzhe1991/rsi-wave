@@ -153,9 +153,8 @@ def prepare_task_worktree(
     *,
     task_id: str,
     base_commit: str,
-    archive: Path | None = None,
 ) -> Path:
-    """Create a clean isolated git worktree `cases/<case_id>/wt_<task_id>` at `base_commit`."""
+    """Create a clean isolated git worktree under `cases/<case_id>/wt_<task_id>*` at `base_commit`."""
     cdir, repo = Path(case_dir).resolve(), Path(engine_repo).resolve()
     safe_case = re.sub(r"[^A-Za-z0-9._-]+|\.\.+", "_", cdir.name).strip(".") or "case"
     if safe_case.endswith(".lock"):
@@ -170,11 +169,9 @@ def prepare_task_worktree(
     if wt.is_symlink():
         raise C.GateError(C.G04_PATH_BOUNDS_OR_SYMLINK, f"Invalid worktree: {wt}")
     if wt.exists():
-        # Preserve the checkout, index and branch together, including untracked files.
-        archive = archive or Path(tempfile.mkdtemp(prefix=f"{wt.name}.prev.", dir=cdir))
-        moved = _git(repo, "worktree", "move", str(wt), str(archive / wt.name))
-        if moved.returncode:
-            raise RuntimeError(f"Cannot preserve worktree {wt}: {moved.stderr.strip()}")
+        # Git refuses to move or remove worktrees with initialized submodules; leave prior checkouts intact.
+        wt = Path(tempfile.mkdtemp(prefix=f"{wt.name}.", dir=cdir))
+        wt.rmdir()
     branch = f"rsi-wt/{safe_case}/{task_id}-{uuid4().hex}"
     add = _git(repo, "worktree", "add", "-b", branch, str(wt), base_commit)
     if add.returncode != 0:
@@ -182,6 +179,14 @@ def prepare_task_worktree(
     if not _clean_checkout(wt):
         raise RuntimeError(f"Newly created worktree {wt} is not clean")
     return wt.resolve()
+
+
+def _cleanup_receipt_path(engine_log_dir: Path) -> Path:
+    # Pull remote logs into engine_log_dir, but never overwrite a measurement's exec_receipt.json.
+    engine_log_dir.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix="cleanup_receipt.", suffix=".json", dir=engine_log_dir)
+    os.close(fd)
+    return Path(name)
 
 
 def reap_stalled_workers(
@@ -214,8 +219,9 @@ def reap_stalled_workers(
             if case_id:
                 argv.extend(["--case-id", case_id])
             if engine_log_dirs and (ld := engine_log_dirs.get(tid)) is not None:
-                ld.mkdir(parents=True, exist_ok=True)
-                argv.extend(["--engine-log-dir", str(ld)])
+                argv.extend(
+                    ["--engine-log-dir", str(ld), "--out-json", str(_cleanup_receipt_path(ld))]
+                )
                 if (dpn := _extract_devices_per_node(engine_log_dir=ld)) is not None:
                     argv.extend(["--devices-per-node", str(dpn)])
             with contextlib.suppress(OSError, subprocess.SubprocessError):
@@ -461,7 +467,8 @@ async def verify_node_clean_or_quarantine(
     ldir.mkdir(parents=True, exist_ok=True)
     if not nodes:
         return C.CleanupReceipt(True, [], [], None)
-    dpn = _extract_devices_per_node(spec=spec, case_dir=case_dir, engine_log_dir=ldir)
+    opts = {"spec": spec, "case_dir": case_dir, "engine_log_dir": ldir}
+    dpn = _extract_devices_per_node(**opts)
     if cluster_exec_fn is not None:
         ckw = {"nodes": list(nodes), "case_id": case_id, "run_tag": run_tag}
         ckw |= {"engine_log_dir": ldir, "action": action}
@@ -472,11 +479,15 @@ async def verify_node_clean_or_quarantine(
             expected_devices_per_node=dpn,
         )
     tool = (repo_root or _repo_root_default()).resolve() / "tools/managed_cluster_exec.py"
-    rcpt_p = ldir / "exec_receipt.json"
-    okw = {"spec": spec, "case_dir": case_dir, "engine_log_dir": ldir}
-    okw |= {"exec_config_path": exec_config_path, "jump_cmd_template": jump_cmd_template}
-    okw |= {"idle_probe_cmd": idle_probe_cmd, "cleanup_cmd_template": cleanup_cmd_template}
-    opt_argv, has_p = _resolve_cluster_exec_options(**okw, action=action)
+    rcpt_p = _cleanup_receipt_path(ldir)
+    opt_argv, has_p = _resolve_cluster_exec_options(
+        **opts,
+        exec_config_path=exec_config_path,
+        jump_cmd_template=jump_cmd_template,
+        idle_probe_cmd=idle_probe_cmd,
+        cleanup_cmd_template=cleanup_cmd_template,
+        action=action,
+    )
     eff_to = max(1.0, float(timeout_s))
     mode_flag = "--probe-only" if action == "probe_only" else "--cleanup-only"
     argv = [sys.executable, str(tool), mode_flag, "--nodes", ",".join(nodes)]
@@ -492,9 +503,6 @@ async def verify_node_clean_or_quarantine(
         RSI_ENGINE_LOG_DIR=str(ldir),
     )
     empty = {"logs_pulled": False, "postrun_devices": []}
-    if rcpt_p.exists() or rcpt_p.is_symlink():
-        with contextlib.suppress(OSError):
-            os.replace(rcpt_p, ldir / "exec_receipt.json.prev")
     proc: asyncio.subprocess.Process | None = None
     try:
         pipe = asyncio.subprocess.PIPE
@@ -558,7 +566,11 @@ async def cleanup_wave_nodes(nodes: list[str], **kwargs: Any) -> C.CleanupReceip
 
 def raw_artifact_size(path: Path, root: Path) -> int:
     """Count evidence bytes, not control-plane receipts, for profiling and log summaries."""
-    if path.name == "exec_receipt.json" or path.name.startswith("exec_receipt.json."):
+    if (
+        path.name == "exec_receipt.json"
+        or path.name.startswith("exec_receipt.json.")
+        or path.name.startswith("cleanup_receipt.")
+    ):
         return 0
     try:
         if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root):
@@ -788,19 +800,12 @@ async def _finish_lease_runs(
                 pending.setdefault(tag, set()).update(targets)
 
     async def check(tag: str, nodes: list[str], mode: str) -> C.CleanupReceipt:
-        logs = engine_log_dir
-        if tag != parent:
-            logs = logs / ("cleanup-" + state_store.canonical_digest(tag))
-            if logs.is_symlink():
-                raise C.GateError(
-                    C.G04_PATH_BOUNDS_OR_SYMLINK, f"Invalid child log directory: {logs}"
-                )
         return await verify_node_clean_or_quarantine(
             nodes,
             case_id=case_dir.name,
             case_dir=case_dir,
             run_tag=tag,
-            engine_log_dir=logs,
+            engine_log_dir=engine_log_dir,
             action=mode,
             quarantined_nodes=set(),
             **options,
@@ -976,19 +981,15 @@ async def execute_wave(
         # A redispatch gets a fresh worktree and fresh outputs, even if the old report said PASS.
         if tdir.is_symlink() or tdir.parent.is_symlink():
             raise C.GateError(C.G15_FORMAL_CONTRACT_VIOLATION, f"Invalid module path: {tdir}")
-        archive = (
-            Path(tempfile.mkdtemp(prefix="module_runs.prev.", dir=rdir)) if tdir.exists() else None
-        )
         wt = None
         if worktree_map and tid in worktree_map:
             wt = Path(worktree_map[tid]).resolve()
         elif role == C.ROLE_WORKER:
             if engine_repo is None or not base_commit:
                 raise C.GateError(C.G15_FORMAL_CONTRACT_VIOLATION, f"No engine checkout for {tid}")
-            wt = prepare_task_worktree(
-                cdir, engine_repo, task_id=tid, base_commit=base_commit, archive=archive
-            )
-        if archive:
+            wt = prepare_task_worktree(cdir, engine_repo, task_id=tid, base_commit=base_commit)
+        if tdir.exists():
+            archive = Path(tempfile.mkdtemp(prefix="module_runs.prev.", dir=rdir))
             tdir.rename(archive / tid)
         ldir, raw_d = tdir / "engine_logs", tdir / "client_raw"
         ldir.mkdir(parents=True, exist_ok=True)
@@ -1075,6 +1076,9 @@ async def execute_wave(
                         base_commit_sha=base_commit,
                         result_commit_sha=result.commit_c,
                         launch_delta_sha256=_sha256_file(tdir / "launch_delta.json"),
+                        worktree=wt.relative_to(cdir).as_posix()
+                        if wt and wt.is_relative_to(cdir)
+                        else str(wt or ""),
                     )
             elif role == C.ROLE_PROFILER:
                 ok = ok and _verify_profiler_deliverable(

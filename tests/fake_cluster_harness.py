@@ -1087,7 +1087,7 @@ class FakeClusterHarness:
             gate_code=G12_POSTRUN_DEVICE_NOT_IDLE if newly_quarantined else None,
         )
         write_json(
-            engine_log_dir / "exec_receipt.json",
+            engine_log_dir / f"cleanup_receipt.{run_tag}.json",
             {
                 "schema_version": "v3",
                 "run_tag": run_tag,
