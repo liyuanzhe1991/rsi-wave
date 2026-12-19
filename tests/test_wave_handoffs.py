@@ -1476,6 +1476,75 @@ def test_s3_selected_deployment_carries_into_formal_s4(tmp_path: Path, scenario:
     assert h.s4_formal_runs[-1]["concurrency"] == (16 if abba_won else 20)
 
 
+@pytest.mark.parametrize("with_manifest_nodes", [True, False])
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        "top_level",
+        "single_instance",
+        "single_instance_repeat_node1",
+        "single_instance_conflict_node2",
+    ],
+)
+def test_s3_single_pass_deployment_handles_instances_and_same_pool_conflict(
+    tmp_path: Path, with_manifest_nodes: bool, evidence: str
+) -> None:
+    """Both nodes stay healthy and authorized; single-instance effective_config and conflicts share one resolver."""
+    plan = copy.deepcopy(_SWEEP_PLAN)
+    plan[0]["pool_config"] = {"tp": 8}
+
+    async def run(req, orig):
+        result = await orig(req)
+        tid = req["task_id"]
+        if tid.endswith("_s3_merge") and with_manifest_nodes:
+            path = bundle / "handoff_manifest.json"
+            write_json(path, read_json(path) | {"nodes": list(_NODES)})
+        elif tid.endswith("_s3_narrow_sweep"):
+            assert req["env"][C.ENV_ALLOWED_NODES] == ",".join(_NODES)
+            doc = read_json(verdict)
+            for i, trial in enumerate(doc["trials"]):
+                if trial["arm"] != "sweep" or trial["concurrency"] != 20:
+                    continue
+                trial = _s3_trial(bundle, trial, physical_device_count=8, tok_s_per_unit=150.0)
+                if evidence == "single_instance_repeat_node1":
+                    trial["nodes"] = ["node-01"]
+                elif evidence == "single_instance_conflict_node2":
+                    trial["nodes"] = ["node-02"]
+                doc["trials"][i] = trial
+                cfg_item = {
+                    "nodes": ["node-01"],
+                    "used_gpus": 8,
+                    "pool_config": trial["pool_config"],
+                }
+                eff_doc = cfg_item if evidence == "top_level" else {"instances": [cfg_item]}
+                write_json(bundle / trial["client_raw_dir"] / "effective_config.json", eff_doc)
+            write_json(verdict, doc)
+        return result
+
+    cid = f"inst_{evidence}_{int(with_manifest_nodes)}"
+    h, _, _, hooks, spy = _setup(tmp_path, cid, plan=plan, wrap=run)
+    attempt = h.case_dir / "rounds/r1/attempt_1"
+    bundle = attempt / "s3_bundle"
+    verdict = bundle / "abba_verdict.json"
+    kw = {"hooks": hooks, "seal_root": h.seal_root, "repo_root": h.repo_root}
+    res_s3 = asyncio.run(daemon.run_case_daemon(h.case_dir, max_steps=3, **kw))
+    if evidence == "single_instance_conflict_node2":
+        assert res_s3.final_stage == C.S2_OPTIMIZE
+        assert len(spy.formal) == len(read_jsonl(h.case_dir / "e2e_ledger.jsonl")) == 1
+        receipt = read_json(attempt / "failure_receipt.json")
+        assert receipt["triggered_gate_id"] == _G15
+        assert "conflicting deployed nodes" in receipt["error_summary"]
+        return
+    assert res_s3.final_stage == C.S4_FORMAL
+    res_s4 = asyncio.run(daemon.run_case_daemon(h.case_dir, max_steps=1, **kw))
+    assert res_s4.final_stage == C.S2_OPTIMIZE and not _leases(h.case_dir)
+    assert spy.formal[-1][1] == ["node-01"]
+    ledger = read_jsonl(h.case_dir / "e2e_ledger.jsonl")
+    assert len(ledger) == 2 and ledger[-1]["entry_type"] == "S4_FORMAL_PASS"
+    assert ledger[-1]["physical_device_count"] == 8
+    assert h.s4_formal_runs[-1]["concurrency"] == 20
+
+
 def test_s4_retry_only_before_client_invocation(tmp_path: Path) -> None:
     h, _, _, hooks, spy = _setup(tmp_path, "retry")
     clean = hooks.cluster_exec_fn

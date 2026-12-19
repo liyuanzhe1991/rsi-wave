@@ -407,24 +407,6 @@ def _verified_recon(
     return recon
 
 
-def _approved_recon(cdir: Path, sroot: Path | None, spec: dict[str, Any]) -> dict[str, Any] | None:
-    """Use the latest verified inventory, or retain any prior node vetoes until a valid re-probe."""
-    if verified := _verified_recon(cdir, sroot, design_spec=spec):
-        return verified
-    vetoed: set[str] = set()
-    found = False
-    for path in (
-        cdir / "cluster_model_recon.json",
-        *sorted(cdir.glob("cluster_model_recon.*.json")),
-    ):
-        if inv := WS.node_inventory(_s1_doc(path)):
-            found = True
-            vetoed.update(nid for nid, node in inv.items() if not WS.node_healthy(node))
-    if not found:
-        return None
-    return {"nodes": [{"node_id": n, "healthy": n not in vetoed} for n in C.contract_nodes(spec)]}
-
-
 def _available_nodes(nodes: Sequence[str], ls: dict[str, Any]) -> list[str]:
     quarantined = set(ls.get("quarantined_nodes") or ())
     available = [n for n in nodes if n not in quarantined]
@@ -1491,9 +1473,7 @@ async def _execute_six_step_formal_run(
     q_set = await _reprobe_quarantined_nodes(
         case_dir, spec, loop_state, rroot, hooks, elog, seal_root
     )
-    available = _available_nodes(
-        _nodes(spec, _approved_recon(case_dir, seal_root, spec)), loop_state
-    )
+    available = _available_nodes(_nodes(spec, _verified_recon(case_dir, seal_root)), loop_state)
     decl_src = V.formal_deployment_spec(man)
     lop_d = (
         man.get("locked_operating_point")
@@ -2557,7 +2537,7 @@ async def run_s2_wave(
         ctx.save()
         await run_s1_prepare(cdir, spec, ls, repo_root=rroot, seal_root=sroot, hooks=hooks)
 
-    recon = _approved_recon(cdir, sroot, spec) or {}
+    recon = _verified_recon(cdir, sroot) or {}
     q_set = await _reprobe_quarantined_nodes(
         cdir, spec, ls, rroot, hooks, rdir / "reprobe_logs", sroot
     )
@@ -2951,7 +2931,7 @@ async def run_s3_integrate_and_select(
         return C.S3Outcome(True, s3_b, checked.commit_c, frozen["locked_operating_point"])
 
     await _reprobe_quarantined_nodes(cdir, spec, ls, rroot, hooks, s3_log, sroot)
-    ctx.nodes = _nodes(spec, _approved_recon(cdir, sroot, spec))
+    ctx.nodes = _nodes(spec, _verified_recon(cdir, sroot))
     prior_merge = "s3_merge_commit_sha" in frozen
     if prior_merge or man_p.is_file():
         man, merged = V.verify_s3_merge(s3_b, spec, ls, case_dir=cdir)

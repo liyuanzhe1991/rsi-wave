@@ -1102,51 +1102,70 @@ def _instances(source: Any) -> list[Mapping[str, Any]]:
     )
 
 
-def resolve_used_device_count(
+def resolve_deployment(
     spec: Mapping[str, Any],
     *sources: Any,
     allowed_nodes: Sequence[str] | None = None,
     max_gpus: int | None = None,
     runtime_sources: Sequence[Any] = (),
+    fallback_sources: Sequence[Any] = (),
     violations: list[str] | None = None,
-) -> int:
-    """Single-source denominator enforcing `min_topology_gpus <= used_gpus <= allowed_cap_gpus`."""
+) -> tuple[int, list[str]]:
+    """Resolve `(used_gpus, deployed_nodes)` once: check primary/runtime claims first, then defaults."""
     dpn = C.devices_per_node(spec) or 1
-    contract = set(C.contract_nodes(spec))
-    allowed = set(allowed_nodes) if allowed_nodes is not None else contract
-    if contract and (not allowed or not allowed <= contract) and violations is not None:
+    contract = C.contract_nodes(spec)
+    contract_set = set(contract)
+    allowed_list = (
+        list(
+            dict.fromkeys(
+                str(n).strip() for n in allowed_nodes if isinstance(n, str) and str(n).strip()
+            )
+        )
+        if allowed_nodes is not None
+        else contract
+    )
+    allowed = set(allowed_list)
+    if contract_set and (not allowed or not allowed <= contract_set) and violations is not None:
         violations.append(f"invalid leased nodes for contract: {sorted(allowed)}")
     limits = (C.device_capacity(spec), len(allowed) * dpn, max_gpus or 0)
     ceiling = min((n for n in limits if n > 0), default=0)
 
     decl_maps, rt_maps = _deployment_maps(sources), _deployment_maps(runtime_sources)
     instance_maps = []
+    inst_node_lists: list[list[str]] = []
     min_req = 0
     for source in runtime_sources:
         group = _instances(source)
         group_min = 0
+        group_nodes: list[str] = []
+        all_inst_named = bool(group)
         for instance in group:
             rows = _deployment_maps([instance])
             instance_maps.extend(rows)
             if len(group) == 1:
                 rt_maps.extend(rows)
+            inst_ns = [n for r in rows for n in deployment_nodes(r)]
+            if inst_ns:
+                group_nodes.extend(inst_ns)
+            else:
+                all_inst_named = False
             bounds = [_pool_gpu_bounds(row)[1] or 0 for row in rows]
             count = _fpos(rows, "used_gpus deployed_gpus physical_device_count")
             group_min += max([count or 0, *bounds])
+        if len(group) > 1 and all_inst_named and group_nodes:
+            inst_node_lists.append(list(dict.fromkeys(group_nodes)))
         min_req = max(min_req, group_min)
-    node_lists = [ns for m in (*rt_maps, *decl_maps) if (ns := deployment_nodes(m))]
+
+    node_lists = [
+        ns for m in (*rt_maps, *decl_maps) if (ns := deployment_nodes(m))
+    ] + inst_node_lists
     if len({frozenset(ns) for ns in node_lists}) > 1 and violations is not None:
         violations.append(f"conflicting deployed nodes: {node_lists}")
-    used_nodes = node_lists[0] if node_lists else []
+    explicit_nodes = node_lists[0] if node_lists else []
     if allowed and violations is not None:
         maps = rt_maps + decl_maps + instance_maps
         if outside := {n for m in maps for n in deployment_nodes(m)} - allowed:
             violations.append(f"used nodes outside allowed ceiling: {sorted(outside)}")
-
-    # A smaller deployment is valid. Only infer full occupancy when no exact total exists.
-    count = len(used_nodes) or _fpos(decl_maps, "used_node_count node_count_requested")
-    node_cap = count * dpn if count else ceiling
-    cap = min(node_cap, ceiling) if ceiling else node_cap
 
     # Explicit counts and complete P+D splits are exact totals, not a priority list.
     totals: dict[int, str] = {}
@@ -1165,12 +1184,67 @@ def resolve_used_device_count(
     if len(totals) > 1 and violations is not None:
         desc = ", ".join(f"{label}={count}" for count, label in totals.items())
         violations.append(f"conflicting exact GPU totals: {desc}")
+
+    # Consult merge-level fallback defaults only when this run left nodes or exact GPUs unspecified.
+    fb_maps = _deployment_maps(fallback_sources) if fallback_sources else []
+    fb_nodes = deployment_nodes(*fb_maps)
+    use_fb_nodes = (
+        not explicit_nodes and bool(fb_nodes) and (not allowed or set(fb_nodes) <= allowed)
+    )
+    used_nodes = explicit_nodes or (fb_nodes if use_fb_nodes else [])
+
+    # A smaller deployment is valid. Only infer full occupancy when no exact total exists.
+    count = len(used_nodes) or _fpos(decl_maps, "used_node_count node_count_requested")
+    node_cap = count * dpn if count else ceiling
+    cap = min(node_cap, ceiling) if ceiling else node_cap
+
+    if (
+        not totals
+        and fb_maps
+        and (not fb_nodes or set(fb_nodes) <= set(used_nodes or allowed_list))
+    ):
+        for m in fb_maps:
+            total, lower = _pool_gpu_bounds(m)
+            if total is not None and (not cap or total <= cap):
+                min_req = max(min_req, lower or 0)
+                totals.setdefault(total, "fallback_p_plus_d")
+            for key in ("used_gpus", "deployed_gpus", "physical_device_count_bench"):
+                if (fc := _pos_int(m.get(key))) is not None and (not cap or fc <= cap):
+                    totals.setdefault(fc, f"fallback.{key}")
+
     eff = next(iter(totals), node_cap)
     if (low_v := min(totals, default=eff)) < min_req and violations is not None:
         violations.append(f"used GPUs ({low_v}) < deployed topology GPUs ({min_req})")
     if cap > 0 and (high_v := max(totals, default=eff)) > cap and violations is not None:
         violations.append(f"used GPUs ({high_v}) exceeds allowed capacity ({cap})")
-    return eff
+
+    det_nodes = used_nodes or (
+        allowed_list
+        if allowed_nodes is not None
+        and allowed_list
+        and (fb_nodes or eff > (len(allowed_list) - 1) * dpn)
+        else []
+    )
+    return eff, det_nodes
+
+
+def resolve_used_device_count(
+    spec: Mapping[str, Any],
+    *sources: Any,
+    allowed_nodes: Sequence[str] | None = None,
+    max_gpus: int | None = None,
+    runtime_sources: Sequence[Any] = (),
+    violations: list[str] | None = None,
+) -> int:
+    """Single-source denominator enforcing `min_topology_gpus <= used_gpus <= allowed_cap_gpus`."""
+    return resolve_deployment(
+        spec,
+        *sources,
+        allowed_nodes=allowed_nodes,
+        max_gpus=max_gpus,
+        runtime_sources=runtime_sources,
+        violations=violations,
+    )[0]
 
 
 def _chk_mismatch_conc(comp: dict[str, Any] | None) -> list[str]:
@@ -3435,51 +3509,17 @@ def _evaluate_s3_selection_impl(
         if pool_v:
             raise C.GateError(_G15, f"{lbl} pool_config conflict: {'; '.join(pool_v)}")
 
-        # Check every explicit claim on this trial against its batch grant; inherit merge defaults only when unscoped and within grant.
-        rt_sources = (*deployment, raw_payload, exp_meta, exp_ic)
         tr_decl = {k: v for k, v in tr.items() if k != "physical_device_count"}
-        own_maps = _deployment_maps((tr_decl, t_pool, *rt_sources))
-        own_nodes = deployment_nodes(*own_maps)
-        man_nodes = deployment_nodes(manifest)
-        use_man_nodes = bool(man_nodes) and (
-            not allowed_nodes or set(man_nodes) <= set(allowed_nodes)
-        )
-        dpn = C.devices_per_node(spec) or 1
-        fallback: dict[str, Any] = {"pool_config": t_pool}
-        if not own_nodes:
-            if use_man_nodes:
-                fallback["nodes"] = man_nodes
-            elif allowed_nodes:
-                fallback["nodes"] = list(allowed_nodes)
-        eff_nodes = own_nodes or fallback.get("nodes") or []
-        own_exact = any(
-            _pool_gpu_bounds(m)[0] is not None
-            or any(
-                _pos_int(m.get(k)) is not None
-                for k in (
-                    "used_gpus",
-                    "deployed_gpus",
-                    "physical_device_count",
-                    "physical_device_count_bench",
-                )
-            )
-            for m in own_maps
-        )
-        man_gpus = _pos_int(manifest.get("used_gpus"))
-        if (
-            not own_exact
-            and man_gpus is not None
-            and (not man_nodes or set(man_nodes) <= set(eff_nodes))
-            and (not eff_nodes or man_gpus <= len(eff_nodes) * dpn)
-        ):
-            fallback["used_gpus"] = man_gpus
         dv: list[str] = []
-        resolved_dev = resolve_used_device_count(
+        resolved_dev, det_nodes = resolve_deployment(
             spec,
             tr_decl,
-            fallback,
+            {"pool_config": t_pool},
             allowed_nodes=allowed_nodes,
-            runtime_sources=rt_sources,
+            runtime_sources=(*deployment, raw_payload, exp_meta, exp_ic),
+            fallback_sources=(
+                {k: v for k, v in manifest.items() if k != "locked_operating_point"},
+            ),
             violations=dv,
         )
         if dv or resolved_dev != tpdc:
@@ -3520,15 +3560,6 @@ def _evaluate_s3_selection_impl(
                 raise C.GateError(_G15, f"{lbl} timestamp precedes earlier trial in sequence")
             prev_trial_ts = ts_start
 
-        det_nodes = (
-            own_nodes
-            or (man_nodes if use_man_nodes else [])
-            or (
-                list(allowed_nodes)
-                if allowed_nodes and (man_nodes or tpdc > (len(allowed_nodes) - 1) * dpn)
-                else []
-            )
-        )
         verified_item = {
             "concurrency": tc,
             "pool_config": t_pool,
