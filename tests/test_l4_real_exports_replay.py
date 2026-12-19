@@ -230,6 +230,10 @@ def test_native_warmup_contract_checks_evidence(tmp_path: Path) -> None:
         ).violations
 
     assert not errors()
+    mirror = run / "client_raw/aiperf_container.stdout.log"
+    mirror.write_text(original, encoding="utf-8")
+    assert not errors()
+    mirror.unlink()
     # AIPerf's elapsed duration can include drain after the profiling send window.
     short = read_json(ep)
     short["input_config"]["phases"][0]["duration"] = 30
