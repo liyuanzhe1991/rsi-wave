@@ -2183,3 +2183,70 @@ def test_l2_hooks_protect_leases_sizing_root_and_frozen_artifacts(
         ).gate_code
         == G06_KERNEL_SOURCE_READ_BLOCKED
     )
+
+
+def test_pr14_s2_slice_json_allowed_and_full_window_forbidden(
+    case_dir: Path, case_id: str, case_spec: dict[str, Any], make_loop_state: Any
+) -> None:
+    """S2 allows isolated P/D slice JSON in client_raw without aiperf export, and rejects >=900s full runs."""
+    import gzip
+    import http.server
+    import threading
+
+    from rsi import daemon as D
+    from rsi import verifier
+
+    loop_state = make_loop_state()
+    spec_900 = dict(case_spec)
+    spec_900["benchmark"] = {**dict(case_spec["benchmark"]), "min_duration_s": 900.0}
+    lock = build_subset_lock(full_count=16, min_count=4, long_ctx_count=2)
+    mb_dir = _setup_module_bench_dir(
+        case_dir,
+        case_id=case_id,
+        task_id="t_slice",
+        pixelwise_exact=True,
+        subset_lock=lock,
+        include_accuracy_min=False,
+    )
+    craw = mb_dir / "client_raw"
+    for p in list(craw.iterdir()):
+        if p.is_file():
+            p.unlink()
+    (craw / "decode_slice_sweep.json").write_text('{"step_p50_ms": 27.34, "tpot_p50_ms": 9.97}\n')
+    wr = json.loads((mb_dir / "worker_result.json").read_text())
+    wr["performance_summary"] = {"step_p50_ms": 27.34, "tpot_p50_ms": 9.97, "slice_gain_pct": 22.6}
+    (mb_dir / "worker_result.json").write_text(json.dumps(wr))
+
+    res_slice = verifier.verify_bundle(
+        mb_dir, spec_900, loop_state, mode="module_bench", case_dir=case_dir
+    )
+    assert res_slice.passed is True, res_slice.violations
+
+    # Gzip metrics transparent decompression in _flush_and_probe_sync
+    class _GzipHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def do_GET(self) -> None:
+            payload = gzip.compress(
+                b'sglang:cached_tokens{tp="0"} 0.0\nsglang:num_running_reqs{tp="0"} 0.0\n'
+            )
+            self.send_response(200)
+            self.send_header("Content-Encoding", "gzip")
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _GzipHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        probe = D._flush_and_probe_sync([f"http://127.0.0.1:{srv.server_port}"])
+        assert probe["zero_verified"] is True and probe["pre_score_max_cached_tokens"] == 0
+    finally:
+        srv.shutdown()
+        srv.server_close()

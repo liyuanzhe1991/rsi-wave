@@ -996,21 +996,19 @@ class TestCliMainUnit:
                 tok_s_per_unit=tps,
                 ttft_ms=200.0,
                 tpot_ms=14.0,
-                duration_s=610.0,
+                duration_s=120.0,
                 scenario="long_context_chat",
             )
             for arm, rid, sha, tps in (
-                ("A", "vb_a1", DEFAULT_BASE_COMMIT, 100.0),
                 ("B", "vb_b1", DEFAULT_CAND_COMMIT, 122.0),
                 ("B", "vb_b2", DEFAULT_CAND_COMMIT, 122.0),
-                ("A", "vb_a2", DEFAULT_BASE_COMMIT, 100.0),
             )
         ]
         real_verdict = {
             "schema_version": "rsi.abba_verdict.v1",
             "trials": s3_trials,
             "passed": True,
-            "abba_verified": True,
+            "abba_verified": False,
             "selection_method": "abba_direct",
             "concurrency": 16,
             "selected_concurrency": 16,
@@ -4156,8 +4154,8 @@ class TestWaveSchedulerRemainingUnit:
             tid = str(task["task_id"])
             tdir = round_dir / "module_runs" / tid
             if tid == "t_alive":
-                # Sleep longer than heartbeat_timeout_s=0.15 so survival proves _pump keepalive works.
-                await asyncio.sleep(0.28)
+                # Sleep longer than heartbeat_timeout_s=0.45 so survival proves _pump keepalive works.
+                await asyncio.sleep(0.65)
                 (tdir / "engine_logs").mkdir(parents=True, exist_ok=True)
                 (tdir / "engine_logs" / "prof.log").write_text("measured bw=1800 GB/s\n", "utf-8")
                 _write_json(
@@ -4168,7 +4166,7 @@ class TestWaveSchedulerRemainingUnit:
                         "performance_summary": {"measured_bw_gb_s": 1800.0},
                     },
                 )
-                return C.SessionResult("sess_alive", "COMPLETED", 0, 2, True, None, 0.28)
+                return C.SessionResult("sess_alive", "COMPLETED", 0, 2, True, None, 0.65)
             try:
                 await asyncio.sleep(5.0)
             except asyncio.CancelledError:
@@ -4186,8 +4184,8 @@ class TestWaveSchedulerRemainingUnit:
                 tasks,
                 pools,
                 invoke_fn=_fake_invoke,
-                heartbeat_timeout_s=0.15,
-                poll_interval_s=0.03,
+                heartbeat_timeout_s=0.45,
+                poll_interval_s=0.05,
                 auto_heartbeat=True,
                 cluster_exec_fn=_fake_clean,
                 spec=spec,
@@ -4735,6 +4733,7 @@ class TestRound4MutationsAndInvariants:
             tok_s_per_unit=140.0,
             physical_device_count=8,
             concurrency=12,
+            duration_s=60.0,
             scenario="long_context_chat",
         )
         SS.atomic_write_json(
@@ -4835,14 +4834,12 @@ class TestRound4MutationsAndInvariants:
                     tok_s_per_unit=tps,
                     ttft_ms=400.0,
                     tpot_ms=14.0,
-                    duration_s=610.0,
+                    duration_s=120.0,
                     scenario="long_context_chat",
                 )
                 for arm, rid, sha, tps in (
-                    ("A", "a1", base_sha, 100.0),
                     ("B", "b1", cand_sha, 120.0),
                     ("B", "b2", cand_sha, 120.0),
-                    ("A", "a2", base_sha, 100.0),
                 )
             ]
 
@@ -4860,7 +4857,7 @@ class TestRound4MutationsAndInvariants:
                 tok_s_per_unit=155.0,
                 ttft_ms=450.0,
                 tpot_ms=14.0,
-                duration_s=610.0,
+                duration_s=120.0,
                 scenario="long_context_chat",
             ),
             write_s3_trial(
@@ -4874,7 +4871,7 @@ class TestRound4MutationsAndInvariants:
                 tok_s_per_unit=165.0,
                 ttft_ms=400.0,
                 tpot_ms=14.0,
-                duration_s=610.0,
+                duration_s=120.0,
                 scenario="long_context_chat",
             ),
         ]
@@ -4913,7 +4910,7 @@ class TestRound4MutationsAndInvariants:
                 tok_s_per_unit=200.0,
                 ttft_ms=2500.0,
                 tpot_ms=14.0,
-                duration_s=610.0,
+                duration_s=120.0,
                 scenario="long_context_chat",
             ),
             write_s3_trial(
@@ -4927,7 +4924,7 @@ class TestRound4MutationsAndInvariants:
                 tok_s_per_unit=165.0,
                 ttft_ms=400.0,
                 tpot_ms=14.0,
-                duration_s=610.0,
+                duration_s=120.0,
                 scenario="long_context_chat",
             ),
         ]

@@ -7,7 +7,8 @@
 ## 1. 职责边界与异常自闭环纪律
 
 1. **核心职责**：
-   - 在独占隔离 Git 工作树 `cases/<case_id>/wt_<task_id>/`与独占节点租约 `RSI_ALLOWED_NODES` 内，完成单张任务卡（含需要多节点闭环验证的强耦合合卡）的源码实现、编译构建、单点压测、`activation_proof` 验证与最小集精度验收；如实记录真正生效的路径、没有实现的部分及反例。
+   - 在独占隔离 Git 工作树 `cases/<case_id>/wt_<task_id>/`与独占节点租约 `RSI_ALLOWED_NODES` 内，完成单张任务卡的源码实现、编译构建、**独立 Prefill 或独立 Decode 切片短窗单压（单组 `<= 120s`）**、`activation_proof` 验证与最小集精度验收；如实记录真正生效的路径、没有实现的部分及反例。
+   - **S2 切片单压硬红线**：严禁在 S2 Worker 阶段拉起完整 `P+D+Router` 系统执行 `900s` 正式长窗口或全量 `agentic.warmup`（完整端到端长窗仅在 S3/S4 执行）；`performance_summary` 直接填报切片指标（如 `step_p50_ms`、`tpot_p50_ms`、`ttft_p50_ms`、`cache_hit_pct`、`slice_gain_pct`），无需为凑导出而跑完整 `aiperf` 正式窗口，切片测量 JSON 原件可直接落盘于 `client_raw/`。
 2. **异常自闭环纪律（严禁甩锅）**：
    - **编译错误、算子/模块实现 bug 以及单项开发内存溢出（OOM），必须由你在当前会话内独立调试、定位内存峰值并在配额内自行修复重测**，严禁遇到局部编译报错或单卡 OOM 就直接退回给 `architect`。
 3. **权限与安全红线**：

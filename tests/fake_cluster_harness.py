@@ -701,6 +701,7 @@ def write_s3_trial(
         kwargs["benchmark_id"] = f"bench_{arm}_{run_id}"
     if "total_tok_s" not in kwargs:
         kwargs["tok_s_per_unit"] = float(tok_s_per_unit)
+    kwargs.setdefault("duration_s", 120.0)
 
     write_aiperf_export(
         trial_dir,
@@ -1733,7 +1734,6 @@ class FakeClusterHarness:
         s3_dir.mkdir(parents=True, exist_ok=True)
         sizing_rec = self._read_json_if_exists(round_dir / "sizing_recommendation.json", {}) or {}
         rop = sizing_rec.get("recommended_operating_point") or {}
-        loop_state = self._read_json_if_exists(case_dir / "loop_state.json", {}) or {}
 
         c_star = int(rop.get("concurrency_c_star", plan.get("c_star", 16)))
         pool_cfg = self._canonical_pool_config(rop.get("pool_config") or plan.get("pool_config"))
@@ -1742,80 +1742,24 @@ class FakeClusterHarness:
             plan.get("abba_observed_tps", plan.get("observed_c_star_tps", pred_tps))
         )
 
-        wt = loop_state.get("working_trunk")
-        control_commit = (
-            str(wt.get("commit")).strip()
-            if isinstance(wt, dict) and str(wt.get("commit") or "").strip()
-            else ""
-        )
         b_export_kw = self._export_kwargs_for_point(
             plan,
             sla_keys=("abba_sla_met", "abba_sla_ok"),
             export_kwargs_key="abba_export_kwargs",
         )
-        a_export_kw = dict(plan.get("abba_a_export_kwargs") or {})
-        a_export_kw.setdefault("ttft_ms", 320.0)
-        a_export_kw.setdefault("itl_ms", 12.0)
-        a_export_kw.setdefault("tpot_ms", 12.0)
-        a_export_kw.setdefault("error_rate", 0.0)
 
         trials: list[dict[str, Any]] = []
-        if control_commit:
-            base_tps = float(
-                plan.get(
-                    "abba_baseline_tps",
-                    (wt.get("tok_s_per_unit") if isinstance(wt, dict) else None)
-                    or self.y0_throughput,
-                )
+        b_vals = list(plan.get("abba_b_trials") or [observed_tps])
+        schedule: list[tuple[Literal["B"], str, str, float, dict[str, Any]]] = [
+            (
+                "B",
+                f"r{round_id}_a{attempt_id}_abba_b{idx + 1}",
+                commit_c,
+                float(val),
+                b_export_kw,
             )
-            a_vals = list(plan.get("abba_a_trials") or [base_tps, base_tps])
-            b_vals = list(plan.get("abba_b_trials") or [observed_tps, observed_tps])
-            if len(a_vals) < 2:
-                a_vals = [a_vals[0], a_vals[0]]
-            if len(b_vals) < 2:
-                b_vals = [b_vals[0], b_vals[0]]
-            schedule: list[tuple[Literal["A", "B"], str, str, float, dict[str, Any]]] = [
-                (
-                    "A",
-                    f"r{round_id}_a{attempt_id}_abba_a1",
-                    control_commit,
-                    float(a_vals[0]),
-                    a_export_kw,
-                ),
-                (
-                    "B",
-                    f"r{round_id}_a{attempt_id}_abba_b1",
-                    commit_c,
-                    float(b_vals[0]),
-                    b_export_kw,
-                ),
-                (
-                    "B",
-                    f"r{round_id}_a{attempt_id}_abba_b2",
-                    commit_c,
-                    float(b_vals[1]),
-                    b_export_kw,
-                ),
-                (
-                    "A",
-                    f"r{round_id}_a{attempt_id}_abba_a2",
-                    control_commit,
-                    float(a_vals[1]),
-                    a_export_kw,
-                ),
-            ]
-        else:
-            b_vals = list(plan.get("abba_b_trials") or [observed_tps])
-            schedule = [
-                (
-                    "B",
-                    f"r{round_id}_a{attempt_id}_abba_b{idx + 1}",
-                    commit_c,
-                    float(val),
-                    b_export_kw,
-                )
-                for idx, val in enumerate(b_vals)
-            ]
+            for idx, val in enumerate(b_vals)
+        ]
 
         for arm, run_id, sha, tps, exp_kw in schedule:
             tr = write_s3_trial(

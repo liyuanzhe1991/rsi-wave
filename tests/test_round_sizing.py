@@ -192,7 +192,11 @@ def _write_worker_bundle(
     tdir = rdir / "module_runs" / task_id
     tdir.mkdir(parents=True, exist_ok=True)
     write_aiperf_export(
-        tdir / "client_raw", tok_s_per_unit=raw_tok_s, physical_device_count=32, concurrency=16
+        tdir / "client_raw",
+        tok_s_per_unit=raw_tok_s,
+        physical_device_count=32,
+        concurrency=16,
+        duration_s=60.0,
     )
     write_json(
         tdir / "launch_delta.json",
@@ -363,20 +367,6 @@ def _write_s3_attempt(
     b_kw = sla_ok_kw if abba_sla_ok else sla_bad_kw
 
     trials: list[dict[str, Any]] = []
-    if baseline_commit is not None:
-        a1 = write_s3_trial(
-            s3_dir,
-            arm="A",
-            run_id=f"r{round_id}_a{attempt_id}_abba_a1",
-            commit_sha=baseline_commit,
-            concurrency=c_star,
-            pool_config=pool,
-            physical_device_count=physical_device_count,
-            tok_s_per_unit=118.0,
-            **sla_ok_kw,
-        )
-        a1["created_at"] = "2026-06-01T00:01:00Z"
-        trials.append(a1)
     b1 = write_s3_trial(
         s3_dir,
         arm="B",
@@ -415,20 +405,6 @@ def _write_s3_attempt(
         )
         b2["created_at"] = "2026-06-01T00:03:00Z"
         trials.append(b2)
-    if baseline_commit is not None:
-        a2 = write_s3_trial(
-            s3_dir,
-            arm="A",
-            run_id=f"r{round_id}_a{attempt_id}_abba_a2",
-            commit_sha=baseline_commit,
-            concurrency=c_star,
-            pool_config=pool,
-            physical_device_count=physical_device_count,
-            tok_s_per_unit=120.0,
-            **sla_ok_kw,
-        )
-        a2["created_at"] = "2026-06-01T00:04:00Z"
-        trials.append(a2)
 
     sw_pdc = (
         physical_device_count
@@ -533,7 +509,7 @@ def test_load_published_model_validation(tmp_path: Path, monkeypatch: pytest.Mon
     [
         {"was_cancelled": True, "is_complete": False},
         {"in_flight_at_exit": 1},
-        {"submission_valid": False},
+        {"duration_s": 600.0},
         {"concurrency": 4},
     ],
 )
@@ -550,8 +526,9 @@ def test_inconsistent_worker_measurement_is_not_a_sizing_input(
     data["performance_summary"]["concurrency"] = 16
     write_json(report, data)
     assert report in S.sizing_inputs(ctx, 2, 1)
+    export_kw = {"duration_s": 60.0, **export}
     write_aiperf_export(
-        report.parent / "client_raw", tok_s_per_unit=140, physical_device_count=32, **export
+        report.parent / "client_raw", tok_s_per_unit=140, physical_device_count=32, **export_kw
     )
     assert S.verified_module_result(ctx, task, attempt) is None
     assert report not in S.sizing_inputs(ctx, 2, 1)

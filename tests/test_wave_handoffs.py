@@ -1356,7 +1356,7 @@ def test_s3_each_measurement_uses_its_own_grant(tmp_path, fault):
         assert result.final_stage == C.S4_FORMAL
         state = read_json(h.case_dir / "loop_state.json")
         replay = daemon.V.verify_s3_selection_bundle(verdict.parent, spec, state)
-        assert [t["physical_device_count"] for t in replay["trials"]] == [16] * 4 + [8, 8]
+        assert [t["physical_device_count"] for t in replay["trials"]] == [16, 16, 8, 8]
         assert replay["selected_physical_device_count"] == 8
 
         def no_cluster(**kw):
@@ -1619,7 +1619,7 @@ def test_existing_input_is_not_a_completed_delivery(
     assert result.final_stage == C.S4_FORMAL
     assert spy.dispatched.count(tid) == 2
     assert spy.dispatched.count("r1_a1_t01") == spy.dispatched.count("r1_a1_s3_merge") == 1
-    assert [t["concurrency"] for t in h.s3_trial_records] == [16, 16, 16, 16, 12, 20]
+    assert [t["concurrency"] for t in h.s3_trial_records] == [16, 16, 12, 20]
     assert not WS.node_leases(h.case_dir)
 
 
@@ -2528,7 +2528,7 @@ def test_s3_uses_observed_trial_conditions(tmp_path: Path, source: str) -> None:
             return result
         doc = read_json(verdict)
         for i, trial in enumerate(doc["trials"]):
-            if trial["arm"] != "B" and source not in {"sweep", "timed"}:
+            if i > 0 and source not in {"sweep", "timed", "commit", "concurrency"}:
                 continue
             raw = verdict.parent / trial["client_raw_dir"]
             data = read_json(raw / export)
@@ -2555,7 +2555,7 @@ def test_s3_uses_observed_trial_conditions(tmp_path: Path, source: str) -> None:
         write_json(verdict, doc)
         return result
 
-    plan = _SWEEP_PLAN if source == "sweep" else None
+    plan = copy.deepcopy(_SWEEP_PLAN) if source == "sweep" else [{"abba_b_trials": [132.0, 132.0]}]
     h, _, _, hooks, spy = _setup(tmp_path, source, plan=plan, wrap=measure)
     attempt = h.case_dir / "rounds/r1/attempt_1"
     verdict = attempt / "s3_bundle/abba_verdict.json"
@@ -2627,7 +2627,7 @@ def test_s3_partial_sweep_resume_and_completed_reentry_noop(tmp_path: Path) -> N
                     av["trials"].append(
                         _s3_trial(
                             s3_d,
-                            av["trials"][1],
+                            av["trials"][0],
                             arm="sweep",
                             run_id="r1_a1_sweep_partial_c12",
                             commit_sha=str(hm["commit_sha"]),
@@ -2649,7 +2649,7 @@ def test_s3_partial_sweep_resume_and_completed_reentry_noop(tmp_path: Path) -> N
 
         _assert_g15(await daemon.run_s3_integrate_and_select(h.case_dir, 1, 1, **s3_kw), h, spy)
         av1 = read_json(abba_p)
-        assert [t["concurrency"] for t in av1["trials"]] == [16, 16, 16, 16, 12]
+        assert [t["concurrency"] for t in av1["trials"]] == [16, 16, 12]
         meta1 = [(t["arm"], t["run_id"], t["concurrency"], t["raw_sha256"]) for t in av1["trials"]]
         shas1 = {
             t["run_id"]: sha256_file(s3_d / t["client_raw_dir"] / "profile_export_aiperf.json")
@@ -2664,10 +2664,10 @@ def test_s3_partial_sweep_resume_and_completed_reentry_noop(tmp_path: Path) -> N
         assert [int(pt["concurrency"]) for pt in sw_ctx["remaining_grid"]] == [20]
         av2 = read_json(abba_p)
         assert [
-            (t["arm"], t["run_id"], t["concurrency"], t["raw_sha256"]) for t in av2["trials"][:5]
+            (t["arm"], t["run_id"], t["concurrency"], t["raw_sha256"]) for t in av2["trials"][:3]
         ] == meta1
-        assert av2["trials"][5]["arm"] == "sweep" and av2["trials"][5]["concurrency"] == 20
-        for tr in av2["trials"][:5]:
+        assert av2["trials"][3]["arm"] == "sweep" and av2["trials"][3]["concurrency"] == 20
+        for tr in av2["trials"][:3]:
             assert (
                 sha256_file(s3_d / tr["client_raw_dir"] / "profile_export_aiperf.json")
                 == shas1[tr["run_id"]]

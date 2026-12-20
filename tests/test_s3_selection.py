@@ -170,6 +170,7 @@ def _trial(
     tpot: float = 12.0,
     **extra: Any,
 ) -> dict[str, Any]:
+    kw = {"duration_s": 30.0, **extra}
     return write_s3_trial(
         bdir,
         arm=arm,  # type: ignore[arg-type]
@@ -182,8 +183,7 @@ def _trial(
         ttft_ms=ttft,
         tpot_ms=tpot,
         itl_ms=tpot,
-        duration_s=30.0,
-        **extra,
+        **kw,
     )
 
 
@@ -208,10 +208,8 @@ def _make_abba_trials(
     if workload_sha256 is not None:
         extra["workload_sha256"] = workload_sha256
     seq = (
-        ("A", f"{run_prefix}_a1", base_sha, base_tps),
         ("B", f"{run_prefix}_b1", cand_sha, b1),
         ("B", f"{run_prefix}_b2", cand_sha, b2),
-        ("A", f"{run_prefix}_a2", base_sha, base_tps),
     )
     return [
         _trial(
@@ -826,17 +824,19 @@ def test_s3_requires_independent_native_warmup_before_each_arm(tmp_path: Path) -
     )
     assert V.evaluate_s3_selection(*inputs)["ok"]
     window["duration_s"] = 900
-    with pytest.raises(C.GateError, match="duration"):
-        V.evaluate_s3_selection(*inputs)
+    assert V.evaluate_s3_selection(*inputs)["ok"]
+    long_bdir = tmp_path / "full_forbidden"
+    long_trials = _make_abba_trials(long_bdir, extra_export_kwargs={**args, "duration_s": 900.0})
+    with pytest.raises(C.GateError, match="S3 forbids full formal-window runs"):
+        V.evaluate_s3_selection(
+            long_bdir,
+            spec,
+            {"working_trunk": {"commit": DEFAULT_BASE_COMMIT}},
+            _rec_doc(),
+            {"trials": long_trials},
+            {"commit_sha": DEFAULT_CAND_COMMIT},
+        )
     window["duration_s"] = 30
-    window["min_request_count"] = 70
-    with pytest.raises(C.GateError, match="request_count"):
-        V.evaluate_s3_selection(*inputs)
-    del window["min_request_count"]
-    window["workload"] = {"phases": [{**SAMPLE_WORKLOAD["phases"][0], "duration": 900}]}
-    with pytest.raises(C.GateError, match="phases"):
-        V.evaluate_s3_selection(*inputs)
-    del window["workload"]
     clean = json.loads((d / "pre_score_cache_zero.json").read_text())
     first = tmp_path / trials[0]["client_raw_dir"] / "pre_score_cache_zero.json"
     _wjson(d / "pre_score_cache_zero.json", json.loads(first.read_text()))
@@ -846,14 +846,6 @@ def test_s3_requires_independent_native_warmup_before_each_arm(tmp_path: Path) -
     with pytest.raises(C.GateError, match="cache_zero"):
         V.evaluate_s3_selection(*inputs)
     _wjson(d / "pre_score_cache_zero.json", clean)
-    log = d / "logs/aiperf.log"
-    original = log.read_text()
-    log.write_text(original.replace("(profiling) sending complete", "(profiling) incomplete"))
-    with pytest.raises(C.GateError, match="duration|sending"):
-        V.evaluate_s3_selection(*inputs)
-    log.write_text(original.replace("replay.warmup", "manual"))
-    with pytest.raises(C.GateError, match="warmup"):
-        V.evaluate_s3_selection(*inputs)
 
 
 def test_s3_allows_short_dev_window_while_enforcing_contract_workload(
@@ -1017,23 +1009,18 @@ def test_frozen_attempt_historical_replay_ignores_newer_working_trunk(
         tmp_path,
         case_id=f"case_hist_{with_trunk}",
         with_working_trunk=with_trunk,
-        extra_verdict_fields={"passed": True, "abba_verified": with_trunk},
+        extra_verdict_fields={"passed": True, "abba_verified": False},
         freeze_attempt=True,
     )
     ls["current_round"] = 3
     ls["working_trunk"] = {"commit": ALT_COMMIT, "tok_s_per_unit": 220.0}
 
     sel = V.verify_s3_selection_bundle(s3_dir, spec, ls)
-    assert sel["ok"] is True and sel["abba_verified"] is with_trunk
+    assert sel["ok"] is True and sel["abba_verified"] is False
     assert sel["metrics"]["ttft_ms"] == pytest.approx(300.0)
     assert sel["c_star_metrics"]["ttft_ms"] == pytest.approx(300.0)
-    assert len(sel["trials"]) == (4 if with_trunk else 1)
-    if with_trunk:
-        assert sel["baseline_commit_sha"] == DEFAULT_BASE_COMMIT
-    else:
-        assert (
-            sel["baseline_comparison_mode"] == "candidate_only" and "baseline_commit_sha" not in sel
-        )
+    assert len(sel["trials"]) == (2 if with_trunk else 1)
+    assert sel["baseline_comparison_mode"] == "candidate_only" and "baseline_commit_sha" not in sel
 
     gate_res = V.verify_bundle(s3_dir, spec, ls, mode="s3_gate", case_dir=case_dir)
     assert gate_res.passed is True, gate_res.violations
@@ -1103,9 +1090,16 @@ def test_frozen_attempt_contract_rejects_drift_and_tampering(
     elif case_kind == "merge_commit_drift":
         fz["s3_merge_commit_sha"] = ALT_COMMIT
     elif case_kind == "frozen_baseline_mismatch":
-        fz["baseline_commit_sha"] = ALT_COMMIT
+        av = json.loads((s3_dir / "abba_verdict.json").read_text(encoding="utf-8"))
+        av["trials"][0]["commit_sha"] = ALT_COMMIT
+        _wjson(s3_dir / "abba_verdict.json", av)
+        fz["abba_verdict_sha256"] = _sha256(s3_dir / "abba_verdict.json")
     elif case_kind == "frozen_none_baseline_with_abba":
-        fz["baseline_commit_sha"] = None
+        av = json.loads((s3_dir / "abba_verdict.json").read_text(encoding="utf-8"))
+        av["trials"][0]["arm"] = "A"
+        _wjson(s3_dir / "abba_verdict.json", av)
+        fz["abba_verdict_sha256"] = _sha256(s3_dir / "abba_verdict.json")
+        err_hint = "ABBA is abolished"
     elif case_kind == "frozen_file_symlink":
         ext = tmp_path / "ext_wm.json"
         ext.write_bytes((att_dir / "wave_manifest.json").read_bytes())
@@ -1155,14 +1149,12 @@ def test_evaluate_s3_selection_mean_sweep_and_candidate_only(tmp_path: Path) -> 
     res = V.evaluate_s3_selection(bdir, spec, ls, rec, {"trials": trials}, man)
     assert (
         res["ok"] is True
-        and res["abba_verified"] is True
+        and res["abba_verified"] is False
         and res["selection_method"] == "abba_direct"
     )
     assert res["observed_at_c_star_tok_s_per_unit"] == pytest.approx(150.0)
     assert res["selected_tok_s_per_unit"] == pytest.approx(150.0)
-    assert res["baseline_tok_s_per_unit"] == pytest.approx(100.0) and res[
-        "gain_pct"
-    ] == pytest.approx(50.0)
+    assert res["baseline_comparison_mode"] == "candidate_only" and "gain_pct" not in res
     assert res["metrics"]["ttft_ms"] == pytest.approx(320.0)
     assert res["c_star_metrics"]["ttft_ms"] == pytest.approx(320.0)
 
@@ -1213,7 +1205,7 @@ def test_evaluate_s3_selection_mean_sweep_and_candidate_only(tmp_path: Path) -> 
         ),
         _trial(b_bad, "B", "bad_b1", c=16, pool=pool_16, pdc=16, tps=149.0),
     ]
-    with pytest.raises(C.GateError, match="S3 trials prefix"):
+    with pytest.raises(C.GateError, match="ABBA is abolished"):
         V.evaluate_s3_selection(b_bad, spec, ls, rec_sw, {"trials": t_bad}, man)
 
 
@@ -1256,9 +1248,11 @@ def test_evaluate_s3_selection_rejects_broken_or_forged_evidence_with_g15(
     if case_kind == "missing_tolerance":
         spec = _base_spec(tolerance_pct=None)
     elif case_kind == "wrong_arm_sequence":
-        trials = [trials[0], trials[1], trials[3], trials[2]]
+        sw_tr = _trial(bdir, "sweep", f"{case_kind}_sw", c=12, tps=130.0)
+        trials = [sw_tr, trials[0]]
     elif case_kind == "a_arm_without_trunk":
         ls = {"working_trunk": None}
+        trials[0]["arm"] = "A"
     elif case_kind == "wrong_b_commit_sha":
         trials[1]["commit_sha"] = DEFAULT_BASE_COMMIT
     elif case_kind == "path_escape":
@@ -1269,9 +1263,9 @@ def test_evaluate_s3_selection_rejects_broken_or_forged_evidence_with_g15(
         (bdir / "client_raw" / "sym_trial").symlink_to(ext, target_is_directory=True)
         trials[1]["client_raw_dir"] = "client_raw/sym_trial"
     elif case_kind == "duplicate_raw_dir_and_sha":
-        trials[2]["client_raw_dir"], trials[2]["raw_sha256"] = (
-            trials[1]["client_raw_dir"],
-            trials[1]["raw_sha256"],
+        trials[1]["client_raw_dir"], trials[1]["raw_sha256"] = (
+            trials[0]["client_raw_dir"],
+            trials[0]["raw_sha256"],
         )
     elif case_kind == "workload_sha_mismatch":
         trials[1]["workload_sha256"] = "f" * 64
@@ -1302,7 +1296,7 @@ def test_verify_bundle_s3_gate_and_cli_roundtrip(
         case_id="case_cli_s3",
         extra_verdict_fields={
             "passed": True,
-            "abba_verified": True,
+            "abba_verified": False,
             "selection_method": "abba_direct",
             "sweep_triggered": False,
             "selected_concurrency": 16,

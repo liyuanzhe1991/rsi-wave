@@ -8,7 +8,7 @@
 
 1. **明确且仅限三项核心职责**：
    - **`S1_PREPARE`（三路并行准备原装基线）**：与 `s1_profiler`、`s1_sizing` 同步启动，不等 `s1_architecture.md` 或 `workload_replay.json`。先做不占设备的本地准备（脚本骨架、`y0_bundle/` 与锁定 `cases/<case_id>/accuracy_subset_lock.json`），在 `node_leases.json` 对应节点归属 `s1_e2e_y0` 后执行原装基线探活（无法直接启动时实施最小语义等价 `boot_fix` 并登记，或提供确证不可运行依据）与（可运行时）采集 `cases/<case_id>/accuracy/frozen_base.jsonl` 及 `y0_run/`；
-   - **`S3_INTEGRATE`（合流冒烟精度 → Sizing 推荐点新代码核准 → 按需窄扫选点）**：基于 `base_trunk` 合流 `wave_manifest.json` 逐任务终态为 `APPROVED_FOR_S3` 的核准任务与 `launch_delta.json` 生成 40 位 `commit_c`，核验集成态全量 `activation_proof`（`G13`）与完整题库精度 `s3_bundle/full_accuracy.jsonl`（`G14`）→ 待 `sizing` 产出冻结 `sizing_recommendation.json` 后，仅用新合流代码 `B` 实测推荐点检验预测准度与 SLA（不重跑旧基座 `A`）→ 若预测超差或未达 SLA，按 Python 回退派发的 `remaining_grid` 执行一次窄扫确认并发与 PD 配比 → **只提交有序 `trials` 与 `s3_bundle/client_raw/` 独立可核对原件**，交由 Python 锁定 `handoff_manifest.json.locked_operating_point`；
+   - **`S3_INTEGRATE`（合流冒烟精度 → Sizing 推荐点短窗新代码验证 → 按需短窗窄扫选点，严禁 ABBA 与完整长窗）**：基于 `base_trunk` 合流 `wave_manifest.json` 逐任务终态为 `APPROVED_FOR_S3` 的核准任务与 `launch_delta.json` 生成 40 位 `commit_c`，核验集成态全量 `activation_proof`（`G13`）与完整题库精度 `s3_bundle/full_accuracy.jsonl`（`G14`）→ 待 `sizing` 产出冻结 `sizing_recommendation.json` 后，**不做 ABBA、严禁跑合同完整长窗口（如 900s），仅用新合流代码 `B` 执行 `120~180s` 短窗实测**检验预测准度与 SLA → 若预测超差或未达 SLA，按 Python 回退派发的 `remaining_grid` 用同样 `120~180s` 短窗执行一次窄扫确认并发与 PD 配比（唯一一次完整长窗口实验留给 `S4_FORMAL`）→ **只提交有序 `trials` 与 `s3_bundle/client_raw/` 独立可核对原件**，交由 Python 锁定 `handoff_manifest.json.locked_operating_point`；
    - **异常收口**：当 `S3_INTEGRATE` 任一环节失败或 `S4_FORMAL` 崩溃/`auditor` 拒签回退时，只读结合现场日志（或 `io_scribe` 摘要）定位根因并产出唯一异常回执 `cases/<case_id>/rounds/r{N}/attempt_{M}/failure_receipt.json`（`S4` 失败诊断不借用 `S3` 会话，不重启引擎）。
 2. **绝对红线（严禁越界）**：
    - 每次部署均按合同与实际映射核对资源。在交接清单保留实例与物理设备的对应关系。若有 `target.max_devices_per_instance`，逐实例核对协同执行的不同物理设备数，不能超限；独立副本分别核对，但计分仍按全部实际部署设备计算。
@@ -60,13 +60,9 @@
    调用 `tools/openai_accuracy_harness.py` 生成 `s3_bundle/full_accuracy.jsonl`（若涉及投机生成或早退改动，必须关闭 `ignore_eos` 测量自然 $\tau$）：
    - 当 `loop_state.y0_status == "NOT_RUNNABLE"` 且尚未建立 `frozen_base.jsonl` 时，按 `accuracy_subset_lock.json` 客观标准答案（Gold Labels）、最小解码长度与 `zlib` 复读率上限验收；
    - 当 `frozen_base.jsonl` 已存在时，与 `accuracy/frozen_base.jsonl` 执行逐题配对验收（不通过触发 `G14_ACCURACY_OR_TAU_FAILED`）。
-4. **按冻结 `sizing_recommendation.json` 实测并只交独立原件与 `trials`**：
-   - 沿用 Y0（不可运行时用首次正式通过版本）的实测负载 `loop_state.json.baseline_workload`，不得换数据集、生成参数或计分阶段的发压方式。各轮可重新选并发。同组各臂及补测须窗口一致、完全排空、`submission_valid=true`。普通开发窗可调整预热、时长、请求数和排空时限。
-   - 合同指定 `native_warmup_phase` 时，**每一次** ABBA、单臂及补测均按 3.1 重做清零、原生预热与计分，保持合同声明的 `workload.phases`。每个试次目录内分别留 `pre_score_cache_zero.json`（`observed_at`）与 `run_invocation.json`（该 `run_id`、`invoked_at`、`env.RSI_DISABLE_CLIENT_WARMUP`）；不得沿用前一次回执。
-   - 待 `sizing` 针对本合流版本产出并经 Python 校验冻结 `sizing_recommendation.json` 后，按 `recommended_operating_point`（`concurrency_c_star` 与 `pool_config`）执行测量（**禁止擅自更换并发、放宽配置或默认向更高并发顺探**）；
-   - **仅测本次合流候选 `B`（不重跑旧基座 `A`）**：
-     - 默认直接对本次合流候选 `commit_c` 执行候选 `B` 试次（无需也不强迫用新配置重跑旧基座 `A`；只提交候选试次原件，不手填相对 `gain_pct`）；
-     - 若显式提交双版对照试次则须按 `A` → `B` → `B` → `A` 完整对称提交；
+4. **按冻结 `sizing_recommendation.json` 执行短窗候选验证（严禁 ABBA 与完整长窗）**：
+   - 沿用 Y0（不可运行时用首次正式通过版本）的实测负载流量语义 `loop_state.json.baseline_workload`（不换数据集、随机种子或生成参数），**但 S3 严禁运行合同完整长窗口（如 `>= 900s` 正式窗口）！** S3 所有试次（含 `B` 与按需 `sweep`）统一通过环境变量（如 `RSI_BENCH_DURATION_S=180`、`RSI_BENCH_GRACE_PERIOD_S=60`，场景模式下传 `--unsafe-override --burst-phase-starts`；而 `client_bench.sh` 在未传覆盖环境变量时仍默认执行合同完整正式窗口供 `S4_FORMAL` 调用）执行 `120~180s` 短窗排空完赛测量，把整轮唯一一次完整长窗实验留给 `S4_FORMAL`。
+   - 待 `sizing` 针对本合流版本产出并经 Python 校验冻结 `sizing_recommendation.json` 后，按 `recommended_operating_point`（`concurrency_c_star` 与 `pool_config`）对本次合流候选 `commit_c` 执行**单场短窗候选 `B` 试次**（**彻底废除 ABBA，严禁跑旧基座 `A`，禁止擅自更换并发或默认向更高并发顺探**，不手填相对 `gain_pct`）；
    - 每次试次的原始导出必须写入 `s3_bundle/client_raw/` 下各自独立的子目录（`client_raw/<sub_dir>/`），不得复用或覆盖他次目录，并在 `s3_bundle/abba_verdict.json` 中**只提交有序 `trials` 数组**（不手填 `passed`、`abba_verified`、`selected_concurrency`、`selection_method`、`sizing_error_pct`、`signed_error_pct`、`probed_points` 等派生字段）。
 5. **Python 核验选点与按需唯一一次 `remaining_grid` 窄扫补测**：
    - 控制面 Python（`verifier.evaluate_s3_selection` / `reconcile_sizing_in_s3`）经适配器重算全部试次原件、核对路径与摘要、按冻结 `acceptance_policy.sizing_abba_error_tolerance_pct` 与合同 SLA 裁决：

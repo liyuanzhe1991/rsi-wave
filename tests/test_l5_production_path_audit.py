@@ -86,10 +86,8 @@ def _make_s3_abba_trials(
 ) -> list[dict[str, Any]]:
     """Generate 4 ordered, independent real A/B/B/A aiperf trials via `write_s3_trial`."""
     specs = (
-        ("A", f"{run_prefix}_a1", base_sha, base_tps),
         ("B", f"{run_prefix}_b1", cand_sha, cand_tps),
         ("B", f"{run_prefix}_b2", cand_sha, cand_tps),
-        ("A", f"{run_prefix}_a2", base_sha, base_tps),
     )
     return [
         write_s3_trial(
@@ -267,7 +265,6 @@ def _seed_frozen_s3_for_s4(
         "selection_method": "abba_direct",
         "pool_config": dict(pool_config),
     }
-    gain_pct = round(((cand_tps - base_tps) / base_tps) * 100.0, 4)
     abba_p = s3_dir / "abba_verdict.json"
     state_store.atomic_write_json(
         abba_p,
@@ -276,7 +273,7 @@ def _seed_frozen_s3_for_s4(
             "trials": trials,
             "verdict": "PASS",
             "passed": True,
-            "abba_verified": True,
+            "abba_verified": False,
             "sweep_triggered": False,
             "selection_method": "abba_direct",
             "recommended_concurrency": concurrency,
@@ -285,8 +282,6 @@ def _seed_frozen_s3_for_s4(
             "measured_tok_s_per_unit": cand_tps,
             "observed_at_c_star_tok_s_per_unit": cand_tps,
             "selected_tok_s_per_unit": cand_tps,
-            "baseline_tok_s_per_unit": base_tps,
-            "gain_pct": gain_pct,
             "signed_error_pct": 0.0,
             "sizing_error_pct": 0.0,
             "pool_config": dict(pool_config),
@@ -1060,24 +1055,23 @@ def test_rev04_s3_abba_no_bypass_and_s4_concurrency_duration_enforced(tmp_path: 
     )
     assert ev_cand_only["ok"] is True and ev_cand_only["abba_verified"] is False
 
-    # Bad order (A, A, B, B) -> G15
-    bad_order = [trials_miss[0], trials_miss[3], trials_miss[1], trials_miss[2]]
+    # Abolished arm A -> G15
+    bad_a = [{**dict(trials_miss[0]), "arm": "A", "run_id": "bad_a"}]
     with pytest.raises(GateError) as exc_ord:
         verifier.evaluate_s3_selection(
-            b_miss, spec, ls_with_trunk, sizing_pred, {"trials": bad_order}, manifest_s3
+            b_miss, spec, ls_with_trunk, sizing_pred, {"trials": bad_a}, manifest_s3
         )
     assert exc_ord.value.gate_code == G15_FORMAL_CONTRACT_VIOLATION
 
     # Tampered raw_sha256 -> G15
     tampered = [dict(t) for t in trials_miss]
-    tampered[1]["raw_sha256"] = "0" * 64
+    tampered[0]["raw_sha256"] = "0" * 64
     with pytest.raises(GateError) as exc_sha:
         verifier.evaluate_s3_selection(
             b_miss, spec, ls_with_trunk, sizing_pred, {"trials": tampered}, manifest_s3
         )
     assert exc_sha.value.gate_code == G15_FORMAL_CONTRACT_VIOLATION
 
-    # Real A/B/B/A direct adoption within tolerance & SLA -> ok=True, abba_verified=True, zero sweep
     b_ok = tmp_path / "s3_direct_ok"
     trials_ok = _make_s3_abba_trials(
         b_ok,
@@ -1096,7 +1090,7 @@ def test_rev04_s3_abba_no_bypass_and_s4_concurrency_duration_enforced(tmp_path: 
         b_ok, spec, ls_with_trunk, sizing_pred, {"trials": trials_ok}, manifest_s3
     )
     assert ev_ok["ok"] is True
-    assert ev_ok["abba_verified"] is True
+    assert ev_ok["abba_verified"] is False
     assert ev_ok["selection_method"] == "abba_direct"
     assert ev_ok["sweep_triggered"] is False
     assert ev_ok["remaining_grid"] == []
@@ -1955,7 +1949,7 @@ def test_rev08_full_s0_to_s4_e2e_with_all_default_executors(tmp_path: Path) -> N
             ).read_text("utf-8")
         )
         assert s3_verdict["passed"] is True
-        assert s3_verdict["abba_verified"] is True
+        assert s3_verdict["abba_verified"] is False
         assert s3_verdict["selection_method"] == "abba_direct"
         assert s3_verdict["selected_concurrency"] == 16
         assert isinstance(s3_verdict.get("signed_error_pct"), (int, float))

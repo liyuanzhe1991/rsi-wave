@@ -712,11 +712,11 @@ def test_wave_s3_selection_accurate_vs_error_vs_sla_miss_and_forged_verdict(
     abba_acc = read_json(
         h_acc.case_dir / "rounds" / "r1" / "attempt_1" / "s3_bundle" / "abba_verdict.json"
     )
-    assert abba_acc["passed"] is True and abba_acc["abba_verified"] is True
+    assert abba_acc["passed"] is True and abba_acc["abba_verified"] is False
     assert abba_acc["sweep_triggered"] is False
     assert abba_acc["selection_method"] == "abba_direct"
     assert abba_acc["selected_concurrency"] == 16
-    assert [tr["arm"] for tr in abba_acc["trials"]] == ["A", "B", "B", "A"]
+    assert [tr["arm"] for tr in abba_acc["trials"]] == ["B"]
     assert not any(tr["arm"] == "sweep" for tr in h_acc.s3_trial_records)
     assert not any(r.task_id.endswith("_s3_narrow_sweep") for r in h_acc.invocations)
     s4_acc = _s4_round_runs(h_acc, 1)
@@ -754,7 +754,7 @@ def test_wave_s3_selection_accurate_vs_error_vs_sla_miss_and_forged_verdict(
         12,
         20,
     ]
-    assert [tr["arm"] for tr in abba_err["trials"][:4]] == ["A", "B", "B", "A"]
+    assert [tr["arm"] for tr in abba_err["trials"][:1]] == ["B"]
     s4_err = _s4_round_runs(h_err, 1)
     assert len(s4_err) == 1 and s4_err[0]["concurrency"] == 16
 
@@ -935,9 +935,9 @@ def test_wave_next_round_s2_feedback_dedup_and_timing_invariance(tmp_path: Path)
         assert row["signed_error_pct"] == pytest.approx((132.0 - 185.0) / 185.0 * 100.0, abs=0.1)
         assert row["selected_concurrency"] == 16 and row["selection_method"] == "narrow_sweep"
         tids = list(row["trial_run_ids"])
-        assert len(tids) == len(set(tids)) == 7
-        assert len(row["raw_sha256s"]) == 7
-        assert "r1_a1_abba_b1" in tids and "r1_a1_abba_b2" in tids
+        assert len(tids) == len(set(tids)) == 4
+        assert len(row["raw_sha256s"]) == 4
+        assert "r1_a1_abba_b1" in tids
         assert len([tid for tid in tids if "_sweep_" in tid]) == 3
         return tids
 
@@ -1048,7 +1048,7 @@ def test_wave_next_round_s2_feedback_dedup_and_timing_invariance(tmp_path: Path)
     assert res_v3[1]["recommended_concurrency"] == 16
     assert res_v3[1]["observed_at_c_star_tok_s_per_unit"] == pytest.approx(155.0, rel=1e-3)
     r2_tids = list(res_v3[1]["trial_run_ids"])
-    assert len(r2_tids) == len(set(r2_tids)) == 4
+    assert len(r2_tids) == len(set(r2_tids)) == 1
 
 
 # ---------------------------------------------------------------------------

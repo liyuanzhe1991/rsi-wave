@@ -35,7 +35,7 @@ _PROFILER_PATH_KEYS = ("evidence_paths", "raw_export_paths", "artifact_paths")
 _BAD_STATUS = frozenset({"QUARANTINED", "UNHEALTHY", "DOWN", "OFFLINE"})
 _PROBE_KEYS = ("device_idle_probe_cmd", "idle_probe_cmd", "device_probe_cmd")
 _CONTROL_PLANE_STRIP_ENV = frozenset({C.ENV_ROLE, C.ENV_TASK_ID, C.ENV_TIER})
-DEFAULT_CLEANUP_TIMEOUT_S = 60.0
+DEFAULT_CLEANUP_TIMEOUT_S = 180.0
 
 
 def _rjson_dict(path: Path) -> dict[str, Any] | None:

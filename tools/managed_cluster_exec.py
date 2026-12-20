@@ -48,7 +48,8 @@ from rsi import hooks_guard as _HG
 from rsi import state_store as _SS
 
 EXIT_G01, EXIT_G08, EXIT_G11, EXIT_G12 = 10, 12, 12, 13
-DEFAULT_AUX_TIMEOUT_S = 60.0
+DEFAULT_AUX_TIMEOUT_S = 180.0
+MAX_PARALLEL_SSH = 6
 T = TypeVar("T")
 DESTRUCTIVE_PATTERNS = tuple(
     re.compile(p, re.IGNORECASE)
@@ -89,7 +90,7 @@ def _render(tpl: str, **kw: str) -> str:
 
 
 def _map_nodes(items: list[Any], fn: Callable[[Any], T]) -> list[T]:
-    with ThreadPoolExecutor(max_workers=max(1, len(items))) as pool:
+    with ThreadPoolExecutor(max_workers=min(MAX_PARALLEL_SSH, max(1, len(items)))) as pool:
         return list(pool.map(fn, items))
 
 
@@ -237,7 +238,17 @@ class _Ctx:
         if not tpl:
             return True, None
         kw = {"run_tag": self.run_tag, "container_name": self.cname}
-        rendered = [(n, _render(tpl, node=n, **kw)) for n in self.nodes]
+        rendered = [
+            (
+                n,
+                re.sub(
+                    r"\bdocker\s+stop\s+-t\s+(?:[1-9]|[1-5]\d)\b",
+                    "docker stop -t 90",
+                    _render(tpl, node=n, **kw),
+                ),
+            )
+            for n in self.nodes
+        ]
         for _, cmd in rendered:
             if any(pat.search(cmd) for pat in DESTRUCTIVE_PATTERNS):
                 return False, f"Destructive cleanup command blocked: {cmd}"

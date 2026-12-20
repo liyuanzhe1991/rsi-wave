@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gzip
 import json
 import math
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -73,26 +75,31 @@ _P_BF = "Original engine boot crashed in S1. Apply minimal semantically equivale
 _P_BF += "(`boot_fix_applied.applied=true`), or confirm `y0_status='NOT_RUNNABLE'`."
 _P_SCR = "Distill large raw logs into round_context_brief.md; preserve exact errors and paths."
 _P_ABBA = (
-    "Run candidate-only B trial(s) for the merged candidate commit_sha strictly on "
-    "sizing_recommendation.json recommended_operating_point and submit ordered `trials` with "
-    "independent `client_raw/<run_id>` exports in abba_verdict.json; do not re-run legacy baseline "
-    "arm A, do not report relative gain_pct, and do not fill Python-derived selection fields."
+    "S3 Short-Window Candidate Verification (NO ABBA, NO full formal window): run a single short "
+    "candidate 'B' trial (e.g. 120-180s profiling window via RSI_BENCH_DURATION_S=180 / "
+    "--unsafe-override / --burst-phase-starts; NEVER run the full >=900s formal window in S3) for "
+    "the merged candidate commit_sha strictly on sizing_recommendation.json "
+    "recommended_operating_point and submit ordered `trials` with independent `client_raw/<run_id>` "
+    "exports in abba_verdict.json; do not run arm A, do not report relative gain_pct, and do not "
+    "fill Python-derived selection fields."
 )
 _NR_D = {
     "baseline_available": False,
     "mode": "candidate_only",
     "instructions": (
-        "No runnable working_trunk baseline is available: run candidate-only B trial(s) strictly "
-        "on sizing_recommendation.json recommended_operating_point and submit ordered `trials` "
-        "with independent `client_raw/<run_id>` exports in abba_verdict.json; do not report "
-        "relative gain_pct or fill Python-derived selection fields."
+        "S3 Short-Window Candidate Verification (NO ABBA, NO full formal window): run a single "
+        "short candidate 'B' trial (120-180s profiling window; NEVER run the full >=900s formal "
+        "window in S3) strictly on sizing_recommendation.json recommended_operating_point and "
+        "submit ordered `trials` with independent `client_raw/<run_id>` exports in "
+        "abba_verdict.json; do not report relative gain_pct or fill Python-derived selection fields."
     ),
 }
 _P_ABBA_NR = json.dumps(_NR_D)
 _P_SWEEP = (
-    "Fallback Sweep: preserve all existing ABBA trials and raw client_raw exports, probe ONLY "
-    "unmeasured points listed in remaining_grid (without relaxing config or contract), and append "
-    "ordered `sweep` trials in abba_verdict.json; do not fill Python-derived selection fields."
+    "S3 Short-Window Fallback Sweep (NO full formal window): preserve existing candidate B trial(s) "
+    "and raw client_raw exports, probe ONLY unmeasured points in remaining_grid using the same "
+    "short S3 verification window (120-180s; NEVER run the full >=900s formal window in S3), and "
+    "append ordered `sweep` trials in abba_verdict.json; do not fill Python-derived selection fields."
 )
 _ENV_KS = ("worktree", "allowed_nodes", "run_id", "engine_log_dir", "client_raw_dir")
 _ENV_KS += ("disable_client_warmup",)
@@ -1214,13 +1221,15 @@ def _parse_live_metrics(
 
 def _flush_and_probe_sync(
     endpoints: list[str],
-    timeout_s: float = 5.0,
+    timeout_s: float = 30.0,
     *,
     cache_flush_paths: Sequence[str] = _DEFAULT_CACHE_FLUSH_PATHS,
     metrics_path: str = _DEFAULT_METRICS_PATH,
     cache_metric_keys: Sequence[str] = (),
 ) -> dict[str, Any]:
-    insts, obs, hdr = [], [], {"Content-Type": "application/json"}
+    insts, obs = [], []
+    hdr = {"Content-Type": "application/json"}
+    mhdr = {"Accept-Encoding": "gzip"}
     af = ai = ao = aok = True
     fpaths = tuple(cache_flush_paths) or _DEFAULT_CACHE_FLUSH_PATHS
     mpath = f"/{metrics_path.lstrip('/')}" if metrics_path else _DEFAULT_METRICS_PATH
@@ -1243,9 +1252,15 @@ def _flush_and_probe_sync(
         pok, cv, rv, qv, perr = False, None, None, None, None
         for att in range(3):
             try:
-                with urllib.request.urlopen(f"{base}{mpath}", timeout=timeout_s) as r:
+                mreq = urllib.request.Request(f"{base}{mpath}", headers=mhdr, method="GET")
+                with urllib.request.urlopen(mreq, timeout=timeout_s) as r:
                     if 200 <= r.status < 300:
-                        body = r.read().decode("utf-8", errors="replace")
+                        raw = r.read()
+                        enc = str(r.headers.get("Content-Encoding") or "").lower()
+                        if "gzip" in enc or raw[:2] == b"\x1f\x8b":
+                            with contextlib.suppress(OSError, EOFError):
+                                raw = gzip.decompress(raw)
+                        body = raw.decode("utf-8", errors="replace")
                         cv, rv, qv = _parse_live_metrics(body, cache_metric_keys)
                         pok, perr = True, None
                         if cv == 0.0 and not rv and not qv:
@@ -1253,7 +1268,7 @@ def _flush_and_probe_sync(
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 perr = str(exc)
             if att < 2:
-                time.sleep(0.1)
+                time.sleep(0.5)
         cobs, idle = pok and cv is not None, pok and not rv and not qv
         iok = fok and cobs and cv == 0.0 and idle
         af, ai, ao, aok = af and fok, ai and idle, ao and cobs, aok and iok
@@ -3501,16 +3516,33 @@ async def run_formal_bench(
     if inf and (inf.get("run_id") != rid or inf.get("commit_c") != sha):
         raise C.GateError(_G15, f"In-flight measurement conflicts with {rid}")
     if not (inf or _formal_client_invoked(s4_r) or (s4_r / "audit_receipt.json").exists()):
-        try:
-            _, _, measured = await ctx.formal(
-                spec, bdir, s4_r, rid, round_id, attempt_id, selection=selection
-            )
-        except C.GateError as exc:
-            if exc.gate_code in {_G03, _G02, _G12}:
-                raise
-            return await _fail(exc.gate_code, exc.detail, "FORMAL_CONTRACT_FAIL")
-        except Exception as exc:  # noqa: BLE001
-            return await _fail(_G15, f"S4 formal benchmark crashed: {exc}", "RUNTIME_CRASH")
+        measured = None
+        for pre_try in range(2):
+            try:
+                _, _, measured = await ctx.formal(
+                    spec, bdir, s4_r, rid, round_id, attempt_id, selection=selection
+                )
+                break
+            except Exception as exc:
+                is_gate = isinstance(exc, C.GateError)
+                if is_gate and exc.gate_code in {_G03, _G02, _G12}:
+                    raise
+                if pre_try == 0 and not _formal_client_invoked(s4_r):
+                    arch_d = s4_r / "pre_launch_retry_1"
+                    arch_d.mkdir(parents=True, exist_ok=True)
+                    for item in list(s4_r.iterdir()):
+                        if item.name not in {"client_raw", "engine_logs", arch_d.name}:
+                            shutil.move(str(item), str(arch_d / item.name))
+                    ls["formal_run_in_flight"] = None
+                    ctx.save()
+                    await _reprobe_quarantined_nodes(cdir, spec, ls, rroot, hooks, s4_log, sroot)
+                    continue
+                if is_gate and exc.gate_code == _G12:
+                    raise
+                if is_gate:
+                    return await _fail(exc.gate_code, exc.detail, "FORMAL_CONTRACT_FAIL")
+                return await _fail(_G15, f"S4 formal benchmark crashed: {exc}", "RUNTIME_CRASH")
+        assert measured is not None
     else:
         measured = _check_measurement(selection)
     if not measured.passed:
@@ -3720,7 +3752,7 @@ async def _default_remote_probe(
     cdir: Path,
     elog: Path,
     *,
-    timeout_s: float = 60.0,
+    timeout_s: float = 90.0,
 ) -> dict[str, Any]:
     unknown: dict[str, Any] = {"probe_succeeded": False, "alive": None, "healthy": False}
     tool = rroot / "tools/managed_cluster_exec.py"
@@ -3781,7 +3813,7 @@ async def _reconcile_interrupted_formal_run_async(
     repo_root: Path | None = None,
     seal_root: Path | None = None,
     hooks: DaemonHooks | None = None,
-    probe_timeout_s: float = 30.0,
+    probe_timeout_s: float = 60.0,
 ) -> Literal[
     "NOOP",
     "REATTACHED",
@@ -3916,7 +3948,7 @@ def reconcile_interrupted_formal_run(
     repo_root: Path | None = None,
     seal_root: Path | None = None,
     hooks: DaemonHooks | None = None,
-    probe_timeout_s: float = 30.0,
+    probe_timeout_s: float = 60.0,
 ) -> Any:
     """Reconcile interrupted formal runs (async `(case, spec, ls)` or sync `(case, repo, seal)`)."""
     rkw = {"hooks": hooks, "probe_timeout_s": probe_timeout_s}
