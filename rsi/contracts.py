@@ -629,8 +629,9 @@ DELIVERABLE_SCHEMAS: dict[str, dict[str, Any]] = {
                 "expected_predicate ['> 0'|'>= N'|'== true'|'present'], forbidden_fallbacks: list[str])"
             ),
             "performance_summary": (
-                "dict (non-empty measured metrics, e.g. concurrency, measured_tok_s_per_unit; "
-                "required for performance claims and profiler measurements)"
+                "dict (non-empty isolated P/D slice metrics, e.g. step_p50_ms, tpot_p50_ms, "
+                "ttft_p50_ms, cache_hit_pct; S2 must run isolated slice checks <=120s, never full "
+                "P+D 900s formal runs)"
             ),
             "counter_evidence": "dict (non-empty findings keyed by name or observations; omit if none)",
             "evidence_paths": "list[str] (optional; reference existing non-empty evidence)",

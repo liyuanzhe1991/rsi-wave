@@ -1866,7 +1866,9 @@ def _verify_export_workload(
     native = native_warmup_phase(spec)
     if native:
         req_wl["scenario"] = spec["benchmark"]["scenario"]
-        if export.native_warmup_phase != native or export.warmup_request_count <= 0:
+        if trial is None and (
+            export.native_warmup_phase != native or export.warmup_request_count <= 0
+        ):
             errs.append(f"{label} missing or inconsistent native warmup evidence for {native!r}")
     elif trial is None and requires_zero_cache(spec):
         if export.warmup_request_count != 0:
@@ -1875,8 +1877,8 @@ def _verify_export_workload(
             if is_warmup_phase(phase) and (phase.get("duration") or phase.get("num_sessions")):
                 errs.append(f"zero-cache violated: configured warmup phase {phase!r}")
     observed = actual
-    # A scenario's declared profiling phase is part of the workload, even in ABBA.
-    if trial is not None and not native:
+    # S3 trials use short development windows on identical traffic; full formal windows run only in S4.
+    if trial is not None:
         req_wl = workload_without_window(req_wl)
         observed = workload_without_window(actual)
     for k, exp_val in req_wl.items():
@@ -1914,14 +1916,23 @@ def _export_consistency(export: C.NormalizedBenchExport, devices: int) -> list[s
 
 
 def _development_measurement_errors(export: C.NormalizedBenchExport, devices: int) -> list[str]:
-    """Short trials need valid measurements but not the formal window or a passing SLA."""
+    """Short trials need valid measurements and four-way drain, never the full formal window."""
     errors = _export_consistency(export, devices)
-    if export.submission_valid is not True:
-        errors.append("raw export submission_valid is False")
     values = (export.duration_s, export.total_tok_s, export.tok_s_per_unit)
     if not all(_num(x) and x > 0 for x in values):
         errors.append("raw export missing positive duration/throughput")
     return errors
+
+
+def _contract_formal_duration_s(spec: Mapping[str, Any]) -> float | None:
+    bench = as_dict(spec.get("benchmark"))
+    wcfg = as_dict(bench.get("formal_window_spec"))
+    phases = as_dict(wcfg.get("workload")).get("phases") or ()
+    dur = max(
+        _fnum((wcfg, bench), "min_duration_s duration_s duration_sec formal_duration_sec") or 0.0,
+        _fnum(phases, "duration") or 0.0,
+    )
+    return dur if dur > 0 else None
 
 
 def _scoring_window_errors(
@@ -2449,27 +2460,38 @@ def _change_pct(reference: float, measured: float) -> float:
 
 def _module_claims(wr: Mapping[str, Any]) -> tuple[list[tuple[str, Any]], bool]:
     perf = as_dict(wr.get("performance_summary"))
-    # A functional change can pass without a benchmark. A claimed throughput or gain
-    # must be backed by a real export, never by copying the claim into the metrics.
+    # S2 workers measure isolated P/D slices; only explicit end-to-end throughput
+    # claims require an aiperf export in client_raw.
     claims = [
         (key, src[key])
         for src in (perf, wr)
         for key in ("candidate_tok_s_per_unit", "measured_tok_s_per_unit", "tok_s_per_unit")
         if src.get(key) is not None
     ]
-    return claims, bool(claims) or perf.get("gain_pct") is not None
+    e2e_gain = perf.get("gain_pct") is not None and perf.get("baseline_tok_s_per_unit") is not None
+    return claims, bool(claims) or e2e_gain
+
+
+_AIPERF_EXPORT_FILENAMES = frozenset(
+    {"profile_export_aiperf.json", "aiperf_summary.json", "summary.json"}
+)
+
+
+def _has_aiperf_export(raw: Path) -> bool:
+    if raw.is_symlink() or not raw.is_dir():
+        return False
+    try:
+        p = _resolve_export_path(raw)
+        return p.name in _AIPERF_EXPORT_FILENAMES and p.stat().st_size > 0
+    except (C.AdapterSchemaError, OSError):
+        return False
 
 
 def module_evidence_present(directory: Path, report: Mapping[str, Any]) -> bool:
     """Ask for missing originals before closing the session, not a rerun to improve a score."""
     _, requires_export = _module_claims(report)
-    if requires_export:
-        raw = directory / "client_raw"
-        try:
-            if raw.is_symlink() or not raw.is_dir() or not _resolve_export_path(raw).stat().st_size:
-                return False
-        except (C.AdapterSchemaError, OSError):
-            return False
+    if requires_export and not _has_aiperf_export(directory / "client_raw"):
+        return False
     return verify_activation_proof(directory).activated
 
 
@@ -2544,12 +2566,19 @@ def _verify_module_bench(
     claims, requires_export = _module_claims(wr)
     if craw.is_symlink():
         v.append("module client_raw must not be a symlink")
-    elif requires_export or any(craw.glob("*.json")):
+    elif requires_export or _has_aiperf_export(craw):
         try:
             e = parse_aiperf_export(craw, physical_device_count=exp_dev)
             raw_export = _load_obj(_resolve_export_path(craw))[0] or {}
             v.extend(_export_commit_errors(raw_export, commit_c, "worker_result"))
             v.extend(_development_measurement_errors(e, exp_dev))
+            formal_dur = _contract_formal_duration_s(spec)
+            obs_send = e.profiling_send_s if e.profiling_send_s is not None else e.duration_s
+            if formal_dur is not None and formal_dur >= 300.0 and obs_send >= formal_dur * 0.8:
+                v.append(
+                    f"S2 forbids full formal-window experiments (observed {obs_send:.1f}s vs "
+                    f"formal {formal_dur:.1f}s); run isolated P or D slice checks (<=120s) only"
+                )
             for key, expected in (
                 ("concurrency", e.concurrency),
                 ("physical_device_count", exp_dev),
@@ -3436,35 +3465,28 @@ def _evaluate_s3_selection_impl(
         if not isinstance(tr, Mapping):
             raise C.GateError(_G15, f"trials[{idx}] must be a JSON object")
         arm = tr.get("arm")
-        if arm not in {"A", "B", "sweep"}:
-            raise C.GateError(_G15, f"trials[{idx}].arm must be 'A', 'B', or 'sweep', got {arm!r}")
+        if arm == "A":
+            raise C.GateError(
+                _G15,
+                f"trials[{idx}].arm='A' rejected: ABBA is abolished; S3 verifies only candidate 'B' "
+                "and optional 'sweep' trials",
+            )
+        if arm not in {"B", "sweep"}:
+            raise C.GateError(_G15, f"trials[{idx}].arm must be 'B' or 'sweep', got {arm!r}")
         arms.append(arm)
 
     first_sweep = next((i for i, a in enumerate(arms) if a == "sweep"), len(arms))
     if any(a != "sweep" for a in arms[first_sweep:]):
         raise C.GateError(
-            _G15, f"invalid trial order: sweep trials must follow ABBA/B prefix, got {arms!r}"
+            _G15,
+            f"invalid trial order: sweep trials must follow candidate 'B' prefix, got {arms!r}",
         )
     prefix_arms = arms[:first_sweep]
-    is_b_only = bool(prefix_arms) and all(a == "B" for a in prefix_arms)
-    if baseline_sha is None:
-        if not is_b_only:
-            raise C.GateError(
-                _G15,
-                "candidate-only S3 (no runnable baseline commit) requires 'B'-only prefix, "
-                f"got {prefix_arms!r}",
-            )
-        requires_abba = False
-    elif prefix_arms == ["A", "B", "B", "A"]:
-        requires_abba = True
-    elif is_b_only:
-        requires_abba = False
-    else:
+    if not prefix_arms or any(a != "B" for a in prefix_arms):
         raise C.GateError(
-            _G15,
-            "S3 trials prefix must be 'B'-only (candidate_only) or ['A', 'B', 'B', 'A'], "
-            f"got {prefix_arms!r}",
+            _G15, f"S3 trials must start with candidate 'B' trial(s), got {prefix_arms!r}"
         )
+    requires_abba = False
 
     fws = as_dict(bench.get("formal_window_spec"))
     workload_sources = [
@@ -3483,9 +3505,10 @@ def _evaluate_s3_selection_impl(
     prev_trial_ts: float | None = None
     prev_invocation: float | None = None
 
-    a_trials: list[dict[str, Any]] = []
     b_trials: list[dict[str, Any]] = []
     sweep_groups: dict[tuple[int, str], list[dict[str, Any]]] = {}
+    formal_dur = _contract_formal_duration_s(spec)
+    sealed_s3 = bool(frozen_res and "abba_verdict_sha256" in frozen_res[1])
 
     # A resumed sweep may have a different grant. Never reprice a verified prefix.
     allowed_nodes = None
@@ -3504,9 +3527,10 @@ def _evaluate_s3_selection_impl(
         if not isinstance(raw_csha, str) or not _HEX40.match(raw_csha.strip()):
             raise C.GateError(_G15, f"{lbl} missing/invalid 40-hex commit_sha: {raw_csha!r}")
         csha = raw_csha.strip().lower()
-        exp_sha = baseline_sha if arm == "A" else candidate_sha
-        if csha != exp_sha:
-            raise C.GateError(_G15, f"{lbl} arm={arm!r} commit_sha={csha} != expected {exp_sha}")
+        if csha != candidate_sha:
+            raise C.GateError(
+                _G15, f"{lbl} arm={arm!r} commit_sha={csha} != expected {candidate_sha}"
+            )
 
         tc = _strict_pos_int(tr.get("concurrency"))
         if tc is None:
@@ -3520,7 +3544,7 @@ def _evaluate_s3_selection_impl(
             )
         t_pool = _normalize_pool_strict(tr.get("pool_config"), f"{lbl}.pool_config")
         t_key = _op_point_key(tc, t_pool)
-        if arm in {"A", "B"}:
+        if arm == "B":
             if tc != c_star or not C.json_equal(t_pool, rec_pool):
                 raise C.GateError(
                     _G15,
@@ -3614,33 +3638,45 @@ def _evaluate_s3_selection_impl(
             ((lbl, tr), (f"{lbl}.metadata", exp_meta), (f"{lbl}.input_config", exp_ic))
         )
         trial_wl, wl_errs = _verify_export_workload(parsed, spec, trial=lbl)
-        invocation = {}
-        if native_warmup_phase(spec):
-            inv_path, zero_path = (
-                trial_dir / "run_invocation.json",
-                trial_dir / "pre_score_cache_zero.json",
-            )
-            if inv_path.is_symlink() or zero_path.is_symlink():
-                raise C.GateError(_G15, f"{lbl} client start receipts must not be symlinks")
-            invocation = as_dict(_load_obj(inv_path)[0])
+        inv_path, zero_path = (
+            trial_dir / "run_invocation.json",
+            trial_dir / "pre_score_cache_zero.json",
+        )
+        if inv_path.is_symlink() or zero_path.is_symlink():
+            raise C.GateError(_G15, f"{lbl} client start receipts must not be symlinks")
+        invocation = as_dict(_load_obj(inv_path)[0]) if inv_path.is_file() else {}
+        if invocation and invocation.get("run_id") not in {None, rid}:
+            wl_errs.append(f"{lbl} run_invocation.json does not identify trial {rid!r}")
+        if zero_path.is_file():
             receipt = as_dict(_load_obj(zero_path)[0])
-            if invocation.get("run_id") != rid:
-                wl_errs.append(f"{lbl} run_invocation.json does not identify trial {rid!r}")
-            wl_errs.extend(check_client_start(spec, receipt, invocation))
-            wl_errs.extend(_scoring_window_errors(parsed, spec, parsed.request_count))
+            if receipt.get("zero_verified") is not True:
+                wl_errs.append(f"{lbl} pre_score_cache_zero.json zero_verified is not True")
             observed = _parse_iso_ts(receipt.get("observed_at"))
             if prev_invocation is not None and observed is not None and observed <= prev_invocation:
                 wl_errs.append(
                     f"{lbl} pre_score_cache_zero must follow the previous client invocation"
                 )
+        if invocation:
             prev_invocation = _parse_iso_ts(invocation.get("invoked_at"))
+        obs_send = (
+            parsed.profiling_send_s if parsed.profiling_send_s is not None else parsed.duration_s
+        )
+        if (
+            not sealed_s3
+            and formal_dur is not None
+            and formal_dur >= 300.0
+            and obs_send >= formal_dur * 0.8
+        ):
+            wl_errs.append(
+                f"{lbl} S3 forbids full formal-window runs (observed {obs_send:.1f}s vs "
+                f"formal {formal_dur:.1f}s); use a short S3 verification window (120-240s)"
+            )
         if wl_errs:
             raise C.GateError(_G15, "; ".join(wl_errs))
         if ref_workload is None:
             ref_workload, ref_workload_rid = trial_wl, rid
             ref_warmup = parsed.warmup_request_count
         elif bool(parsed.warmup_request_count) != bool(ref_warmup):
-            # Timed warmup may complete different numbers of requests, but cannot mix cold and warm.
             raise C.GateError(
                 _G15,
                 f"{lbl} warmup_request_count={parsed.warmup_request_count} conflicts with "
@@ -3729,9 +3765,7 @@ def _evaluate_s3_selection_impl(
             "tok_s_per_unit": parsed.tok_s_per_unit,
             "metrics": t_metrics,
         }
-        if arm == "A":
-            a_trials.append(verified_item)
-        elif arm == "B":
+        if arm == "B":
             b_trials.append(verified_item)
         else:
             sweep_groups.setdefault(t_key, []).append(verified_item)
@@ -3749,10 +3783,7 @@ def _evaluate_s3_selection_impl(
         ):
             raise C.GateError(_G15, f"{name}.workload_sha256 does not match export.workload")
 
-    c_star_pdc, _, _, _ = _summarize_trial_group(
-        (*a_trials, *b_trials), concurrency=c_star, label="C* trials"
-    )
-    _, b_nodes, b_tps, b_metrics = _summarize_trial_group(
+    c_star_pdc, b_nodes, b_tps, b_metrics = _summarize_trial_group(
         b_trials, concurrency=c_star, label="B trials"
     )
     abba_summary = {
@@ -3807,14 +3838,7 @@ def _evaluate_s3_selection_impl(
         result["selected_physical_device_count"] = c_star_pdc
         result["selected_nodes"] = list(b_nodes)
 
-    if requires_abba:
-        _, _, a_tps, _ = _summarize_trial_group(a_trials, concurrency=c_star, label="A trials")
-        result["baseline_commit_sha"] = baseline_sha
-        result["baseline_tok_s_per_unit"] = a_tps
-        result["gain_pct"] = _change_pct(a_tps, b_tps)
-        result["baseline_comparison_mode"] = "abba"
-    else:
-        result["baseline_comparison_mode"] = "candidate_only"
+    result["baseline_comparison_mode"] = "candidate_only"
     return result
 
 

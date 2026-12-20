@@ -926,7 +926,7 @@ _CLI_BOOL: dict[str, tuple[str, Any, Any]] = {
     "--use-server-token-count": ("token_count_source", "server", "client"),
     "--fixed-schedule": ("fixed_schedule", True, False),
 }
-WINDOW_FIELDS = ("duration", "request_count", "grace_period")
+WINDOW_FIELDS = ("duration", "request_count", "grace_period", "burst_phase_starts")
 _WARMUP_LIMITS = {
     "warmup_duration": "duration",
     "warmup_request_count": "request_count",

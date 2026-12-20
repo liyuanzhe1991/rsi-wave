@@ -1035,19 +1035,18 @@ def test_l3_s3_sizing_abba_direct_adoption(tmp_path: Path) -> None:
     assert abba["sweep_triggered"] is False
     assert abba["selected_concurrency"] == 16
     assert abba["passed"] is True
-    assert abba["abba_verified"] is True
+    assert abba["abba_verified"] is False
     assert abba["signed_error_pct"] == pytest.approx(1.0, abs=0.05)
 
-    # Verify ordered independent A B B A trial exports with distinct benchmark_ids
     trials = abba["trials"]
-    assert [tr["arm"] for tr in trials] == ["A", "B", "B", "A"]
-    assert len({tr["run_id"] for tr in trials}) == 4
-    assert len({tr["client_raw_dir"] for tr in trials}) == 4
+    assert [tr["arm"] for tr in trials] == ["B"]
+    assert len({tr["run_id"] for tr in trials}) == 1
+    assert len({tr["client_raw_dir"] for tr in trials}) == 1
     bench_ids = {
         read_json(s3_dir / tr["client_raw_dir"] / "profile_export_aiperf.json")["benchmark_id"]
         for tr in trials
     }
-    assert len(bench_ids) == 4
+    assert len(bench_ids) == 1
 
     # S3 never writes calibration residuals into sizing_model_state.json
     root_model_path = harness.case_dir / "sizing_model_state.json"
@@ -1058,7 +1057,7 @@ def test_l3_s3_sizing_abba_direct_adoption(tmp_path: Path) -> None:
     s3_rec = board["s3_sizing_reconciliation"]
     assert s3_rec["recommended_concurrency"] == 16
     assert s3_rec["selected_concurrency"] == 16
-    assert s3_rec["abba_verified"] is True
+    assert s3_rec["abba_verified"] is False
     assert s3_rec["sweep_triggered"] is False
     assert read_json(harness.case_dir / "loop_state.json")["stage"] == S4_FORMAL
 
@@ -1149,13 +1148,13 @@ def test_l3_s3_sizing_miscalibration_fallback_to_sweep(tmp_path: Path) -> None:
 
     s3_dir = harness.case_dir / "rounds" / "r1" / "attempt_1" / "s3_bundle"
     abba = read_json(s3_dir / "abba_verdict.json")
-    assert [tr["arm"] for tr in abba["trials"]] == ["A", "B", "B", "A", "sweep", "sweep", "sweep"]
+    assert [tr["arm"] for tr in abba["trials"]] == ["B", "sweep", "sweep", "sweep"]
     assert abba["recommended_concurrency"] == 24
     assert abba["selected_concurrency"] == 16
     assert abba["selection_method"] == "narrow_sweep"
     assert abba["sweep_triggered"] is True
     assert abba["passed"] is True
-    assert abba["abba_verified"] is True
+    assert abba["abba_verified"] is False
     assert abba["observed_at_c_star_tok_s_per_unit"] == pytest.approx(132.0, rel=1e-3)
     assert abba["signed_error_pct"] == pytest.approx((132.0 - 185.0) / 185.0 * 100.0, abs=0.1)
     assert abba["sizing_error_pct"] > 10.0
@@ -1208,7 +1207,7 @@ def test_l3_s3_sizing_miscalibration_fallback_to_sweep(tmp_path: Path) -> None:
     assert residuals[0]["selection_method"] == "narrow_sweep"
     assert residuals[0]["sizing_error_pct"] > 10.0
     trial_ids = [trial["run_id"] for trial in abba["trials"]]
-    assert len(set(trial_ids)) == 7
+    assert len(set(trial_ids)) == 4
     assert residuals[0]["trial_run_ids"] == trial_ids
 
 
@@ -1760,7 +1759,7 @@ def test_native_warmup_s4_recovery_keeps_original_measurement(tmp_path: Path) ->
     spec["benchmark"]["formal_window_spec"]["native_warmup_phase"] = "replay.warmup"
     write_json(seed, spec)
     daemon.run_s0_freeze(h.case_dir, seed, h.seal_root)
-    trial = {"warmup_request_count": 3, "native_warmup_phase": "replay.warmup", "duration_s": 900}
+    trial = {"warmup_request_count": 3, "native_warmup_phase": "replay.warmup", "duration_s": 120}
     h.sizing_plans = [{"abba_export_kwargs": trial, "abba_a_export_kwargs": trial}]
     hooks = h.make_daemon_hooks()
     formal = hooks.formal_exec_fn
@@ -1779,7 +1778,7 @@ def test_native_warmup_s4_recovery_keeps_original_measurement(tmp_path: Path) ->
         )
     _restart_s4_daemon(h, hooks)
     assert [r["is_y0"] for r in h.s4_formal_runs] == [True, False]
-    assert [t["arm"] for t in h.s3_trial_records] == list("ABBA")
+    assert [t["arm"] for t in h.s3_trial_records] == ["B"]
     assert [r["entry_type"] for r in read_jsonl(h.case_dir / "e2e_ledger.jsonl")] == [
         "Y0_BASELINE",
         "S4_FORMAL_PASS",
@@ -1970,8 +1969,7 @@ def test_s4_requires_original_selection(tmp_path: Path, artifact: str, after_aud
             (attempt / artifact).rename(attempt / "missing.json")
         elif artifact == "abba_verdict.json":
             verdict = read_json(path)
-            trials = verdict["trials"]
-            trials[1], trials[2] = trials[2], trials[1]
+            verdict["trials"][0]["raw_sha256"] = "0" * 64
             write_json(path, verdict)
         elif artifact == "engine_launch.sh":
             path.write_text(path.read_text() + "\n# replaced\n")
