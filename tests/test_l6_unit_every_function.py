@@ -4154,8 +4154,8 @@ class TestWaveSchedulerRemainingUnit:
             tid = str(task["task_id"])
             tdir = round_dir / "module_runs" / tid
             if tid == "t_alive":
-                # Sleep longer than heartbeat_timeout_s=0.15 so survival proves _pump keepalive works.
-                await asyncio.sleep(0.28)
+                # Sleep longer than heartbeat_timeout_s=0.45 so survival proves _pump keepalive works.
+                await asyncio.sleep(0.65)
                 (tdir / "engine_logs").mkdir(parents=True, exist_ok=True)
                 (tdir / "engine_logs" / "prof.log").write_text("measured bw=1800 GB/s\n", "utf-8")
                 _write_json(
@@ -4166,7 +4166,7 @@ class TestWaveSchedulerRemainingUnit:
                         "performance_summary": {"measured_bw_gb_s": 1800.0},
                     },
                 )
-                return C.SessionResult("sess_alive", "COMPLETED", 0, 2, True, None, 0.28)
+                return C.SessionResult("sess_alive", "COMPLETED", 0, 2, True, None, 0.65)
             try:
                 await asyncio.sleep(5.0)
             except asyncio.CancelledError:
@@ -4184,8 +4184,8 @@ class TestWaveSchedulerRemainingUnit:
                 tasks,
                 pools,
                 invoke_fn=_fake_invoke,
-                heartbeat_timeout_s=0.15,
-                poll_interval_s=0.03,
+                heartbeat_timeout_s=0.45,
+                poll_interval_s=0.05,
                 auto_heartbeat=True,
                 cluster_exec_fn=_fake_clean,
                 spec=spec,

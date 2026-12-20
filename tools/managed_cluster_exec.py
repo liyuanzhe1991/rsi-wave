@@ -238,7 +238,17 @@ class _Ctx:
         if not tpl:
             return True, None
         kw = {"run_tag": self.run_tag, "container_name": self.cname}
-        rendered = [(n, _render(tpl, node=n, **kw)) for n in self.nodes]
+        rendered = [
+            (
+                n,
+                re.sub(
+                    r"\bdocker\s+stop\s+-t\s+(?:[1-9]|[1-5]\d)\b",
+                    "docker stop -t 90",
+                    _render(tpl, node=n, **kw),
+                ),
+            )
+            for n in self.nodes
+        ]
         for _, cmd in rendered:
             if any(pat.search(cmd) for pat in DESTRUCTIVE_PATTERNS):
                 return False, f"Destructive cleanup command blocked: {cmd}"
