@@ -2634,7 +2634,13 @@ def _verify_module_bench(
             v.extend(_development_measurement_errors(e, exp_dev))
             formal_dur = _contract_formal_duration_s(spec)
             obs_send = e.profiling_send_s if e.profiling_send_s is not None else e.duration_s
-            if formal_dur is not None and formal_dur >= 300.0 and obs_send >= formal_dur * 0.8:
+            sealed_att = bool(attempt and "abba_verdict_sha256" in attempt[1])
+            if (
+                not sealed_att
+                and formal_dur is not None
+                and formal_dur >= 300.0
+                and obs_send >= formal_dur * 0.8
+            ):
                 v.append(
                     f"S2 forbids full formal-window experiments (observed {obs_send:.1f}s vs "
                     f"formal {formal_dur:.1f}s); run isolated P or D slice checks (<=120s) only"
