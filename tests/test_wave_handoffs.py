@@ -2991,13 +2991,11 @@ def test_s3_short_window_normalized_selection_reaches_s4_and_next_round_sizing(
                     {
                         "duration": 180.0,
                         "grace_period": 30.0,
-                        "burst_phase_starts": True,
-                        "prefill_concurrency": min(8, c),
                     }
                 )
                 d["run_info"]["cli_command"] = d["run_info"]["cli_command"].replace(
                     "--benchmark-duration 120",
-                    "--benchmark-duration 180 --benchmark-grace-period 30 --burst-phase-starts",
+                    "--benchmark-duration 180 --benchmark-grace-period 30",
                 )
                 write_json(ep, d)
                 lp = rdir / "logs/aiperf.log"
@@ -3097,21 +3095,17 @@ def test_s3_short_window_normalized_selection_reaches_s4_and_next_round_sizing(
         "observed_at_c_star_tok_s_per_unit"
     ] == pytest.approx(49.8767, rel=1e-3)
 
-    # Y0<->S4 strict workload parity (#15 item 3): Y0=4, S3=8 -> S4=8 MUST fail, S4=4 MUST pass!
+    # Y0<->S3<->S4 strict workload parity: S4 passes untouched, but mutating arrival/prefill knobs MUST fail!
     ls_chk = read_json(h.case_dir / "loop_state.json")
-    ls_chk["baseline_workload"]["phases"][0]["prefill_concurrency"] = 4
     sp_chk = read_json(h.case_dir / "case_spec.json")
-    sp_chk["benchmark"]["formal_window_spec"]["workload"]["phases"][0]["prefill_concurrency"] = 4
     s4_ep = h.case_dir / "rounds/r1/attempt_1/s4_run/client_raw/profile_export_aiperf.json"
     (s4_ep.parent.parent / "audit_receipt.json").unlink(missing_ok=True)
+    assert daemon.V.verify_bundle(
+        s4_ep.parent.parent, sp_chk, ls_chk, mode="formal_e2e", case_dir=h.case_dir
+    ).passed
     s4_doc = read_json(s4_ep)
     s4_doc["input_config"]["phases"][0]["prefill_concurrency"] = 8
     write_json(s4_ep, s4_doc)
     assert not daemon.V.verify_bundle(
-        s4_ep.parent.parent, sp_chk, ls_chk, mode="formal_e2e", case_dir=h.case_dir
-    ).passed
-    s4_doc["input_config"]["phases"][0]["prefill_concurrency"] = 4
-    write_json(s4_ep, s4_doc)
-    assert daemon.V.verify_bundle(
         s4_ep.parent.parent, sp_chk, ls_chk, mode="formal_e2e", case_dir=h.case_dir
     ).passed

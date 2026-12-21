@@ -1411,8 +1411,6 @@ def test_s3_short_window_grace_truncation_and_formal_ratio_normalization(tmp_pat
         {
             "duration": 180.0,
             "grace_period": 30.0,
-            "burst_phase_starts": True,
-            "prefill_concurrency": 8,
         }
     )
     _wjson(exp_p, doc)
@@ -1499,13 +1497,11 @@ def test_s3_short_window_grace_truncation_and_formal_ratio_normalization(tmp_pat
         tps=264000.0 / 203.0 / 32.0,
         duration_s=180.0,
     )
-    for item, tot, pc in ((t_c16, 288000.0, 8), (t_c12, 264000.0, 12)):
+    for item, tot in ((t_c16, 288000.0), (t_c12, 264000.0)):
         ep = bdir_eq / item["client_raw_dir"] / "profile_export_aiperf.json"
         d = json.loads(ep.read_text(encoding="utf-8"))
         d["total_output_tokens"] = {"unit": "tokens", "avg": tot}
-        d["input_config"]["phases"][0].update(
-            {"duration": 180.0, "grace_period": 30.0, "prefill_concurrency": pc}
-        )
+        d["input_config"]["phases"][0].update({"duration": 180.0, "grace_period": 30.0})
         _wjson(ep, d)
         item["raw_sha256"] = _sha256(ep)
     rec_eq = _rec_doc(16, 60.0, DEFAULT_POOL, [12, 16])
@@ -1527,14 +1523,15 @@ def test_s3_short_window_grace_truncation_and_formal_ratio_normalization(tmp_pat
         )
         assert ev_sla["ok"] is False and ev_sla["sweep_triggered"] is True
 
-    # 4) Reject prefill_concurrency > concurrency (#15 item 3) & warmup-only grace_period_timeout (#15 item 4)
+    # 4) Reject ANY traffic-semantics mutation (`burst_phase_starts` / `prefill_concurrency`) & warmup-only grace timeout
     ep16 = bdir_eq / t_c16["client_raw_dir"] / "profile_export_aiperf.json"
-    d_bad_pc = json.loads(ep16.read_text(encoding="utf-8"))
-    d_bad_pc["input_config"]["phases"][0]["prefill_concurrency"] = 32
-    _wjson(ep16, d_bad_pc)
-    t_bad_pc = {**t_c16, "raw_sha256": _sha256(ep16)}
-    with pytest.raises(C.GateError, match="prefill_concurrency"):
-        V.evaluate_s3_selection(bdir_eq, spec_600, ls, rec_eq, {"trials": [t_bad_pc]}, man)
+    for bad_field, bad_val in (("burst_phase_starts", True), ("prefill_concurrency", 8)):
+        d_bad = json.loads(ep16.read_text(encoding="utf-8"))
+        d_bad["input_config"]["phases"][0][bad_field] = bad_val
+        _wjson(ep16, d_bad)
+        t_bad = {**t_c16, "raw_sha256": _sha256(ep16)}
+        with pytest.raises(C.GateError, match="workload"):
+            V.evaluate_s3_selection(bdir_eq, spec_600, ls, rec_eq, {"trials": [t_bad]}, man)
 
     bdir_wm = tmp_path / "s3_warm_only"
     t_wm = _trial(
