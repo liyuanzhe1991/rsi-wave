@@ -680,6 +680,8 @@ async def _default_devin_backend(request: dict[str, Any]) -> C.SessionResult:
     dt = time.monotonic() - t0
     ot = stdout_log.read_text("utf-8", errors="replace").strip() if stdout_log.is_file() else ""
     et = stderr_log.read_text("utf-8", errors="replace").strip() if stderr_log.is_file() else ""
+    if res_id and ec != 0 and "No session found matching" in et:
+        return await _default_devin_backend({**request, "resume_id": None})
     parsed: dict[str, Any] = {}
     for cand in (ot, ot.splitlines()[-1]) if ot else ():
         with contextlib.suppress(json.JSONDecodeError):

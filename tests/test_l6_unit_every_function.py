@@ -6701,3 +6701,45 @@ def test_verify_node_clean_cluster_exec_option_paths(
     else:
         assert (node_dir / "engine.log").read_text("utf-8") == f"marker-{mode}\n"
         assert not list(elog.glob("*.log"))
+
+
+def test_default_devin_backend_auto_falls_back_when_resumed_session_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When `-r <session_id>` fails with `No session found matching`, retry cleanly without `-r`."""
+    cdir = tmp_path / "case_missing_resume"
+    (cdir / "dispatches").mkdir(parents=True)
+    env_p = cdir / "dispatches" / "r5_a1_architect_plan_prompt.md"
+    env_p.write_text("# prompt\n", encoding="utf-8")
+    fake_cli = tmp_path / "fake_devin"
+    fake_cli.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "if '-r' in sys.argv:\n"
+        "    sys.stderr.write(\"Error: No session found matching 'stale-session'\\n\")\n"
+        "    sys.exit(1)\n"
+        "print(json.dumps({'session_id': 'fresh-session', 'artifacts_ready': True, 'tool_calls_count': 2}))\n",
+        encoding="utf-8",
+    )
+    fake_cli.chmod(0o755)
+    monkeypatch.setenv("RSI_AGENT_CLI", str(fake_cli))
+    monkeypatch.setenv("RSI_PERMISSION_MODE", "dangerous")
+    from rsi import agent_runner as AR
+
+    req = {
+        "case_id": cdir.name,
+        "case_dir": cdir,
+        "repo_root": Path(__file__).resolve().parent.parent,
+        "role": C.ROLE_ARCHITECT,
+        "tier": "heavy",
+        "task_id": "r5_a1_architect_plan",
+        "envelope_path": env_p,
+        "resume_id": "stale-session",
+        "env": AR.build_agent_env(
+            case_id=cdir.name, role=C.ROLE_ARCHITECT, tier="heavy", task_id="r5_a1_architect_plan"
+        ),
+        "output_paths": [],
+    }
+    res = asyncio.run(AR._default_devin_backend(req))
+    assert res.status == "COMPLETED" and res.exit_code == 0
+    assert res.session_id == "fresh-session"
