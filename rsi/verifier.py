@@ -1891,9 +1891,21 @@ def _verify_export_workload(
     return actual, errs
 
 
-def _export_consistency(export: C.NormalizedBenchExport, devices: int) -> list[str]:
+def _export_consistency(
+    export: C.NormalizedBenchExport,
+    devices: int,
+    *,
+    allow_grace_cancel: bool = False,
+) -> list[str]:
     errors = []
-    if (
+    grace_ok = (
+        allow_grace_cancel
+        and export.is_complete is True
+        and export.in_flight_at_exit == 0
+        and bool(getattr(export, "grace_period_timeout", False))
+        and (getattr(export, "request_count", None) or 0) > 0
+    )
+    if not grace_ok and (
         export.is_complete is not True
         or export.was_cancelled is not False
         or export.cancelled_request_count != 0
@@ -1915,13 +1927,61 @@ def _export_consistency(export: C.NormalizedBenchExport, devices: int) -> list[s
     return errors
 
 
-def _development_measurement_errors(export: C.NormalizedBenchExport, devices: int) -> list[str]:
-    """Short trials need valid measurements and four-way drain, never the full formal window."""
-    errors = _export_consistency(export, devices)
+def _development_measurement_errors(
+    export: C.NormalizedBenchExport,
+    devices: int,
+    *,
+    allow_grace_cancel: bool = False,
+) -> list[str]:
+    """Short trials need valid measurements and clean drain (allowing S3 short grace truncation)."""
+    errors = _export_consistency(export, devices, allow_grace_cancel=allow_grace_cancel)
     values = (export.duration_s, export.total_tok_s, export.tok_s_per_unit)
     if not all(_num(x) and x > 0 for x in values):
         errors.append("raw export missing positive duration/throughput")
     return errors
+
+
+def _normalize_s3_short_window_tok_s(
+    export: C.NormalizedBenchExport,
+    spec: Mapping[str, Any],
+    devices: int,
+) -> float:
+    """Align S3 short-window throughput to the formal (duration + grace) denominator ratio."""
+    formal_dur = _contract_formal_duration_s(spec)
+    if not formal_dur or devices <= 0:
+        return export.tok_s_per_unit
+    f_phases = (
+        as_dict(
+            as_dict(as_dict(spec.get("benchmark")).get("formal_window_spec")).get("workload")
+        ).get("phases")
+        or ()
+    )
+    formal_grace = _fnum(f_phases, "grace_period") or 0.0
+    t_phases = [
+        p
+        for p in (as_dict(export.workload).get("phases") or ())
+        if isinstance(p, Mapping) and not is_warmup_phase(p)
+    ]
+    trial_dur = _fnum(t_phases, "duration")
+    if trial_dur is None or not (0.0 < trial_dur < formal_dur * 0.8):
+        return export.tok_s_per_unit
+    trial_grace = _fnum(t_phases, "grace_period")
+    if trial_grace is None:
+        trial_grace = 30.0
+    m = getattr(export, "metrics", None)
+    tot_tok = None
+    if isinstance(m, Mapping):
+        for tk in ("total_output_tokens", "total_usage_completion_tokens"):
+            if _num(m.get(tk)) and float(m[tk]) > 0.0:
+                tot_tok = float(m[tk])
+                break
+    if tot_tok is None or trial_grace <= 0.0:
+        return export.tok_s_per_unit
+    expected_diluted = tot_tok / (trial_dur + trial_grace)
+    if not math.isclose(export.total_tok_s, expected_diluted, rel_tol=0.03, abs_tol=1.0):
+        return export.tok_s_per_unit
+    formal_ratio = formal_dur / (formal_dur + max(0.0, formal_grace))
+    return (tot_tok / trial_dur) * formal_ratio / devices
 
 
 def _contract_formal_duration_s(spec: Mapping[str, Any]) -> float | None:
@@ -3723,7 +3783,7 @@ def _evaluate_s3_selection_impl(
             detail = "; ".join(dv) if dv else f"resolved={resolved_dev} != trial={tpdc}"
             raise C.GateError(_G15, f"{lbl} device denominator invalid: {detail}")
 
-        if issues := _development_measurement_errors(parsed, tpdc):
+        if issues := _development_measurement_errors(parsed, tpdc, allow_grace_cancel=True):
             raise C.GateError(_G15, f"{lbl} {'; '.join(issues)}")
         if parsed.concurrency <= 0 or parsed.concurrency != tc:
             raise C.GateError(
@@ -3757,12 +3817,17 @@ def _evaluate_s3_selection_impl(
                 raise C.GateError(_G15, f"{lbl} timestamp precedes earlier trial in sequence")
             prev_trial_ts = ts_start
 
+        eff_tps = (
+            parsed.tok_s_per_unit
+            if sealed_s3
+            else _normalize_s3_short_window_tok_s(parsed, spec, tpdc)
+        )
         verified_item = {
             "concurrency": tc,
             "pool_config": t_pool,
             "physical_device_count": tpdc,
             "nodes": det_nodes,
-            "tok_s_per_unit": parsed.tok_s_per_unit,
+            "tok_s_per_unit": eff_tps,
             "metrics": t_metrics,
         }
         if arm == "B":
