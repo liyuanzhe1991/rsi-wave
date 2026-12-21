@@ -2186,7 +2186,7 @@ def test_l2_hooks_protect_leases_sizing_root_and_frozen_artifacts(
 
 
 def test_pr14_s2_slice_json_allowed_and_full_window_forbidden(
-    case_dir: Path, case_id: str, case_spec: dict[str, Any], make_loop_state: Any
+    tmp_path: Path, case_dir: Path, case_id: str, case_spec: dict[str, Any], make_loop_state: Any
 ) -> None:
     """S2 allows isolated P/D slice JSON in client_raw without aiperf export, and rejects >=900s full runs."""
     import gzip
@@ -2221,6 +2221,83 @@ def test_pr14_s2_slice_json_allowed_and_full_window_forbidden(
         mb_dir, spec_900, loop_state, mode="module_bench", case_dir=case_dir
     )
     assert res_slice.passed is True, res_slice.violations
+    assert res_slice.metrics["slice_verified"] == 1.0
+    assert res_slice.metrics["step_p50_ms"] == pytest.approx(27.34)
+
+    # Tampering or removing the slice original MUST fail module_bench (#14 review)
+    (craw / "decode_slice_sweep.json").write_text('{"step_p50_ms": 44.55, "tpot_p50_ms": 9.97}\n')
+    assert not verifier.verify_bundle(
+        mb_dir, spec_900, loop_state, mode="module_bench", case_dir=case_dir
+    ).passed
+    (craw / "decode_slice_sweep.json").unlink()
+    assert not verifier.verify_bundle(
+        mb_dir, spec_900, loop_state, mode="module_bench", case_dir=case_dir
+    ).passed
+
+    # Unsealed vs sealed 900s long-window module replay + s3_gate + sizing_inputs (#16 review)
+    from rsi import sizing as SZ
+    from tests.fake_cluster_harness import sha256_file, write_aiperf_export
+    from tests.test_s3_selection import _setup_full_s3_bundle
+
+    c_full, s3_full, sp_f, ls_f, _ = _setup_full_s3_bundle(tmp_path / "f900", case_id="case_f900")
+    sp_f["benchmark"]["min_duration_s"] = 900.0
+    t01_dir = s3_full.parent / "module_runs" / "t_01"
+    # 1) 120s short window passes unsealed
+    write_aiperf_export(
+        t01_dir / "client_raw",
+        tok_s_per_unit=140.0,
+        physical_device_count=32,
+        concurrency=12,
+        duration_s=120.0,
+    )
+    assert verifier.verify_bundle(t01_dir, sp_f, ls_f, mode="module_bench", case_dir=c_full).passed
+    # 2) 900s full window REJECTED when unsealed in both module_bench and s3_gate
+    write_aiperf_export(
+        t01_dir / "client_raw",
+        tok_s_per_unit=140.0,
+        physical_device_count=32,
+        concurrency=12,
+        duration_s=900.0,
+    )
+    assert not verifier.verify_bundle(
+        t01_dir, sp_f, ls_f, mode="module_bench", case_dir=c_full
+    ).passed
+    assert not verifier.verify_bundle(s3_full, sp_f, ls_f, mode="s3_gate", case_dir=c_full).passed
+    # 3) Sealed historical attempt with consistent 900s original PASSES both & enters next-round sizing_inputs
+    av_p = s3_full / "abba_verdict.json"
+    av_doc = json.loads(av_p.read_text())
+    av_doc.update(passed=True, abba_verified=False)
+    av_p.write_text(json.dumps(av_doc))
+    ls_f["frozen_attempt_contracts"] = {
+        "r1_a1": {
+            "baseline_commit_sha": DEFAULT_BASE_COMMIT,
+            "s3_merge_commit_sha": DEFAULT_CAND_COMMIT,
+            "wave_manifest_sha256": sha256_file(s3_full.parent / "wave_manifest.json"),
+            "sizing_recommendation_sha256": sha256_file(
+                s3_full.parent / "sizing_recommendation.json"
+            ),
+            "abba_verdict_sha256": sha256_file(av_p),
+            "module_outcomes": {"t_01": {"status": "succeeded"}},
+        }
+    }
+    assert verifier.verify_bundle(t01_dir, sp_f, ls_f, mode="module_bench", case_dir=c_full).passed
+    assert verifier.verify_bundle(s3_full, sp_f, ls_f, mode="s3_gate", case_dir=c_full).passed
+    (c_full / "case_spec.json").write_text(json.dumps(sp_f))
+    fake_ctx = type("_C", (), {"cdir": c_full, "rroot": tmp_path, "ls": ls_f, "spec": sp_f})()
+    assert (t01_dir / "worker_result.json") in SZ.sizing_inputs(fake_ctx, 2, 1)
+    # 4) Keep sealed, mutate raw export to 130 while report still claims 140 -> BOTH reject & excluded from sizing_inputs!
+    write_aiperf_export(
+        t01_dir / "client_raw",
+        tok_s_per_unit=130.0,
+        physical_device_count=32,
+        concurrency=12,
+        duration_s=900.0,
+    )
+    assert not verifier.verify_bundle(
+        t01_dir, sp_f, ls_f, mode="module_bench", case_dir=c_full
+    ).passed
+    assert not verifier.verify_bundle(s3_full, sp_f, ls_f, mode="s3_gate", case_dir=c_full).passed
+    assert (t01_dir / "worker_result.json") not in SZ.sizing_inputs(fake_ctx, 2, 1)
 
     # Gzip metrics transparent decompression in _flush_and_probe_sync
     class _GzipHandler(http.server.BaseHTTPRequestHandler):

@@ -1412,7 +1412,7 @@ def test_s3_short_window_grace_truncation_and_formal_ratio_normalization(tmp_pat
             "duration": 180.0,
             "grace_period": 30.0,
             "burst_phase_starts": True,
-            "prefill_concurrency": 32,
+            "prefill_concurrency": 8,
         }
     )
     _wjson(exp_p, doc)
@@ -1458,3 +1458,103 @@ def test_s3_short_window_grace_truncation_and_formal_ratio_normalization(tmp_pat
     ev_miss = V.evaluate_s3_selection(bdir, spec, ls, rec_miss, {"trials": [tr]}, man)
     assert ev_miss["sweep_triggered"] is True
     assert [p["concurrency"] for p in ev_miss["remaining_grid"]] == [12, 20]
+
+    # 3) Consistent cross-point normalization & total_tok_s == tok_s_per_unit * pdc SLA equivalence (#15 item 2)
+    bdir_eq = tmp_path / "s3_eq"
+    spec_600 = _base_spec(
+        tolerance_pct=10.0,
+        fws_extra={
+            "duration_s": 600.0,
+            "workload": {
+                "scenario": "synthetic-replay-v1",
+                "phases": [
+                    {
+                        "name": "profiling",
+                        "kind": "profiling",
+                        "type": "concurrency",
+                        "duration": 600.0,
+                        "grace_period": 180.0,
+                    }
+                ],
+            },
+        },
+    )
+    t_c16 = _trial(
+        bdir_eq,
+        "B",
+        "b_c16",
+        c=16,
+        pool=DEFAULT_POOL,
+        pdc=32,
+        tps=288000.0 / 210.0 / 32.0,
+        duration_s=180.0,
+    )
+    t_c12 = _trial(
+        bdir_eq,
+        "sweep",
+        "sw_c12",
+        c=12,
+        pool=DEFAULT_POOL,
+        pdc=32,
+        tps=264000.0 / 203.0 / 32.0,
+        duration_s=180.0,
+    )
+    for item, tot, pc in ((t_c16, 288000.0, 8), (t_c12, 264000.0, 12)):
+        ep = bdir_eq / item["client_raw_dir"] / "profile_export_aiperf.json"
+        d = json.loads(ep.read_text(encoding="utf-8"))
+        d["total_output_tokens"] = {"unit": "tokens", "avg": tot}
+        d["input_config"]["phases"][0].update(
+            {"duration": 180.0, "grace_period": 30.0, "prefill_concurrency": pc}
+        )
+        _wjson(ep, d)
+        item["raw_sha256"] = _sha256(ep)
+    rec_eq = _rec_doc(16, 60.0, DEFAULT_POOL, [12, 16])
+    ev_eq = V.evaluate_s3_selection(bdir_eq, spec_600, ls, rec_eq, {"trials": [t_c16, t_c12]}, man)
+    assert ev_eq["ok"] is True and ev_eq["selected_concurrency"] == 16
+    assert ev_eq["selected_tok_s_per_unit"] == pytest.approx(38.4615, rel=1e-3)
+    for sla_metric, thr in (("tok_s_per_unit", 41.0), ("total_tok_s", 1312.0)):
+        spec_sla = copy.deepcopy(spec_600)
+        spec_sla["benchmark"]["sla_tiers"] = [
+            {"metric": sla_metric, "op": "gte", "threshold": thr, "unit": "tok/s"}
+        ]
+        ev_sla = V.evaluate_s3_selection(
+            bdir_eq,
+            spec_sla,
+            ls,
+            _rec_doc(16, 38.5, DEFAULT_POOL, [12, 16]),
+            {"trials": [t_c16]},
+            man,
+        )
+        assert ev_sla["ok"] is False and ev_sla["sweep_triggered"] is True
+
+    # 4) Reject prefill_concurrency > concurrency (#15 item 3) & warmup-only grace_period_timeout (#15 item 4)
+    ep16 = bdir_eq / t_c16["client_raw_dir"] / "profile_export_aiperf.json"
+    d_bad_pc = json.loads(ep16.read_text(encoding="utf-8"))
+    d_bad_pc["input_config"]["phases"][0]["prefill_concurrency"] = 32
+    _wjson(ep16, d_bad_pc)
+    t_bad_pc = {**t_c16, "raw_sha256": _sha256(ep16)}
+    with pytest.raises(C.GateError, match="prefill_concurrency"):
+        V.evaluate_s3_selection(bdir_eq, spec_600, ls, rec_eq, {"trials": [t_bad_pc]}, man)
+
+    bdir_wm = tmp_path / "s3_warm_only"
+    t_wm = _trial(
+        bdir_wm,
+        "B",
+        "b_wm",
+        c=16,
+        pool=DEFAULT_POOL,
+        pdc=32,
+        tps=120.0,
+        duration_s=180.0,
+        was_cancelled=True,
+        cancelled_request_count=4,
+    )
+    lp_wm = bdir_wm / t_wm["client_raw_dir"] / "logs" / "aiperf.log"
+    lp_wm.write_text(
+        "2026-12-15 18:20:00.000 - PhaseRunner - NOTICE - Phase agentic.warmup (warmup) started | target: 16 requests\n"
+        "2026-12-15 18:21:00.000 - PhaseRunner - INFO - Phase agentic.warmup (warmup) complete | completed=16, cancelled=0, errors=0 | grace_period_timeout=True\n"
+        + lp_wm.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    with pytest.raises(C.GateError, match="four-way drain failed"):
+        V.evaluate_s3_selection(bdir_wm, spec_600, ls, rec_eq, {"trials": [t_wm]}, man)
