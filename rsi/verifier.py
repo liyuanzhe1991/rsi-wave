@@ -3708,6 +3708,54 @@ def _evaluate_s3_selection_impl(
         )
     else:
         baseline_sha = resolve_baseline_commit(loop_state)
+
+    if str(abba_result.get("selection_method", "")).strip().lower() == "sizing_direct" and not (
+        abba_result.get("trials") or []
+    ):
+        sz_allowed = frozen_res[1].get("sizing_allowed_nodes") if frozen_res else None
+        dv_direct: list[str] = []
+        resolved_dev, det_nodes = resolve_deployment(
+            spec,
+            {k: v for k, v in manifest.items() if k != "locked_operating_point"},
+            {"pool_config": rec_pool},
+            allowed_nodes=sz_allowed,
+            violations=dv_direct,
+        )
+        if dv_direct or resolved_dev <= 0:
+            detail = "; ".join(dv_direct) if dv_direct else f"resolved_dev={resolved_dev}"
+            raise C.GateError(_G15, f"sizing_direct deployment invalid: {detail}")
+        pred_tps = float(rec_info["predicted_tok_s_per_unit"])
+        return {
+            "ok": True,
+            "selection_method": "sizing_direct",
+            "reason": "sizing_direct_to_s4",
+            "recommended_concurrency": c_star,
+            "recommended_pool_config": dict(rec_pool),
+            "predicted_tok_s_per_unit": pred_tps,
+            "observed_at_c_star_tok_s_per_unit": None,
+            "selected_concurrency": c_star,
+            "selected_pool_config": dict(rec_pool),
+            "selected_tok_s_per_unit": pred_tps,
+            "selected_physical_device_count": resolved_dev,
+            "selected_nodes": list(det_nodes),
+            "signed_error_pct": None,
+            "sizing_error_pct": None,
+            "error_direction": "unmeasured_in_s3",
+            "sla_met_at_c_star": None,
+            "abba_verified": False,
+            "sweep_triggered": False,
+            "remaining_grid": [],
+            "probed_points": [],
+            "c_star_metrics": {},
+            "trial_count": 0,
+            "sweep_trial_count": 0,
+            "workload_sha256": None,
+            "workload": {},
+            "trials": [],
+            "candidate_commit_sha": candidate_sha,
+            "baseline_comparison_mode": "sizing_direct",
+        }
+
     requires_abba = baseline_sha is not None
 
     raw_trials = abba_result.get("trials")
@@ -4475,6 +4523,26 @@ def verify_s3_merge(
         v.extend(acc.violations)
     else:
         metrics["accuracy_score"] = acc.cand_acc
+    msp_p = rp / "merged_slice_profile.json"
+    attempt = _resolve_frozen_attempt_entry(rp, loop_state)
+    frozen = attempt[1] if attempt else {}
+    if msp_p.is_symlink():
+        v.append("s3_bundle/merged_slice_profile.json must not be a symlink")
+    elif "merged_slice_profile_sha256" in frozen or msp_p.exists():
+        if "merged_slice_profile_sha256" in frozen:
+            try:
+                verify_frozen_artifact(frozen, "merged_slice_profile_sha256", msp_p)
+            except C.GateError as exc:
+                v.append(exc.detail)
+        msp_doc, msp_err = _load_obj(msp_p)
+        if msp_err or not isinstance(msp_doc, Mapping) or not msp_doc:
+            v.append(f"invalid s3_bundle/merged_slice_profile.json: {msp_err or 'empty object'}")
+        elif (
+            commit_c
+            and isinstance(m_sha := msp_doc.get("commit_sha"), str)
+            and m_sha.strip().lower() != commit_c.lower()
+        ):
+            v.append(f"merged_slice_profile commit_sha={m_sha!r} != merged commit_c={commit_c!r}")
     return hm, _bres(v, gate or _G15, commit_c, m=metrics, act=act_ok, acc=acc_ok)
 
 
@@ -4543,6 +4611,7 @@ def verify_formal_measurement_only(
     expected_run_id: str | None = None,
     selection: C.BundleVerificationResult | None = None,
     locked_point: Mapping[str, Any] | None = None,
+    loop_state: Mapping[str, Any] | None = None,
 ) -> C.BundleVerificationResult:
     """Verify formal benchmark raw measurement & contract (scoping `client_raw/` to audited files if present)."""
     rp = Path(run_dir)
@@ -4574,11 +4643,17 @@ def verify_formal_measurement_only(
             pool = _resolve_locked_pool(doc)
             if pool is not None and not C.json_equal(pool, point.get("pool_config")):
                 v.append("formal pool_config differs from S3 locked_operating_point")
-        diffs = _diff_workload_maps(
-            workload_without_window(selection.workload), workload_without_window(fres.workload)
+        diffs = (
+            _diff_workload_maps(
+                workload_without_window(selection.workload), workload_without_window(fres.workload)
+            )
+            if selection.workload
+            else []
         )
         if diffs:
             v.append(f"formal export.workload differs from S3: {'; '.join(diffs)}")
+    if loop_state is not None and (error := _baseline_workload_error(loop_state, fres.workload)):
+        v.append(error)
     return _bres(v, _G15, commit_c, exp_dev, fres.metrics, workload=fres.workload)
 
 

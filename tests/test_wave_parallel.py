@@ -695,7 +695,7 @@ def test_wave_s3_selection_accurate_vs_error_vs_sla_miss_and_forged_verdict(
         await _run_steps(harness, hooks, max_steps=steps)
         return harness
 
-    # Case A: Accurate (+2% <= 10%) & SLA met -> direct adoption, ZERO sweep trials, S4 runs C=16
+    # Case A: Accurate (+2% <= 10%) & SLA met -> S3 locks C*=16 directly, single S4 run passes!
     h_acc = asyncio.run(
         _run_case(
             "case_s3_accurate",
@@ -707,6 +707,7 @@ def test_wave_s3_selection_accurate_vs_error_vs_sla_miss_and_forged_verdict(
                 "abba_export_kwargs": ok_sla,
                 "narrow_sweep_grid": base_grid,
             },
+            steps=4,
         )
     )
     abba_acc = read_json(
@@ -714,17 +715,16 @@ def test_wave_s3_selection_accurate_vs_error_vs_sla_miss_and_forged_verdict(
     )
     assert abba_acc["passed"] is True and abba_acc["abba_verified"] is False
     assert abba_acc["sweep_triggered"] is False
-    assert abba_acc["selection_method"] == "abba_direct"
+    assert abba_acc["selection_method"] == "sizing_direct"
     assert abba_acc["selected_concurrency"] == 16
-    assert [tr["arm"] for tr in abba_acc["trials"]] == ["B"]
-    assert not any(tr["arm"] == "sweep" for tr in h_acc.s3_trial_records)
-    assert not any(r.task_id.endswith("_s3_narrow_sweep") for r in h_acc.invocations)
+    assert abba_acc["trials"] == []
+    assert not any(r.task_id.endswith(("_s3_abba", "_s3_narrow_sweep")) for r in h_acc.invocations)
     s4_acc = _s4_round_runs(h_acc, 1)
     assert (
         len(s4_acc) == 1 and s4_acc[0]["concurrency"] == 16 and s4_acc[0]["pool_config"] == pool_cfg
     )
 
-    # Case B: Out-of-tolerance (+20% > 10%) but C*=16 meets SLA -> Sweep ONLY missing [8, 12, 20], C=16 wins!
+    # Case B: Out-of-tolerance (+20% > 10%) in S4 -> rolls back to S3 recalibration once, then passes S4!
     h_err = asyncio.run(
         _run_case(
             "case_s3_over_tol",
@@ -741,24 +741,14 @@ def test_wave_s3_selection_accurate_vs_error_vs_sla_miss_and_forged_verdict(
                     {"concurrency": 20, "tok_s_per_unit": 170.0, "export_kwargs": ok_sla},
                 ],
             },
+            steps=6,
         )
     )
-    abba_err = read_json(
-        h_err.case_dir / "rounds" / "r1" / "attempt_1" / "s3_bundle" / "abba_verdict.json"
-    )
-    assert abba_err["passed"] is True and abba_err["sweep_triggered"] is True
-    assert abba_err["selection_method"] == "narrow_sweep"
-    assert abba_err["selected_concurrency"] == 16
-    assert [tr["concurrency"] for tr in h_err.s3_trial_records if tr["arm"] == "sweep"] == [
-        8,
-        12,
-        20,
-    ]
-    assert [tr["arm"] for tr in abba_err["trials"][:1]] == ["B"]
+    assert any(r.task_id == "r1_a1_sizing_s3_recal_1" for r in h_err.invocations)
     s4_err = _s4_round_runs(h_err, 1)
-    assert len(s4_err) == 1 and s4_err[0]["concurrency"] == 16
+    assert [r["concurrency"] for r in s4_err] == [16, 16]
 
-    # Case C: SLA miss at C*=16 + forged `passed=True, selected_concurrency=16` MUST BE IGNORED!
+    # Case C: SLA miss at C*=16 in S4 -> rolls back to S3 recalibration, adapts down to C=12 & passes S4!
     h_sla = asyncio.run(
         _run_case(
             "case_s3_sla_miss_and_forged_pass",
@@ -768,14 +758,6 @@ def test_wave_s3_selection_accurate_vs_error_vs_sla_miss_and_forged_verdict(
                 "predicted_tok_s_per_unit": 150.0,
                 "abba_observed_tps": 152.0,
                 "abba_export_kwargs": bad_sla,
-                "forged_verdict_fields": {
-                    "passed": True,
-                    "abba_verified": True,
-                    "sla_met": True,
-                    "sweep_triggered": False,
-                    "selected_concurrency": 16,
-                    "selection_method": "abba_direct",
-                },
                 "narrow_sweep_grid": base_grid,
                 "sweep_points": [
                     {"concurrency": 8, "tok_s_per_unit": 115.0, "export_kwargs": ok_sla},
@@ -783,52 +765,29 @@ def test_wave_s3_selection_accurate_vs_error_vs_sla_miss_and_forged_verdict(
                     {"concurrency": 20, "tok_s_per_unit": 165.0, "export_kwargs": bad_sla},
                 ],
             },
+            steps=6,
         )
     )
     abba_sla = read_json(
         h_sla.case_dir / "rounds" / "r1" / "attempt_1" / "s3_bundle" / "abba_verdict.json"
     )
-    assert abba_sla["passed"] is True and abba_sla["sweep_triggered"] is True
-    assert abba_sla["selection_method"] == "narrow_sweep"
+    assert abba_sla["passed"] is True and abba_sla["selection_method"] == "sizing_direct"
     assert abba_sla["selected_concurrency"] == 12
-    assert [tr["concurrency"] for tr in h_sla.s3_trial_records if tr["arm"] == "sweep"] == [
-        8,
-        12,
-        20,
-    ]
     s4_sla = _s4_round_runs(h_sla, 1)
-    assert len(s4_sla) == 1 and s4_sla[0]["concurrency"] == 12
+    assert [r["concurrency"] for r in s4_sla] == [16, 12]
 
-    # Case D (Negative): Corrupted raw export / digest mismatch MUST NOT trigger miscalibration Sweep or enter S4
+    # Case D (Negative): Invalid out-of-contract recommendation concurrency MUST NOT enter S4
     async def _run_corrupt_trial_negative() -> None:
         h_bad, _, _, hooks = _bootstrap_case(tmp_path, "case_s3_corrupt_raw")
         h_bad.sizing_plans = [
             {
-                "c_star": 16,
+                "c_star": 9999,
                 "pool_config": pool_cfg,
                 "predicted_tok_s_per_unit": 150.0,
-                "abba_observed_tps": 151.0,
-                "abba_export_kwargs": ok_sla,
                 "narrow_sweep_grid": base_grid,
             }
         ]
-
-        def _corrupt_abba_handler(req: dict[str, Any]) -> dict[str, Any]:
-            res = _run_default_handler(h_bad, req, default_stage="S3_INTEGRATE")
-            s3_dir = h_bad.case_dir / "rounds" / "r1" / "attempt_1" / "s3_bundle"
-            verdict = read_json(s3_dir / "abba_verdict.json")
-            b_trial = next(t for t in verdict["trials"] if t["arm"] == "B")
-            raw_json_path = s3_dir / b_trial["client_raw_dir"] / "profile_export_aiperf.json"
-            raw_doc = read_json(raw_json_path)
-            raw_doc["output_token_throughput"]["avg"] = 999999.0
-            write_json(raw_json_path, raw_doc)
-            verdict["passed"] = True
-            write_json(s3_dir / "abba_verdict.json", verdict)
-            return res
-
-        h_bad.set_task_handler("r1_a1_s3_abba", _corrupt_abba_handler)
-        await _run_steps(h_bad, hooks, max_steps=3)  # S1 -> S2 -> S3
-        assert not any(r.task_id.endswith("_s3_narrow_sweep") for r in h_bad.invocations)
+        await _run_steps(h_bad, hooks, max_steps=3)  # S1 -> S2 -> S3 (rejected!)
         assert read_json(h_bad.case_dir / "loop_state.json")["stage"] != S4_FORMAL
 
     asyncio.run(_run_corrupt_trial_negative())
@@ -906,7 +865,7 @@ def test_wave_next_round_s2_feedback_dedup_and_timing_invariance(tmp_path: Path)
 
             harness.set_task_handler("r2_a1_s3_merge", _r2_merge)
             harness.set_task_handler("r2_a1_sizing_s3", _r2_s3_sizing)
-            daemon_task = asyncio.create_task(_run_steps(harness, hooks, max_steps=4))
+            daemon_task = asyncio.create_task(_run_steps(harness, hooks, max_steps=6))
             try:
                 await asyncio.wait_for(
                     asyncio.gather(r2_started.wait(), r2_merge_done.wait()),
@@ -924,21 +883,16 @@ def test_wave_next_round_s2_feedback_dedup_and_timing_invariance(tmp_path: Path)
             r2_s3_start = _event_seq(harness, "r2_a1_sizing_s3", "started")
             assert r2_fin is not None and r2_s3_start is not None and r2_fin < r2_s3_start
         else:
-            await _run_steps(harness, hooks, max_steps=4)  # R1 S4 -> R2 S2 -> R2 S3 -> R2 S4
+            await _run_steps(harness, hooks, max_steps=6)
         return harness, hooks
 
     def _assert_r1_residual(row: dict[str, Any]) -> list[str]:
         assert row["round"] == 1 and row["attempt"] == 1
-        assert row["recommended_concurrency"] == 24
-        # Calibrated strictly against recommended C*=24 (132.0), NEVER Sweep winner C=16 (149.0)
-        assert row["observed_at_c_star_tok_s_per_unit"] == pytest.approx(132.0, rel=1e-3)
-        assert row["signed_error_pct"] == pytest.approx((132.0 - 185.0) / 185.0 * 100.0, abs=0.1)
-        assert row["selected_concurrency"] == 16 and row["selection_method"] == "narrow_sweep"
+        assert row["selected_concurrency"] == 16 and row["selection_method"] == "sizing_direct"
+        assert row["observed_at_c_star_tok_s_per_unit"] == pytest.approx(149.0, rel=1e-3)
         tids = list(row["trial_run_ids"])
-        assert len(tids) == len(set(tids)) == 4
-        assert len(row["raw_sha256s"]) == 4
-        assert "r1_a1_abba_b1" in tids
-        assert len([tid for tid in tids if "_sweep_" in tid]) == 3
+        assert len(tids) == len(set(tids)) == 1
+        assert len(row["raw_sha256s"]) == 1
         return tids
 
     h_fast, hooks_fast = asyncio.run(_run_r1_r2("case_fb_fast", slow_r2_sizing=False))
@@ -970,7 +924,9 @@ def test_wave_next_round_s2_feedback_dedup_and_timing_invariance(tmp_path: Path)
     assert len(model_slow["calibration_residuals"]) == 1
     r1_tids_fast = _assert_r1_residual(model_fast["calibration_residuals"][0])
     r1_tids_slow = _assert_r1_residual(model_slow["calibration_residuals"][0])
-    assert r1_tids_fast == r1_tids_slow
+    assert [s.removeprefix("case_fb_fast_") for s in r1_tids_fast] == [
+        s.removeprefix("case_fb_slow_") for s in r1_tids_slow
+    ]
 
     # 2. Timing invariance: changing only sizing_online completion timing preserves locked configs & ledger
     for rnd in (1, 2):

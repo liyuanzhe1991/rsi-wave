@@ -326,12 +326,9 @@ stateDiagram-v2
 - **Step 3.2 针对实际合流版本冻结预判（`sizing`）**：
   - 等待当轮在途 `sizing_online` 结束（保证同一 `sizing_session_id` 绝不并发续用）后，控制面以 `sizing_inputs`（含晚于 `sizing_online` 结束的本轮全部已核验单压与适用已发布模型）**另加实际合流后的 `s3_bundle/handoff_manifest.json`** 拉起 `sizing`。
   - `sizing` 在实测前产出 `rounds/r{N}/attempt_{M}/sizing_recommendation.json`（推荐 `pool_config`、正整数 `concurrency_c_star`、正有限 `predicted_tok_s_per_unit` 与合规 `narrow_sweep_grid`），经 `verifier.validate_sizing_recommendation` 校验后冻结。**`S3_INTEGRATE` 绝不写 `sizing_model_state.json`！**
-- **Step 3.3 按冻结推荐点执行候选 `B` 短窗实测、仅提交独立 `trials` 原件与 Python 核验选点（`e2e` + Python `verifier` / `daemon`）**：
-  - `e2e` 读取冻结的 `sizing_recommendation.json`：**彻底废除 ABBA，仅对合流候选版本执行单场 `B` 短窗验证**（不测旧基座 `A`，不宣称相对收益，严禁在 S3 跑合同完整长窗口）；每次试次原件写入 `s3_bundle/client_raw/<sub_dir>/` 独立子目录，`e2e` 在 `s3_bundle/abba_verdict.json` 中**只提交有序 `trials` 与原件摘要，严禁手填派生选点或误差字段**。
-  - 运行前按版本切换、引擎冷启、各次测量与清场的总耗时设置 `RSI_AGENT_TIMEOUT_S`。`RSI_FORMAL_TIMEOUT_S` 只控制正式脚本，不会延长 S3 派单。
-  - Python 控制面（`verifier.verify_s3_selection_bundle` / `verifier.reconcile_sizing_in_s3`）经 `adapters/aiperf.py` 重算全部试次原件、按正式窗口发压占比统一折算短窗吞吐、核对路径/摘要/提交/配置/顺序，按合同冻结 `acceptance_policy.sizing_abba_error_tolerance_pct` 与 SLA 裁决并写入派生字段：
-    1. **预测有效回代合格且满足 SLA**：Python 直接锁定原推荐点写入 `s3_bundle/handoff_manifest.json.locked_operating_point`，**零 Sweep**；
-    2. **仅当有效同点观测超差或未达 SLA**：控制面在 `S3` 内**最多派发一次**窄区间 `Sweep` 回退，限定 `e2e` 仅补测 `remaining_grid`（合同允许的缺失候选点），保留原候选 `B` 试次并追加 `arm: "sweep"` 短窗试次（均绑定合流 `commit_c`），随后由 Python 选出合规最高实测点锁点；
+- **Step 3.3 Python 确定性锁点直进 `S4_FORMAL` 与失准回退 S3 适配闭环（Python `daemon` / `verifier` + `sizing`）**：
+  - **`S3_INTEGRATE` 彻底废除压测与 ABBA**：`sizing` 产出 `sizing_recommendation.json` 并经 `verifier.validate_sizing_recommendation` 与设备容量校验后，Python 直接以 `selection_method: "sizing_direct"` 将推荐运行点锁定写入 `s3_bundle/handoff_manifest.json.locked_operating_point` 与选点回执，过 `verify-bundle --mode s3_gate` 后直进 `S4_FORMAL` 执行整轮唯一一次正式窗口测量。
+  - **S4 实测失准单次回退 S3 重配**：若 `S4_FORMAL` 正式测量未达 SLA 或实测吞吐与预估偏差超出合同容差 `sizing_abba_error_tolerance_pct`（且本 `attempt` 尚未回退适配过），控制面在进入 `auditor` 前将该次 `s4_run` 与推荐书原子归档至 `s4_calibrations/cal_1/` 并生成 `s4_calibration_feedback.json`，将阶段拨回 `S3_INTEGRATE`（完整保留已通过的合流构建与 `full_accuracy.jsonl` 零重跑），由 `sizing` 吸收真实正式窗口反馈重新适配运行点再入 `S4_FORMAL`；合规达标或已完成一次重配后交独立 `auditor` 盲审入账。
     3. **无效证据绝不靠 Sweep 掩盖**：缺原件、路径越界、SHA-256 失配、提交/配置/顺序冲突或对照未完成一律触发 `G15` 失败；**`S3` 与 `e2e` 绝不写 `sizing_model_state.json`**（同点带符号残差与全部已核验试次由下轮 `S2` `sizing_online` 统一吸收）。
   - 通过 `verify-bundle --mode s3_gate` 后由 `daemon.py` 推进至 `S4_FORMAL`。
 - **Step 3.4 唯一异常回退处理**：

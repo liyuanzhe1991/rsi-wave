@@ -1950,9 +1950,9 @@ def test_rev08_full_s0_to_s4_e2e_with_all_default_executors(tmp_path: Path) -> N
         )
         assert s3_verdict["passed"] is True
         assert s3_verdict["abba_verified"] is False
-        assert s3_verdict["selection_method"] == "abba_direct"
+        assert s3_verdict["selection_method"] == "sizing_direct"
         assert s3_verdict["selected_concurrency"] == 16
-        assert isinstance(s3_verdict.get("signed_error_pct"), (int, float))
+        assert s3_verdict.get("signed_error_pct") is None
         state_store.verify_hmac_seal(case_dir, seal_root, ls_final["case_instance_id"])
     finally:
         srv.shutdown()

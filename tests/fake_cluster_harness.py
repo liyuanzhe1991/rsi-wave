@@ -2270,6 +2270,19 @@ class FakeClusterHarness:
 
             subset_lock = read_json(case_dir / "accuracy_subset_lock.json")
             write_accuracy_jsonl(s3_dir / "full_accuracy.jsonl", subset_lock, correct_ratio=0.90)
+            write_json(
+                s3_dir / "merged_slice_profile.json",
+                {
+                    "schema_version": "rsi.merged_slice_profile.v1",
+                    "commit_sha": commit_c,
+                    "prefill_slice": {"ttft_p50_ms": 480.0, "tok_s_per_gpu": 5200.0},
+                    "decode_slice": {
+                        "step_p50_ms": 31.5,
+                        "tpot_p50_ms": 10.4,
+                        "tok_s_per_gpu": 188.0,
+                    },
+                },
+            )
 
             rec_path = round_dir / "sizing_recommendation.json"
             rec = read_json(rec_path) if rec_path.exists() else {}
@@ -2451,6 +2464,26 @@ class FakeClusterHarness:
         else:
             round_id = int(manifest.get("round") or 1)
             tps = self._throughput_for_round(round_id)
+            plan = self._active_sizing_plan or {}
+            extra_exp_kw: dict[str, Any] = {}
+            if plan:
+                c_plan = int(plan.get("c_star", -1))
+                if concurrency == c_plan and (
+                    "abba_observed_tps" in plan
+                    or "observed_c_star_tps" in plan
+                    or "abba_export_kwargs" in plan
+                ):
+                    tps = float(plan.get("abba_observed_tps", plan.get("observed_c_star_tps", tps)))
+                    extra_exp_kw = dict(plan.get("abba_export_kwargs") or {})
+                else:
+                    for sp_pt in plan.get("sweep_points") or ():
+                        if (
+                            isinstance(sp_pt, dict)
+                            and int(sp_pt.get("concurrency", -1)) == concurrency
+                        ):
+                            tps = float(sp_pt.get("tok_s_per_unit", tps))
+                            extra_exp_kw = dict(sp_pt.get("export_kwargs") or {})
+                            break
             should_crash = False
             if self.s4_crash_once:
                 self.s4_crash_once = False
@@ -2487,6 +2520,22 @@ class FakeClusterHarness:
             leased_nodes=nodes,
             physical_device_count=physical_device_count,
         )
+        if not is_y0 and not should_crash and extra_exp_kw:
+            write_aiperf_export(
+                run_dir / "client_raw",
+                tok_s_per_unit=tps,
+                physical_device_count=physical_device_count,
+                concurrency=concurrency,
+                duration_s=float(
+                    spec.get("benchmark", {}).get("formal_window_spec", {}).get("min_duration_s")
+                    or 600.0
+                ),
+                warmup_request_count=3 if env[ENV_DISABLE_CLIENT_WARMUP] == "0" else 0,
+                native_warmup_phase=spec.get("benchmark", {})
+                .get("formal_window_spec", {})
+                .get("native_warmup_phase"),
+                **extra_exp_kw,
+            )
         if should_crash:
             raise RuntimeError(res.get("error") or "synthetic engine crash during S4_FORMAL")
         return res
@@ -3376,6 +3425,19 @@ class FakeClusterHarness:
                 subset_ids=full_ids,
                 correct_ratio=corr_ratio,
             )
+            write_json(
+                s3_dir / "merged_slice_profile.json",
+                {
+                    "schema_version": "rsi.merged_slice_profile.v1",
+                    "commit_sha": commit_c,
+                    "prefill_slice": {"ttft_p50_ms": 480.0, "tok_s_per_gpu": 5200.0},
+                    "decode_slice": {
+                        "step_p50_ms": 31.5,
+                        "tpot_p50_ms": 10.4,
+                        "tok_s_per_gpu": 188.0,
+                    },
+                },
+            )
 
             if self.s3_activation_fail_once:
                 self.s3_activation_fail_once = False
@@ -3410,18 +3472,74 @@ class FakeClusterHarness:
             )
             return {"tool_calls_count": 4, "artifacts_ready": True}
 
-        # --- S3_INTEGRATE: sizing_s3 (writes ONLY sizing_recommendation.json; never writes model) ---
-        if task_id.endswith("_sizing_s3"):
-            plan = (
-                self.sizing_plans.pop(0)
-                if self.sizing_plans
-                else {
-                    "c_star": 16,
-                    "predicted_tok_s_per_unit": self._throughput_for_round(round_id),
-                    "abba_sla_met": True,
-                    "narrow_sweep_grid": [8, 12, 16, 20, 24],
+        # --- S3_INTEGRATE: sizing_s3 & sizing_s3_recal_* (writes ONLY sizing_recommendation.json) ---
+        if task_id.endswith("_sizing_s3") or "_sizing_s3_recal_" in task_id:
+            if "_sizing_s3_recal_" in task_id:
+                prev_plan = self._active_sizing_plan or {}
+                fb_doc = (
+                    self._read_json_if_exists(
+                        round_dir / "s4_calibrations" / "cal_1" / "s4_calibration_feedback.json", {}
+                    )
+                    or {}
+                )
+                obs = fb_doc.get("observed_tok_s_per_unit")
+                recal_c = prev_plan.get("recalibrated_c_star")
+                recal_tps = prev_plan.get("recalibrated_tok_s_per_unit")
+                recal_ekw: dict[str, Any] = {}
+                if recal_c is None and prev_plan.get("sweep_points"):
+                    # Pick best SLA-compliant point from sweep_points (or c_star if it met SLA)
+                    cands: list[tuple[float, int, dict[str, Any]]] = []
+                    if fb_doc.get("sla_satisfied") is True and isinstance(obs, (int, float)):
+                        cands.append(
+                            (
+                                float(obs),
+                                int(prev_plan.get("c_star", 16)),
+                                dict(prev_plan.get("abba_export_kwargs") or {}),
+                            )
+                        )
+                    for sp_pt in prev_plan.get("sweep_points") or ():
+                        if isinstance(sp_pt, dict):
+                            ekw = dict(sp_pt.get("export_kwargs") or {})
+                            if (
+                                float(ekw.get("ttft_ms", 300.0)) <= 1000.0
+                                and float(ekw.get("tpot_ms", 12.0)) <= 20.0
+                            ):
+                                cands.append(
+                                    (float(sp_pt["tok_s_per_unit"]), int(sp_pt["concurrency"]), ekw)
+                                )
+                    if cands:
+                        best_tps, best_c, recal_ekw = max(cands, key=lambda x: (x[0], x[1]))
+                        recal_c, recal_tps = best_c, best_tps
+                if recal_c is None:
+                    recal_c = (
+                        12
+                        if not fb_doc.get("sla_satisfied", True)
+                        else int(prev_plan.get("c_star", 16))
+                    )
+                if recal_tps is None:
+                    recal_tps = float(
+                        obs
+                        if isinstance(obs, (int, float)) and obs > 0
+                        else self._throughput_for_round(round_id)
+                    )
+                plan = {
+                    **prev_plan,
+                    "c_star": int(recal_c),
+                    "predicted_tok_s_per_unit": float(recal_tps),
+                    "abba_observed_tps": float(recal_tps),
+                    "abba_export_kwargs": recal_ekw,
                 }
-            )
+            else:
+                plan = (
+                    self.sizing_plans.pop(0)
+                    if self.sizing_plans
+                    else {
+                        "c_star": 16,
+                        "predicted_tok_s_per_unit": self._throughput_for_round(round_id),
+                        "abba_sla_met": True,
+                        "narrow_sweep_grid": [8, 12, 16, 20, 24],
+                    }
+                )
             self._active_sizing_plan = dict(plan)
             c_star = int(plan.get("c_star", 16))
             pred_tps = float(

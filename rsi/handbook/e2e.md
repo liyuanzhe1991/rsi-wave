@@ -8,7 +8,10 @@
 
 1. **明确且仅限三项核心职责**：
    - **`S1_PREPARE`（三路并行准备原装基线）**：与 `s1_profiler`、`s1_sizing` 同步启动，不等 `s1_architecture.md` 或 `workload_replay.json`。先做不占设备的本地准备（脚本骨架、`y0_bundle/` 与锁定 `cases/<case_id>/accuracy_subset_lock.json`），在 `node_leases.json` 对应节点归属 `s1_e2e_y0` 后执行原装基线探活（无法直接启动时实施最小语义等价 `boot_fix` 并登记，或提供确证不可运行依据）与（可运行时）采集 `cases/<case_id>/accuracy/frozen_base.jsonl` 及 `y0_run/`；
-   - **`S3_INTEGRATE`（合流冒烟精度 → Sizing 推荐点短窗新代码验证 → 按需短窗窄扫选点，严禁 ABBA 与完整长窗）**：基于 `base_trunk` 合流 `wave_manifest.json` 逐任务终态为 `APPROVED_FOR_S3` 的核准任务与 `launch_delta.json` 生成 40 位 `commit_c`，核验集成态全量 `activation_proof`（`G13`）与完整题库精度 `s3_bundle/full_accuracy.jsonl`（`G14`）→ 待 `sizing` 产出冻结 `sizing_recommendation.json` 后，**不做 ABBA、严禁跑合同完整长窗口（如 900s），仅用新合流代码 `B` 执行 `120~180s` 短窗实测**检验预测准度与 SLA → 若预测超差或未达 SLA，按 Python 回退派发的 `remaining_grid` 用同样 `120~180s` 短窗执行一次窄扫确认并发与 PD 配比（唯一一次完整长窗口实验留给 `S4_FORMAL`）→ **只提交有序 `trials` 与 `s3_bundle/client_raw/` 独立可核对原件**，交由 Python 锁定 `handoff_manifest.json.locked_operating_point`；
+   - **`S3_INTEGRATE`（三步法：① 合流冒烟 → ② 合流后子模块如 P 和 D 分别单压并保存为下轮基线 → ③ Sizing 选点直进 S4）**：
+     1. **合流与冒烟**：基于 `base_trunk` 合流 `APPROVED_FOR_S3` 任务与互斥 `launch_delta.json` 生成 40 位 `commit_c`，拉起合流服务核验集成态全量 `activation_proof`（`G13`）与完整题库精度 `s3_bundle/full_accuracy.jsonl`（`G14`）；
+     2. **合流后各子模块分别单压（保存为下一轮基线）**：在同一合流版本上对各子模块（例如分离部署下的 Prefill 池与 Decode 池各自单压，或混部架构下的单实例单压，单组 `<= 90s`）采集真实合流后单压曲线，落盘为 **`s3_bundle/merged_slice_profile.json`**（同时供当轮 `sizing_s3` 精确配比选点，并在本轮过 S4 成为新 `working_trunk` 后由控制面自动注入下一轮 S2 作为全体 Worker 的现成基线参照，免除下轮重复跑 `Arm A`！）；
+     3. **清场交付**：交付 `handoff_manifest.json`、`engine_launch.sh`、`client_bench.sh`、`full_accuracy.jsonl` 与 `merged_slice_profile.json` 并归零设备即完成任务，后续由 `sizing` 选点直锁进入 `S4_FORMAL`（S3 绝不跑整栈 `aiperf` 压测或 ABBA）；
    - **异常收口**：当 `S3_INTEGRATE` 任一环节失败或 `S4_FORMAL` 崩溃/`auditor` 拒签回退时，只读结合现场日志（或 `io_scribe` 摘要）定位根因并产出唯一异常回执 `cases/<case_id>/rounds/r{N}/attempt_{M}/failure_receipt.json`（`S4` 失败诊断不借用 `S3` 会话，不重启引擎）。
 2. **绝对红线（严禁越界）**：
    - 每次部署均按合同与实际映射核对资源。在交接清单保留实例与物理设备的对应关系。若有 `target.max_devices_per_instance`，逐实例核对协同执行的不同物理设备数，不能超限；独立副本分别核对，但计分仍按全部实际部署设备计算。
@@ -60,19 +63,9 @@
    调用 `tools/openai_accuracy_harness.py` 生成 `s3_bundle/full_accuracy.jsonl`（若涉及投机生成或早退改动，必须关闭 `ignore_eos` 测量自然 $\tau$）：
    - 当 `loop_state.y0_status == "NOT_RUNNABLE"` 且尚未建立 `frozen_base.jsonl` 时，按 `accuracy_subset_lock.json` 客观标准答案（Gold Labels）、最小解码长度与 `zlib` 复读率上限验收；
    - 当 `frozen_base.jsonl` 已存在时，与 `accuracy/frozen_base.jsonl` 执行逐题配对验收（不通过触发 `G14_ACCURACY_OR_TAU_FAILED`）。
-4. **按冻结 `sizing_recommendation.json` 执行同语义单点短窗验证（严禁 ABBA、严禁完整长窗、严禁改变 `aiperf` 到达语义）**：
-   - **必须与 `loop_state.json.baseline_workload` 及正式 `S4` 保持 100% 完全一致的 `aiperf` 流量与预热语义**（严禁传 `--burst-phase-starts`、`--prefill-concurrency` 或任何改变请求到达分布的参数，否则直接触发 `G15` 拒绝！）；
-   - **仅允许缩减计分时间窗口**：S3 试次通过 `--unsafe-override --benchmark-duration 180`（直接使用默认 `30s` 宽限即可，不传长 `--benchmark-grace-period`——微内核放行 `profiling` 发压完成后的尾部 `grace_period_timeout=True` 自然截断，并按正式合同发压占比统一折算短窗吞吐；`client_bench.sh` 在未传短窗参数时仍默认跑原装完整正式窗口供 `S4_FORMAL` 调用），并在远端节点以 detached 容器运行；
-   - 待 `sizing` 产出冻结 `sizing_recommendation.json` 后，对合流候选 `commit_c` **严格只测推荐点 `concurrency_c_star` 这唯一 `1` 次短窗候选 `B` 试次**；若 Sizing 足够准且满足 SLA，Python 单点回代后直接锁定进 `S4_FORMAL`（零 Sweep），仅在超差或未达 SLA 时回退派发 `narrow_sweep`。
-   - 每次试次的原始导出必须写入 `s3_bundle/client_raw/` 下各自独立的子目录（`client_raw/<sub_dir>/`），不得复用或覆盖他次目录，并在 `s3_bundle/abba_verdict.json` 中**只提交有序 `trials` 数组**（不手填 `passed`、`abba_verified`、`selected_concurrency`、`selection_method`、`sizing_error_pct`、`signed_error_pct`、`probed_points` 等派生字段）。
-5. **Python 核验选点与按需唯一一次 `remaining_grid` 窄扫补测**：
-   - 控制面 Python（`verifier.evaluate_s3_selection` / `reconcile_sizing_in_s3`）经适配器重算全部试次原件、核对路径与摘要、按冻结 `acceptance_policy.sizing_abba_error_tolerance_pct` 与合同 SLA 裁决：
-     - 有效同点回代误差在容差内且满足 SLA → Python 直接锁定原推荐点写入 `handoff_manifest.json.locked_operating_point` 与派生裁决字段，**零 Sweep**；
-     - 仅当有效同点观测超差或未达 SLA 时 → 控制面在 `S3` 内**最多回退派发一次**窄扫，你仅补测派单给定的 `remaining_grid`（合同允许的缺失候选点），保留全部原有 ABBA 试次与 `client_raw/` 原件，并向 `trials` 追加 `arm: "sweep"` 试次（均绑定本次合流 `commit_c`），再交由 Python 选出合规实测最高点并锁点；
-     - 缺原件、路径越界、摘要不合、提交/配置/顺序冲突或对照未完成属于无效证据（`G15`），绝不会靠 Sweep 掩盖；
-     - **严禁在 `S3` 写入 `sizing_model_state.json`**（残差与试次由下一轮 `S2` `sizing_online` 统一吸收）。
-6. **交接与设备归零**：
-   按本次派单回收日志、归零设备并交付即返回。Python 在你返回后核验试次、决定补测或写入锁点并运行 `s3_gate`；不要等待锁点或提前运行最终门禁。
+4. **合流后子模块单压（`s3_bundle/merged_slice_profile.json`）与设备归零交接**：
+   - 在完成合流激活核验与 `full_accuracy.jsonl` 后，利用已合流的 `commit_c` 对当前架构的独立子模块执行快速单压标定（如 PD 分离架构分别测量合流后 Prefill 单压 TTFT/吞吐曲线与 Decode 单压步时/TPOT 曲线；混部架构测量单实例不同批次吞吐/延迟曲线，单组 `<= 90s`），将包含 `commit_sha` 与实测子模块指标的结构化结果原子写入 `s3_bundle/merged_slice_profile.json`（该文件同时作为当轮 `sizing` 选点依据和下一轮 `S2` Worker 的只读基线 `Arm A`）；
+   - 按本次派单回收日志、归零全部设备并交付 `handoff_manifest.json` / `engine_launch.sh` / `client_bench.sh` / `full_accuracy.jsonl` / `merged_slice_profile.json` 即返回（S3 绝不跑整栈 `aiperf` 或 ABBA；选点由 `sizing` 产出并由 Python 直接锁定送入 `S4_FORMAL`）。
 
 ---
 
@@ -89,7 +82,7 @@
 | 场景 | 唯一输出交付物精确路径 | 机器可检完成判据 |
 |---|---|---|
 | `S1_PREPARE` | `cases/<case_id>/y0_bundle/{handoff_manifest.json, engine_launch.sh, client_bench.sh}`<br>`cases/<case_id>/accuracy_subset_lock.json`<br>`cases/<case_id>/accuracy/frozen_base.jsonl`（可运行时） | 脚本 SHA-256 与清单完整；若 `NOT_RUNNABLE` 则保留确证证据并锁定题库；设备归零 |
-| `S3_INTEGRATE` 成功 | `cases/<case_id>/rounds/r{N}/attempt_{M}/s3_bundle/{handoff_manifest.json, engine_launch.sh, client_bench.sh, full_accuracy.jsonl, abba_verdict.json, client_raw/<trial_dir>/}` | `abba_verdict.json` 含完整有序 `trials` 与独立可核对原件；经 Python 核验写派生字段与 `locked_operating_point` 后 `verify-bundle --mode s3_gate` 退出码 `0`（含 `G13`/`G14`/`G15` 通过）；节点设备归零（无 `G12`） |
+| `S3_INTEGRATE` 成功 | `cases/<case_id>/rounds/r{N}/attempt_{M}/s3_bundle/{handoff_manifest.json, engine_launch.sh, client_bench.sh, full_accuracy.jsonl, merged_slice_profile.json}` | 合流冒烟激活（`G13`）、完整精度（`G14`）与合流子模块单压 `merged_slice_profile.json` 齐全；经 `sizing` 选点与 Python 写 `locked_operating_point` 后 `verify-bundle --mode s3_gate` 退出码 `0`；节点设备归零（无 `G12`） |
 | 失败收口 | `cases/<case_id>/rounds/r{N}/attempt_{M}/failure_receipt.json` | `failure_receipt.json` 字段完整合法；现场日志已完整归档且设备归零 |
 
 字段定义见当前派单。表中的脚本名为默认值；若清单指定其他路径，统一使用包内实际路径并为两份脚本提供 `sha256_checksums`，不要另造默认副本。核对时注意各阶段的数据来源：

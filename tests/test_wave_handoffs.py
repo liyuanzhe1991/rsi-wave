@@ -1305,9 +1305,9 @@ def test_s1_reprobe_checks_original_owner_before_y0(tmp_path: Path, still_active
     )
 
 
-@pytest.mark.parametrize("fault", ["recommendation", "grid", "abba", "sweep", None])
+@pytest.mark.parametrize("fault", ["recommendation", "grid", None])
 def test_s3_each_measurement_uses_its_own_grant(tmp_path, fault):
-    """Cleanup can shrink the next lease, never the one that produced the ABBA prefix."""
+    """S3 sizing_direct validates recommendation & grid strictly against healthy available_nodes."""
     plan = copy.deepcopy(_SWEEP_PLAN)
     oversized = {"p_gpus": 8, "d_gpus": 8}
     plan[0]["pool_config"] = oversized if fault == "recommendation" else {"tp": 8}
@@ -1320,22 +1320,11 @@ def test_s3_each_measurement_uses_its_own_grant(tmp_path, fault):
     async def run(req, orig):
         result = await orig(req)
         tid = req["task_id"]
-        if tid == "s1_profiler" and fault in ("recommendation", "grid", "abba"):
+        if tid == "s1_profiler" and fault in ("recommendation", "grid"):
             path = h.case_dir / "cluster_model_recon.json"
             report = read_json(path)
             report["nodes"][1]["healthy"] = False
             write_json(path, report)
-        if tid.endswith("_s3_abba") and fault in ("sweep", None):
-            h.set_node_dirty("node-02", persist_after_cleanup=True)
-        if (fault, tid) in (("abba", "r1_a1_s3_abba"), ("sweep", "r1_a1_s3_narrow_sweep")):
-            assert req["env"][C.ENV_ALLOWED_NODES] == "node-01"
-            doc = read_json(verdict)
-            for i, trial in enumerate(doc["trials"]):
-                if trial["arm"] == "sweep" or fault == "abba":
-                    doc["trials"][i] = _s3_trial(
-                        verdict.parent, trial, physical_device_count=16, tok_s_per_unit=120.0
-                    )
-            write_json(verdict, doc)
         return result
 
     h, spec, _, hooks, spy = _setup(tmp_path, "s3_capacity", plan=plan, wrap=run)
@@ -1345,25 +1334,18 @@ def test_s3_each_measurement_uses_its_own_grant(tmp_path, fault):
     result = asyncio.run(step)
     assert not _leases(h.case_dir) and len(spy.formal) == 1
     sizing = next(i for i in h.invocations if i.task_id == "r1_a1_sizing_s3")
-    expected_nodes = ["node-01"] if fault in ("recommendation", "grid", "abba") else list(_NODES)
+    expected_nodes = ["node-01"] if fault in ("recommendation", "grid") else list(_NODES)
     assert _review_summary({"prompt_text": sizing.prompt_text})["available_nodes"] == expected_nodes
     if fault:
         failure = read_json(attempt / "failure_receipt.json")
         assert failure["triggered_gate_id"] == _G15
         assert "exceeds allowed capacity (8)" in failure["error_summary"]
-        assert ("r1_a1_s3_abba" in spy.dispatched) == (fault in ("abba", "sweep"))
     else:
         assert result.final_stage == C.S4_FORMAL
         state = read_json(h.case_dir / "loop_state.json")
         replay = daemon.V.verify_s3_selection_bundle(verdict.parent, spec, state)
-        assert [t["physical_device_count"] for t in replay["trials"]] == [16, 16, 8, 8]
-        assert replay["selected_physical_device_count"] == 8
-
-        def no_cluster(**kw):
-            pytest.fail("Replaying a locked attempt does not need a live node probe")
-
-        assert state["quarantined_nodes"] == ["node-02"]
-        hooks.cluster_exec_fn = no_cluster
+        assert replay["selection_method"] == "sizing_direct"
+        assert replay["selected_physical_device_count"] == 16
         assert asyncio.run(
             daemon.run_s3_integrate_and_select(
                 h.case_dir, 1, 1, repo_root=h.repo_root, seal_root=h.seal_root, hooks=hooks
@@ -1374,175 +1356,47 @@ def test_s3_each_measurement_uses_its_own_grant(tmp_path, fault):
 @pytest.mark.parametrize(
     "scenario",
     [
-        "sweep_eff_quarantined",
-        "sweep_eff_recovered",
-        "sweep_implicit_quarantined",
-        "sweep_implicit_recovered",
-        "sweep_tp4_full8",
-        "sweep_tp4_partial4",
-        "abba_wins_recovered",
-        "conflict_trial_vs_eff_nodes",
+        "quarantined_1node",
+        "full_2node",
+        "tp4_partial4",
     ],
 )
 def test_s3_selected_deployment_carries_into_formal_s4(tmp_path: Path, scenario: str) -> None:
-    plan = copy.deepcopy(_SWEEP_PLAN)
-    is_tp4 = scenario in {"sweep_tp4_full8", "sweep_tp4_partial4"}
-    plan[0]["pool_config"] = {"tp": 4} if is_tp4 else {"tp": 8}
-    if scenario == "abba_wins_recovered":
-        plan[0]["abba_b_trials"] = [120.0, 120.0]
-        plan[0]["sweep_points"] = [
-            {"concurrency": 12, "tok_s_per_unit": 95.0, "sla_met": True},
-            {"concurrency": 20, "tok_s_per_unit": 100.0, "sla_met": True},
-        ]
+    plan = [
+        {
+            "c_star": 16,
+            "predicted_tok_s_per_unit": 120.0,
+            "pool_config": {"tp": 4} if scenario == "tp4_partial4" else {"tp": 8},
+        }
+    ]
 
     async def run(req, orig):
         result = await orig(req)
         tid = req["task_id"]
         if tid.endswith("_s3_merge"):
             path = bundle / "handoff_manifest.json"
-            extra: dict[str, Any] = {"nodes": list(_NODES)}
-            if is_tp4:
-                extra["used_gpus"] = 12
-            write_json(path, read_json(path) | extra)
-        elif tid.endswith("_s3_abba"):
-            if is_tp4:
-                doc = read_json(verdict)
-                for i, tr in enumerate(doc["trials"]):
-                    tps = 100.0 if tr["arm"] == "A" else 90.0
-                    doc["trials"][i] = _s3_trial(
-                        bundle, tr, physical_device_count=12, tok_s_per_unit=tps
-                    )
-                write_json(verdict, doc)
-            h.set_node_dirty("node-02", persist_after_cleanup=True)
-        elif tid.endswith("_s3_narrow_sweep"):
-            assert req["env"][C.ENV_ALLOWED_NODES] == "node-01"
-            doc = read_json(verdict)
-            for i, trial in enumerate(doc["trials"]):
-                if trial["arm"] != "sweep":
-                    continue
-                if scenario == "sweep_tp4_partial4":
-                    tps = 125.0 if trial["concurrency"] == 12 else 150.0
-                    trial = _s3_trial(bundle, trial, physical_device_count=4, tok_s_per_unit=tps)
-                    doc["trials"][i] = trial
-                raw = bundle / trial["client_raw_dir"]
-                if scenario == "conflict_trial_vs_eff_nodes" and trial["concurrency"] == 20:
-                    trial["nodes"] = ["node-02"]
-                    write_json(
-                        raw / "effective_config.json",
-                        {"nodes": ["node-01"], "used_gpus": 8, "pool_config": trial["pool_config"]},
-                    )
-                elif scenario in {
-                    "sweep_eff_quarantined",
-                    "sweep_eff_recovered",
-                    "sweep_tp4_full8",
-                    "sweep_tp4_partial4",
-                    "abba_wins_recovered",
-                }:
-                    gpus = 4 if scenario == "sweep_tp4_partial4" else 8
-                    write_json(
-                        raw / "effective_config.json",
-                        {
-                            "nodes": ["node-01"],
-                            "used_gpus": gpus,
-                            "pool_config": trial["pool_config"],
-                        },
-                    )
-            write_json(verdict, doc)
+            if scenario == "quarantined_1node":
+                h.set_node_dirty("node-02", persist_after_cleanup=True)
+                write_json(path, read_json(path) | {"nodes": ["node-01"], "used_gpus": 8})
+            elif scenario == "tp4_partial4":
+                write_json(path, read_json(path) | {"nodes": ["node-01"], "used_gpus": 4})
+            else:
+                write_json(path, read_json(path) | {"nodes": list(_NODES)})
         return result
 
     h, _, _, hooks, spy = _setup(tmp_path, f"s3_s4_{scenario}", plan=plan, wrap=run)
-    attempt = h.case_dir / "rounds/r1/attempt_1"
-    bundle = attempt / "s3_bundle"
-    verdict = bundle / "abba_verdict.json"
+    bundle = h.case_dir / "rounds/r1/attempt_1/s3_bundle"
     kw = {"hooks": hooks, "seal_root": h.seal_root, "repo_root": h.repo_root}
     res_s3 = asyncio.run(daemon.run_case_daemon(h.case_dir, max_steps=3, **kw))
-    if scenario == "conflict_trial_vs_eff_nodes":
-        assert res_s3.final_stage == C.S2_OPTIMIZE
-        assert len(spy.formal) == len(read_jsonl(h.case_dir / "e2e_ledger.jsonl")) == 1
-        assert read_json(attempt / "failure_receipt.json")["triggered_gate_id"] == _G15
-        return
     assert res_s3.final_stage == C.S4_FORMAL
-    if scenario.endswith("recovered") or is_tp4:
-        h.set_node_clean("node-02")
     res_s4 = asyncio.run(daemon.run_case_daemon(h.case_dir, max_steps=1, **kw))
     assert res_s4.final_stage == C.S2_OPTIMIZE and not _leases(h.case_dir)
-    abba_won = scenario == "abba_wins_recovered"
-    exp_nodes = list(_NODES) if abba_won else ["node-01"]
-    exp_gpus = 16 if abba_won else (4 if scenario == "sweep_tp4_partial4" else 8)
+    exp_nodes = list(_NODES) if scenario == "full_2node" else ["node-01"]
+    exp_gpus = 16 if scenario == "full_2node" else (4 if scenario == "tp4_partial4" else 8)
     assert spy.formal[-1][1] == exp_nodes
     ledger = read_jsonl(h.case_dir / "e2e_ledger.jsonl")
     assert len(ledger) == 2 and ledger[-1]["entry_type"] == "S4_FORMAL_PASS"
     assert ledger[-1]["physical_device_count"] == exp_gpus
-    assert h.s4_formal_runs[-1]["concurrency"] == (16 if abba_won else 20)
-
-
-@pytest.mark.parametrize("with_manifest_nodes", [True, False])
-@pytest.mark.parametrize(
-    "evidence",
-    [
-        "top_level",
-        "single_instance",
-        "single_instance_repeat_node1",
-        "single_instance_conflict_node2",
-    ],
-)
-def test_s3_single_pass_deployment_handles_instances_and_same_pool_conflict(
-    tmp_path: Path, with_manifest_nodes: bool, evidence: str
-) -> None:
-    """Both nodes stay healthy and authorized; single-instance effective_config and conflicts share one resolver."""
-    plan = copy.deepcopy(_SWEEP_PLAN)
-    plan[0]["pool_config"] = {"tp": 8}
-
-    async def run(req, orig):
-        result = await orig(req)
-        tid = req["task_id"]
-        if tid.endswith("_s3_merge") and with_manifest_nodes:
-            path = bundle / "handoff_manifest.json"
-            write_json(path, read_json(path) | {"nodes": list(_NODES)})
-        elif tid.endswith("_s3_narrow_sweep"):
-            assert req["env"][C.ENV_ALLOWED_NODES] == ",".join(_NODES)
-            doc = read_json(verdict)
-            for i, trial in enumerate(doc["trials"]):
-                if trial["arm"] != "sweep" or trial["concurrency"] != 20:
-                    continue
-                trial = _s3_trial(bundle, trial, physical_device_count=8, tok_s_per_unit=150.0)
-                if evidence == "single_instance_repeat_node1":
-                    trial["nodes"] = ["node-01"]
-                elif evidence == "single_instance_conflict_node2":
-                    trial["nodes"] = ["node-02"]
-                doc["trials"][i] = trial
-                cfg_item = {
-                    "nodes": ["node-01"],
-                    "used_gpus": 8,
-                    "pool_config": trial["pool_config"],
-                }
-                eff_doc = cfg_item if evidence == "top_level" else {"instances": [cfg_item]}
-                write_json(bundle / trial["client_raw_dir"] / "effective_config.json", eff_doc)
-            write_json(verdict, doc)
-        return result
-
-    cid = f"inst_{evidence}_{int(with_manifest_nodes)}"
-    h, _, _, hooks, spy = _setup(tmp_path, cid, plan=plan, wrap=run)
-    attempt = h.case_dir / "rounds/r1/attempt_1"
-    bundle = attempt / "s3_bundle"
-    verdict = bundle / "abba_verdict.json"
-    kw = {"hooks": hooks, "seal_root": h.seal_root, "repo_root": h.repo_root}
-    res_s3 = asyncio.run(daemon.run_case_daemon(h.case_dir, max_steps=3, **kw))
-    if evidence == "single_instance_conflict_node2":
-        assert res_s3.final_stage == C.S2_OPTIMIZE
-        assert len(spy.formal) == len(read_jsonl(h.case_dir / "e2e_ledger.jsonl")) == 1
-        receipt = read_json(attempt / "failure_receipt.json")
-        assert receipt["triggered_gate_id"] == _G15
-        assert "conflicting deployed nodes" in receipt["error_summary"]
-        return
-    assert res_s3.final_stage == C.S4_FORMAL
-    res_s4 = asyncio.run(daemon.run_case_daemon(h.case_dir, max_steps=1, **kw))
-    assert res_s4.final_stage == C.S2_OPTIMIZE and not _leases(h.case_dir)
-    assert spy.formal[-1][1] == ["node-01"]
-    ledger = read_jsonl(h.case_dir / "e2e_ledger.jsonl")
-    assert len(ledger) == 2 and ledger[-1]["entry_type"] == "S4_FORMAL_PASS"
-    assert ledger[-1]["physical_device_count"] == 8
-    assert h.s4_formal_runs[-1]["concurrency"] == 20
 
 
 def test_s4_retry_only_before_client_invocation(tmp_path: Path) -> None:
@@ -1557,8 +1411,6 @@ def test_s4_retry_only_before_client_invocation(tmp_path: Path) -> None:
                 return {"probe_succeeded": False}
             return {"postrun_devices": h.probe_nodes(kw["nodes"])}
         receipt = await clean(**kw)
-        if kw["run_tag"].endswith("_s3_abba"):
-            return C.CleanupReceipt(False, [], kw["nodes"])
         return receipt
 
     def advance(steps: int) -> str:
@@ -1570,6 +1422,21 @@ def test_s4_retry_only_before_client_invocation(tmp_path: Path) -> None:
 
     hooks.cluster_exec_fn = probe
     assert advance(3) == C.S4_FORMAL
+    ls_q = read_json(h.case_dir / "loop_state.json")
+    ls_q["quarantined_nodes"] = list(_NODES)
+    daemon._save_seal(h.case_dir, ls_q, h.seal_root)
+    write_json(
+        h.case_dir / "node_leases.json",
+        {
+            n: {
+                "node_id": n,
+                "status": "QUARANTINED",
+                "task_id": "r1_a1_s3_merge",
+                "run_tag": f"{h.case_id}_r1_a1_s3_merge",
+            }
+            for n in _NODES
+        },
+    )
     with pytest.raises(C.GateError) as err:
         advance(1)
     assert err.value.gate_code == C.G12_POSTRUN_DEVICE_NOT_IDLE
@@ -1579,7 +1446,7 @@ def test_s4_retry_only_before_client_invocation(tmp_path: Path) -> None:
     assert len(spy.formal) == 1  # Y0 only
     (run / "client_raw").mkdir(parents=True, exist_ok=True)
     assert advance(1) == C.S2_OPTIMIZE
-    assert probes == [f"{h.case_id}_r1_a1_s3_abba"] * 2
+    assert probes == [f"{h.case_id}_r1_a1_s3_merge"] * 2
     assert len(spy.formal) == 2 and _leases(h.case_dir) == {}
     assert [row["entry_type"] for row in read_jsonl(h.case_dir / "e2e_ledger.jsonl")] == [
         "Y0_BASELINE",
@@ -1600,7 +1467,7 @@ def _assert_worker_handoff(h, attempt, review, good, bad):
     assert f"{bad}/worker_result.json" not in sizing.prompt_text
 
 
-@pytest.mark.parametrize("task", ["architect_review", "s3_narrow_sweep"])
+@pytest.mark.parametrize("task", ["architect_review"])
 def test_existing_input_is_not_a_completed_delivery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, task: str
 ) -> None:
@@ -1612,14 +1479,13 @@ def test_existing_input_is_not_a_completed_delivery(
             return await agent_runner._default_devin_backend(req)
         return await orig(req)
 
-    h, _, _, hooks, spy = _setup(tmp_path, task, plan=_SWEEP_PLAN, wrap=run)
+    h, _, _, hooks, spy = _setup(tmp_path, task, wrap=run)
     result = asyncio.run(
         daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=3)
     )
     assert result.final_stage == C.S4_FORMAL
     assert spy.dispatched.count(tid) == 2
     assert spy.dispatched.count("r1_a1_t01") == spy.dispatched.count("r1_a1_s3_merge") == 1
-    assert [t["concurrency"] for t in h.s3_trial_records] == [16, 16, 12, 20]
     assert not WS.node_leases(h.case_dir)
 
 
@@ -2372,93 +2238,6 @@ def test_s1_cancel_and_stop_leave_no_leases(tmp_path: Path, mode: str) -> None:
     asyncio.run(_run())
 
 
-@pytest.mark.parametrize(
-    "source",
-    [
-        "effective",
-        "endpoints",
-        "instance",
-        "export",
-        "conflict",
-        "manifest",
-        "changed_before_launch",
-        "match",
-    ],
-)
-def test_s3_sweep_deployment_and_formal_denominator(tmp_path: Path, source: str) -> None:
-    plan = copy.deepcopy(_SWEEP_PLAN)
-    plan[0]["sweep_points"][1]["tok_s_per_unit"] = 90.0
-    originals = {}
-
-    async def run(req: dict[str, Any], orig: Any) -> Any:
-        result = await orig(req)
-        if req["task_id"].endswith("_s3_merge"):
-            path = bundle / "handoff_manifest.json"
-            write_json(path, read_json(path) | {"nodes": list(_NODES)})
-        if req["task_id"].endswith("_s3_narrow_sweep"):
-            doc = read_json(verdict)
-            trial = next(t for t in doc["trials"] if t["concurrency"] == 20)
-            raw = bundle / trial["client_raw_dir"]
-            export = raw / "profile_export_aiperf.json"
-            data = read_json(export)
-            assert data["metadata"].pop("physical_device_count") == 16
-            if source == "export":
-                data["physical_device_count"] = 16
-            if source == "conflict":
-                data["metadata"]["physical_device_count"] = 8
-            if source in {"effective", "conflict", "match"}:
-                write_json(
-                    raw / "effective_config.json",
-                    {"used_gpus": 16, "pool_config": trial["pool_config"]},
-                )
-            if source == "changed_before_launch":
-                write_json(raw / "effective_config.json", {"used_gpus": 8})
-            if source == "endpoints":
-                write_json(raw / "health_endpoints.json", {"used_gpus": 16})
-            if source == "instance":
-                write_json(raw / "health_endpoints.json", [{"used_gpus": 16}])
-            write_json(export, data)
-            trial["raw_sha256"] = sha256_file(export)
-            if source != "match":
-                trial["physical_device_count"] = 8
-            originals.update({p: sha256_file(p) for p in raw.glob("*.json")})
-            write_json(verdict, doc)
-        return result
-
-    h, _, _, hooks, spy = _setup(tmp_path, source, plan=plan, wrap=run)
-    attempt = h.case_dir / "rounds/r1/attempt_1"
-    bundle = attempt / "s3_bundle"
-    verdict = bundle / "abba_verdict.json"
-    kw = {"hooks": hooks, "seal_root": h.seal_root, "repo_root": h.repo_root}
-    asyncio.run(daemon.run_case_daemon(h.case_dir, max_steps=3, **kw))
-    state = read_json(h.case_dir / "loop_state.json")
-    if state["stage"] == C.S4_FORMAL:
-        if source == "changed_before_launch":
-            recon_p = h.case_dir / "cluster_model_recon.json"
-            recon = read_json(recon_p)
-            recon["nodes"][1]["healthy"] = False
-            write_json(recon_p, recon)
-        asyncio.run(daemon.run_case_daemon(h.case_dir, max_steps=1, **kw))
-    assert spy.dispatched.count("r1_a1_s3_narrow_sweep") == 1 and _leases(h.case_dir) == {}
-    assert originals and all(sha256_file(p) == digest for p, digest in originals.items())
-    ledger = read_jsonl(h.case_dir / "e2e_ledger.jsonl")
-    if source == "match":
-        assert read_json(verdict)["selected_tok_s_per_unit"] == 125.0
-        assert len(spy.formal) == len(ledger) == 2
-        assert h.s4_formal_runs[-1]["concurrency"] == 12
-        assert ledger[-1]["entry_type"] == "S4_FORMAL_PASS"
-        assert ledger[-1]["physical_device_count"] == 16
-    else:
-        assert len(spy.formal) == len(ledger) == 1
-        assert "r1_a1_auditor" not in spy.dispatched
-        receipt = read_json(attempt / "failure_receipt.json")
-        assert receipt["triggered_gate_id"] == _G15
-        assert receipt["failed_stage"] == (
-            C.S4_FORMAL if source == "changed_before_launch" else C.S3_INTEGRATE
-        )
-        assert read_json(h.case_dir / "loop_state.json")["s2_mode"] == C.S2_MODE_DEBUG_FIX
-
-
 @pytest.mark.parametrize("source", ["forced", "unknown", "mixed", "length", "natural", "ordinary"])
 def test_offline_tau_evidence_controls_s3_dispatch(tmp_path: Path, source: str) -> None:
     async def merge(req, orig):
@@ -2509,7 +2288,7 @@ def test_offline_tau_evidence_controls_s3_dispatch(tmp_path: Path, source: str) 
         daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=3)
     )
     accepted = source in {"natural", "ordinary"}
-    assert ("r1_a1_s3_abba" in spy.dispatched) is accepted
+    assert ("r1_a1_sizing_s3" in spy.dispatched) is accepted
     assert read_json(summary)["natural_tau_mean"] == (2.5 if source == "natural" else None)
     if not accepted:
         failure = read_json(attempt / "failure_receipt.json")
@@ -2517,172 +2296,25 @@ def test_offline_tau_evidence_controls_s3_dispatch(tmp_path: Path, source: str) 
         assert len(spy.formal) == len(read_jsonl(h.case_dir / "e2e_ledger.jsonl")) == 1
 
 
-@pytest.mark.parametrize("source", ["metrics", "log", "sweep", "timed", "commit", "concurrency"])
-def test_s3_uses_observed_trial_conditions(tmp_path: Path, source: str) -> None:
-    sample = Path(__file__).parent / "fixtures/real_exports/sample_run_01/client_raw"
-    export = "profile_export_aiperf.json"
-
-    async def measure(req, orig):
-        result = await orig(req)
-        if not req["task_id"].endswith("_s3_abba"):
-            return result
-        doc = read_json(verdict)
-        for i, trial in enumerate(doc["trials"]):
-            if i > 0 and source not in {"sweep", "timed", "commit", "concurrency"}:
-                continue
-            raw = verdict.parent / trial["client_raw_dir"]
-            data = read_json(raw / export)
-            if source == "log":
-                lines = (sample / "logs/aiperf.log").read_text().splitlines()
-                (raw / "logs/warmup.log").write_text("\n".join(s for s in lines if "warmup" in s))
-            elif source == "timed":
-                data["input_config"]["phases"].insert(0, {"kind": "warmup", "duration": 5})
-                data["warmup_metrics"] = {"completed_request_count": i + 1}
-            elif source == "commit":
-                data["metadata"].update(commit_sha=trial["commit_sha"], commit_c="0" * 40)
-            elif source == "concurrency":
-                c = trial["concurrency"]
-                data["concurrency"] = c
-                data["input_config"]["phases"][0]["concurrency"] = c // 2
-                cmd = data["run_info"]["cli_command"]
-                data["run_info"]["cli_command"] = cmd.replace(
-                    f"--concurrency {c}", f"--concurrency={c // 2}"
-                )
-            else:
-                data["warmup_metrics"] = read_json(sample / export)["warmup_metrics"]
-            write_json(raw / export, data)
-            trial["raw_sha256"] = sha256_file(raw / export)
-        write_json(verdict, doc)
-        return result
-
-    plan = copy.deepcopy(_SWEEP_PLAN) if source == "sweep" else [{"abba_b_trials": [132.0, 132.0]}]
-    h, _, _, hooks, spy = _setup(tmp_path, source, plan=plan, wrap=measure)
-    attempt = h.case_dir / "rounds/r1/attempt_1"
-    verdict = attempt / "s3_bundle/abba_verdict.json"
-    asyncio.run(
-        daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=3)
-    )
-    assert spy.dispatched.count("r1_a1_s3_narrow_sweep") == int(source == "sweep")
-    if source == "timed":
-        assert read_json(h.case_dir / "loop_state.json")["stage"] == C.S4_FORMAL
-    else:
-        failure = read_json(attempt / "failure_receipt.json")
-        assert failure["triggered_gate_id"] == _G15
-        field = source if source in {"commit", "concurrency"} else "warmup_request_count"
-        assert field in failure["error_summary"]
-        assert len(spy.formal) == len(read_jsonl(h.case_dir / "e2e_ledger.jsonl")) == 1
-
-
-@pytest.mark.parametrize("mutation", ["swap_b1_b2", "rewrite_raw_and_sha"])
-def test_s3_fallback_rejects_reordered_or_rewritten_abba_trials(
-    tmp_path: Path, mutation: str
-) -> None:
-    """Swapping B1/B2 or rewriting B1 raw export + raw_sha256 during sweep triggers G15."""
+def test_s3_completed_reentry_is_idempotent_noop(tmp_path: Path) -> None:
+    """Completed sizing_direct S3 re-entry is a zero-dispatch no-op preserving hashes & locked point."""
 
     async def _run() -> None:
-        async def _tamper(req: dict[str, Any], orig: Any) -> Any:
-            res = await orig(req)
-            if str(req["task_id"]).endswith("_s3_narrow_sweep"):
-                s3_d = Path(req["case_dir"]) / "rounds" / "r1" / "attempt_1" / "s3_bundle"
-                doc = read_json(s3_d / "abba_verdict.json")
-                if mutation == "swap_b1_b2":
-                    doc["trials"][1], doc["trials"][2] = doc["trials"][2], doc["trials"][1]
-                else:
-                    b1 = doc["trials"][1]
-                    rewritten = _s3_trial(
-                        s3_d, b1, tok_s_per_unit=138.0, benchmark_id="rewritten_b1"
-                    )
-                    assert rewritten["raw_sha256"] != b1["raw_sha256"]
-                    doc["trials"][1] = rewritten
-                write_json(s3_d / "abba_verdict.json", doc)
-            return res
-
-        h, _, _, hooks, spy = _setup(
-            tmp_path, f"case_s3_{mutation}", plan=_SWEEP_PLAN, wrap=_tamper
-        )
-        await daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=2)
-        out = await daemon.run_s3_integrate_and_select(
-            h.case_dir, 1, 1, repo_root=h.repo_root, seal_root=h.seal_root, hooks=hooks
-        )
-        _assert_g15(out, h, spy)
-
-    asyncio.run(_run())
-
-
-def test_s3_partial_sweep_resume_and_completed_reentry_noop(tmp_path: Path) -> None:
-    """Interrupted partial sweep resumes only remaining_grid, keeps hashes, and completed re-entry is a no-op."""
-
-    async def _run() -> None:
-        prompts: list[str] = []
-        once = {"fail": True}
-
-        async def _partial(req: dict[str, Any], orig: Any) -> Any:
-            if str(req["task_id"]).endswith("_s3_narrow_sweep"):
-                prompts.append(str(req.get("prompt_text") or ""))
-                if once["fail"]:
-                    once["fail"] = False
-                    s3_d = Path(req["case_dir"]) / "rounds" / "r1" / "attempt_1" / "s3_bundle"
-                    av = read_json(s3_d / "abba_verdict.json")
-                    hm = read_json(s3_d / "handoff_manifest.json")
-                    av["trials"].append(
-                        _s3_trial(
-                            s3_d,
-                            av["trials"][0],
-                            arm="sweep",
-                            run_id="r1_a1_sweep_partial_c12",
-                            commit_sha=str(hm["commit_sha"]),
-                            concurrency=12,
-                            tok_s_per_unit=125.0,
-                        )
-                    )
-                    write_json(s3_d / "abba_verdict.json", av)
-                    return C.SessionResult(
-                        "e2e_partial", "FAILED", 1, 2, False, "interrupted", 0.01
-                    )
-            return await orig(req)
-
-        h, _, _, hooks, spy = _setup(tmp_path, "case_s3_resume", plan=_SWEEP_PLAN, wrap=_partial)
+        h, _, _, hooks, spy = _setup(tmp_path, "case_s3_reentry")
         s3_d = h.case_dir / "rounds" / "r1" / "attempt_1" / "s3_bundle"
         abba_p, man_p = s3_d / "abba_verdict.json", s3_d / "handoff_manifest.json"
         s3_kw = {"repo_root": h.repo_root, "seal_root": h.seal_root, "hooks": hooks}
         await daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=hooks, max_steps=2)
 
-        _assert_g15(await daemon.run_s3_integrate_and_select(h.case_dir, 1, 1, **s3_kw), h, spy)
-        av1 = read_json(abba_p)
-        assert [t["concurrency"] for t in av1["trials"]] == [16, 16, 12]
-        meta1 = [(t["arm"], t["run_id"], t["concurrency"], t["raw_sha256"]) for t in av1["trials"]]
-        shas1 = {
-            t["run_id"]: sha256_file(s3_d / t["client_raw_dir"] / "profile_export_aiperf.json")
-            for t in av1["trials"]
-        }
-
-        out2 = await daemon.run_s3_integrate_and_select(h.case_dir, 1, 1, **s3_kw)
-        assert out2.ok is True and out2.locked_operating_point is not None
-        assert out2.locked_operating_point["candidate_concurrency"] == 20
-        assert read_json(h.case_dir / "loop_state.json")["stage"] == C.S4_FORMAL
-        sw_ctx, _ = json.JSONDecoder().raw_decode(prompts[1], prompts[1].index('{"instruction"'))
-        assert [int(pt["concurrency"]) for pt in sw_ctx["remaining_grid"]] == [20]
-        av2 = read_json(abba_p)
-        assert [
-            (t["arm"], t["run_id"], t["concurrency"], t["raw_sha256"]) for t in av2["trials"][:3]
-        ] == meta1
-        assert av2["trials"][3]["arm"] == "sweep" and av2["trials"][3]["concurrency"] == 20
-        for tr in av2["trials"][:3]:
-            assert (
-                sha256_file(s3_d / tr["client_raw_dir"] / "profile_export_aiperf.json")
-                == shas1[tr["run_id"]]
-            )
-        counts = {
-            k: sum(t.endswith(k) for t in spy.dispatched)
-            for k in ("_s3_merge", "_sizing_s3", "_s3_abba", "_s3_narrow_sweep")
-        }
-        assert counts == {"_s3_merge": 1, "_sizing_s3": 1, "_s3_abba": 1, "_s3_narrow_sweep": 2}
-
+        out1 = await daemon.run_s3_integrate_and_select(h.case_dir, 1, 1, **s3_kw)
+        assert out1.ok is True and out1.locked_operating_point is not None
+        assert out1.locked_operating_point["selection_method"] == "sizing_direct"
         snap = (len(spy.dispatched), len(spy.clean), len(h.s4_formal_runs))
         abba_sha, man_sha = sha256_file(abba_p), sha256_file(man_p)
-        out3 = await daemon.run_s3_integrate_and_select(h.case_dir, 1, 1, **s3_kw)
-        assert out3.ok is True and out3.commit_c == out2.commit_c
-        assert out3.locked_operating_point == out2.locked_operating_point
+
+        out2 = await daemon.run_s3_integrate_and_select(h.case_dir, 1, 1, **s3_kw)
+        assert out2.ok is True and out2.commit_c == out1.commit_c
+        assert out2.locked_operating_point == out1.locked_operating_point
         assert (len(spy.dispatched), len(spy.clean), len(h.s4_formal_runs)) == snap
         assert sha256_file(abba_p) == abba_sha and sha256_file(man_p) == man_sha
 
@@ -2939,15 +2571,14 @@ def test_prose_manifest_activation_proof_enforces_fallbacks_and_relocated_s3_log
     assert daemon.V.verify_activation_proof(w1_mr, prose_ps).activated is False
 
 
-@pytest.mark.parametrize("pred_tps", [48.6, 70.0], ids=["direct_adopt", "fallback_sweep"])
-def test_s3_short_window_normalized_selection_reaches_s4_and_next_round_sizing(
+@pytest.mark.parametrize("pred_tps", [48.6, 70.0], ids=["direct_adopt", "recalibrate_s3"])
+def test_s3_sizing_direct_and_s4_recalibration_reaches_ledger_and_next_round_sizing(
     tmp_path: Path, pred_tps: float
 ) -> None:
-    """Full daemon S1->S2->S3->S4->R2S2 with 180+30 short window & 900+180 formal window (#15 P0 #1/#3/#4)."""
+    """Full daemon S1->S2->S3(sizing_direct)->S4(pass or 1x recalibrate_s3)->R2S2 with slice handoff."""
 
     async def _wrap(req: dict[str, Any], orig: Any) -> Any:
         tid = str(req["task_id"])
-        # Convert S2 worker to pure slice JSON so we also verify slice handoff into sizing prompts (#14 review)!
         if tid == "r1_a1_t01":
             res = await orig(req)
             mdir = Path(req["case_dir"]) / "rounds/r1/attempt_1/module_runs" / tid
@@ -2967,52 +2598,7 @@ def test_s3_short_window_normalized_selection_reaches_s4_and_next_round_sizing(
             }
             write_json(mdir / "worker_result.json", wr)
             return res
-        res = await orig(req)
-        if tid.endswith(("_s3_abba", "_s3_narrow_sweep")):
-            s3_d = Path(req["case_dir"]) / "rounds/r1/attempt_1/s3_bundle"
-            av = read_json(s3_d / "abba_verdict.json")
-            for tr in av["trials"]:
-                rdir = s3_d / tr["client_raw_dir"]
-                ep = rdir / "profile_export_aiperf.json"
-                d = read_json(ep)
-                c = int(tr["concurrency"])
-                tot = 172374.0 if c == 16 else (150000.0 if c == 12 else 190000.0)
-                diluted_tot_tps = tot / (180.0 + 30.0)
-                d["output_token_throughput"] = {
-                    "unit": "tokens/sec",
-                    "avg": diluted_tot_tps,
-                    "p50": diluted_tot_tps,
-                }
-                d["total_output_tokens"] = {"unit": "tokens", "avg": tot}
-                d["benchmark_duration"] = {"unit": "sec", "avg": 180.0}
-                d["was_cancelled"] = True
-                d["cancelled_request_count"] = 2
-                d["input_config"]["phases"][0].update(
-                    {
-                        "duration": 180.0,
-                        "grace_period": 30.0,
-                    }
-                )
-                d["run_info"]["cli_command"] = d["run_info"]["cli_command"].replace(
-                    "--benchmark-duration 120",
-                    "--benchmark-duration 180 --benchmark-grace-period 30",
-                )
-                write_json(ep, d)
-                lp = rdir / "logs/aiperf.log"
-                lp.write_text(
-                    lp.read_text("utf-8")
-                    .replace("target: 120.0s", "target: 180.0s")
-                    .replace("18:26:27.877", "18:27:27.877")
-                    .replace("18:26:28.877", "18:27:57.877")
-                    .replace(
-                        "(profiling) complete |",
-                        "(profiling) complete | grace_period_timeout=True |",
-                    ),
-                    encoding="utf-8",
-                )
-                tr["raw_sha256"] = sha256_file(ep)
-            write_json(s3_d / "abba_verdict.json", av)
-        return res
+        return await orig(req)
 
     h = FakeClusterHarness(tmp_path / f"norm_{pred_tps}", case_id="case_norm", node_ids=_NODES)
     seed_p = h.build_seed_spec_file(duration_s=900)
@@ -3031,18 +2617,17 @@ def test_s3_short_window_normalized_selection_reaches_s4_and_next_round_sizing(
     }
     seed_doc["acceptance_policy"]["sizing_abba_error_tolerance_pct"] = 12.0
     write_json(seed_p, seed_doc)
+    h.round_throughputs = [49.8767, 52.0]
     h.sizing_plans = [
         {
             "c_star": 16,
             "predicted_tok_s_per_unit": pred_tps,
-            "abba_b_trials": [49.8767],
+            "abba_observed_tps": 49.8767,
             "narrow_sweep_grid": [12, 16, 20],
-            "sweep_points": [
-                {"concurrency": 12, "tok_s_per_unit": 40.0},
-                {"concurrency": 20, "tok_s_per_unit": 55.0},
-            ],
+            "recalibrated_c_star": 16,
+            "recalibrated_tok_s_per_unit": 49.8767,
         },
-        {"c_star": 16, "predicted_tok_s_per_unit": 50.0, "abba_b_trials": [50.0]},
+        {"c_star": 16, "predicted_tok_s_per_unit": 52.0},
     ]
     daemon.run_s0_freeze(h.case_dir, seed_p, h.seal_root)
     base_hooks = h.make_daemon_hooks()
@@ -3056,18 +2641,6 @@ def test_s3_short_window_normalized_selection_reaches_s4_and_next_round_sizing(
             d = read_json(ep)
             d["input_config"]["phases"][0].update({"duration": 900.0, "grace_period": 180.0})
             write_json(ep, d)
-            if isinstance(out, tuple) and len(out) == 3:
-                lop = (read_json(kw["bundle_dir"] / "handoff_manifest.json") or {}).get(
-                    "locked_operating_point"
-                )
-                refreshed = daemon.V.verify_formal_measurement_only(
-                    kw["run_dir"],
-                    kw["spec"],
-                    expected_run_id=kw.get("run_id"),
-                    selection=kw.get("selection"),
-                    locked_point=lop,
-                )
-                return out[0], out[1], refreshed
         return out
 
     async def _runner(req: dict[str, Any]) -> Any:
@@ -3076,20 +2649,29 @@ def test_s3_short_window_normalized_selection_reaches_s4_and_next_round_sizing(
     base_hooks.formal_exec_fn = _formal_900
     base_hooks.backend_runner = _runner
 
-    # Run S1 -> R1 S2 -> R1 S3 -> R1 S4 -> R2 S2!
+    need_recal = pred_tps == 70.0
     out = asyncio.run(
-        daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=base_hooks, max_steps=5)
+        daemon.run_case_daemon(
+            h.case_dir, h.repo_root, h.seal_root, hooks=base_hooks, max_steps=7 if need_recal else 5
+        )
     )
     ledger = read_jsonl(h.case_dir / "e2e_ledger.jsonl")
     assert [r["entry_type"] for r in ledger] == ["Y0_BASELINE", "S4_FORMAL_PASS"], out
-    av_final = read_json(h.case_dir / "rounds/r1/attempt_1/s3_bundle/abba_verdict.json")
-    assert av_final["observed_at_c_star_tok_s_per_unit"] == pytest.approx(49.8767, rel=1e-3)
-    assert av_final["sweep_triggered"] is (pred_tps == 70.0)
-    # Both sizing_s3 and next-round sizing_online prompts include the verified S2 slice report (#14 review)!
+    assert not any(r.task_id.endswith(("_s3_abba", "_s3_narrow_sweep")) for r in h.invocations)
+    assert any(r.task_id == "r1_a1_sizing_s3_recal_1" for r in h.invocations) is need_recal
+    if need_recal:
+        recal_p = (h.case_dir / "dispatches/r1_a1_sizing_s3_recal_1_prompt.md").read_text("utf-8")
+        assert "s4_calibration_feedback.json" in recal_p
     s3_sz_prompt = (h.case_dir / "dispatches/r1_a1_sizing_s3_prompt.md").read_text("utf-8")
     r2_sz_prompt = (h.case_dir / "dispatches/r2_a1_sizing_online_prompt.md").read_text("utf-8")
+    r2_arch_prompt = (h.case_dir / "dispatches/r2_a1_architect_plan_prompt.md").read_text("utf-8")
+    r2_w_prompt = (h.case_dir / "dispatches/r2_a1_t01_prompt.md").read_text("utf-8")
     assert "r1_a1_t01/worker_result.json" in s3_sz_prompt
     assert "r1_a1_t01/worker_result.json" in r2_sz_prompt
+    # Post-merge P/D slice profile feeds BOTH R1 sizing_s3 AND R2 S2 Architect/Worker as baseline!
+    assert "rounds/r1/attempt_1/s3_bundle/merged_slice_profile.json" in s3_sz_prompt
+    assert "rounds/r1/attempt_1/s3_bundle/merged_slice_profile.json" in r2_arch_prompt
+    assert "rounds/r1/attempt_1/s3_bundle/merged_slice_profile.json" in r2_w_prompt
     model_r2 = read_json(h.case_dir / "sizing_model_state.json")
     assert model_r2["calibration_residuals"][0][
         "observed_at_c_star_tok_s_per_unit"

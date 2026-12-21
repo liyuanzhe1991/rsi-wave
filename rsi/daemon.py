@@ -56,7 +56,7 @@ _FINAL_T = frozenset({"S4_FORMAL_PASS", "S4_FORMAL_REJECTED", "Y0_BASELINE", "Y0
 _DEFAULT_FORMAL_TIMEOUT_S = 7200.0
 _DEFAULT_CACHE_FLUSH_PATHS = ("/reset_cache", "/flush_cache", "/reset_prefix_cache")
 _DEFAULT_METRICS_PATH = "/metrics"
-_S3_OUTS = (*C.HANDOFF_FILES, "full_accuracy.jsonl")
+_S3_OUTS = (*C.HANDOFF_FILES, "full_accuracy.jsonl", "merged_slice_profile.json")
 _CORE_F = ("case_spec.json", "loop_state.json", "e2e_ledger.jsonl", "shelved_hypotheses.json")
 _CL_ROLES = frozenset({C.ROLE_PROFILER, C.ROLE_E2E, C.ROLE_WORKER})
 _NO_FAIL = {"present": False, "gate_code": None, "source_stage": None}
@@ -74,34 +74,6 @@ _P_S1 = (
 _P_BF = "Original engine boot crashed in S1. Apply minimal semantically equivalent `boot_fix` "
 _P_BF += "(`boot_fix_applied.applied=true`), or confirm `y0_status='NOT_RUNNABLE'`."
 _P_SCR = "Distill large raw logs into round_context_brief.md; preserve exact errors and paths."
-_P_ABBA = (
-    "S3 Short-Window Single-Point Verification (NO ABBA, NO full formal window, IDENTICAL aiperf "
-    "semantics): run EXACTLY ONE short candidate 'B' trial (`--unsafe-override --benchmark-duration "
-    "180` with default 30s grace period — NEVER pass `--burst-phase-starts`, `--prefill-concurrency`, "
-    "or any flag that alters arrival/warmup semantics; Python automatically normalizes short-window "
-    "throughput to the formal window ratio and permits profiling grace-period tail truncation) "
-    "strictly on sizing_recommendation.json recommended_operating_point. Run aiperf detached on the "
-    "cluster node and submit the single `B` entry in `abba_verdict.json.trials`."
-)
-_NR_D = {
-    "baseline_available": False,
-    "mode": "candidate_only",
-    "instructions": (
-        "S3 Short-Window Single-Point Verification (NO ABBA, NO full formal window, IDENTICAL "
-        "aiperf semantics): run EXACTLY ONE short candidate 'B' trial (`--unsafe-override "
-        "--benchmark-duration 180` with default 30s grace period; NEVER alter arrival/warmup flags "
-        "like `--burst-phase-starts`) strictly on sizing_recommendation.json "
-        "recommended_operating_point and submit `trials` in `abba_verdict.json`."
-    ),
-}
-_P_ABBA_NR = json.dumps(_NR_D)
-_P_SWEEP = (
-    "S3 Short-Window Fallback Sweep (NO full formal window, IDENTICAL aiperf semantics): preserve "
-    "existing candidate B trial(s) and raw client_raw exports, probe ONLY unmeasured points in "
-    "remaining_grid using the identical 180s short window (`--unsafe-override --benchmark-duration "
-    "180` with default 30s grace; NEVER pass `--burst-phase-starts`), and append ordered `sweep` "
-    "trials in abba_verdict.json."
-)
 _ENV_KS = ("worktree", "allowed_nodes", "run_id", "engine_log_dir", "client_raw_dir")
 _ENV_KS += ("disable_client_warmup",)
 _DISP_KS = (
@@ -782,11 +754,46 @@ def _accuracy_inputs(case_dir: Path) -> list[Path]:
     return files
 
 
+def _resolve_trunk_slice_baseline(
+    cdir: Path, ls: dict[str, Any], base_commit: str | None = None
+) -> Path | None:
+    """Locate `s3_bundle/merged_slice_profile.json` for `working_trunk` or `base_commit`."""
+    wt = ls.get("working_trunk")
+    if isinstance(wt, dict):
+        bpath = wt.get("bundle_path")
+        wcommit = str(wt.get("commit") or "").strip().lower()
+        if (
+            isinstance(bpath, str)
+            and bpath
+            and (not base_commit or wcommit == base_commit.strip().lower())
+        ):
+            cand = cdir / bpath / "merged_slice_profile.json"
+            if cand.is_file() and not cand.is_symlink():
+                return cand
+    if base_commit:
+        target_sha = base_commit.strip().lower()
+        rounds_root = cdir / "rounds"
+        if rounds_root.is_dir():
+            for mp in sorted(
+                rounds_root.glob("r*/attempt_*/s3_bundle/merged_slice_profile.json"), reverse=True
+            ):
+                if mp.is_symlink() or not mp.is_file():
+                    continue
+                doc = _rjson(mp)
+                if (
+                    isinstance(doc, dict)
+                    and str(doc.get("commit_sha") or "").strip().lower() == target_sha
+                ):
+                    return mp
+    return None
+
+
 def _s2_architect_common_inputs(
     cdir: Path,
     rc: _RoundContext,
     *,
     brief_p: Path | None = None,
+    ls: dict[str, Any] | None = None,
 ) -> list[Path]:
     """Return the unified S2 Architect core/evidence inputs shared by plan and review."""
     items: list[Path] = []
@@ -797,6 +804,8 @@ def _s2_architect_common_inputs(
         path = cdir / name
         if path.is_file() and not path.is_symlink():
             items.append(path)
+    if ls is not None and (base_slice := _resolve_trunk_slice_baseline(cdir, ls)) is not None:
+        items.append(base_slice)
     return paths.dedup_paths([*items, *rc.evidence_paths])
 
 
@@ -2693,7 +2702,7 @@ async def run_s2_wave(
         eng_repo = _resolve_engine_repo(spec, cdir, hooks)
         source = [eng_repo] if eng_repo else []
         if not resumed:
-            ain = _s2_architect_common_inputs(cdir, rc)
+            ain = _s2_architect_common_inputs(cdir, rc, ls=ls)
             inline_a: str | None = None
             if should_invoke_io_scribe(rc.raw_ctx, rc.raw_dirs):
                 sc_in = paths.dedup_paths([*ain, *rc.raw_dirs])
@@ -2823,6 +2832,8 @@ async def run_s2_wave(
                 if t.get("pixelwise_exact") is not True:
                     outs.append(tdir / "accuracy_min.jsonl")
                 tin = [cd / "case_spec.json", wm_p, *_accuracy_inputs(cd)]
+                if (base_slice := _resolve_trunk_slice_baseline(cd, ls, base_c)) is not None:
+                    tin.append(base_slice)
                 vcmd = f"python3 -m rsi verify-bundle --case {cd.name} --mode module_bench --dir {tdir}"
             # The frozen plan is evidence. Normalize only the copy used for the dispatch.
             doms = KB.resolve_ids(kb_index, t.get("kb_domains"))
@@ -3175,15 +3186,23 @@ async def run_s3_integrate_and_select(
             )
             if worktree.is_dir() and not worktree.is_symlink():
                 m_in.append(worktree)
+        merge_nodes = _available_nodes(ctx.nodes, ls)
         mres = await ctx.run(
             C.ROLE_E2E,
             merge_id,
             m_in,
             [s3_b / n for n in _S3_OUTS],
+            nodes=merge_nodes,
             sess="e2e",
             rsm=False,
             ic=_P_EP,
-            task_objective="Merge only APPROVED_FOR_S3 tasks, verify activation and full accuracy, and deliver s3_bundle.",
+            task_objective=(
+                "1) Merge only APPROVED_FOR_S3 tasks and run smoke check (verify activation_proof + "
+                "deliver full_accuracy.jsonl); 2) Run isolated post-merge submodule benchmarks "
+                "(e.g., separate P and D single-pool profiles, <=90s) and save to "
+                "s3_bundle/merged_slice_profile.json as both current sizing_s3 input and next-round "
+                "S2 baseline; 3) Deliver s3_bundle scripts & handoff_manifest.json."
+            ),
         )
         if mres.status != "COMPLETED" or mres.exit_code != 0:
             return await _fail(
@@ -3204,11 +3223,14 @@ async def run_s3_integrate_and_select(
             f"Merged commit_c {sha!r} not found in engine_repo {eng_repo}",
             "INTEGRATION_CONFLICT",
         )
-    identity = {
+    identity: dict[str, Any] = {
         "s3_merge_commit_sha": sha,
         "s3_merge_digest": _merge_digest(man),
         "full_accuracy_sha256": _sha256_file(s3_b / "full_accuracy.jsonl"),
     }
+    msp_p = s3_b / "merged_slice_profile.json"
+    if msp_p.is_file() and not msp_p.is_symlink():
+        identity["merged_slice_profile_sha256"] = _sha256_file(msp_p)
     if prior_merge:
         if any(frozen.get(k) != val for k, val in identity.items()):
             return await _fail(_G15, "S3 merge changed after verification", "INTEGRATION_CONFLICT")
@@ -3220,15 +3242,23 @@ async def run_s3_integrate_and_select(
     await (sizing or SZ.RoundSizing()).finish(ctx)
     reused_rec = "sizing_recommendation_sha256" in frozen
     available = _available_nodes(ctx.nodes, ls)
+    recal_n = int(frozen.get("s4_recalibration_count") or 0)
     if not reused_rec:
         sz_in = [*SZ.sizing_inputs(ctx, round_id, attempt_id), man_p]
+        sz_tid = f"{pfx}_sizing_s3" if recal_n == 0 else f"{pfx}_sizing_s3_recal_{recal_n}"
+        sz_ic: dict[str, Any] = {"available_nodes": available}
+        if recal_n > 0:
+            fb_p = rdir / "s4_calibrations" / f"cal_{recal_n}" / "s4_calibration_feedback.json"
+            sz_ic["s4_recalibration_index"] = recal_n
+            if fb_doc := _rjson(fb_p):
+                sz_ic["s4_calibration_feedback"] = fb_doc
         sres = await ctx.run(
             C.ROLE_SIZING,
-            f"{pfx}_sizing_s3",
+            sz_tid,
             sz_in,
             [sz_rec_p],
             sess="sizing",
-            ic=json.dumps({"available_nodes": available}),
+            ic=json.dumps(sz_ic, ensure_ascii=False),
         )
         if not _ok(sres, sz_rec_p, jdict=True):
             ls["stage"], ls["current_round"], ls["current_attempt"] = (
@@ -3242,145 +3272,52 @@ async def run_s3_integrate_and_select(
                 f"(status={sres.status}, exit_code={sres.exit_code}, error={sres.error})"
             )
 
-    def _read_trials() -> dict[str, Any]:
-        rec = V.verify_s3_selection_bundle(s3_b, spec, ls, round_id=round_id, attempt_id=attempt_id)
-        if _merge_digest(_rjson(man_p)) != frozen["s3_merge_digest"]:
-            raise C.GateError(_G15, "S3 merge changed while selecting the operating point")
-        V.verified_bundle_scripts(s3_b, man)
-        trials = rec["trials"]
-        n = frozen.get("verified_trial_count", 0)
-        if not n:
-            if rec["sweep_trial_count"]:
-                raise C.GateError(_G15, "Sweep submitted before Python requested fallback")
-        else:
-            if SS.canonical_digest(trials[:n]) != frozen["verified_trials_sha256"]:
-                raise C.GateError(_G15, "Sweep replaced, reordered or dropped verified trials")
-            measured = {
-                (t["concurrency"], SS.canonical_digest(t["pool_config"])) for t in trials[:n]
-            }
-            for t in trials[n:]:
-                if (
-                    t["arm"] != "sweep"
-                    or (t["concurrency"], SS.canonical_digest(t["pool_config"])) in measured
-                ):
-                    raise C.GateError(_G15, "Sweep may append only unmeasured grid points")
-        return rec
-
-    def _checkpoint(trials: Sequence[dict[str, Any]]) -> None:
-        frozen.update(
-            verified_trial_count=len(trials),
-            verified_trials_sha256=SS.canonical_digest(trials),
-        )
-        ctx.save()
-
-    async def _measure(
-        task: str,
-        inputs: list[Path],
-        instruction: str,
-        nodes: list[str],
-        prior: Sequence[dict[str, Any]] = (),
-        **kw: Any,
-    ) -> None:
-        # The verified prefix and the next batch's grant must survive interruption together.
-        frozen.setdefault("trial_leases", {})[str(len(prior))] = nodes
-        _checkpoint(prior)
-        res = await ctx.run(
-            C.ROLE_E2E,
-            f"{pfx}_s3_{task}",
-            [sp, sz_rec_p, man_p, *V.verified_bundle_scripts(s3_b, man), *inputs],
-            [abba_p],
-            nodes=nodes,
-            sess="e2e",
-            task_objective=f"Measure `{task}` per the inline context. Submit ordered trials and raw exports.",
-            ic=instruction,
-            **kw,
-        )
-        if not _ok(res, abba_p, jdict=True):
-            raise C.GateError(
-                _G15,
-                f"S3 {task} dispatch failed ({res.status}, exit_code={res.exit_code}): {res.error}",
-            )
-
-    def _sweep_done() -> bool:
-        nonlocal rec
-        rec = _read_trials()
-        if rec["remaining_grid"] and len(rec["trials"]) > frozen["verified_trial_count"]:
-            _checkpoint(rec["trials"])
-        return not rec["remaining_grid"]
-
     try:
         if reused_rec:
             V.verify_frozen_artifact(frozen, "sizing_recommendation_sha256", sz_rec_p)
         elif sz_rec_p.is_symlink():
             raise C.GateError(_G15, "Sizing recommendation cannot be a symlink")
-        rec = None
-        if frozen.get("verified_trial_count") or "abba_verdict_sha256" in frozen:
-            rec = _read_trials()
-        elif reused_rec and abba_p.is_file() and not abba_p.is_symlink():
-            # An uncheckpointed, complete result may survive process interruption.
-            with contextlib.suppress(C.GateError):
-                rec = _read_trials()
-        if rec is None:
-            V.validate_sizing_recommendation(_rjson(sz_rec_p), spec, allowed_nodes=available)
-            if not reused_rec:
-                frozen.update(
-                    sizing_recommendation_sha256=_sha256_file(sz_rec_p),
-                    baseline_commit_sha=V.resolve_baseline_commit(ls),
-                )
-            baseline = frozen["baseline_commit_sha"]
-            ic = _P_ABBA.format(baseline=baseline) if baseline else _P_ABBA_NR
-            await _measure("abba", [], ic, available)
-            rec = _read_trials()
-        if rec["remaining_grid"]:
-            nodes = _available_nodes(ctx.nodes, ls)
-            V.check_point_capacity(spec, rec["remaining_grid"], nodes)
-            sw_ctx = {
-                "instruction": _P_SWEEP,
-                "remaining_grid": rec["remaining_grid"],
-                "recommended_operating_point": {
-                    "concurrency": rec["recommended_concurrency"],
-                    "pool_config": rec["recommended_pool_config"],
-                },
-            }
-            await _measure(
-                "narrow_sweep",
-                [abba_p, s3_raw],
-                json.dumps(sw_ctx, ensure_ascii=False),
-                nodes,
-                rec["trials"],
-                rid=f"{cdir.name}_{pfx}_s3_sweep",
-                is_done_fn=_sweep_done,
+        if _merge_digest(_rjson(man_p)) != frozen["s3_merge_digest"]:
+            raise C.GateError(_G15, "S3 merge changed while selecting the operating point")
+        V.verified_bundle_scripts(s3_b, man)
+        sz_allowed = list(frozen.get("sizing_allowed_nodes") or available)
+        rec_info = V.validate_sizing_recommendation(
+            _rjson(sz_rec_p), spec, allowed_nodes=sz_allowed
+        )
+        sel_c = int(rec_info["concurrency_c_star"])
+        sel_pool = dict(rec_info["pool_config"])
+        pred_tps = float(rec_info["predicted_tok_s_per_unit"])
+        dv_sel: list[str] = []
+        used_gpus, sel_nodes = V.resolve_deployment(
+            spec,
+            {k: v for k, v in man.items() if k != "locked_operating_point"},
+            {"pool_config": sel_pool},
+            allowed_nodes=sz_allowed,
+            violations=dv_sel,
+        )
+        if dv_sel or used_gpus <= 0:
+            detail = "; ".join(dv_sel) if dv_sel else f"used_gpus={used_gpus}"
+            raise C.GateError(_G15, f"S3 sizing_direct deployment invalid: {detail}")
+        if not reused_rec:
+            frozen.update(
+                sizing_recommendation_sha256=_sha256_file(sz_rec_p),
+                baseline_commit_sha=V.resolve_baseline_commit(ls),
+                sizing_allowed_nodes=sz_allowed,
             )
     except C.GateError as exc:
         if exc.gate_code != _G15:
             raise
         return await _fail(exc.gate_code, exc.detail, "ABBA_FAIL")
 
-    # Preserve the submitted trial records, including timestamps. Only Python writes derived facts.
-    verdict = rec | {
-        "verdict": "PASS" if rec["ok"] else "FAIL",
-        "concurrency": rec["measured_concurrency"],
-        "measured_tok_s_per_unit": rec["observed_at_c_star_tok_s_per_unit"],
-        "accuracy_score": merged.metrics["accuracy_score"],
-    }
-    if not rec["ok"]:
-        # A complete SLA miss still calibrates the next attempt; an incomplete sweep never does.
-        _wjson(abba_p, verdict)
-        _update_frozen_attempt(ls, round_id, attempt_id, abba_verdict_sha256=_sha256_file(abba_p))
-        ctx.save()
-        return await _fail(_G15, rec["reason"], "ABBA_FAIL")
-
-    sel_c, sel_pool = int(rec["selected_concurrency"]), dict(rec["selected_pool_config"])
-    sel_nodes = list(rec.get("selected_nodes") or ())
     lop = dict(man.get("locked_operating_point") or {}) | {
         "candidate_concurrency": sel_c,
         "concurrency": sel_c,
-        "selection_method": str(rec["selection_method"]),
+        "selection_method": "sizing_direct",
         "pool_config": sel_pool,
-        "used_gpus": int(rec["selected_physical_device_count"]),
+        "used_gpus": int(used_gpus),
     }
     if sel_nodes:
-        lop["nodes"] = sel_nodes
+        lop["nodes"] = list(sel_nodes)
     else:
         lop.pop("nodes", None)
     for k in ("split_config", "topology"):
@@ -3388,8 +3325,30 @@ async def run_s3_integrate_and_select(
             lop[k] = sel_pool[k]
         else:
             lop.pop(k, None)
+    verdict = {
+        "passed": True,
+        "verdict": "PASS",
+        "selection_method": "sizing_direct",
+        "abba_verified": False,
+        "sweep_triggered": False,
+        "recommended_concurrency": sel_c,
+        "selected_concurrency": sel_c,
+        "concurrency": sel_c,
+        "predicted_tok_s_per_unit": pred_tps,
+        "observed_at_c_star_tok_s_per_unit": None,
+        "measured_tok_s_per_unit": None,
+        "selected_tok_s_per_unit": pred_tps,
+        "signed_error_pct": None,
+        "sizing_error_pct": None,
+        "selected_pool_config": sel_pool,
+        "pool_config": sel_pool,
+        "selected_physical_device_count": int(used_gpus),
+        "selected_operating_point": lop,
+        "accuracy_score": merged.metrics["accuracy_score"],
+        "trials": [],
+    }
     _wjson(man_p, man | {"locked_operating_point": lop})
-    _wjson(abba_p, verdict | {"pool_config": sel_pool, "selected_operating_point": lop})
+    _wjson(abba_p, verdict)
     _update_frozen_attempt(
         ls,
         round_id,
@@ -3500,7 +3459,7 @@ async def run_formal_bench(
 
     def _check_measurement(selection: C.BundleVerificationResult) -> C.BundleVerificationResult:
         return V.verify_formal_measurement_only(
-            s4_r, spec, expected_run_id=rid, selection=selection, locked_point=lop
+            s4_r, spec, expected_run_id=rid, selection=selection, locked_point=lop, loop_state=ls
         )
 
     async def _fail(
@@ -3509,6 +3468,41 @@ async def run_formal_bench(
         ls["formal_run_in_flight"] = None
         await route_failure_to_debug_fix(ctx, round_id, attempt_id, gate, s4_log, msg, cat, tids)
         return C.FormalOutcome(audit_verdict="CRASHED")
+
+    recal_n = int(frozen.get("s4_recalibration_count") or 0)
+    can_recal_s3 = str(lop.get("selection_method") or "") == "sizing_direct" and recal_n < 1
+
+    def _recalibrate_to_s3(feedback: dict[str, Any]) -> C.FormalOutcome:
+        cal_dir = rdir / "s4_calibrations" / f"cal_{recal_n + 1}"
+        if cal_dir.exists():
+            shutil.rmtree(cal_dir)
+        cal_dir.mkdir(parents=True, exist_ok=True)
+        if s4_r.exists():
+            shutil.move(str(s4_r), str(cal_dir / "s4_run"))
+        sz_p = rdir / "sizing_recommendation.json"
+        if sz_p.is_file():
+            shutil.move(str(sz_p), str(cal_dir / "sizing_recommendation.json"))
+        _wjson(cal_dir / "s4_calibration_feedback.json", feedback)
+        hm_clean = {
+            k: v
+            for k, v in (_rjson(bdir / "handoff_manifest.json") or {}).items()
+            if k != "locked_operating_point"
+        }
+        _wjson(bdir / "handoff_manifest.json", hm_clean)
+        (bdir / "abba_verdict.json").unlink(missing_ok=True)
+        frozen["s4_recalibration_count"] = recal_n + 1
+        for k in (
+            "sizing_recommendation_sha256",
+            "sizing_allowed_nodes",
+            "handoff_manifest_sha256",
+            "abba_verdict_sha256",
+            "locked_operating_point",
+        ):
+            frozen.pop(k, None)
+        ls["formal_run_in_flight"] = None
+        ls["stage"] = C.S3_INTEGRATE
+        ctx.save()
+        return C.FormalOutcome(audit_verdict="RECALIBRATE_S3")
 
     selection = _check_s3()
     sha = selection.commit_c
@@ -3543,7 +3537,7 @@ async def run_formal_bench(
                 if is_gate:
                     return await _fail(exc.gate_code, exc.detail, "FORMAL_CONTRACT_FAIL")
                 return await _fail(_G15, f"S4 formal benchmark crashed: {exc}", "RUNTIME_CRASH")
-        assert measured is not None
+        measured = _check_measurement(selection)
     else:
         measured = _check_measurement(selection)
     if not measured.passed:
@@ -3564,6 +3558,42 @@ async def run_formal_bench(
                 or f"Forbidden fallback(s) triggered in S4 formal run: {fb_res.matched_fallbacks}"
             )
             return await _fail(_G13, msg, "ACTIVATION_MISSING", tids=suspected or None)
+
+    if can_recal_s3 and not (s4_r / "audit_receipt.json").exists():
+        sz_doc = _rjson(rdir / "sizing_recommendation.json") or {}
+        rop = aiperf.as_dict(sz_doc.get("recommended_operating_point"))
+        pred_tps = float(rop.get("predicted_tok_s_per_unit") or 0.0)
+        obs_tps = float(measured.metrics.get("tok_s_per_unit") or 0.0)
+        sla_ok = bool(V.evaluate_sla_tiers(measured.metrics, spec))
+        tol = V._extract_spec_tolerance_pct(spec, required=False)
+        if tol is None:
+            tol = float(C.DEFAULT_SIZING_ABBA_ERROR_TOLERANCE_PCT)
+        signed_err, err_dir = V._signed_error_info(pred_tps, obs_tps)
+        abs_err = round(abs(signed_err), 4) if signed_err is not None else 0.0
+        if not sla_ok or (pred_tps > 0.0 and abs_err > tol):
+            return _recalibrate_to_s3(
+                {
+                    "schema_version": "rsi.s4_calibration_feedback.v1",
+                    "case_id": cdir.name,
+                    "round": round_id,
+                    "attempt": attempt_id,
+                    "calibration_index": recal_n + 1,
+                    "commit_sha": sha,
+                    "measured_ok": True,
+                    "tested_operating_point": lop,
+                    "predicted_tok_s_per_unit": pred_tps,
+                    "observed_tok_s_per_unit": obs_tps,
+                    "signed_error_pct": signed_err,
+                    "sizing_error_pct": abs_err,
+                    "error_direction": err_dir,
+                    "tolerance_pct": tol,
+                    "sla_satisfied": sla_ok,
+                    "metrics": dict(measured.metrics),
+                    "reason": "sla_miss_in_s4"
+                    if not sla_ok
+                    else "sizing_prediction_outside_tolerance",
+                }
+            )
 
     idoc = dict(ls.get("formal_run_in_flight") or {})
     rrel, brel = str(s4_r.relative_to(cdir)), str(bdir.relative_to(cdir))

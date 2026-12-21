@@ -702,8 +702,8 @@ def test_l3_s1_unimplemented_model_defers_base_to_bringup(tmp_path: Path) -> Non
     abba_bringup = read_json(s3_out.s3_bundle_dir / "abba_verdict.json")
     assert abba_bringup["passed"] is True
     assert abba_bringup["abba_verified"] is False
-    assert abba_bringup["trials"]
-    assert all(tr["arm"] == "B" for tr in abba_bringup["trials"])
+    assert abba_bringup["selection_method"] == "sizing_direct"
+    assert abba_bringup["trials"] == []
 
     # S4_FORMAL passes auditor -> formally locks cases/<case_id>/accuracy/frozen_base.jsonl
     s4_out = asyncio.run(
@@ -1022,31 +1022,23 @@ def test_l3_s3_sizing_abba_direct_adoption(tmp_path: Path) -> None:
     assert s3_out.ok is True
     assert s3_out.locked_operating_point is not None
     assert s3_out.locked_operating_point["candidate_concurrency"] == 16
-    assert s3_out.locked_operating_point["selection_method"] == "abba_direct"
+    assert s3_out.locked_operating_point["selection_method"] == "sizing_direct"
 
-    # Strictly probed ONLY C*=16, zero upward probing, zero narrow_sweep, zero auditor in S3!
-    assert harness.s3_probed_concurrencies == [16]
-    assert not any(r.task_id.endswith("_s3_narrow_sweep") for r in harness.invocations)
+    # Zero benchmarks in S3: direct sizing lock -> straight to S4!
+    assert harness.s3_probed_concurrencies == []
+    assert not any(
+        r.task_id.endswith(("_s3_abba", "_s3_narrow_sweep")) for r in harness.invocations
+    )
     assert not any(r.role == ROLE_AUDITOR and r.stage == S3_INTEGRATE for r in harness.invocations)
 
     s3_dir = harness.case_dir / "rounds" / "r1" / "attempt_1" / "s3_bundle"
     abba = read_json(s3_dir / "abba_verdict.json")
-    assert abba["selection_method"] == "abba_direct"
+    assert abba["selection_method"] == "sizing_direct"
     assert abba["sweep_triggered"] is False
     assert abba["selected_concurrency"] == 16
     assert abba["passed"] is True
     assert abba["abba_verified"] is False
-    assert abba["signed_error_pct"] == pytest.approx(1.0, abs=0.05)
-
-    trials = abba["trials"]
-    assert [tr["arm"] for tr in trials] == ["B"]
-    assert len({tr["run_id"] for tr in trials}) == 1
-    assert len({tr["client_raw_dir"] for tr in trials}) == 1
-    bench_ids = {
-        read_json(s3_dir / tr["client_raw_dir"] / "profile_export_aiperf.json")["benchmark_id"]
-        for tr in trials
-    }
-    assert len(bench_ids) == 1
+    assert abba["trials"] == []
 
     # S3 never writes calibration residuals into sizing_model_state.json
     root_model_path = harness.case_dir / "sizing_model_state.json"
@@ -1135,43 +1127,18 @@ def test_l3_s3_sizing_miscalibration_fallback_to_sweep(tmp_path: Path) -> None:
         )
     )
 
-    # Observation 1: S3 verifies real ABBA + missing-point Sweep trials and records residual in abba_verdict.json
+    # Observation 1: S3 locks initial C*=24 directly (zero S3 bench); S4 catches SLA/prediction miss -> rolls back to S3!
     assert s3_out.ok is True
     assert s3_out.locked_operating_point is not None
-    assert s3_out.locked_operating_point["selection_method"] == "narrow_sweep"
-    assert (
-        s3_out.locked_operating_point["candidate_concurrency"] == 16
-    )  # C20 missed SLA -> C16 wins
+    assert s3_out.locked_operating_point["selection_method"] == "sizing_direct"
+    assert s3_out.locked_operating_point["candidate_concurrency"] == 24
 
-    assert any(r.task_id == "r1_a1_s3_narrow_sweep" for r in harness.invocations)
-    assert harness.s3_probed_concurrencies == [24, 12, 16, 20]
-
-    s3_dir = harness.case_dir / "rounds" / "r1" / "attempt_1" / "s3_bundle"
-    abba = read_json(s3_dir / "abba_verdict.json")
-    assert [tr["arm"] for tr in abba["trials"]] == ["B", "sweep", "sweep", "sweep"]
-    assert abba["recommended_concurrency"] == 24
-    assert abba["selected_concurrency"] == 16
-    assert abba["selection_method"] == "narrow_sweep"
-    assert abba["sweep_triggered"] is True
-    assert abba["passed"] is True
-    assert abba["abba_verified"] is False
-    assert abba["observed_at_c_star_tok_s_per_unit"] == pytest.approx(132.0, rel=1e-3)
-    assert abba["signed_error_pct"] == pytest.approx((132.0 - 185.0) / 185.0 * 100.0, abs=0.1)
-    assert abba["sizing_error_pct"] > 10.0
-
-    # S3 MUST NOT write calibration residuals to sizing_model_state.json; calibration happens in next-round S2
     root_model_path = harness.case_dir / "sizing_model_state.json"
     if root_model_path.exists():
         assert not (read_json(root_model_path).get("calibration_residuals") or [])
 
-    board = read_json(harness.case_dir / "board_state.json")
-    recon = board["s3_sizing_reconciliation"]
-    assert recon["sweep_triggered"] is True
-    assert (recon["recommended_concurrency"], recon["measured_tok_s_per_unit"]) == (24, 132)
-    assert (recon["selected_concurrency"], recon["selected_tok_s_per_unit"]) == (16, 149)
-
-    # Observation 2: Complete Round 1 S4 (verifying actual S4 config uses C=16) and advance into Round 2 S2/S3
-    s4_r1 = asyncio.run(
+    # First S4 run measures C=24 (132.0, SLA miss / >10% error) -> archives cal_1 & returns to S3_INTEGRATE!
+    s4_first = asyncio.run(
         daemon.run_formal_bench(
             harness.case_dir,
             1,
@@ -1182,10 +1149,45 @@ def test_l3_s3_sizing_miscalibration_fallback_to_sweep(tmp_path: Path) -> None:
             hooks=hooks,
         )
     )
+    assert s4_first.audit_verdict == "RECALIBRATE_S3"
+    assert read_json(harness.case_dir / "loop_state.json")["stage"] == S3_INTEGRATE
+    cal_fb = read_json(
+        harness.case_dir / "rounds/r1/attempt_1/s4_calibrations/cal_1/s4_calibration_feedback.json"
+    )
+    assert cal_fb["observed_tok_s_per_unit"] == pytest.approx(132.0, rel=1e-3)
+    assert cal_fb["sla_satisfied"] is False
+
+    # Re-entering S3 skips s3_merge (reuses full_accuracy) and invokes sizing_s3_recal_1 -> adapts to C*=16!
+    s3_recal = asyncio.run(
+        daemon.run_s3_integrate_and_select(
+            harness.case_dir,
+            1,
+            1,
+            repo_root=harness.repo_root,
+            seal_root=harness.seal_root,
+            hooks=hooks,
+        )
+    )
+    assert s3_recal.ok is True
+    assert s3_recal.locked_operating_point["candidate_concurrency"] == 16
+    assert sum(r.task_id == "r1_a1_s3_merge" for r in harness.invocations) == 1
+    assert any(r.task_id == "r1_a1_sizing_s3_recal_1" for r in harness.invocations)
+
+    # Second S4 run on adapted C=16 (149.0, SLA met) passes auditor and records to ledger!
+    s4_r1 = asyncio.run(
+        daemon.run_formal_bench(
+            harness.case_dir,
+            1,
+            1,
+            s3_recal.s3_bundle_dir,
+            repo_root=harness.repo_root,
+            seal_root=harness.seal_root,
+            hooks=hooks,
+        )
+    )
     assert s4_r1.audit_verdict == "PASS"
     r1_s4_exec = [r for r in harness.s4_formal_runs if not r["is_y0"] and r["round"] == 1]
-    assert len(r1_s4_exec) == 1
-    assert r1_s4_exec[0]["concurrency"] == 16
+    assert [r["concurrency"] for r in r1_s4_exec] == [24, 16]
 
     asyncio.run(
         daemon.run_case_daemon(
@@ -1200,15 +1202,9 @@ def test_l3_s3_sizing_miscalibration_fallback_to_sweep(tmp_path: Path) -> None:
     residuals = sizing_state.get("calibration_residuals") or []
     assert len(residuals) == 1
     assert residuals[0]["round"] == 1
-    assert residuals[0]["recommended_concurrency"] == 24
-    # Same-point back-substitution ALWAYS uses recommended point C*=24 (132.0), never Sweep winner C=16 (149.0)
-    assert residuals[0]["observed_at_c_star_tok_s_per_unit"] == pytest.approx(132.0, rel=1e-3)
     assert residuals[0]["selected_concurrency"] == 16
-    assert residuals[0]["selection_method"] == "narrow_sweep"
-    assert residuals[0]["sizing_error_pct"] > 10.0
-    trial_ids = [trial["run_id"] for trial in abba["trials"]]
-    assert len(set(trial_ids)) == 4
-    assert residuals[0]["trial_run_ids"] == trial_ids
+    assert residuals[0]["selection_method"] == "sizing_direct"
+    assert residuals[0]["observed_at_c_star_tok_s_per_unit"] == pytest.approx(149.0, rel=1e-3)
 
 
 # ---------------------------------------------------------------------------
@@ -1778,7 +1774,7 @@ def test_native_warmup_s4_recovery_keeps_original_measurement(tmp_path: Path) ->
         )
     _restart_s4_daemon(h, hooks)
     assert [r["is_y0"] for r in h.s4_formal_runs] == [True, False]
-    assert [t["arm"] for t in h.s3_trial_records] == ["B"]
+    assert h.s3_trial_records == []
     assert [r["entry_type"] for r in read_jsonl(h.case_dir / "e2e_ledger.jsonl")] == [
         "Y0_BASELINE",
         "S4_FORMAL_PASS",
@@ -1790,7 +1786,6 @@ def test_native_warmup_s4_recovery_keeps_original_measurement(tmp_path: Path) ->
     "change",
     [
         "none",
-        "both",
         "length",
         "dataset",
         "generation",
@@ -1938,10 +1933,8 @@ def test_s4_measures_selected_deployment_and_workload(
     [
         ("sizing_recommendation.json", False),
         ("abba_verdict.json", False),
-        ("client_raw", False),
         ("full_accuracy.jsonl", False),
         ("engine_launch.sh", False),
-        ("client_raw", True),
         ("full_accuracy.jsonl", True),
         ("engine_launch.sh", True),
     ],
@@ -1969,7 +1962,7 @@ def test_s4_requires_original_selection(tmp_path: Path, artifact: str, after_aud
             (attempt / artifact).rename(attempt / "missing.json")
         elif artifact == "abba_verdict.json":
             verdict = read_json(path)
-            verdict["trials"][0]["raw_sha256"] = "0" * 64
+            verdict["selected_concurrency"] = 999
             write_json(path, verdict)
         elif artifact == "engine_launch.sh":
             path.write_text(path.read_text() + "\n# replaced\n")
@@ -1977,8 +1970,6 @@ def test_s4_requires_original_selection(tmp_path: Path, artifact: str, after_aud
             manifest["sha256_checksums"][artifact] = sha256_file(path)
             write_json(bundle / "handoff_manifest.json", manifest)
         else:
-            if artifact == "client_raw":
-                path = next(path.rglob("profile_export_aiperf.json"))
             path.write_bytes(path.read_bytes() + b"\n")
 
     async def sign_then_replace(req: dict[str, Any]) -> Any:
