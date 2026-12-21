@@ -27,6 +27,7 @@ class RichNormalizedBenchExport(C.NormalizedBenchExport):
 
     metrics: dict[str, float] = field(default_factory=dict)
     request_count: int | None = None
+    grace_period_timeout: bool = False
 
 
 def toks(text: str) -> tuple[str, ...]:
@@ -598,6 +599,8 @@ def _parse_aiperf_log(raw_dir: Path, allowed: frozenset[str] | None = None) -> d
                         log["profiling_in_flight"] = 0
             if "_finalize_and_process_results completed" in line or "All credits completed" in line:
                 log["is_complete"] = True
+            if "grace_period_timeout=True" in line or "grace_period_timeout_triggered=True" in line:
+                log["grace_period_timeout"] = True
     # Phase completion includes drain; only the sending barrier ends load generation.
     match profiling:
         case [(p, "started", start), (s, "sending complete", sent), (end, "complete", done)] if (
@@ -926,7 +929,15 @@ _CLI_BOOL: dict[str, tuple[str, Any, Any]] = {
     "--use-server-token-count": ("token_count_source", "server", "client"),
     "--fixed-schedule": ("fixed_schedule", True, False),
 }
-WINDOW_FIELDS = ("duration", "request_count", "grace_period", "burst_phase_starts")
+WINDOW_FIELDS = (
+    "duration",
+    "request_count",
+    "grace_period",
+    "burst_phase_starts",
+    "prefill_concurrency",
+    "agentic_warmup_grace_period",
+    "agentic_cache_warmup_duration",
+)
 _WARMUP_LIMITS = {
     "warmup_duration": "duration",
     "warmup_request_count": "request_count",
@@ -1523,4 +1534,5 @@ def parse_aiperf_export(
         workload=workload,
         metrics=m_out,
         request_count=req_cnt,
+        grace_period_timeout=bool(log.get("grace_period_timeout")),
     )

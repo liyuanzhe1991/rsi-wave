@@ -1386,3 +1386,75 @@ def test_verify_bundle_s3_gate_negative_gates(
         assert res.activation_ok is False
     elif expected_gate == G14:
         assert res.accuracy_ok is False
+
+
+def test_s3_short_window_grace_truncation_and_formal_ratio_normalization(tmp_path: Path) -> None:
+    """S3 180s short trial allows grace_period_timeout tail truncation & aligns denominator to formal ratio."""
+    bdir = tmp_path / "s3_norm"
+    tr = _trial(
+        bdir,
+        "B",
+        "b1_c16_short",
+        c=16,
+        pool=DEFAULT_POOL,
+        pdc=32,
+        tps=344748.0 / (180.0 + 30.0) / 32.0,
+        duration_s=180.0,
+        was_cancelled=True,
+        cancelled_request_count=4,
+    )
+    raw_dir = bdir / tr["client_raw_dir"]
+    exp_p = raw_dir / "profile_export_aiperf.json"
+    doc = json.loads(exp_p.read_text(encoding="utf-8"))
+    doc["total_output_tokens"] = {"unit": "tokens", "avg": 344748.0}
+    doc["input_config"]["phases"][0].update(
+        {
+            "duration": 180.0,
+            "grace_period": 30.0,
+            "burst_phase_starts": True,
+            "prefill_concurrency": 32,
+        }
+    )
+    _wjson(exp_p, doc)
+    log_p = raw_dir / "logs" / "aiperf.log"
+    log_p.write_text(
+        log_p.read_text(encoding="utf-8")
+        + "\nPhaseRunner - INFO - elapsed=210.0s | grace_period_timeout=True\n",
+        encoding="utf-8",
+    )
+    tr["raw_sha256"] = _sha256(exp_p)
+
+    spec = _base_spec(
+        tolerance_pct=12.0,
+        fws_extra={
+            "duration_s": 900.0,
+            "workload": {
+                "scenario": "synthetic-replay-v1",
+                "phases": [
+                    {
+                        "name": "profiling",
+                        "kind": "profiling",
+                        "type": "concurrency",
+                        "duration": 900.0,
+                        "grace_period": 180.0,
+                    }
+                ],
+            },
+        },
+    )
+    ls = {"working_trunk": {"commit": DEFAULT_BASE_COMMIT, "tok_s_per_unit": 39.66}}
+    man = {"commit_sha": DEFAULT_CAND_COMMIT}
+
+    # 1) Accurate Sizing (pred=48.6 vs normalized 49.8767 -> +2.63% <= 12%) -> direct adoption, ZERO sweep!
+    rec_ok = _rec_doc(16, 48.6, DEFAULT_POOL, [12, 16, 20])
+    ev_ok = V.evaluate_s3_selection(bdir, spec, ls, rec_ok, {"trials": [tr]}, man)
+    assert ev_ok["ok"] is True
+    assert ev_ok["sweep_triggered"] is False
+    assert ev_ok["selection_method"] == "abba_direct"
+    assert ev_ok["observed_at_c_star_tok_s_per_unit"] == pytest.approx(49.8767, rel=1e-3)
+
+    # 2) Miscalibrated Sizing (pred=70.0 vs normalized 49.8767 -> -28.7% > 12%) -> fallback narrow_sweep preserved!
+    rec_miss = _rec_doc(16, 70.0, DEFAULT_POOL, [12, 16, 20])
+    ev_miss = V.evaluate_s3_selection(bdir, spec, ls, rec_miss, {"trials": [tr]}, man)
+    assert ev_miss["sweep_triggered"] is True
+    assert [p["concurrency"] for p in ev_miss["remaining_grid"]] == [12, 20]
