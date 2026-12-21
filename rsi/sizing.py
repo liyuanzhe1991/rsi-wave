@@ -318,6 +318,39 @@ class _VerifiedS3Attempt:
     residual: dict[str, Any]
 
 
+def _verified_s4_calibration_dirs(
+    adir: Path, spec: Mapping[str, Any] | None
+) -> list[tuple[Path, dict[str, Any]]]:
+    """Return verified S4->S3 recalibration bundles under `adir/s4_calibrations/cal_*`."""
+    cal_root = adir / "s4_calibrations"
+    if cal_root.is_symlink() or not cal_root.is_dir():
+        return []
+    out: list[tuple[Path, dict[str, Any]]] = []
+    for sub in sorted(cal_root.glob("cal_*")):
+        if sub.is_symlink() or not sub.is_dir():
+            continue
+        fb_p, rec_p = sub / "s4_calibration_feedback.json", sub / "sizing_recommendation.json"
+        if fb_p.is_symlink() or rec_p.is_symlink() or not fb_p.is_file() or not rec_p.is_file():
+            continue
+        fb = _rjson(fb_p)
+        if not isinstance(fb, dict) or _has_non_finite(fb):
+            continue
+        if fb.get("measured_ok") is True and spec is not None:
+            mres = V.verify_formal_measurement_only(sub / "s4_run", dict(spec))
+            if not mres.passed:
+                continue
+            obs = mres.metrics.get("tok_s_per_unit")
+            if not (
+                _is_finite_num(obs)
+                and V.measurement_matches(
+                    "tok_s_per_unit", fb.get("observed_tok_s_per_unit"), float(obs)
+                )
+            ):
+                continue
+        out.append((sub, fb))
+    return out
+
+
 def _verify_prior_s3_attempt(
     adir: Path,
     *,
@@ -343,6 +376,50 @@ def _verify_prior_s3_attempt(
         )
     except (C.GateError, OSError):
         return None
+
+    if sel.get("selection_method") == "sizing_direct":
+        s4_dir = adir / "s4_run"
+        if s4_dir.is_symlink() or not s4_dir.is_dir():
+            return None
+        mres = V.verify_formal_measurement_only(s4_dir, dict(spec))
+        if not mres.passed:
+            return None
+        obs_tps = float(mres.metrics.get("tok_s_per_unit", 0.0))
+        if obs_tps <= 0.0:
+            return None
+        pred_tps = float(sel["predicted_tok_s_per_unit"])
+        signed_err, err_dir = V._signed_error_info(pred_tps, obs_tps)
+        abs_err = round(abs(signed_err), 4) if signed_err is not None else None
+        sla_ok = bool(V.evaluate_sla_tiers(mres.metrics, dict(spec)))
+        exp_p = V._resolve_export_path(s4_dir / "client_raw")
+        raw_sha = V._sha256(exp_p)
+        inv = _rjson(s4_dir / "run_invocation.json") or {}
+        run_id_s = str(inv.get("run_id") or f"r{round_id}_a{attempt_id}_s4").strip()
+        residual = {
+            "recommended_concurrency": sel["recommended_concurrency"],
+            "recommended_pool_config": sel["recommended_pool_config"],
+            "predicted_tok_s_per_unit": pred_tps,
+            "observed_at_c_star_tok_s_per_unit": obs_tps,
+            "signed_error_pct": signed_err,
+            "sizing_error_pct": abs_err,
+            "error_direction": err_dir,
+            "selection_method": "sizing_direct",
+            "selected_concurrency": sel["selected_concurrency"],
+            "selected_pool_config": sel["selected_pool_config"],
+            "sla_met_at_c_star": sla_ok,
+            "abba_verified": False,
+            "round": round_id,
+            "attempt": attempt_id,
+            "recommendation_sha256": frozen["sizing_recommendation_sha256"].strip().lower(),
+            "abba_verdict_sha256": frozen["abba_verdict_sha256"].strip().lower(),
+            "trial_run_ids": [run_id_s],
+            "raw_sha256s": [raw_sha],
+        }
+        return _VerifiedS3Attempt(
+            rec_path=adir / "sizing_recommendation.json",
+            verdict_path=s3_dir / "abba_verdict.json",
+            residual=residual,
+        )
 
     if sel.get("remaining_grid") or (
         sel.get("ok") is not True and sel.get("reason") != "no_sla_compliant_operating_point"
@@ -505,9 +582,23 @@ def sizing_inputs(ctx: Any, round_id: int, attempt_id: int) -> list[Path]:
         ver = _verify_prior_s3_attempt(adir, round_id=r_num, attempt_id=a_num, ls=ctx.ls, spec=spec)
         if ver is not None:
             out.extend((ver.rec_path, ver.verdict_path))
+        msp = adir / "s3_bundle" / "merged_slice_profile.json"
+        if msp.is_file() and not msp.is_symlink() and isinstance(_rjson(msp), dict):
+            out.append(msp)
+        for cal_sub, _ in _verified_s4_calibration_dirs(adir, spec):
+            out.extend(
+                (cal_sub / "sizing_recommendation.json", cal_sub / "s4_calibration_feedback.json")
+            )
         out.extend(_verified_module_results_for_attempt(ctx, adir))
 
     cur_adir = paths.attempt_dir(cdir, round_id, attempt_id)
+    cur_msp = cur_adir / "s3_bundle" / "merged_slice_profile.json"
+    if cur_msp.is_file() and not cur_msp.is_symlink() and isinstance(_rjson(cur_msp), dict):
+        out.append(cur_msp)
+    for cal_sub, _ in _verified_s4_calibration_dirs(cur_adir, spec):
+        out.extend(
+            (cal_sub / "sizing_recommendation.json", cal_sub / "s4_calibration_feedback.json")
+        )
     out.extend(_verified_module_results_for_attempt(ctx, cur_adir))
     return paths.dedup_paths(out)
 

@@ -45,8 +45,9 @@
    - 将更新后的候选模型写入本 attempt 目录 `cases/<case_id>/rounds/r{N}/attempt_{M}/sizing_model_state.json`（切勿绕过发布校验直接覆盖旧版本；微内核核验 case、版本与内容无误后原子发布到案例根）；可在 `pending_calibrations` 记录可选的 P/D 单压或原语标定建议供 `worker` / `profiler` 参考（仅作参考，不是审批或排单前置条件）。
 3. **三类物理量严格分层标注**：
    - 所有推导与输出字段严格区分并显式标注 `[PHY_BOUND]`（物理硬上界）、`[COND_EST]`（条件设计估算）与 `[MEASURED]`（本案实测），严禁混用口径或把理论峰值直接当作可交付工作点。
-4. **`S3_INTEGRATE` 针对实际合流版本冻结预判（`sizing_recommendation.json`）**：
-   - 结合实际合流后的 `handoff_manifest.json`、部署拓扑、本轮全部已核验单压与适用已发布模型（若尚无已发布模型则直接依据可用实测做有依据的预判），在实测前原子写入 `cases/<case_id>/rounds/r{N}/attempt_{M}/sizing_recommendation.json`；
+4. **`S3_INTEGRATE` 针对实际合流版本选点直进 `S4` 与失准回退适配（`sizing_recommendation.json`）**：
+   - 结合实际合流后的 `handoff_manifest.json`、部署拓扑、本轮全部已核验子模块实测与适用已发布模型，原子写入 `cases/<case_id>/rounds/r{N}/attempt_{M}/sizing_recommendation.json`（控制面核验后直接锁定推荐点进入 `S4_FORMAL`，S3 不做压测）；
+   - **当派单附带 `s4_calibration_feedback`（即当次 `S4_FORMAL` 实测证明原推荐点未达 SLA 或预测误差超出容差回退至 S3）时**：必须结合刚刚测得的真实正式窗口吞吐与延迟指标（`s4_calibrations/cal_*/s4_calibration_feedback.json`），立即修正模型参数并重新给出满足 SLA 且高效率的新推荐运行点 `concurrency_c_star` / `pool_config`（严禁原封不动重复已超 SLA 的旧运行点）；
    - 给出合同 SLA 约束下预估最优的分池配置 `pool_config`、正整数目标并发 `concurrency_c_star`、正有限浮点数 `predicted_tok_s_per_unit`，以及备用 `narrow_sweep_grid`（支持正整数或 `{"concurrency": <int>, "pool_config": {...}}` 对象列表，允许空列表 `[]`）；
    - 以本次派单的 `available_nodes` 为部署范围，按实际设备映射核对推荐点及每个备选点的单实例规模与部署总量。合同给出 `target.max_devices_per_instance` 时，独立实例分别受限，不能以总设备数或平均数代替逐实例核对。
    - 若合同 `benchmark.formal_window_spec.concurrency_levels` 指定了允许并发集合，推荐点与 `narrow_sweep_grid` 的全部候选点**必须严格落在合同集合内**，严禁推荐合同外并发。
