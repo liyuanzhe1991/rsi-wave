@@ -555,12 +555,17 @@ def _parse_aiperf_log(raw_dir: Path, allowed: frozenset[str] | None = None) -> d
     events = []
     profiling = []
     in_warm = False
+    prof_send_done = False
     for _, path in sorted(found.items(), key=lambda kv: (_nat(kv[1].name), _nat(kv[0]))):
         for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
             low = line.lower()
             if event := _RE_PHASE.search(line):
                 name, kind, state = event.groups()
                 in_warm = kind.lower() == "warmup"
+                if in_warm:
+                    prof_send_done = False
+                elif state.lower() == "sending complete":
+                    prof_send_done = True
                 if state.lower() != "sending complete":
                     events.append((name, kind.lower(), state.lower()))
                 if not in_warm:
@@ -585,6 +590,11 @@ def _parse_aiperf_log(raw_dir: Path, allowed: frozenset[str] | None = None) -> d
                         log[key] = max(log.get(key, 0), _log_int(m.group(1)))
                 if m := _RE_WAS_CANC.search(line):
                     log["was_cancelled"] = m.group(1) == "True" or log.get("was_cancelled", False)
+                if prof_send_done and (
+                    "grace_period_timeout=true" in low
+                    or "grace_period_timeout_triggered=true" in low
+                ):
+                    log["grace_period_timeout"] = True
                 if m := _RE_IN_FLIGHT.search(req):
                     log["profiling_in_flight"] = _log_int(m.group(1))
                 else:
@@ -599,8 +609,6 @@ def _parse_aiperf_log(raw_dir: Path, allowed: frozenset[str] | None = None) -> d
                         log["profiling_in_flight"] = 0
             if "_finalize_and_process_results completed" in line or "All credits completed" in line:
                 log["is_complete"] = True
-            if "grace_period_timeout=True" in line or "grace_period_timeout_triggered=True" in line:
-                log["grace_period_timeout"] = True
     # Phase completion includes drain; only the sending barrier ends load generation.
     match profiling:
         case [(p, "started", start), (s, "sending complete", sent), (end, "complete", done)] if (
@@ -929,15 +937,7 @@ _CLI_BOOL: dict[str, tuple[str, Any, Any]] = {
     "--use-server-token-count": ("token_count_source", "server", "client"),
     "--fixed-schedule": ("fixed_schedule", True, False),
 }
-WINDOW_FIELDS = (
-    "duration",
-    "request_count",
-    "grace_period",
-    "burst_phase_starts",
-    "prefill_concurrency",
-    "agentic_warmup_grace_period",
-    "agentic_cache_warmup_duration",
-)
+WINDOW_FIELDS = ("duration", "request_count", "grace_period")
 _WARMUP_LIMITS = {
     "warmup_duration": "duration",
     "warmup_request_count": "request_count",

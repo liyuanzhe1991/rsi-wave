@@ -2937,3 +2937,181 @@ def test_prose_manifest_activation_proof_enforces_fallbacks_and_relocated_s3_log
     assert daemon.V.verify_activation_proof(w1_mr, prose_ps).activated is True
     (w1_mr / "engine_logs/sglang_gpu105.log").write_text("Initialized DSpark draft runner\n")
     assert daemon.V.verify_activation_proof(w1_mr, prose_ps).activated is False
+
+
+@pytest.mark.parametrize("pred_tps", [48.6, 70.0], ids=["direct_adopt", "fallback_sweep"])
+def test_s3_short_window_normalized_selection_reaches_s4_and_next_round_sizing(
+    tmp_path: Path, pred_tps: float
+) -> None:
+    """Full daemon S1->S2->S3->S4->R2S2 with 180+30 short window & 900+180 formal window (#15 P0 #1/#3/#4)."""
+
+    async def _wrap(req: dict[str, Any], orig: Any) -> Any:
+        tid = str(req["task_id"])
+        # Convert S2 worker to pure slice JSON so we also verify slice handoff into sizing prompts (#14 review)!
+        if tid == "r1_a1_t01":
+            res = await orig(req)
+            mdir = Path(req["case_dir"]) / "rounds/r1/attempt_1/module_runs" / tid
+            for p in list((mdir / "client_raw").iterdir()):
+                if p.is_file():
+                    p.unlink()
+            write_json(
+                mdir / "client_raw/decode_slice_sweep.json",
+                {"step_p50_ms": 27.34, "tpot_p50_ms": 9.97},
+            )
+            wr = read_json(mdir / "worker_result.json")
+            wr["performance_summary"] = {
+                "slice_raw_file": "client_raw/decode_slice_sweep.json",
+                "step_p50_ms": 27.34,
+                "tpot_p50_ms": 9.97,
+                "slice_gain_pct": 22.6,
+            }
+            write_json(mdir / "worker_result.json", wr)
+            return res
+        res = await orig(req)
+        if tid.endswith(("_s3_abba", "_s3_narrow_sweep")):
+            s3_d = Path(req["case_dir"]) / "rounds/r1/attempt_1/s3_bundle"
+            av = read_json(s3_d / "abba_verdict.json")
+            for tr in av["trials"]:
+                rdir = s3_d / tr["client_raw_dir"]
+                ep = rdir / "profile_export_aiperf.json"
+                d = read_json(ep)
+                c = int(tr["concurrency"])
+                tot = 172374.0 if c == 16 else (150000.0 if c == 12 else 190000.0)
+                diluted_tot_tps = tot / (180.0 + 30.0)
+                d["output_token_throughput"] = {
+                    "unit": "tokens/sec",
+                    "avg": diluted_tot_tps,
+                    "p50": diluted_tot_tps,
+                }
+                d["total_output_tokens"] = {"unit": "tokens", "avg": tot}
+                d["benchmark_duration"] = {"unit": "sec", "avg": 180.0}
+                d["was_cancelled"] = True
+                d["cancelled_request_count"] = 2
+                d["input_config"]["phases"][0].update(
+                    {
+                        "duration": 180.0,
+                        "grace_period": 30.0,
+                        "burst_phase_starts": True,
+                        "prefill_concurrency": min(8, c),
+                    }
+                )
+                d["run_info"]["cli_command"] = d["run_info"]["cli_command"].replace(
+                    "--benchmark-duration 120",
+                    "--benchmark-duration 180 --benchmark-grace-period 30 --burst-phase-starts",
+                )
+                write_json(ep, d)
+                lp = rdir / "logs/aiperf.log"
+                lp.write_text(
+                    lp.read_text("utf-8")
+                    .replace("target: 120.0s", "target: 180.0s")
+                    .replace("18:26:27.877", "18:27:27.877")
+                    .replace("18:26:28.877", "18:27:57.877")
+                    .replace(
+                        "(profiling) complete |",
+                        "(profiling) complete | grace_period_timeout=True |",
+                    ),
+                    encoding="utf-8",
+                )
+                tr["raw_sha256"] = sha256_file(ep)
+            write_json(s3_d / "abba_verdict.json", av)
+        return res
+
+    h = FakeClusterHarness(tmp_path / f"norm_{pred_tps}", case_id="case_norm", node_ids=_NODES)
+    seed_p = h.build_seed_spec_file(duration_s=900)
+    seed_doc = read_json(seed_p)
+    seed_doc["benchmark"]["formal_window_spec"]["workload"] = {
+        "scenario": seed_doc["benchmark"]["scenario"],
+        "phases": [
+            {
+                "name": "profiling",
+                "kind": "profiling",
+                "type": "concurrency",
+                "duration": 900.0,
+                "grace_period": 180.0,
+            }
+        ],
+    }
+    seed_doc["acceptance_policy"]["sizing_abba_error_tolerance_pct"] = 12.0
+    write_json(seed_p, seed_doc)
+    h.sizing_plans = [
+        {
+            "c_star": 16,
+            "predicted_tok_s_per_unit": pred_tps,
+            "abba_b_trials": [49.8767],
+            "narrow_sweep_grid": [12, 16, 20],
+            "sweep_points": [
+                {"concurrency": 12, "tok_s_per_unit": 40.0},
+                {"concurrency": 20, "tok_s_per_unit": 55.0},
+            ],
+        },
+        {"c_star": 16, "predicted_tok_s_per_unit": 50.0, "abba_b_trials": [50.0]},
+    ]
+    daemon.run_s0_freeze(h.case_dir, seed_p, h.seal_root)
+    base_hooks = h.make_daemon_hooks()
+    orig_formal = base_hooks.formal_exec_fn
+    orig_runner = base_hooks.backend_runner
+
+    def _formal_900(**kw: Any) -> Any:
+        out = orig_formal(**kw)
+        ep = kw["run_dir"] / "client_raw/profile_export_aiperf.json"
+        if ep.is_file():
+            d = read_json(ep)
+            d["input_config"]["phases"][0].update({"duration": 900.0, "grace_period": 180.0})
+            write_json(ep, d)
+            if isinstance(out, tuple) and len(out) == 3:
+                lop = (read_json(kw["bundle_dir"] / "handoff_manifest.json") or {}).get(
+                    "locked_operating_point"
+                )
+                refreshed = daemon.V.verify_formal_measurement_only(
+                    kw["run_dir"],
+                    kw["spec"],
+                    expected_run_id=kw.get("run_id"),
+                    selection=kw.get("selection"),
+                    locked_point=lop,
+                )
+                return out[0], out[1], refreshed
+        return out
+
+    async def _runner(req: dict[str, Any]) -> Any:
+        return await _wrap(req, orig_runner)
+
+    base_hooks.formal_exec_fn = _formal_900
+    base_hooks.backend_runner = _runner
+
+    # Run S1 -> R1 S2 -> R1 S3 -> R1 S4 -> R2 S2!
+    out = asyncio.run(
+        daemon.run_case_daemon(h.case_dir, h.repo_root, h.seal_root, hooks=base_hooks, max_steps=5)
+    )
+    ledger = read_jsonl(h.case_dir / "e2e_ledger.jsonl")
+    assert [r["entry_type"] for r in ledger] == ["Y0_BASELINE", "S4_FORMAL_PASS"], out
+    av_final = read_json(h.case_dir / "rounds/r1/attempt_1/s3_bundle/abba_verdict.json")
+    assert av_final["observed_at_c_star_tok_s_per_unit"] == pytest.approx(49.8767, rel=1e-3)
+    assert av_final["sweep_triggered"] is (pred_tps == 70.0)
+    # Both sizing_s3 and next-round sizing_online prompts include the verified S2 slice report (#14 review)!
+    s3_sz_prompt = (h.case_dir / "dispatches/r1_a1_sizing_s3_prompt.md").read_text("utf-8")
+    r2_sz_prompt = (h.case_dir / "dispatches/r2_a1_sizing_online_prompt.md").read_text("utf-8")
+    assert "r1_a1_t01/worker_result.json" in s3_sz_prompt
+    assert "r1_a1_t01/worker_result.json" in r2_sz_prompt
+    model_r2 = read_json(h.case_dir / "sizing_model_state.json")
+    assert model_r2["calibration_residuals"][0][
+        "observed_at_c_star_tok_s_per_unit"
+    ] == pytest.approx(49.8767, rel=1e-3)
+
+    # Y0<->S4 strict workload parity (#15 item 3): Y0=4, S3=8 -> S4=8 MUST fail, S4=4 MUST pass!
+    ls_chk = read_json(h.case_dir / "loop_state.json")
+    ls_chk["baseline_workload"]["phases"][0]["prefill_concurrency"] = 4
+    sp_chk = read_json(h.case_dir / "case_spec.json")
+    sp_chk["benchmark"]["formal_window_spec"]["workload"]["phases"][0]["prefill_concurrency"] = 4
+    s4_ep = h.case_dir / "rounds/r1/attempt_1/s4_run/client_raw/profile_export_aiperf.json"
+    (s4_ep.parent.parent / "audit_receipt.json").unlink(missing_ok=True)
+    s4_doc = read_json(s4_ep)
+    s4_doc["input_config"]["phases"][0]["prefill_concurrency"] = 8
+    write_json(s4_ep, s4_doc)
+    assert not daemon.V.verify_bundle(
+        s4_ep.parent.parent, sp_chk, ls_chk, mode="formal_e2e", case_dir=h.case_dir
+    ).passed
+    s4_doc["input_config"]["phases"][0]["prefill_concurrency"] = 4
+    write_json(s4_ep, s4_doc)
+    assert daemon.V.verify_bundle(
+        s4_ep.parent.parent, sp_chk, ls_chk, mode="formal_e2e", case_dir=h.case_dir
+    ).passed

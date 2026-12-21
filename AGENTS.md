@@ -20,7 +20,7 @@
 | `heavy` | `auditor` | `S4_FORMAL` 正式压测完赛后、写入真账前（`AWAITING_AUDIT`）独立盲审产物与日志并调用 `rsi audit-sign` 签发 `audit_receipt.json`；及 `S1` `boot_fix` 核验 | **永久零记忆新开，硬禁 `resume`** | 只读审查；必须凭一次性 `--audit-token` 签章，不读私有笔记或开发争辩 |
 | `medium` | `profiler` | `S1_PREPARE` 复用经核对的硬件项，其余勘察照常，产出 `cluster_model_recon.json`（不再产出 `workload_replay.json`）；`S2_OPTIMIZE` 专项标定与热点剖析（只读观测，不合流进 `S3`） | 每次零记忆新开 | 仅在核准节点租约内只读探测；严禁改业务源码、不进 `S3` 合流 |
 | `medium` | `worker` | `S2_OPTIMIZE` 在隔离工作树 `wt_<task_id>` 内改码、单点实验、验 `activation_proof` 与 `accuracy_min.jsonl`；失败时可提交完整负向报告与 `counter_evidence`（不获合流资格） | 单任务同会话闭环，跨任务零记忆新开 | 严禁跨工作树写（`G09_WORKTREE_CROSS_WRITE`）、严禁越界占机（`G08_NODE_LEASE_VIOLATION`） |
-| `medium` | `e2e` | `S1` 并行准备 `y0_bundle`、锁题并打通原装基线（不等架构/分布）；`S3_INTEGRATE` 合流组装、验激活与完整精度，按冻结预判执行 `ABBA`（无对照时仅测候选 `B`）及按需仅补测 `remaining_grid` 窄扫，只提交有序 `trials` 与独立可核对原件（不填审批或选点派生值）；失败时产 `failure_receipt.json` | 仅同轮同 `attempt` 的 `S3_INTEGRATE` 内部各步或 `S1` 探活间短期接续，跨轮零记忆新开 | 严禁运行 `S4_FORMAL`、严禁篡改只读基线 `accuracy/frozen_base.jsonl` 与正式压测窗口 |
+| `medium` | `e2e` | `S1` 并行准备 `y0_bundle`、锁题并打通原装基线（不等架构/分布）；`S3_INTEGRATE` 合流组装、验激活与完整精度，按冻结预判执行单场候选 `B` 短窗验证（废除 ABBA）及按需仅补测 `remaining_grid` 窄扫，只提交有序 `trials` 与独立可核对原件（不填审批或选点派生值）；失败时产 `failure_receipt.json` | 仅同轮同 `attempt` 的 `S3_INTEGRATE` 内部各步或 `S1` 探活间短期接续，跨轮零记忆新开 | 严禁运行 `S4_FORMAL`、严禁篡改只读基线 `accuracy/frozen_base.jsonl` 与正式压测窗口 |
 | `light` | `io_scribe` | 仅由控制面按需拉起，提炼大体积原始日志、多目录汇总生成 `round_context_brief.md`、整理本地知识库（`<= 16KB` 短上下文由控制面直传） | 每次零记忆新开 | 纯本地只读/文书隔离；可只读摘录账本与日志，严禁连集群、改引擎源码或修改受保护状态文件 |
 
 ### 总纲三：唯一五阶段状态机与十六条不可旁路硬门禁

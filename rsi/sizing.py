@@ -282,7 +282,11 @@ def _module_report(ctx: Any, directory: Path, task_id: str, role: str) -> tuple[
     result = V.verify_bundle(task_dir, spec, ctx.ls, mode="module_bench", case_dir=ctx.cdir)
     if not result.passed:
         return None
-    return report, result.metrics.get("candidate_tok_s_per_unit", 0) > 0
+    measured = (
+        result.metrics.get("candidate_tok_s_per_unit", 0) > 0
+        or result.metrics.get("slice_verified", 0) > 0
+    )
+    return report, measured
 
 
 def _wave_tasks(ctx: Any, directory: Path) -> dict[str, Mapping[str, Any]]:

@@ -1817,6 +1817,16 @@ def _diff_workload_maps(ref: Mapping[str, Any], cur: Mapping[str, Any]) -> list[
     return diffs
 
 
+_S3_FAST_PHASE_FIELDS = frozenset(
+    {
+        "burst_phase_starts",
+        "prefill_concurrency",
+        "agentic_warmup_grace_period",
+        "agentic_cache_warmup_duration",
+    }
+)
+
+
 def workload_without_window(workload: Mapping[str, Any]) -> dict[str, Any]:
     """Development and formal runs may have different budgets, not different traffic."""
     result = dict(workload)
@@ -1831,13 +1841,35 @@ def workload_without_window(workload: Mapping[str, Any]) -> dict[str, Any]:
     return result
 
 
-def _baseline_workload_error(state: Mapping[str, Any], workload: Mapping[str, Any]) -> str | None:
+def _strip_s3_fast_fields(workload: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip S3-only fast warmup/prefill-cap knobs while preserving Y0<->S4 strict parity."""
+    result = dict(workload)
+    if isinstance(phases := workload.get("phases"), list):
+        result["phases"] = [
+            {k: v for k, v in phase.items() if k not in _S3_FAST_PHASE_FIELDS}
+            if isinstance(phase, Mapping)
+            else phase
+            for phase in phases
+            if not is_warmup_phase(phase)
+        ]
+    return result
+
+
+def _baseline_workload_error(
+    state: Mapping[str, Any], workload: Mapping[str, Any], *, s3_trial: bool = False
+) -> str | None:
     baseline = state.get("baseline_workload")
     if baseline is None:
         return None
     if not isinstance(baseline, Mapping):
         return "Invalid baseline_workload in loop_state"
-    if diffs := _diff_workload_maps(baseline, workload_without_window(workload)):
+    ref = _strip_s3_fast_fields(baseline) if s3_trial else baseline
+    cur = (
+        _strip_s3_fast_fields(workload_without_window(workload))
+        if s3_trial
+        else workload_without_window(workload)
+    )
+    if diffs := _diff_workload_maps(ref, cur):
         return f"export.workload differs from the case baseline: {'; '.join(diffs)}"
     return None
 
@@ -1879,8 +1911,16 @@ def _verify_export_workload(
     observed = actual
     # S3 trials use short development windows on identical traffic; full formal windows run only in S4.
     if trial is not None:
-        req_wl = workload_without_window(req_wl)
-        observed = workload_without_window(actual)
+        req_wl = _strip_s3_fast_fields(workload_without_window(req_wl))
+        observed = _strip_s3_fast_fields(workload_without_window(actual))
+        for p in actual.get("phases") or ():
+            if isinstance(p, Mapping) and not is_warmup_phase(p) and "prefill_concurrency" in p:
+                pc = _strict_pos_int(p.get("prefill_concurrency"))
+                if pc is None or (export.concurrency > 0 and pc > export.concurrency):
+                    errs.append(
+                        f"{label} invalid prefill_concurrency={p.get('prefill_concurrency')!r} "
+                        f"for concurrency={export.concurrency}"
+                    )
     for k, exp_val in req_wl.items():
         if k not in observed:
             errs.append(
@@ -1898,12 +1938,23 @@ def _export_consistency(
     allow_grace_cancel: bool = False,
 ) -> list[str]:
     errors = []
+    t_phases = [
+        p
+        for p in (as_dict(export.workload).get("phases") or ())
+        if isinstance(p, Mapping) and not is_warmup_phase(p)
+    ]
+    planned_dur = _fnum(t_phases, "duration")
+    send_s = export.profiling_send_s
     grace_ok = (
         allow_grace_cancel
         and export.is_complete is True
         and export.in_flight_at_exit == 0
         and bool(getattr(export, "grace_period_timeout", False))
         and (getattr(export, "request_count", None) or 0) > 0
+        and planned_dur is not None
+        and planned_dur > 0.0
+        and send_s is not None
+        and send_s >= planned_dur * 0.95
     )
     if not grace_ok and (
         export.is_complete is not True
@@ -1945,11 +1996,11 @@ def _normalize_s3_short_window_tok_s(
     export: C.NormalizedBenchExport,
     spec: Mapping[str, Any],
     devices: int,
-) -> float:
-    """Align S3 short-window throughput to the formal (duration + grace) denominator ratio."""
+) -> tuple[float, float]:
+    """Deterministically scale S3 short-window output tokens to the formal active-window ratio."""
     formal_dur = _contract_formal_duration_s(spec)
     if not formal_dur or devices <= 0:
-        return export.tok_s_per_unit
+        return export.total_tok_s, export.tok_s_per_unit
     f_phases = (
         as_dict(
             as_dict(as_dict(spec.get("benchmark")).get("formal_window_spec")).get("workload")
@@ -1957,6 +2008,8 @@ def _normalize_s3_short_window_tok_s(
         or ()
     )
     formal_grace = _fnum(f_phases, "grace_period") or 0.0
+    if formal_grace <= 0.0:
+        return export.total_tok_s, export.tok_s_per_unit
     t_phases = [
         p
         for p in (as_dict(export.workload).get("phases") or ())
@@ -1964,10 +2017,7 @@ def _normalize_s3_short_window_tok_s(
     ]
     trial_dur = _fnum(t_phases, "duration")
     if trial_dur is None or not (0.0 < trial_dur < formal_dur * 0.8):
-        return export.tok_s_per_unit
-    trial_grace = _fnum(t_phases, "grace_period")
-    if trial_grace is None:
-        trial_grace = 30.0
+        return export.total_tok_s, export.tok_s_per_unit
     m = getattr(export, "metrics", None)
     tot_tok = None
     if isinstance(m, Mapping):
@@ -1975,13 +2025,11 @@ def _normalize_s3_short_window_tok_s(
             if _num(m.get(tk)) and float(m[tk]) > 0.0:
                 tot_tok = float(m[tk])
                 break
-    if tot_tok is None or trial_grace <= 0.0:
-        return export.tok_s_per_unit
-    expected_diluted = tot_tok / (trial_dur + trial_grace)
-    if not math.isclose(export.total_tok_s, expected_diluted, rel_tol=0.03, abs_tol=1.0):
-        return export.tok_s_per_unit
-    formal_ratio = formal_dur / (formal_dur + max(0.0, formal_grace))
-    return (tot_tok / trial_dur) * formal_ratio / devices
+    if tot_tok is None:
+        return export.total_tok_s, export.tok_s_per_unit
+    formal_ratio = formal_dur / (formal_dur + formal_grace)
+    eff_total = (tot_tok / trial_dur) * formal_ratio
+    return eff_total, eff_total / devices
 
 
 def _contract_formal_duration_s(spec: Mapping[str, Any]) -> float | None:
@@ -2535,6 +2583,175 @@ def _module_claims(wr: Mapping[str, Any]) -> tuple[list[tuple[str, Any]], bool]:
 _AIPERF_EXPORT_FILENAMES = frozenset(
     {"profile_export_aiperf.json", "aiperf_summary.json", "summary.json"}
 )
+_SLICE_META_KEYS = frozenset(
+    {
+        "concurrency",
+        "physical_device_count",
+        "used_gpus",
+        "device_count",
+        "slice_raw_file",
+        "raw_file",
+        "source_file",
+    }
+)
+
+
+def _slice_claims_of(perf: Mapping[str, Any]) -> tuple[list[tuple[str, float]], str | None]:
+    raw_ref = None
+    for rk in ("slice_raw_file", "raw_file", "source_file"):
+        rv = perf.get(rk)
+        if isinstance(rv, str) and rv.strip():
+            raw_ref = rv.strip()
+            break
+    claims = [
+        (str(k), float(val))
+        for k, val in perf.items()
+        if str(k) not in _SLICE_META_KEYS
+        and not str(k).endswith("_pct")
+        and not str(k).startswith("baseline_")
+        and _num(val)
+    ]
+    return claims, raw_ref
+
+
+def _resolve_slice_json_files(
+    rp: Path, craw: Path, raw_ref: str | None
+) -> tuple[list[Path], str | None]:
+    if craw.is_symlink() or not craw.is_dir():
+        return [], "client_raw directory missing or symlink"
+    root = craw.resolve()
+    if raw_ref is not None:
+        rel_s = raw_ref.removeprefix("client_raw/").strip()
+        rel = Path(rel_s)
+        if not rel_s or rel.is_absolute() or ".." in rel.parts:
+            return [], f"invalid slice_raw_file path: {raw_ref!r}"
+        cand = craw / rel
+        if (
+            cand.is_symlink()
+            or not cand.is_file()
+            or cand.resolve().parent != root
+            and root not in cand.resolve().parents
+        ):
+            return [], f"missing or symlinked slice raw file: {raw_ref!r}"
+        return [cand], None
+    files = [
+        p
+        for p in sorted(craw.glob("*.json"))
+        if p.is_file()
+        and not p.is_symlink()
+        and p.name not in _AIPERF_EXPORT_FILENAMES
+        and p.stat().st_size > 0
+    ]
+    return files, None
+
+
+def _extract_slice_scalar(key: str, raw_val: Any) -> tuple[float | None, str | None]:
+    if _num(raw_val):
+        return float(raw_val), None
+    if isinstance(raw_val, Mapping):
+        num = next(
+            (float(raw_val[k]) for k in ("value", "avg", "p50", "mean") if _num(raw_val.get(k))),
+            None,
+        )
+        if num is None:
+            return None, None
+        u = raw_val.get("unit")
+        if isinstance(u, str) and (uk := u.strip().lower()):
+            low = key.lower()
+            if low.endswith("_ms"):
+                if uk not in TIME_TO_MS:
+                    return None, f"unsupported time unit {u!r} for {key!r}"
+                return num * TIME_TO_MS[uk], None
+            if low.endswith(("_s", "_sec")):
+                if uk not in TIME_TO_MS:
+                    return None, f"unsupported time unit {u!r} for {key!r}"
+                return num * (TIME_TO_MS[uk] / 1000.0), None
+        return num, None
+    return None, None
+
+
+def _collect_slice_scalars(obj: Any, out: dict[str, list[float]], errs: list[str]) -> None:
+    if isinstance(obj, Mapping):
+        for k, val in obj.items():
+            ks = str(k)
+            sv, err = _extract_slice_scalar(ks, val)
+            if err:
+                errs.append(err)
+            elif sv is not None:
+                out.setdefault(ks, []).append(sv)
+            elif isinstance(val, (Mapping, list)):
+                _collect_slice_scalars(val, out, errs)
+    elif isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, (Mapping, list)):
+                _collect_slice_scalars(item, out, errs)
+
+
+def _verify_slice_evidence(
+    rp: Path, craw: Path, perf: Mapping[str, Any], exp_dev: int
+) -> tuple[dict[str, float], list[str]]:
+    claims, raw_ref = _slice_claims_of(perf)
+    files, ferr = _resolve_slice_json_files(rp, craw, raw_ref)
+    if not claims and raw_ref is None and not files:
+        return {}, []
+    if ferr:
+        return {}, [ferr]
+    if not files:
+        return {}, [
+            "worker_result claims slice metrics without a slice JSON original in client_raw"
+        ]
+    errs: list[str] = []
+    scalars: dict[str, list[float]] = {}
+    top_scalars: dict[str, float] = {}
+    for fp in files:
+        doc, perr = _load_obj(fp)
+        if perr or not isinstance(doc, Mapping):
+            errs.append(f"invalid slice JSON {fp.name}: {perr or 'expected JSON object'}")
+            continue
+        for dev_k in ("physical_device_count", "used_gpus"):
+            if dev_k in doc and _strict_pos_int(doc[dev_k]) != exp_dev:
+                errs.append(
+                    f"slice {fp.name} {dev_k}={doc[dev_k]!r} != resolved used_gpus={exp_dev}"
+                )
+        if (
+            "concurrency" in doc
+            and "concurrency" in perf
+            and _strict_pos_int(doc["concurrency"]) != _strict_pos_int(perf["concurrency"])
+        ):
+            errs.append(
+                f"slice {fp.name} concurrency={doc['concurrency']!r} != performance_summary {perf['concurrency']!r}"
+            )
+        for k, val in doc.items():
+            sv, uerr = _extract_slice_scalar(str(k), val)
+            if uerr:
+                errs.append(uerr)
+            elif sv is not None:
+                top_scalars.setdefault(str(k), sv)
+        _collect_slice_scalars(doc, scalars, errs)
+    if errs:
+        return {}, errs
+    verified: dict[str, float] = {}
+    for k, claimed in claims:
+        if claimed <= 0.0:
+            errs.append(f"slice metric {k}={claimed!r} must be positive")
+            continue
+        cands = [top_scalars[k]] if k in top_scalars else scalars.get(k, [])
+        if not cands:
+            errs.append(f"slice raw JSON missing claimed metric {k!r}")
+            continue
+        matched = next((rv for rv in cands if measurement_matches(k, claimed, rv)), None)
+        if matched is None:
+            errs.append(
+                f"worker_result {k}={claimed!r} contradicts slice raw value(s) {cands[:3]!r}"
+            )
+            continue
+        verified[k] = float(matched)
+    if errs:
+        return {}, errs
+    if not verified:
+        return {}, []
+    verified["slice_verified"] = 1.0
+    return verified, []
 
 
 def _has_aiperf_export(raw: Path) -> bool:
@@ -2550,8 +2767,15 @@ def _has_aiperf_export(raw: Path) -> bool:
 def module_evidence_present(directory: Path, report: Mapping[str, Any]) -> bool:
     """Ask for missing originals before closing the session, not a rerun to improve a score."""
     _, requires_export = _module_claims(report)
-    if requires_export and not _has_aiperf_export(directory / "client_raw"):
+    craw = directory / "client_raw"
+    if requires_export and not _has_aiperf_export(craw):
         return False
+    if not requires_export and not _has_aiperf_export(craw):
+        s_claims, raw_ref = _slice_claims_of(as_dict(report.get("performance_summary")))
+        if s_claims or raw_ref is not None:
+            files, ferr = _resolve_slice_json_files(directory, craw, raw_ref)
+            if ferr or not files:
+                return False
     return verify_activation_proof(directory).activated
 
 
@@ -2677,6 +2901,10 @@ def _verify_module_bench(
                 )
         except C.AdapterSchemaError as exc:
             v.append(f"client_raw error ({exc.code}): {exc.detail}")
+    else:
+        s_metrics, s_errs = _verify_slice_evidence(rp, craw, perf, exp_dev)
+        v.extend(s_errs)
+        metrics.update(s_metrics)
     return _bres(v, gate or _G15, commit_c, exp_dev, metrics, act=act_ok, acc=acc_ok)
 
 
@@ -3748,7 +3976,9 @@ def _evaluate_s3_selection_impl(
                 f"{lbl} warmup_request_count={parsed.warmup_request_count} conflicts with "
                 f"{ref_workload_rid!r} ({ref_warmup})",
             )
-        elif wl_diffs := _diff_workload_maps(ref_workload, trial_wl):
+        elif wl_diffs := _diff_workload_maps(
+            _strip_s3_fast_fields(ref_workload), _strip_s3_fast_fields(trial_wl)
+        ):
             raise C.GateError(
                 _G15,
                 f"{lbl} export.workload differs from {ref_workload_rid!r}: {'; '.join(wl_diffs)}",
@@ -3796,10 +4026,13 @@ def _evaluate_s3_selection_impl(
                 _G15, f"{lbl} raw export concurrency={parsed.concurrency} != trial concurrency={tc}"
             )
 
+        eff_tot_tps, eff_tps = _normalize_s3_short_window_tok_s(parsed, spec, tpdc)
         raw_m = getattr(parsed, "metrics", None)
         if not isinstance(raw_m, Mapping):
             raise C.GateError(_G15, f"{lbl} adapter export missing normalized metrics")
         t_metrics = {str(k): float(v) for k, v in raw_m.items() if _num(v)}
+        t_metrics["total_tok_s"] = eff_tot_tps
+        t_metrics["tok_s_per_unit"] = eff_tps
         _, missing_sla, _ = _inspect_sla_tiers(t_metrics, sla_spec)
         if missing_sla:
             raise C.GateError(
@@ -3823,11 +4056,6 @@ def _evaluate_s3_selection_impl(
                 raise C.GateError(_G15, f"{lbl} timestamp precedes earlier trial in sequence")
             prev_trial_ts = ts_start
 
-        eff_tps = (
-            parsed.tok_s_per_unit
-            if sealed_s3
-            else _normalize_s3_short_window_tok_s(parsed, spec, tpdc)
-        )
         verified_item = {
             "concurrency": tc,
             "pool_config": t_pool,
@@ -3843,7 +4071,7 @@ def _evaluate_s3_selection_impl(
 
     # All trials share one workload; compare it with the first trusted formal run only once.
     assert ref_workload is not None
-    if error := _baseline_workload_error(loop_state, ref_workload):
+    if error := _baseline_workload_error(loop_state, ref_workload, s3_trial=True):
         raise C.GateError(_G15, error)
     # Hash the common normalized export, never a hand-written trial identifier.
     workload_sha = SS.canonical_digest(ref_workload)
@@ -4389,7 +4617,8 @@ def verify_formal_measurement_only(
             if pool is not None and not C.json_equal(pool, point.get("pool_config")):
                 v.append("formal pool_config differs from S3 locked_operating_point")
         diffs = _diff_workload_maps(
-            workload_without_window(selection.workload), workload_without_window(fres.workload)
+            _strip_s3_fast_fields(workload_without_window(selection.workload)),
+            _strip_s3_fast_fields(workload_without_window(fres.workload)),
         )
         if diffs:
             v.append(f"formal export.workload differs from S3: {'; '.join(diffs)}")
@@ -4430,7 +4659,7 @@ def verify_bundle(
     else:
         mres = verify_formal_measurement_only(rp, spec)
     v, commit_c, exp_dev = list(mres.violations), mres.commit_c, mres.physical_device_count
-    if not attempt and (error := _baseline_workload_error(loop_state, mres.workload)):
+    if error := _baseline_workload_error(loop_state, mres.workload):
         v.append(error)
     gate = _G15 if v else None
     if (rp / "audit_receipt.json").is_file():
