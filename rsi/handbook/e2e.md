@@ -60,10 +60,10 @@
    调用 `tools/openai_accuracy_harness.py` 生成 `s3_bundle/full_accuracy.jsonl`（若涉及投机生成或早退改动，必须关闭 `ignore_eos` 测量自然 $\tau$）：
    - 当 `loop_state.y0_status == "NOT_RUNNABLE"` 且尚未建立 `frozen_base.jsonl` 时，按 `accuracy_subset_lock.json` 客观标准答案（Gold Labels）、最小解码长度与 `zlib` 复读率上限验收；
    - 当 `frozen_base.jsonl` 已存在时，与 `accuracy/frozen_base.jsonl` 执行逐题配对验收（不通过触发 `G14_ACCURACY_OR_TAU_FAILED`）。
-4. **按冻结 `sizing_recommendation.json` 执行极速单点短窗验证（严禁 ABBA、严禁完整长窗、严禁慢预热与长排空）**：
-   - 沿用 `loop_state.json.baseline_workload` 的数据集、随机种子与生成参数，**但 S3 严禁运行合同完整长窗口（`>= 900s`），也无需运行 40 分钟慢预热或 240s 长排空宽限！**
-   - S3 所有试次统一通过 `aiperf` 官方快速参数执行（`--unsafe-override --burst-phase-starts --prefill-concurrency <4*m_P..8*m_P> --benchmark-duration 180`，**不传长 `--benchmark-grace-period`，直接使用默认 `30s` 宽限即可**——微内核已放行 S3 收尾宽限 `grace_period_timeout=True` 自然截断，并自动将 `total_output_tokens / duration` 按正式合同发压占比归一化对齐 Sizing 口径；而 `client_bench.sh` 在未传短窗覆盖参数时仍默认跑原装完整正式窗口供 `S4_FORMAL` 调用），并在远端节点以 detached 容器运行避免跳板机 SSH 闪断；
-   - 待 `sizing` 产出冻结 `sizing_recommendation.json` 后，对本次合流候选 `commit_c` **严格只跑推荐点 `concurrency_c_star` 这唯一 `1` 场短窗候选 `B` 试次**（严禁跑旧基座 `A`，严禁跑多条重复 `B`，禁止擅自换并发）；仅当归一化后仍超出容差或未达 SLA 时，才由 Python 回退派发 `narrow_sweep`。
+4. **按冻结 `sizing_recommendation.json` 执行同语义单点短窗验证（严禁 ABBA、严禁完整长窗、严禁改变 `aiperf` 到达语义）**：
+   - **必须与 `loop_state.json.baseline_workload` 及正式 `S4` 保持 100% 完全一致的 `aiperf` 流量与预热语义**（严禁传 `--burst-phase-starts`、`--prefill-concurrency` 或任何改变请求到达分布的参数，否则直接触发 `G15` 拒绝！）；
+   - **仅允许缩减计分时间窗口**：S3 试次通过 `--unsafe-override --benchmark-duration 180`（直接使用默认 `30s` 宽限即可，不传长 `--benchmark-grace-period`——微内核放行 `profiling` 发压完成后的尾部 `grace_period_timeout=True` 自然截断，并按正式合同发压占比统一折算短窗吞吐；`client_bench.sh` 在未传短窗参数时仍默认跑原装完整正式窗口供 `S4_FORMAL` 调用），并在远端节点以 detached 容器运行；
+   - 待 `sizing` 产出冻结 `sizing_recommendation.json` 后，对合流候选 `commit_c` **严格只测推荐点 `concurrency_c_star` 这唯一 `1` 次短窗候选 `B` 试次**；若 Sizing 足够准且满足 SLA，Python 单点回代后直接锁定进 `S4_FORMAL`（零 Sweep），仅在超差或未达 SLA 时回退派发 `narrow_sweep`。
    - 每次试次的原始导出必须写入 `s3_bundle/client_raw/` 下各自独立的子目录（`client_raw/<sub_dir>/`），不得复用或覆盖他次目录，并在 `s3_bundle/abba_verdict.json` 中**只提交有序 `trials` 数组**（不手填 `passed`、`abba_verified`、`selected_concurrency`、`selection_method`、`sizing_error_pct`、`signed_error_pct`、`probed_points` 等派生字段）。
 5. **Python 核验选点与按需唯一一次 `remaining_grid` 窄扫补测**：
    - 控制面 Python（`verifier.evaluate_s3_selection` / `reconcile_sizing_in_s3`）经适配器重算全部试次原件、核对路径与摘要、按冻结 `acceptance_policy.sizing_abba_error_tolerance_pct` 与合同 SLA 裁决：

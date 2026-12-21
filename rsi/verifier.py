@@ -1817,16 +1817,6 @@ def _diff_workload_maps(ref: Mapping[str, Any], cur: Mapping[str, Any]) -> list[
     return diffs
 
 
-_S3_FAST_PHASE_FIELDS = frozenset(
-    {
-        "burst_phase_starts",
-        "prefill_concurrency",
-        "agentic_warmup_grace_period",
-        "agentic_cache_warmup_duration",
-    }
-)
-
-
 def workload_without_window(workload: Mapping[str, Any]) -> dict[str, Any]:
     """Development and formal runs may have different budgets, not different traffic."""
     result = dict(workload)
@@ -1841,35 +1831,13 @@ def workload_without_window(workload: Mapping[str, Any]) -> dict[str, Any]:
     return result
 
 
-def _strip_s3_fast_fields(workload: Mapping[str, Any]) -> dict[str, Any]:
-    """Strip S3-only fast warmup/prefill-cap knobs while preserving Y0<->S4 strict parity."""
-    result = dict(workload)
-    if isinstance(phases := workload.get("phases"), list):
-        result["phases"] = [
-            {k: v for k, v in phase.items() if k not in _S3_FAST_PHASE_FIELDS}
-            if isinstance(phase, Mapping)
-            else phase
-            for phase in phases
-            if not is_warmup_phase(phase)
-        ]
-    return result
-
-
-def _baseline_workload_error(
-    state: Mapping[str, Any], workload: Mapping[str, Any], *, s3_trial: bool = False
-) -> str | None:
+def _baseline_workload_error(state: Mapping[str, Any], workload: Mapping[str, Any]) -> str | None:
     baseline = state.get("baseline_workload")
     if baseline is None:
         return None
     if not isinstance(baseline, Mapping):
         return "Invalid baseline_workload in loop_state"
-    ref = _strip_s3_fast_fields(baseline) if s3_trial else baseline
-    cur = (
-        _strip_s3_fast_fields(workload_without_window(workload))
-        if s3_trial
-        else workload_without_window(workload)
-    )
-    if diffs := _diff_workload_maps(ref, cur):
+    if diffs := _diff_workload_maps(baseline, workload_without_window(workload)):
         return f"export.workload differs from the case baseline: {'; '.join(diffs)}"
     return None
 
@@ -1911,16 +1879,8 @@ def _verify_export_workload(
     observed = actual
     # S3 trials use short development windows on identical traffic; full formal windows run only in S4.
     if trial is not None:
-        req_wl = _strip_s3_fast_fields(workload_without_window(req_wl))
-        observed = _strip_s3_fast_fields(workload_without_window(actual))
-        for p in actual.get("phases") or ():
-            if isinstance(p, Mapping) and not is_warmup_phase(p) and "prefill_concurrency" in p:
-                pc = _strict_pos_int(p.get("prefill_concurrency"))
-                if pc is None or (export.concurrency > 0 and pc > export.concurrency):
-                    errs.append(
-                        f"{label} invalid prefill_concurrency={p.get('prefill_concurrency')!r} "
-                        f"for concurrency={export.concurrency}"
-                    )
+        req_wl = workload_without_window(req_wl)
+        observed = workload_without_window(actual)
     for k, exp_val in req_wl.items():
         if k not in observed:
             errs.append(
@@ -3976,9 +3936,7 @@ def _evaluate_s3_selection_impl(
                 f"{lbl} warmup_request_count={parsed.warmup_request_count} conflicts with "
                 f"{ref_workload_rid!r} ({ref_warmup})",
             )
-        elif wl_diffs := _diff_workload_maps(
-            _strip_s3_fast_fields(ref_workload), _strip_s3_fast_fields(trial_wl)
-        ):
+        elif wl_diffs := _diff_workload_maps(ref_workload, trial_wl):
             raise C.GateError(
                 _G15,
                 f"{lbl} export.workload differs from {ref_workload_rid!r}: {'; '.join(wl_diffs)}",
@@ -4071,7 +4029,7 @@ def _evaluate_s3_selection_impl(
 
     # All trials share one workload; compare it with the first trusted formal run only once.
     assert ref_workload is not None
-    if error := _baseline_workload_error(loop_state, ref_workload, s3_trial=True):
+    if error := _baseline_workload_error(loop_state, ref_workload):
         raise C.GateError(_G15, error)
     # Hash the common normalized export, never a hand-written trial identifier.
     workload_sha = SS.canonical_digest(ref_workload)
@@ -4617,8 +4575,7 @@ def verify_formal_measurement_only(
             if pool is not None and not C.json_equal(pool, point.get("pool_config")):
                 v.append("formal pool_config differs from S3 locked_operating_point")
         diffs = _diff_workload_maps(
-            _strip_s3_fast_fields(workload_without_window(selection.workload)),
-            _strip_s3_fast_fields(workload_without_window(fres.workload)),
+            workload_without_window(selection.workload), workload_without_window(fres.workload)
         )
         if diffs:
             v.append(f"formal export.workload differs from S3: {'; '.join(diffs)}")

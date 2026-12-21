@@ -75,32 +75,32 @@ _P_BF = "Original engine boot crashed in S1. Apply minimal semantically equivale
 _P_BF += "(`boot_fix_applied.applied=true`), or confirm `y0_status='NOT_RUNNABLE'`."
 _P_SCR = "Distill large raw logs into round_context_brief.md; preserve exact errors and paths."
 _P_ABBA = (
-    "S3 Fast Single-Point Verification (NO ABBA, NO full formal window): run EXACTLY ONE short "
-    "candidate 'B' trial (180s profiling window with fast burst warmup: `--unsafe-override "
-    "--burst-phase-starts --prefill-concurrency <4*m_P..8*m_P> --benchmark-duration 180` and "
-    "default 30s grace period — do NOT pass a long `--benchmark-grace-period`, as Python "
-    "automatically normalizes short-window throughput to the formal window ratio and permits "
-    "grace-period tail truncation) strictly on sizing_recommendation.json "
-    "recommended_operating_point. Run aiperf detached on the cluster node to survive SSH hiccups, "
-    "and submit the single `B` entry in `abba_verdict.json.trials` with `client_raw/<run_id>`."
+    "S3 Short-Window Single-Point Verification (NO ABBA, NO full formal window, IDENTICAL aiperf "
+    "semantics): run EXACTLY ONE short candidate 'B' trial (`--unsafe-override --benchmark-duration "
+    "180` with default 30s grace period — NEVER pass `--burst-phase-starts`, `--prefill-concurrency`, "
+    "or any flag that alters arrival/warmup semantics; Python automatically normalizes short-window "
+    "throughput to the formal window ratio and permits profiling grace-period tail truncation) "
+    "strictly on sizing_recommendation.json recommended_operating_point. Run aiperf detached on the "
+    "cluster node and submit the single `B` entry in `abba_verdict.json.trials`."
 )
 _NR_D = {
     "baseline_available": False,
     "mode": "candidate_only",
     "instructions": (
-        "S3 Fast Single-Point Verification (NO ABBA, NO full formal window): run EXACTLY ONE "
-        "short candidate 'B' trial (180s profiling window with `--unsafe-override "
-        "--burst-phase-starts --prefill-concurrency <4*m_P..8*m_P> --benchmark-duration 180` and "
-        "default 30s grace period) strictly on sizing_recommendation.json "
+        "S3 Short-Window Single-Point Verification (NO ABBA, NO full formal window, IDENTICAL "
+        "aiperf semantics): run EXACTLY ONE short candidate 'B' trial (`--unsafe-override "
+        "--benchmark-duration 180` with default 30s grace period; NEVER alter arrival/warmup flags "
+        "like `--burst-phase-starts`) strictly on sizing_recommendation.json "
         "recommended_operating_point and submit `trials` in `abba_verdict.json`."
     ),
 }
 _P_ABBA_NR = json.dumps(_NR_D)
 _P_SWEEP = (
-    "S3 Fast Fallback Sweep (NO full formal window): preserve existing candidate B trial(s) and "
-    "raw client_raw exports, probe ONLY unmeasured points in remaining_grid using the identical "
-    "fast short-window flags (`--unsafe-override --burst-phase-starts --benchmark-duration 180` "
-    "with default 30s grace period), and append ordered `sweep` trials in abba_verdict.json."
+    "S3 Short-Window Fallback Sweep (NO full formal window, IDENTICAL aiperf semantics): preserve "
+    "existing candidate B trial(s) and raw client_raw exports, probe ONLY unmeasured points in "
+    "remaining_grid using the identical 180s short window (`--unsafe-override --benchmark-duration "
+    "180` with default 30s grace; NEVER pass `--burst-phase-starts`), and append ordered `sweep` "
+    "trials in abba_verdict.json."
 )
 _ENV_KS = ("worktree", "allowed_nodes", "run_id", "engine_log_dir", "client_raw_dir")
 _ENV_KS += ("disable_client_warmup",)
