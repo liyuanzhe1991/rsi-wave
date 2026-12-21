@@ -1555,3 +1555,28 @@ def test_s3_short_window_grace_truncation_and_formal_ratio_normalization(tmp_pat
     )
     with pytest.raises(C.GateError, match="four-way drain failed"):
         V.evaluate_s3_selection(bdir_wm, spec_600, ls, rec_eq, {"trials": [t_wm]}, man)
+
+
+def test_resolve_deployment_role_instances_exact_gpu_total() -> None:
+    """Role-prefixed `<role>_instances` * `<role>_tp` resolves exact GPU total (e.g., 3xP8+3xD16 = 72 GPUs < 120 ceiling)."""
+    nodes = [f"gpu{105 + i}" for i in range(16)]
+    spec = {
+        "cluster": {"nodes": nodes, "devices_per_node": 8, "max_devices": 128},
+        "target": {"max_devices_per_instance": 32},
+    }
+    pool = {
+        "mode": "pd",
+        "prefill_instances": 3,
+        "prefill_tp": 8,
+        "prefill_ep": 8,
+        "decode_instances": 3,
+        "decode_tp": 16,
+        "decode_ep": 16,
+    }
+    v: list[str] = []
+    used, det_nodes = V.resolve_deployment(
+        spec, {"pool_config": pool}, allowed_nodes=[n for n in nodes if n != "gpu106"], violations=v
+    )
+    assert v == []
+    assert used == 72
+    assert det_nodes == []

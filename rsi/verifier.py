@@ -1194,6 +1194,26 @@ def _pool_gpu_bounds(norm: Mapping[str, Any]) -> tuple[int | None, int | None]:
         full_pd = (pg + dg) if (pg is not None and dg is not None) else None
         min_pd = (pg or 0) + (dg or 0)
         return full_pd, (min_pd if min_pd > 0 else None)
+    role_total = 0
+    role_found = False
+    for k, val in norm.items():
+        if isinstance(k, str) and k.endswith("_instances") and (inst := _pos_int(val)) is not None:
+            pfx = k[: -len("_instances")]
+            if not pfx:
+                continue
+            per_inst = _pos_int(norm.get(f"{pfx}_gpus_per_instance"))
+            if per_inst is None:
+                r_tp = _pos_int(norm.get(f"{pfx}_tp"))
+                r_ep = _pos_int(norm.get(f"{pfx}_ep"))
+                r_dp = _pos_int(norm.get(f"{pfx}_dp"))
+                if r_tp is None and r_ep is None and r_dp is None:
+                    continue
+                r_pp = _pos_int(norm.get(f"{pfx}_pp")) or 1
+                per_inst = max(r_tp or 1, r_ep or 1, r_dp or 1) * r_pp
+            role_total += inst * per_inst
+            role_found = True
+    if role_found and role_total > 0:
+        return role_total, role_total
     tp, ep = _pos_int(norm.get("tp")), _pos_int(norm.get("ep"))
     if tp is None and ep is None:
         return None, None
